@@ -1366,6 +1366,7 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                 assert (await unbound.json())["signedIn"] is False
                 direct = await other.get(link.base_url + "/api/account")
                 assert direct.status == 403
+                replacement: AccountSession | None = None
                 if replace_account:
                     identity.update(subject="other-account", name="Other Person")
                     services = resolve_services(
@@ -1390,6 +1391,7 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                 assert status["signedIn"] is not replace_account
                 if replace_account:
                     assert status["profile"] is None
+                    assert replacement is not None
                     assert replacement.state_path.exists()
                 else:
                     assert status["profile"]["displayName"] == "Test Person"
