@@ -241,7 +241,7 @@ from .supervisor import (
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator
+    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
     from dinkster_security.machine_access import MachineAccessPolicy
 
 __all__ = [
@@ -2442,6 +2442,7 @@ def create_home_app(
     exit: Callable[[], None] = lambda: None,
     open_folder: OpenFolder | None = None,
     authenticator: Authenticator | None = None,
+    principal_permissions: PrincipalPermissionStore | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
     browser_binding_path: Path | None = None,
@@ -2500,6 +2501,7 @@ def create_home_app(
     install_cors(app, app[CORS_KEY])
     if (
         authenticator is not None
+        or principal_permissions is not None
         or forward_to is not None
         or machine_access is not None
         or browser_binding_path is not None
@@ -2509,7 +2511,13 @@ def create_home_app(
 
         if browser_binding_path is not None:
             app[BROWSER_AUTH_KEY] = BrowserAccount(path=browser_binding_path)
-        install_auth(app, authenticator, forward_to=forward_to, machine_access=machine_access)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=principal_permissions,
+            forward_to=forward_to,
+            machine_access=machine_access,
+        )
 
     async def disconnect_engine_clients() -> None:
         # Clients of the previous engine reconnect to whichever engine is open now.

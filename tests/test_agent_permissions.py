@@ -204,14 +204,16 @@ def test_agent_mask_defaults_intersect_token_grants_and_humans_are_unmasked() ->
     assert human.allows("queue:control")
 
 
-@pytest.mark.parametrize("supervised", [False, True])
-def test_permission_management_and_runtime_toggle_flow(supervised: bool) -> None:
+@pytest.mark.parametrize("entry", ["engine", "supervisor", "home"])
+def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Path) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_supervisor.home import Home, create_home_app
     from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
 
     async def scenario() -> None:
         authenticator = _authenticator()
-        store = PrincipalPermissionStore()
+        store = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        supervised = entry != "engine"
         signer = Ed25519PrivateKey.generate() if supervised else None
         app = web.Application()
         install_auth(
@@ -228,11 +230,24 @@ def test_permission_management_and_runtime_toggle_flow(supervised: bool) -> None
         engine = TestServer(app) if supervised else None
         if engine is not None:
             await engine.start_server()
-            app = create_supervisor_app(
-                EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),
-                authenticator=authenticator,
-                forward_to=signer,
-            )
+            link = EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/"))
+            if entry == "home":
+                home = Home(installations=frozenset)
+                home.link = link
+                app = create_home_app(
+                    home,
+                    frontend=None,
+                    authenticator=authenticator,
+                    forward_to=signer,
+                    principal_permissions=store,
+                )
+            else:
+                app = create_supervisor_app(
+                    link,
+                    authenticator=authenticator,
+                    forward_to=signer,
+                    principal_permissions=store,
+                )
         client = TestClient(TestServer(app))
         await client.start_server()
         agent_headers = {"Authorization": "Bearer agent-token"}
@@ -303,6 +318,18 @@ def test_permission_management_and_runtime_toggle_flow(supervised: bool) -> None
             )
             assert enabled.status == 200
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 200
+            external = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+            try:
+                external.update("worker", {"settings": False})
+                assert (
+                    await client.put("/api/settings/probe", headers=agent_headers)
+                ).status == 403
+                external.update("worker", {"settings": True})
+                assert (
+                    await client.put("/api/settings/probe", headers=agent_headers)
+                ).status == 200
+            finally:
+                external.close()
             disabled = await client.put(
                 "/api/principals/worker/permissions",
                 json={"settings": False},
