@@ -1215,14 +1215,25 @@ def test_concat_trim_to_second_source_never_exports_first_source() -> None:
 
 
 @pytest.mark.parametrize(
-    "color,depth,kr", [("sRGB", 8, 0.2126), ("HDR", 10, 0.2627), ("HDR PQ", 10, 0.2627)]
+    "color,depth,kr",
+    [(None, 8, 0.2126), ("sRGB", 8, 0.2126), ("HDR", 10, 0.2627), ("HDR PQ", 10, 0.2627)],
 )
-def test_rgb_encode_uses_declared_yuv_matrix(color: str, depth: int, kr: float) -> None:
+@pytest.mark.parametrize("source_components", [False, True])
+def test_rgb_encode_uses_declared_yuv_matrix(
+    color: str | None, depth: int, kr: float, source_components: bool
+) -> None:
+    from dinkster_values import annotate_image
+
     images = np.zeros((1, 32, 64, 3), np.float32)
     images[..., 0] = 1
+    if color is None:
+        images = annotate_image(images, color={"primaries": 2, "transfer": 2, "range": 0})
     output = io.BytesIO()
     save_video_stream(
-        assemble_video(images, bit_depth=str(depth), color_space=color), output, crf=0
+        assemble_video(images, bit_depth=str(depth), color_space=color),
+        output,
+        crf=0,
+        source_components=source_components,
     )
     with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
         frame = next(container.decode(video=0))
@@ -1231,6 +1242,18 @@ def test_rgb_encode_uses_declared_yuv_matrix(color: str, depth: int, kr: float) 
         y = y.reshape(plane.height, plane.line_size // (1 if depth == 8 else 2))[:, :64]
         expected = round((16 + 219 * kr) * 2 ** (depth - 8))
         assert np.max(np.abs(y.astype(int) - expected)) <= 1
+        if color is None:
+            assert (
+                frame.color_primaries,
+                frame.color_trc,
+                frame.colorspace,
+                frame.color_range,
+            ) == (
+                1,
+                1,
+                1,
+                1,
+            )
 
 
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:
