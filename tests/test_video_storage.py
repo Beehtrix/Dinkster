@@ -178,7 +178,7 @@ def test_hdr_color_and_source_depth_survive_image_hop_and_reencode(transfer: int
     assert explicit["bit_depth"] == 8
 
 
-def test_unspecified_color_is_not_replaced_with_srgb() -> None:
+def test_unspecified_image_color_stays_unknown_until_video_export() -> None:
     images = annotate_image(
         np.zeros((2, 32, 64, 3), dtype=np.uint8),
         color={"primaries": 2, "transfer": 2, "range": 2},
@@ -190,8 +190,10 @@ def test_unspecified_color_is_not_replaced_with_srgb() -> None:
     target = io.BytesIO()
     save_video_stream(video, target, container="mp4", codec="h264", crf=0)
     saved = cast(dict[str, Any], video_from_source(target.getvalue())["probe"])
-    assert saved["color_space"] == "unknown"
-    assert [saved[key] for key in ("primaries", "transfer", "matrix")] == [2, 2, 2]
+    assert saved["color_space"] == "sRGB"
+    assert [saved[key] for key in ("primaries", "transfer", "matrix", "range")] == [1, 1, 1, 1]
+    assert probe["color_space"] == "unknown"
+    assert [probe[key] for key in ("primaries", "transfer", "matrix")] == [2, 2, 2]
 
 
 def test_source_depth_is_not_inferred_from_storage_width() -> None:
