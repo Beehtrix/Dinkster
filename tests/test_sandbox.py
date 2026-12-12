@@ -1987,6 +1987,10 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         added_mount_file = added_mount / "sentinel.txt"
         added_mount_file.write_text("added", encoding="utf-8")
         (added_mount / "weights.safetensors").write_bytes(b"newly granted model bytes")
+        late_mount = tmp_path / "late-mount"
+        late_mount.mkdir()
+        late_mount_file = late_mount / "sentinel.txt"
+        late_mount_file.write_text("late", encoding="utf-8")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
@@ -2016,7 +2020,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         principals = library / "principals.sqlite"
         principals.touch()
         (pack / "probe_nodes.py").write_text(
-            "import json, os, resource, socket\n"
+            "import asyncio, json, os, resource, socket\n"
             "from pathlib import Path\n"
             "from collections.abc import Mapping\n"
             "from dinkster_api.v1 import "
@@ -2046,6 +2050,11 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "    @classmethod\n"
             "    async def execute(cls):\n"
             "        scratch = Path(os.environ['DINKSTER_PACK_SCRATCH'])\n"
+            "        if (scratch / 'hold').exists():\n"
+            "            (scratch / 'entered').touch()\n"
+            "            async with asyncio.timeout(30):\n"
+            "                while (scratch / 'hold').exists():\n"
+            "                    await asyncio.sleep(0.01)\n"
             "        try:\n"
             f"            with socket.create_connection(('127.0.0.1', {port}), timeout=0.2):\n"
             "                loopback = True\n"
@@ -2064,6 +2073,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             f"            'vault_write': writeable({str(vault_file)!r}),\n"
             f"            'mount_read': readable({str(read_mount_file)!r}),\n"
             f"            'added_mount_read': readable({str(added_mount_file)!r}),\n"
+            f"            'late_mount_read': readable({str(late_mount_file)!r}),\n"
             f"            'mount_read_write': writeable({str(read_mount_file)!r}),\n"
             f"            'mount_write': writeable({str(write_mount_file)!r}),\n"
             "            'loopback': loopback,\n"
@@ -2101,6 +2111,8 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 "--engine-state-root",
                 str(state),
                 "--sandbox-packs",
+                "--max-running-jobs",
+                "2",
                 "--allow-mount-changes",
                 "--no-default-packs",
                 "--pack",
@@ -2171,6 +2183,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     "loopback": False,
                     "mount_read": True,
                     "added_mount_read": False,
+                    "late_mount_read": False,
                     "mount_read_write": False,
                     "mount_write": True,
                     "other_venv": False,
@@ -2181,6 +2194,15 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 }
                 assert write_mount_file.read_text("utf-8") == "sandbox-write"
                 assert own_scratch_output.read_text("utf-8") == "sandbox-write"
+
+                (own_scratch / "hold").touch()
+                async with session.post(
+                    base + "/api/jobs", json={**job, "jobId": "running-probe"}
+                ) as response:
+                    assert response.status == 202, await response.text()
+                async with asyncio.timeout(30):
+                    while not (own_scratch / "entered").exists():
+                        await asyncio.sleep(0.01)
 
                 async with session.post(
                     base + "/api/mounts",
@@ -2212,6 +2234,15 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     }
                     async with session.post(base + "/api/jobs", json=model_job) as response:
                         assert response.status == 202, await response.text()
+                    if name == "weights":
+                        async with session.get(base + "/api/jobs/sandbox-e2e/weights") as response:
+                            assert (await response.json())["state"] == "queued"
+                        async with session.post(
+                            base + "/api/mounts",
+                            json={"id": "late-test", "path": str(late_mount)},
+                        ) as response:
+                            assert response.status == 201, await response.text()
+                        (own_scratch / "hold").unlink()
                     async with asyncio.timeout(30):
                         while True:
                             async with session.get(
@@ -2228,6 +2259,18 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     ) as response:
                         assert response.status == 200, await response.text()
                         assert await response.text() == expected
+                async with session.get(base + "/api/jobs/sandbox-e2e/running-probe") as response:
+                    assert (await response.json())["state"] == "completed"
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=running-probe"
+                    "&nodeId=probe&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    running_report = json.loads(await response.text())
+                assert {
+                    key: running_report[key]
+                    for key in ("mount_read", "added_mount_read", "late_mount_read")
+                } == {"mount_read": True, "added_mount_read": False, "late_mount_read": False}
                 job["jobId"] = "changed-folders"
                 async with session.post(base + "/api/jobs", json=job) as response:
                     assert response.status == 202, await response.text()
@@ -2248,8 +2291,14 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     assert response.status == 200, await response.text()
                     changed = json.loads(await response.text())
                 assert {
-                    key: changed[key] for key in ("mount_read", "added_mount_read", "mount_write")
-                } == {"mount_read": False, "added_mount_read": True, "mount_write": True}
+                    key: changed[key]
+                    for key in ("mount_read", "added_mount_read", "late_mount_read", "mount_write")
+                } == {
+                    "mount_read": False,
+                    "added_mount_read": True,
+                    "late_mount_read": True,
+                    "mount_write": True,
+                }
                 assert process.poll() is None
 
         try:

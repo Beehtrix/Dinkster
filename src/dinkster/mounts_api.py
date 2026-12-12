@@ -537,27 +537,40 @@ class MountService:
             self._folder_revision,
         )
 
-    def project_context(self, project: str, *, refresh: bool = True) -> AssetFolderContext:
+    def project_context(
+        self, project: str, *, refresh: bool = True, settings: bool = False
+    ) -> AssetFolderContext:
         if refresh:
             self.refresh_models()
             if self.library is None:
                 self.projects.sync()
-        settings = self.model_settings()
-        if settings is not None:
-            selection_key = self._file_selections_key(settings)
-            if selection_key != self._cached_file_selections_key:
-                self.table.set_model_file_selections(settings.file_selections())
-                self._cached_file_selections_key = selection_key
+        table = self.settings_table if settings else self.table
+        document = self.model_settings(settings=settings)
+        if document is not None:
+            selection_key = self._file_selections_key(document)
+            if settings or selection_key != self._cached_file_selections_key:
+                table.set_model_file_selections(document.file_selections())
+                if not settings:
+                    self._cached_file_selections_key = selection_key
         order = self.projects.ordered(
-            project, self.mount_ids(), modes=self.model_modes(), sync=False
+            project,
+            self.mount_ids(settings=settings),
+            modes=self.model_modes(settings=settings),
+            sync=False,
         )
-        output = self.projects.output(project, self.table.output_mount, sync=False)
-        unavailable = {str(row["id"]) for row in self.table.descriptors() if row.get("saveError")}
+        output = self.projects.output(project, table.output_mount, sync=False)
+        unavailable = {str(row["id"]) for row in table.descriptors() if row.get("saveError")}
         return AssetFolderContext(
             order,
             output if output in order and output not in unavailable else None,
             self.projects.hidden_models(project, sync=False),
         )
+
+    def submission_assets(self, project: str) -> tuple[MountTable, AssetFolderContext]:
+        self.refresh_models()
+        pending = bool(self.pending_changes()["restartRequired"])
+        context = self.project_context(project, settings=pending)
+        return self.settings_table if pending else self.table, context
 
     def attach_resolution_store(self, store: ResolutionStore, scopes: tuple[str, ...]) -> None:
         if scopes != tuple(sorted(set(scopes))) or any(not scope.strip() for scope in scopes):

@@ -2692,6 +2692,11 @@ def _serve(
                 resolver=(mount_service.table if mount_service is not None else None),
                 local_resolver=(mount_service.table if mount_service is not None else None),
                 project_folders_for=(mount_service.project_context if mount_service else None),
+                submission_assets_for=(
+                    mount_service.submission_assets
+                    if mount_service is not None and args.sandbox_packs
+                    else None
+                ),
                 upload_writer=AssetWriter(mount_service.table) if mount_service else None,
                 import_mount=(
                     lambda project: (

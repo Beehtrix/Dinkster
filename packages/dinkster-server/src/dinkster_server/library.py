@@ -214,6 +214,8 @@ class ServerLibrary:
     #: Embedding hosts explicitly provide their granted local resolver here.
     local_resolver: AssetResolver | None = None
     project_folders_for: Callable[[str], AssetFolderContext] | None = None
+    #: Submissions may use saved grants before running sandboxes adopt them.
+    submission_assets_for: Callable[[str], tuple[AssetResolver, AssetFolderContext]] | None = None
     #: Hosts with mount grants publish named files through the same writer as saves.
     #: Vault-only embedding hosts retain digest-only media storage.
     upload_writer: AssetWriter | None = None

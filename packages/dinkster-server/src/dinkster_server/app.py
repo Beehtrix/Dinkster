@@ -3640,6 +3640,12 @@ async def handle_submit(request: web.Request) -> web.Response:
 
     project_uid = await validate_project(request, project)
     asset_folders = _project_asset_folders(library, project)
+    submission_resolver = None
+    if library is not None and library.submission_assets_for is not None:
+        try:
+            submission_resolver, asset_folders = library.submission_assets_for(project)
+        except (ValueError, MountsError) as exc:
+            raise _bad_request(str(exc)) from exc
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
         raise _bad_request(parsed)
@@ -3818,7 +3824,12 @@ async def handle_submit(request: web.Request) -> web.Response:
         with use_asset_folders(asset_folders):
             try:
                 graph, missing_names = await asyncio.to_thread(
-                    bind_model_names, graph, execution.schemas, library, allow_local=allow_local
+                    bind_model_names,
+                    graph,
+                    execution.schemas,
+                    library,
+                    allow_local=allow_local,
+                    resolver=submission_resolver,
                 )
             except (AssetError, OSError, ValueError) as error:
                 raise _bad_request(str(error)) from error
@@ -3964,6 +3975,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
+                    resolver=submission_resolver,
                 )
             if license_problems:
                 return web.json_response(
@@ -4051,6 +4063,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
+                    resolver=submission_resolver,
                 )
             if license_problems:
                 return web.json_response(

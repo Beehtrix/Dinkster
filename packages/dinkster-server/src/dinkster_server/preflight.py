@@ -34,6 +34,7 @@ from dinkster_assets import (
     AssetError,
     AssetNeed,
     AssetRef,
+    AssetResolver,
     AssetSource,
     LocalAssetRef,
     PackagedSource,
@@ -80,16 +81,18 @@ def bind_model_names(
     library: ServerLibrary | None,
     *,
     allow_local: bool = True,
+    resolver: AssetResolver | None = None,
 ) -> tuple[Graph, list[dict[str, object]]]:
     """Resolve local filename inputs only when allowed, without inventing a digest."""
-    resolver = library.resolver if library else None
+    if resolver is None:
+        resolver = library.resolver if library else None
     missing: list[dict[str, object]] = []
     nodes = dict(graph.nodes)
     effective, _ = elaborate_graph(graph, schemas)
     for node_id, node in graph.nodes.items():
         if isinstance(node, RegionNode):
             body, nested_missing = bind_model_names(
-                node.body, schemas, library, allow_local=allow_local
+                node.body, schemas, library, allow_local=allow_local, resolver=resolver
             )
             nodes[node_id] = replace(node, body=body)
             missing.extend(nested_missing)
@@ -124,7 +127,7 @@ def bind_model_names(
             if file3d and (value is None or isinstance(value, str) and value in {"", "none"}):
                 inputs[spec.id] = TypedLiteral(FILE_3D_TYPE, None)
                 continue
-            local_resolver = library.resolver if library else None
+            local_resolver = resolver
             value_wire: Mapping[str, object] = (
                 cast("Mapping[str, object]", value) if isinstance(value, Mapping) else {}
             )
@@ -338,10 +341,14 @@ def model_input_license_problems(
     library: ServerLibrary,
     principal: str,
     remote_needs: Sequence[Mapping[str, object]] = (),
+    *,
+    resolver: AssetResolver | None = None,
 ) -> list[dict[str, object]]:
     review = library.model_license_review
     if review is None:
         return []
+    if resolver is None:
+        resolver = library.resolver
     problems: dict[str, dict[str, object]] = {}
     for spec in schema.inputs:
         widget = spec.widget
@@ -353,7 +360,6 @@ def model_input_license_problems(
         value = raw.resolve() if isinstance(raw, Value) else raw
         if isinstance(value, TypedLiteral):
             value = value.value
-        resolver = library.resolver
         if isinstance(value, Mapping):
             wire = cast("Mapping[str, object]", value)
             if wire.get("verification") == "unverified" and isinstance(
@@ -400,6 +406,8 @@ def model_license_problems(
     library: ServerLibrary,
     principal: str,
     remote_needs: Sequence[Mapping[str, object]] = (),
+    *,
+    resolver: AssetResolver | None = None,
 ) -> list[dict[str, object]]:
     """Review selected model files, including local names and intrinsic pack assets."""
     if library.model_license_review is None:
@@ -409,13 +417,17 @@ def model_license_problems(
     effective, _ = elaborate_graph(graph, schemas)
     for node_id, node in graph.nodes.items():
         if isinstance(node, RegionNode):
-            for problem in model_license_problems(node.body, schemas, library, principal):
+            for problem in model_license_problems(
+                node.body, schemas, library, principal, resolver=resolver
+            ):
                 problems[str(problem["token"])] = problem
             continue
         schema = effective.get(node_id)
         if schema is None:
             continue
-        for problem in model_input_license_problems(schema, node.inputs, library, principal):
+        for problem in model_input_license_problems(
+            schema, node.inputs, library, principal, resolver=resolver
+        ):
             problems[str(problem["token"])] = problem
     review = library.model_license_review
     for wire in remote_needs:
