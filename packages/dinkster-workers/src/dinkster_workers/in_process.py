@@ -119,6 +119,7 @@ from .media import (
     coercion_drops_alpha,
     media_input_value,
     prepare_media_output,
+    record_media_expansion,
     reserve_media_input,
     store_media_output,
 )
@@ -480,12 +481,15 @@ class InProcessWorker:
                 AssetError,
                 OSError,
                 MemoryError,
+                RuntimeError,
                 BudgetExceeded,
                 ReservationTimeout,
                 ReservationPlanError,
             ) as error:
                 return InvocationResult(
-                    error=NodeError(invocation.node_id, invocation.node_type, str(error))
+                    error=NodeError(
+                        invocation.node_id, invocation.node_type, str(error), hints=hints_for(error)
+                    )
                 )
             finally:
                 if control is not None:
@@ -640,6 +644,7 @@ class InProcessWorker:
 
         coercion_diagnostics: list[dict[str, object]] = []
         media_inputs = dict(invocation.inputs)
+        storage_owners: dict[tuple[str, int], object] = {}
         try:
             decoded_inputs: frozenset[str] | None = None
             if base_schema.input_values:
@@ -647,7 +652,12 @@ class InProcessWorker:
                 if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
                     decoded_inputs = frozenset(parameters)
             kwargs = await self._build_kwargs(
-                base_schema, invocation, coercion_diagnostics, media_inputs, decoded_inputs
+                base_schema,
+                invocation,
+                coercion_diagnostics,
+                media_inputs,
+                decoded_inputs,
+                storage_owners,
             )
         except (UnresolvablePayload, InputCoercionError) as exc:
             # A linked value produced elsewhere whose type has no codec in
@@ -771,6 +781,7 @@ class InProcessWorker:
                     raw = await _run_sync(cls.execute, **kwargs)
                     if inspect.isawaitable(raw):
                         raw = await raw
+            result = await self._wrap_outputs(invocation, schema, raw, media_inputs, storage_owners)
         except Exception as exc:  # noqa: BLE001 - node failures become NodeError
             result = InvocationResult(
                 error=NodeError(
@@ -782,7 +793,6 @@ class InProcessWorker:
                 )
             )
         else:
-            result = await self._wrap_outputs(invocation, schema, raw, media_inputs)
             if result.outputs is not None:
                 diagnostics = media_diagnostics(schema, media_inputs, result.outputs)
                 diagnostics.extend(
@@ -1010,11 +1020,14 @@ class InProcessWorker:
         value: Value,
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
+        storage_owners: dict[tuple[str, int], object] | None = None,
     ) -> object:
         obj = self._unwrap_value(invocation, input_id, value)
         spec = invocation.effective_schema.input(input_id)
         if spec is None or is_absent(value):
             return obj
+        if storage_owners is not None and not spec.accepts_storage:
+            record_media_expansion(value, obj, storage_owners)
         if (
             diagnostics is not None
             and spec.alpha_policy != "drop"
@@ -1103,6 +1116,7 @@ class InProcessWorker:
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
         decoded_inputs: frozenset[str] | None = None,
+        storage_owners: dict[tuple[str, int], object] | None = None,
     ) -> dict[str, object]:
         """Plain values for execute(), boundary-obliviously (hazard H9).
 
@@ -1118,11 +1132,20 @@ class InProcessWorker:
         OutputInterface built from the invocation's canonical provenance.
         """
 
+        owners: dict[tuple[str, int], object] = {} if storage_owners is None else storage_owners
+
         async def unwrap(input_id: str, value: Value) -> object:
             spec = invocation.effective_schema.input(input_id)
             if invocation.image_storage_float16 and spec is not None and not spec.accepts_storage:
-                await reserve_media_input(value)
-            return self._unwrap(invocation, input_id, value, diagnostics, media_inputs)
+                await reserve_media_input(value, owners)
+            return self._unwrap(
+                invocation,
+                input_id,
+                value,
+                diagnostics,
+                media_inputs,
+                owners if invocation.image_storage_float16 else None,
+            )
 
         def wants(name: str) -> bool:
             return decoded_inputs is None or name in decoded_inputs
@@ -1225,6 +1248,7 @@ class InProcessWorker:
         schema: NodeSchema,
         raw: object,
         media_inputs: Mapping[str, Value],
+        storage_owners: dict[tuple[str, int], object],
     ) -> InvocationResult:
         if invocation.preserve_image_precision:
             schema = replace(
@@ -1245,7 +1269,9 @@ class InProcessWorker:
             if not schema.may_expand_graph:
                 return contract_error("execute() expanded without declaring may_expand_graph")
             try:
-                raw = await self._lower_expansion(invocation, schema, raw, media_inputs)
+                raw = await self._lower_expansion(
+                    invocation, schema, raw, media_inputs, storage_owners
+                )
             except (KeyError, TypeError, ValueError) as exc:
                 return contract_error(f"invalid expansion: {exc}")
             if isinstance(raw, InvocationResult):
@@ -1286,7 +1312,9 @@ class InProcessWorker:
                         self._registry,
                     )
                     if invocation.image_storage_float16:
-                        output = await store_media_output(output, value.type_id, self._registry)
+                        output = await store_media_output(
+                            output, value.type_id, self._registry, storage_owners
+                        )
                     outputs[name] = self._registry.wrap(value.type_id, output)
                 except (TypeError, ValueError) as exc:
                     return contract_error(f"output '{name}': {exc}")
@@ -1399,7 +1427,9 @@ class InProcessWorker:
                     raw[out.id], expected, out, schema, media_inputs, self._registry
                 )
                 if invocation.image_storage_float16:
-                    output = await store_media_output(output, expected, self._registry)
+                    output = await store_media_output(
+                        output, expected, self._registry, storage_owners
+                    )
                 outputs[out.id] = self._registry.wrap(expected, output)
             except (TypeError, ValueError) as exc:
                 # Shape violations (a list<T> output returning a non-sequence)
@@ -1413,6 +1443,7 @@ class InProcessWorker:
         schema: NodeSchema,
         declaration: Expansion,
         media_inputs: Mapping[str, Value],
+        storage_owners: dict[tuple[str, int], object],
     ) -> ExpandedReturn | InvocationResult:
         if set(declaration.outputs) != {output.id for output in schema.outputs}:
             raise ValueError("expansion bindings must match declared outputs")
@@ -1493,6 +1524,7 @@ class InProcessWorker:
             replace(schema, outputs=tuple(out for out in schema.outputs if out.id in present)),
             present,
             media_inputs,
+            storage_owners,
         )
         if result.error is not None:
             return result

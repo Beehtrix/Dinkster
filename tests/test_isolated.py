@@ -27,6 +27,7 @@ from dinkster_protocol import (
     AttentionRouteToken,
     DeviceResourceId,
     ExportSnapshot,
+    Invocation,
     LazyStatusInvocation,
     PrepareReplica,
     ReleaseWorkGroup,
@@ -64,6 +65,7 @@ from dinkster_workers import host as host_module
 from dinkster_workers.boundary import (
     PROTOCOL_VERSION,
     ValueCodec,
+    write_frame,
 )
 from dinkster_workers.doctor import diagnose
 from dinkster_workers.launch import HOST_OWNED_ENVIRONMENT, Launcher, LaunchSpec
@@ -420,11 +422,24 @@ def test_group_launched_child_keeps_handler_present_and_absent_members_distinct(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("worker_protocol", (PROTOCOL_VERSION, PROTOCOL_VERSION + 1))
+@pytest.mark.parametrize(
+    ("worker_protocol", "legacy_storage"),
+    ((PROTOCOL_VERSION, False), (PROTOCOL_VERSION, True), (PROTOCOL_VERSION + 1, False)),
+)
 def test_separately_shipped_worker_negotiates_protocol(
-    monkeypatch: pytest.MonkeyPatch, worker_protocol: int
+    monkeypatch: pytest.MonkeyPatch, worker_protocol: int, legacy_storage: bool
 ) -> None:
+    from dinkster_nodes_dev.util import Delay
+    from dinkster_values import CORE_FLOAT, CORE_STRING
+
     monkeypatch.setattr(host_module, "PROTOCOL_VERSION", worker_protocol)
+
+    async def announce(writer, header, blobs=()):
+        if legacy_storage and header.get("type") == "hello":
+            header = {key: value for key, value in header.items() if key != "imageStorageFloat16"}
+        await write_frame(writer, header, blobs)
+
+    monkeypatch.setattr(host_module, "write_frame", announce)
 
     async def scenario() -> None:
         registry = core_registry()
@@ -438,8 +453,8 @@ def test_separately_shipped_worker_negotiates_protocol(
                 reader,
                 writer,
                 pack_name="own-environment",
-                worker=InProcessWorker({}, registry),
-                schemas={},
+                worker=InProcessWorker(build_node_types((Delay,)), registry),
+                schemas=build_schemas((Delay,)),
                 planner=None,
                 consumers={},
                 codec=ValueCodec(registry),
@@ -459,6 +474,27 @@ def test_separately_shipped_worker_negotiates_protocol(
             if worker_protocol == PROTOCOL_VERSION:
                 await session.begin(reader, writer, timeout=2)
                 assert session.alive
+                for compact in (True, False):
+                    result = await session.invoke(
+                        Invocation(
+                            f"run-{compact}",
+                            "delay",
+                            "dev.util.delay",
+                            {
+                                "value": registry.wrap(CORE_STRING, "unchanged"),
+                                "seconds": registry.wrap(CORE_FLOAT, 0.0),
+                            },
+                            Delay.define_schema(),
+                            image_storage_float16=compact,
+                        )
+                    )
+                    if compact and legacy_storage:
+                        assert result.error is not None
+                        assert "does not support 16-bit image storage" in result.error.message
+                    else:
+                        assert result.error is None, result.error
+                        assert result.outputs is not None
+                        assert result.outputs["value"].resolve() == "unchanged"
                 await session.send({"type": "shutdown"}, [])
             else:
                 with pytest.raises(RuntimeError, match="protocol mismatch"):

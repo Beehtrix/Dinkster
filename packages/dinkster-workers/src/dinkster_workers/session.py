@@ -570,6 +570,7 @@ class BoundarySession:
         self._vision_providers: tuple[VisionProvider, ...] | None = None
         self._generation_providers: tuple[GenerationProvider, ...] | None = None
         self._lazy_status = False
+        self._image_storage_float16 = False
         self._convert_legacy_checkpoint = False
         self._schema_reload = False
         self._extension_contributions: tuple[
@@ -843,6 +844,7 @@ class BoundarySession:
                 f"engine speaks {PROTOCOL_VERSION}, worker spoke {protocol!r}"
             )
         self._pack = str(header.get("pack", self._pack))
+        self._image_storage_float16 = header.get("imageStorageFloat16") is True
         declarations = PackDeclarations(header, role=self._role, pack=self._pack)
         self._schemas = declarations.schemas
         self._combo_choices = declarations.combo_choices
@@ -1522,6 +1524,14 @@ class BoundarySession:
     ) -> InvocationResult:
         if not self._alive:
             return self._dead_result(invocation)
+        if invocation.image_storage_float16 and not self._image_storage_float16:
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    "worker does not support 16-bit image storage; update it or use full precision",
+                )
+            )
         key = InvocationKey(
             invocation.job_ref or invocation.invocation_id,
             invocation.attempt_id,

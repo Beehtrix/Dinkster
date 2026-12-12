@@ -37,7 +37,52 @@ from dinkster_values.storage import storage_dtype
 from .reservations import reserve_image_conversion
 
 
-async def reserve_media_input(value: Value) -> None:
+def _storage_owner(array: Any) -> tuple[str, tuple[str, int], object, int]:
+    device = str(getattr(array, "device", "cpu"))
+    residency = "ram" if device == "cpu" else f"vram:{device}"
+    owner = array
+    while getattr(owner, "base", None) is not None:
+        owner = owner.base
+    if hasattr(owner, "untyped_storage"):
+        owner = owner.untyped_storage()
+        key = (device, int(owner.data_ptr()))
+        size = int(owner.nbytes())
+    else:
+        key = ("numpy", id(owner))
+        size = int(owner.nbytes) if hasattr(owner, "nbytes") else memoryview(owner).nbytes
+    return residency, key, owner, size
+
+
+async def _reserve_source(array: Any, owners: dict[tuple[str, int], object]) -> str:
+    residency, key, owner, size = _storage_owner(array)
+    if key not in owners:
+        await reserve_image_conversion((ReservationRequest(residency, size),))
+        owners[key] = owner
+    return residency
+
+
+def record_media_expansion(
+    value: Value, obj: object, owners: dict[tuple[str, int], object]
+) -> None:
+    """Recognize an admitted expansion when a node forwards its input as output."""
+    children = value_children(value)
+    if children is not None and isinstance(obj, (list, tuple)):
+        for child, item in zip(children, cast("Sequence[object]", obj), strict=True):
+            record_media_expansion(child, item, owners)
+    elif (
+        value.type_id in (IMAGE_TYPE, MASK_TYPE)
+        and value.meta.get("storage_dtype") == "fp16"
+        and hasattr(obj, "shape")
+        and storage_dtype(obj) == "fp32"
+    ):
+        source = cast("Any", value.resolve())
+        residency, key, owner, size = _storage_owner(obj)
+        source_residency, _, _, _ = _storage_owner(source)
+        if residency == source_residency and size == math.prod(source.shape) * 4:
+            owners[key] = owner
+
+
+async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> None:
     """Admit compact pixels and their float32 expansion before input adaptation."""
     requests: list[ReservationRequest] = []
     for child in iter_value_tree(value):
@@ -46,9 +91,8 @@ async def reserve_media_input(value: Value) -> None:
         if child.meta.get("storage_dtype") != "fp16":
             continue
         array = cast("Any", child.resolve())
-        device = str(getattr(array, "device", "cpu"))
-        residency = "ram" if device == "cpu" else f"vram:{device}"
-        requests.append(ReservationRequest(residency, math.prod(array.shape) * 6))
+        residency = await _reserve_source(array, owners)
+        requests.append(ReservationRequest(residency, math.prod(array.shape) * 4))
     if requests:
         await reserve_image_conversion(requests)
 
@@ -66,20 +110,25 @@ def _pixel_chunks(array: Any, limit: int = 65536) -> Iterator[Any]:
             yield from _pixel_chunks(array[index], limit)
 
 
-async def store_media_output(obj: object, type_id: str, registry: TypeRegistry) -> object:
+async def store_media_output(
+    obj: object, type_id: str, registry: TypeRegistry, owners: dict[tuple[str, int], object]
+) -> object:
     """Compact declared display pixels without changing their computation dtype."""
     if isinstance(obj, Value):
         children = value_children(obj)
         if children is not None:
             prepared = tuple(
-                [await store_media_output(child, child.type_id, registry) for child in children]
+                [
+                    await store_media_output(child, child.type_id, registry, owners)
+                    for child in children
+                ]
             )
             if all(child is original for child, original in zip(prepared, children, strict=True)):
                 return obj
             wrapped = registry.wrap(obj.type_id, prepared)
         elif obj.type_id in (IMAGE_TYPE, MASK_TYPE) and obj.meta.get("preserve_precision") is False:
             pixels = obj.resolve()
-            stored = await store_media_output(pixels, obj.type_id, registry)
+            stored = await store_media_output(pixels, obj.type_id, registry, owners)
             if stored is pixels:
                 return obj
             wrapped = registry.wrap(obj.type_id, stored)
@@ -90,14 +139,14 @@ async def store_media_output(obj: object, type_id: str, registry: TypeRegistry) 
     if positions is not None and isinstance(obj, (list, tuple)):
         return tuple(
             [
-                await store_media_output(item, position, registry)
+                await store_media_output(item, position, registry, owners)
                 for position, item in zip(positions, cast("Sequence[object]", obj), strict=True)
             ]
         )
     element_type = parse_list_type_id(type_id)
     if element_type is not None and isinstance(obj, (list, tuple)):
         return [
-            await store_media_output(item, element_type, registry)
+            await store_media_output(item, element_type, registry, owners)
             for item in cast("Sequence[object]", obj)
         ]
     if (
@@ -111,29 +160,31 @@ async def store_media_output(obj: object, type_id: str, registry: TypeRegistry) 
     size = math.prod(array.shape)
     if not size:
         return obj
-    device = str(getattr(array, "device", "cpu"))
-    residency = "ram" if device == "cpu" else f"vram:{device}"
-    await reserve_image_conversion(
-        (ReservationRequest(residency, size * 4 + min(size, 65536) * 3),)
+    residency = await _reserve_source(array, owners)
+    release_scratch = await reserve_image_conversion(
+        (ReservationRequest(residency, min(size, 65536) * 3),)
     )
     tensor = hasattr(array, "detach")
     protected = False
-    for chunk in _pixel_chunks(array):
-        if not (0 <= float(chunk.min()) and float(chunk.max()) <= 1):
-            protected = True
-            break
-    coverage = (
-        array
-        if type_id == MASK_TYPE
-        else array[..., -1]
-        if len(array.shape) in (3, 4) and array.shape[-1] in (2, 4)
-        else None
-    )
-    if not protected and coverage is not None:
-        for chunk in _pixel_chunks(coverage):
-            if bool(((chunk > 0) & (chunk < 2**-14)).any()):
+    try:
+        for chunk in _pixel_chunks(array):
+            if not (0 <= float(chunk.min()) and float(chunk.max()) <= 1):
                 protected = True
                 break
+        coverage = (
+            array
+            if type_id == MASK_TYPE
+            else array[..., -1]
+            if len(array.shape) in (3, 4) and array.shape[-1] in (2, 4)
+            else None
+        )
+        if not protected and coverage is not None:
+            for chunk in _pixel_chunks(coverage):
+                if bool(((chunk > 0) & (chunk < 2**-14)).any()):
+                    protected = True
+                    break
+    finally:
+        await release_scratch()
     if protected:
         if type_id == IMAGE_TYPE:
             return annotate_image(array, preserve_precision=True)
@@ -151,6 +202,8 @@ async def store_media_output(obj: object, type_id: str, registry: TypeRegistry) 
     else:
         np = cast("Any", importlib.import_module("numpy"))
         stored = array.astype(np.float16)
+    _, key, owner, _ = _storage_owner(stored)
+    owners[key] = owner
     return copy_media_semantics(array, stored)
 
 
@@ -324,6 +377,7 @@ def prepare_media_output(
     if (not is_image and not is_mask) or not hasattr(result, "shape"):
         return result
     preserve_precision |= media_semantics(result).get("preserve_precision") is True
+    preserve_precision |= bool(getattr(result, "requires_grad", False))
     explicit = hasattr(result, "_dinkster_media")
     inherited: dict[str, object] = {}
     sources: list[dict[str, object]] = []

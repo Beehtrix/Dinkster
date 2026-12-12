@@ -161,7 +161,7 @@ def test_inflight_invocation_resumes_after_same_daemon_network_cut(tmp_path: Pat
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("lost_reservation", ["1", "2"])
+@pytest.mark.parametrize("lost_reservation", ["1", "3"])
 def test_image_conversion_grant_survives_reconnect(tmp_path: Path, lost_reservation: str) -> None:
     async def scenario() -> None:
         manifest = tmp_path / "dinkster-pack.toml"
@@ -216,13 +216,15 @@ def test_image_conversion_grant_survives_reconnect(tmp_path: Path, lost_reservat
             await asyncio.wait_for(lost.wait(), 10)
             await wait_for_connected(composer, "box1", False)
             # The base byte and all granted conversion buffers remain admitted.
-            assert governor.reserved("ram@box1") == (127 if lost_reservation == "1" else 163)
+            assert governor.reserved("ram@box1") == (73 if lost_reservation == "1" else 109)
             outcome = await composer.reattach_remote(spec)
             assert outcome.same_instance is True
             result = await asyncio.wait_for(run, 10)
             assert result.error is None, result.error
             assert result.outputs is not None
-            np.testing.assert_array_equal(result.outputs["ordinary"].resolve(), 0.50146484375)
+            np.testing.assert_array_equal(
+                np.asarray(result.outputs["ordinary"].resolve())[:, :, 1, :], 0.50146484375
+            )
             assert result.outputs["ordinary"].meta.get("storage_dtype") == "fp16"
             assert governor.reserved("ram@box1") == 0
         finally:

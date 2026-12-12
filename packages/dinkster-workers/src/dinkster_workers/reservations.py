@@ -55,7 +55,8 @@ class ReservationPlanError(Exception):
     """The invocation's envelopes do not carry enough to plan honestly."""
 
 
-ConversionReservation = Callable[[Sequence[ReservationRequest]], Awaitable[None]]
+ConversionRelease = Callable[[], Awaitable[None]]
+ConversionReservation = Callable[[Sequence[ReservationRequest]], Awaitable[ConversionRelease]]
 _conversion_reservation: ContextVar[ConversionReservation | None] = ContextVar(
     "image_conversion_reservation", default=None
 )
@@ -77,21 +78,24 @@ async def image_storage_reservations(service: ReservationService | None) -> Asyn
         return
     async with AsyncExitStack() as leases:
 
-        async def reserve(requests: Sequence[ReservationRequest]) -> None:
+        async def reserve(requests: Sequence[ReservationRequest]) -> ConversionRelease:
             if service is None:
                 raise ReservationPlanError("image storage conversion requires memory admission")
             # Earlier allocations stay live; waiting for their leases would deadlock.
-            await leases.enter_async_context(service.reserve(requests, wait=False))
+            lease = AsyncExitStack()
+            await lease.enter_async_context(service.reserve(requests, wait=False))
+            leases.push_async_callback(lease.aclose)
+            return lease.aclose
 
         with use_conversion_reservations(reserve):
             yield
 
 
-async def reserve_image_conversion(requests: Sequence[ReservationRequest]) -> None:
+async def reserve_image_conversion(requests: Sequence[ReservationRequest]) -> ConversionRelease:
     reserve = _conversion_reservation.get()
     if reserve is None:
         raise ReservationPlanError("image storage conversion requires an invocation reservation")
-    await reserve(requests)
+    return await reserve(requests)
 
 
 def plan_reservations(invocation: InvocationView) -> Sequence[ReservationRequest]:

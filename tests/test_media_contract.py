@@ -410,15 +410,18 @@ class SemanticSource(Node):
                 OutputSpec("image", IMAGE),
                 OutputSpec("mask", MASK),
                 OutputSpec("ordinary", IMAGE, preserve_precision=False),
+                OutputSpec("view", IMAGE, preserve_precision=False),
             ),
         )
 
     @classmethod
     def execute(cls):
+        ordinary = np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32)
+        ordinary[:, :, 0, 0] = 0.125
+        ordinary[:, :, 2, 2] = 0.75
         return cls.outputs(
-            ordinary=annotate_image(
-                np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32), preserve_precision=False
-            ),
+            ordinary=annotate_image(ordinary, preserve_precision=False),
+            view=annotate_image(ordinary[:, :, ::2, :], preserve_precision=False),
             image=annotate_image(
                 np.full((1, 8, 8, 4), 0.25, dtype=np.float32),
                 alpha="premultiplied",
@@ -728,17 +731,24 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                 schemas["test.semantic-source"],
                 image_storage_float16=True,
             )
-            for budget in (4096, 150, 4096):
+            for budget in (150, 100, 150):
                 governor.set_budget("ram", budget)
                 compact = await worker.invoke(invocation)
-                if budget == 150:
+                if budget == 100:
                     assert compact.error is not None
                     continue
                 assert compact.error is None, compact.error
                 assert compact.outputs is not None
                 ordinary = compact.outputs["ordinary"]
                 assert ordinary.meta.get("storage_dtype") == "fp16"
-                np.testing.assert_array_equal(ordinary.resolve(), 0.50146484375)
+                expected = np.full((1, 2, 3, 3), 0.50146484375, dtype=np.float32)
+                expected[:, :, 0, 0] = 0.125
+                expected[:, :, 2, 2] = 0.75
+                np.testing.assert_array_equal(ordinary.resolve(), expected)
+                assert compact.outputs["view"].meta.get("storage_dtype") == "fp16"
+                np.testing.assert_array_equal(
+                    compact.outputs["view"].resolve(), expected[:, :, ::2, :]
+                )
                 for key in ("image", "mask"):
                     assert compact.outputs[key].meta.get("storage_dtype") == "fp32"
                     np.testing.assert_array_equal(
@@ -761,11 +771,109 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                     assert expanded.error is None, expanded.error
                     assert expanded.outputs is not None
                     assert expanded.outputs["image"].meta.get("storage_dtype") == "fp32"
-                    np.testing.assert_array_equal(
-                        expanded.outputs["image"].resolve(), 0.50146484375
-                    )
+                    np.testing.assert_array_equal(expanded.outputs["image"].resolve(), expected)
         finally:
             if boundary is not None:
                 await boundary.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("tensor", [False, True])
+def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
+    torch = pytest.importorskip("torch") if tensor else None
+    values: dict[str, Any] = {
+        "ordinary": np.array([[[[0.125, 0.5012345, 0.75]]]], dtype=np.float32),
+        "outside": np.array([[[[-0.0001, 0.5, 1.0001]]]], dtype=np.float32),
+        "nonfinite": np.array([[[[float("nan"), float("inf"), 0.5]]]], dtype=np.float32),
+        "small_mask": np.array([[[0, 2**-15, 0.5]]], dtype=np.float32),
+        "normal_mask": np.array([[[0, 2**-14, 0.5]]], dtype=np.float32),
+        "small_alpha": np.array([[[[0.5, 0.25, 0.75, 2**-15]]]], dtype=np.float32),
+    }
+    if torch is not None:
+        values = {name: torch.from_numpy(value) for name, value in values.items()}
+        values["gradient"] = torch.tensor([[[[0.125, 0.5012345, 0.75]]]], requires_grad=True)
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.exceptional-pixels",
+                outputs=tuple(
+                    OutputSpec(name, MASK if "mask" in name else IMAGE, preserve_precision=False)
+                    for name in values
+                ),
+            )
+
+        @classmethod
+        def execute(cls):
+            return cls.outputs(**values)
+
+    class Forward(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.forward-pixels",
+                inputs=(InputSpec("image", IMAGE, preserve_precision=False),),
+                outputs=(OutputSpec("image", IMAGE, preserve_precision=False),),
+            )
+
+        @classmethod
+        def execute(cls, image):
+            return cls.outputs(image=image)
+
+    async def scenario():
+        registry = TypeRegistry()
+        register_semantic_types(registry)
+        governor = MemoryGovernor({"ram": 4096})
+        worker = InProcessWorker(
+            build_node_types((Source, Forward)),
+            registry,
+            reservations=GovernorReservationService(governor),
+        )
+        result = await worker.invoke(
+            Invocation(
+                "storage",
+                "source",
+                "test.exceptional-pixels",
+                {},
+                Source.define_schema(),
+                image_storage_float16=True,
+            )
+        )
+        assert result.error is None, result.error
+        assert result.outputs is not None
+        for name, value in result.outputs.items():
+            compact = name in ("ordinary", "normal_mask")
+            assert value.meta.get("storage_dtype") == ("fp16" if compact else "fp32")
+            assert value.meta.get("preserve_precision") is not compact
+            actual = cast("Any", value.resolve())
+            expected = values[name]
+            if torch is not None:
+                actual = actual.detach().numpy()
+                expected = expected.detach().numpy()
+            if name == "ordinary":
+                expected = [[[[0.125, 0.50146484375, 0.75]]]]
+            np.testing.assert_array_equal(actual, expected)
+        assert governor.reserved("ram") == 0
+        # Six stored bytes, twelve expanded bytes, nine bytes of checking scratch.
+        governor.set_budget("ram", 27)
+        forwarded = await worker.invoke(
+            Invocation(
+                "forward",
+                "forward",
+                "test.forward-pixels",
+                {"image": result.outputs["ordinary"]},
+                Forward.define_schema(),
+                image_storage_float16=True,
+            )
+        )
+        assert forwarded.error is None, forwarded.error
+        assert forwarded.outputs is not None
+        actual = cast("Any", forwarded.outputs["image"].resolve())
+        if torch is not None:
+            actual = actual.detach().numpy()
+        np.testing.assert_array_equal(actual, [[[[0.125, 0.50146484375, 0.75]]]])
+        assert governor.reserved("ram") == 0
 
     run_scenario(scenario())

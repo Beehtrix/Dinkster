@@ -165,7 +165,7 @@ from .produced_assets import (
     source_asset_files,
 )
 from .relay import consumer_item_to_wire
-from .reservations import ReservationPlanError, use_conversion_reservations
+from .reservations import ConversionRelease, ReservationPlanError, use_conversion_reservations
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
 from .staging import AssetStagingService, StageAsset
@@ -1190,6 +1190,7 @@ async def serve_connection(
         "registeredTypes": list(worker.registered_types),
         "residentTypes": list(worker.resident_types),
         "lazyStatus": True,
+        "imageStorageFloat16": True,
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
         # the parent can map an owner token back to a live session (and know
@@ -1342,9 +1343,21 @@ async def serve_connection(
         invocation_id = str(header["invocationId"])
         reserve_sent = False
         conversion_reservations: list[str] = []
+        released_conversions: set[str] = set()
         staging_session: SourceStagingSession | None = None
         staging_lock = threading.RLock()
         staging_closed = threading.Event()
+
+        async def release_conversion(reservation_id: str) -> None:
+            if reservation_id not in released_conversions:
+                await send(
+                    {
+                        "type": "memoryRelease",
+                        "requestId": invocation_id,
+                        "reservationId": reservation_id,
+                    }
+                )
+                released_conversions.add(reservation_id)
 
         def materialize_source(asset: Any, kind: str, category: str) -> str:
             nonlocal staging_session
@@ -1489,7 +1502,7 @@ async def serve_connection(
                 if denial is not None:
                     raise RuntimeError(f"memory admission failed: {denial}")
 
-            async def reserve_conversion(extra: Sequence[ReservationRequest]) -> None:
+            async def reserve_conversion(extra: Sequence[ReservationRequest]) -> ConversionRelease:
                 reservation_id = str(len(conversion_reservations) + 1)
                 conversion_reservations.append(reservation_id)
                 key = (invocation_id, reservation_id)
@@ -1511,6 +1524,11 @@ async def serve_connection(
                     pending_grants.pop(key, None)
                 if denial is not None:
                     raise ReservationPlanError(f"image storage memory admission failed: {denial}")
+
+                async def release() -> None:
+                    await release_conversion(reservation_id)
+
+                return release
 
             async def prepare_control_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
                 arm = pack_name if invocation.arm is None else f"{pack_name}@{invocation.arm}"
@@ -1730,13 +1748,7 @@ async def serve_connection(
                 result_transfer_lock.release()
                 result_send_locked = False
             for reservation_id in conversion_reservations:
-                await send(
-                    {
-                        "type": "memoryRelease",
-                        "requestId": invocation_id,
-                        "reservationId": reservation_id,
-                    }
-                )
+                await release_conversion(reservation_id)
             conversion_reservations.clear()
             receipt = result_receipts.get(invocation_id)
             if receipt is not None:
@@ -1821,13 +1833,7 @@ async def serve_connection(
                 await asyncio.gather(*pending_events, return_exceptions=True)
             for reservation_id in conversion_reservations:
                 with contextlib.suppress(Exception):
-                    await send(
-                        {
-                            "type": "memoryRelease",
-                            "requestId": invocation_id,
-                            "reservationId": reservation_id,
-                        }
-                    )
+                    await release_conversion(reservation_id)
             if reserve_sent:
                 # Idempotent on the parent: releases a held lease, or tells a
                 # still-acquiring one to let go the moment it is granted. Sent
