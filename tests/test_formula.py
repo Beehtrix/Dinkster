@@ -151,6 +151,24 @@ def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> No
         assert second.evaluate(values) == "768 x 512"
 
 
+def test_frame_sizes_keep_guide_cells_out_of_frame_ranges() -> None:
+    scope = FormulaScope(names={"latent": "opaque"}, inputs=frozenset({"latent"}))
+    count = parse_formula("sum(frame_sizes(latent))", scope)
+    cut = parse_formula("sum([frame_sizes(latent)[i] for i in range(2)])", scope)
+    known = parse_formula("known(frame_sizes(latent))", scope)
+    for sizes in ([1, 4, 0, 3, 0], (1, 4, 0, 3, 0)):
+        values = FormulaValues(facts={("frame_sizes", "latent"): sizes})
+        assert count.evaluate(values) == 8
+        assert cut.evaluate(values) == 5
+        assert known.evaluate(values) is True
+    assert count.evaluate(FormulaValues(facts={("frame_sizes", "latent"): []})) == 0
+    for sizes in (None, "1,4", [True], [1.5], [-1], [[1]], ["4"]):
+        values = FormulaValues(facts={("frame_sizes", "latent"): sizes})
+        assert count.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+    assert count.evaluate(FormulaValues()) is UNKNOWN
+
+
 def test_group_keys_preserve_member_identity_order_and_unknown_state() -> None:
     scope = FormulaScope(names={"layers": "group", "mode.layers": "group", "count": "int"})
     formula = parse_formula('join(",", keys(layers))', scope)
