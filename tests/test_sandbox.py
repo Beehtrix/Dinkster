@@ -1982,6 +1982,10 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         read_mount.mkdir()
         read_mount_file = read_mount / "sentinel.txt"
         read_mount_file.write_text("mounted", encoding="utf-8")
+        added_mount = tmp_path / "added-mount"
+        added_mount.mkdir()
+        added_mount_file = added_mount / "sentinel.txt"
+        added_mount_file.write_text("added", encoding="utf-8")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
@@ -2031,7 +2035,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "    @classmethod\n"
             "    def define_schema(cls):\n"
             "        return NodeSchema(node_type='sandboxprobe.inspect',  "
-            "body=(Output('report', STRING),))\n"
+            "body=(Output('report', STRING),), idempotent=False)\n"
             "    @classmethod\n"
             "    async def execute(cls):\n"
             "        scratch = Path(os.environ['DINKSTER_PACK_SCRATCH'])\n"
@@ -2052,6 +2056,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             f"            'vault': readable({str(vault_file)!r}),\n"
             f"            'vault_write': writeable({str(vault_file)!r}),\n"
             f"            'mount_read': readable({str(read_mount_file)!r}),\n"
+            f"            'added_mount_read': readable({str(added_mount_file)!r}),\n"
             f"            'mount_read_write': writeable({str(read_mount_file)!r}),\n"
             f"            'mount_write': writeable({str(write_mount_file)!r}),\n"
             "            'loopback': loopback,\n"
@@ -2079,6 +2084,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 "--engine-state-root",
                 str(state),
                 "--sandbox-packs",
+                "--allow-mount-changes",
                 "--no-default-packs",
                 "--pack",
                 str(pack),
@@ -2137,15 +2143,17 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 async with session.get(
                     base
                     + "/api/values?clientId=sandbox-e2e&jobId=probe&nodeId=probe&outputId=report"
+                    "&rendition=text"
                 ) as response:
-                    value = await response.json()
-                observed = json.loads(value["descriptor"]["value"])
+                    assert response.status == 200, await response.text()
+                    observed = json.loads(await response.text())
                 assert 0 < observed.pop("fsize_limit") <= 64 * 1024**3
                 assert 0 < observed.pop("process_limit") <= 4096
                 assert observed == {
                     "auth": False,
                     "loopback": False,
                     "mount_read": True,
+                    "added_mount_read": False,
                     "mount_read_write": False,
                     "mount_write": True,
                     "other_venv": False,
@@ -2156,6 +2164,37 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 }
                 assert write_mount_file.read_text("utf-8") == "sandbox-write"
                 assert own_scratch_output.read_text("utf-8") == "sandbox-write"
+
+                async with session.post(
+                    base + "/api/mounts",
+                    json={"id": "added-test", "path": str(added_mount)},
+                ) as response:
+                    assert response.status == 201, await response.text()
+                async with session.delete(base + "/api/mounts/read-test") as response:
+                    assert response.status == 200, await response.text()
+                job["jobId"] = "changed-folders"
+                async with session.post(base + "/api/jobs", json=job) as response:
+                    assert response.status == 202, await response.text()
+                async with asyncio.timeout(30):
+                    while True:
+                        async with session.get(
+                            base + "/api/jobs/sandbox-e2e/changed-folders"
+                        ) as response:
+                            status = await response.json()
+                        if status["state"] in ("completed", "failed"):
+                            break
+                        await asyncio.sleep(0.05)
+                assert status["state"] == "completed", status.get("error")
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=changed-folders"
+                    "&nodeId=probe&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    changed = json.loads(await response.text())
+                assert {
+                    key: changed[key] for key in ("mount_read", "added_mount_read", "mount_write")
+                } == {"mount_read": False, "added_mount_read": True, "mount_write": True}
+                assert process.poll() is None
 
         try:
             run_scenario(scenario())
