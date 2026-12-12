@@ -1715,6 +1715,22 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             assert security["forwardedBy"] == (
                 base64.b64encode(entry.public_key().public_bytes_raw()).decode() if entry else None
             )
+            if private_entry:
+                assert security["machineAccessPath"] is None
+            else:
+                from dinkster_security.machine_access import MachineAccessPolicy
+
+                policy = MachineAccessPolicy(path=Path(cast(str, security["machineAccessPath"])))
+                key_id, secret = policy.create_key("home-adoption")
+                async with aiohttp.ClientSession() as direct:
+                    headers = {"Authorization": f"Bearer {secret}"}
+                    endpoint = str(rows[0]["url"]) + "/supervisor/status"
+                    async with direct.get(endpoint, headers=headers) as response:
+                        assert response.status == 200
+                        assert (await response.json())["instance"] == before_restart["instance"]
+                    policy.revoke_key(key_id)
+                    async with direct.get(endpoint, headers=headers) as response:
+                        assert response.status == 401
             with pytest.raises(EnvironmentError, match="requires a verified"):
                 await asyncio.to_thread(control_engine, root, "main", "security")
             assert (await client.post("/supervisor/engine/restart")).status == 200

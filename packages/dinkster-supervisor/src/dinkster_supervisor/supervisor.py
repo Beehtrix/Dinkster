@@ -1120,12 +1120,12 @@ def main() -> None:
                 raise ValueError("invalid public key length")
         except ValueError:
             parser.error("invalid private entry public key")
+    machine_access_path = (
+        Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser().resolve()
+        / "machine-access.sqlite3"
+    )
     machine_access = (
-        MachineAccessPolicy(
-            entry_args.machine_access,
-            path=Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
-            / "machine-access.sqlite3",
-        )
+        MachineAccessPolicy(entry_args.machine_access, path=machine_access_path)
         if forwarded_by is None
         else None
     )
@@ -1237,6 +1237,9 @@ def main() -> None:
                     "instance": args.instance,
                     "authentication": authentication_configuration(authenticator),
                     "machineAccess": entry_args.machine_access,
+                    "machineAccessPath": str(machine_access_path)
+                    if machine_access is not None
+                    else None,
                     "forwardedBy": base64.b64encode(forwarded_by).decode("ascii")
                     if forwarded_by is not None
                     else None,
