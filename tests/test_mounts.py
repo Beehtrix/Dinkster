@@ -2397,15 +2397,19 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("sandbox", (False, True))
 def test_access_change_during_scan_keeps_catalog_readable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox: bool
 ) -> None:
     import dinkster_assets.library as library_module
 
     root = tmp_path / "input"
     seed(root, {"source.txt": b"retained contents"})
     service = MountService(
-        MountTable(index_root=tmp_path / "indexes"), tmp_path / "mounts.toml", allow_changes=True
+        MountTable(index_root=tmp_path / "indexes"),
+        tmp_path / "mounts.toml",
+        allow_changes=True,
+        restart_for_changes=sandbox,
     )
     entered, release = Event(), Event()
 
@@ -2424,12 +2428,20 @@ def test_access_change_during_scan_keeps_catalog_readable(
                 "/api/mounts", json={"id": "input", "path": str(root), "mode": "readwrite"}
             )
             assert added.status == 201
+            if sandbox:
+                for mount_id in service.apply_pending_grants():
+                    service.scan_soon(client.app, mount_id)
             assert await asyncio.to_thread(entered.wait, 10)
             state = await (await client.get("/api/mounts")).json()
             changed = await client.put(
                 "/api/mounts/input/access", json={"mode": "read", "revision": state["revision"]}
             )
             assert changed.status == 200
+            if sandbox:
+                active = service.table.get("input")
+                assert active is not None and active.mode == "readwrite"
+                for mount_id in service.apply_pending_grants():
+                    service.scan_soon(client.app, mount_id)
             release.set()
             async with asyncio.timeout(10):
                 while True:
@@ -2439,6 +2451,8 @@ def test_access_change_during_scan_keeps_catalog_readable(
                     await ws.receive_json()
             assert state["mounts"][0]["mode"] == "read"
             assert service.table.ref("mounts/input/source.txt").read_bytes() == b"retained contents"
+            with pytest.raises(AssetError, match="read-only"):
+                service.table.writable_root("input")
         finally:
             release.set()
             await ws.close()
