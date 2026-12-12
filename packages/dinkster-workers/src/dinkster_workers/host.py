@@ -58,6 +58,8 @@ from dinkster_memory import (
     PressureSignal,
     ReleasableConsumer,
     ReleaseCandidate,
+    ReservationRequest,
+    ReservationService,
     Shedder,
 )
 from dinkster_protocol import (
@@ -163,6 +165,7 @@ from .produced_assets import (
     source_asset_files,
 )
 from .relay import consumer_item_to_wire
+from .reservations import ReservationPlanError, use_conversion_reservations
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
 from .staging import AssetStagingService, StageAsset
@@ -347,6 +350,7 @@ def load_pack(
     import_from_pack_root: bool = False,
     registry: TypeRegistry | None = None,
     saved_preview_vault: AssetVault | None = None,
+    reservations: ReservationService | None = None,
 ) -> tuple[
     InProcessWorker,
     TypeRegistry,
@@ -448,6 +452,7 @@ def load_pack(
             build_node_types(node_classes),
             registry,
             pack_context=worker_context,
+            reservations=reservations,
             saved_preview_vault=saved_preview_vault,
             attention_capabilities=attention_capabilities,
             attention_route_token=attention_route_token,
@@ -507,6 +512,7 @@ def load_pack(
                     node_types,
                     registry,
                     pack_context=worker_context,
+                    reservations=reservations,
                     saved_preview_vault=saved_preview_vault,
                     attention_capabilities=attention_capabilities,
                     attention_route_token=attention_route_token,
@@ -989,10 +995,8 @@ async def serve_connection(
     # cancelStage stops the download at the next chunk boundary and the
     # vault writer rolls the partial file back to nothing.
     stage_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
-    # Memory leases in flight: requestId -> future resolving to None (granted)
-    # or a denial message. requestId is the invocationId, so the parent can
-    # correlate leases with cancellations without extra bookkeeping.
-    pending_grants: dict[str, asyncio.Future[str | None]] = {}
+    # Base and conversion leases have separate replies within one invocation.
+    pending_grants: dict[tuple[str, str], asyncio.Future[str | None]] = {}
     # Resource references named by results still in flight to the parent:
     # invocationId -> resource ids. Registered before the result frame is
     # sent, then cleared by the parent's validated resultAck or cancellation.
@@ -1337,6 +1341,7 @@ async def serve_connection(
     ) -> None:
         invocation_id = str(header["invocationId"])
         reserve_sent = False
+        conversion_reservations: list[str] = []
         staging_session: SourceStagingSession | None = None
         staging_lock = threading.RLock()
         staging_closed = threading.Event()
@@ -1459,7 +1464,7 @@ async def serve_connection(
                 if not requests:
                     return None
                 grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-                pending_grants[invocation_id] = grant
+                pending_grants[(invocation_id, "")] = grant
                 reserve_sent = True
                 await send(
                     {
@@ -1473,7 +1478,7 @@ async def serve_connection(
                 try:
                     return await grant
                 finally:
-                    pending_grants.pop(invocation_id, None)
+                    pending_grants.pop((invocation_id, ""), None)
 
             async def suspend_memory() -> None:
                 if requests:
@@ -1483,6 +1488,29 @@ async def serve_connection(
                 denial = await reserve_memory()
                 if denial is not None:
                     raise RuntimeError(f"memory admission failed: {denial}")
+
+            async def reserve_conversion(extra: Sequence[ReservationRequest]) -> None:
+                reservation_id = str(len(conversion_reservations) + 1)
+                conversion_reservations.append(reservation_id)
+                key = (invocation_id, reservation_id)
+                grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+                pending_grants[key] = grant
+                try:
+                    await send(
+                        {
+                            "type": "memoryReserve",
+                            "requestId": invocation_id,
+                            "reservationId": reservation_id,
+                            "requests": [
+                                {"residency": r.residency, "nbytes": r.nbytes} for r in extra
+                            ],
+                        }
+                    )
+                    denial = await grant
+                finally:
+                    pending_grants.pop(key, None)
+                if denial is not None:
+                    raise ReservationPlanError(f"image storage memory admission failed: {denial}")
 
             async def prepare_control_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
                 arm = pack_name if invocation.arm is None else f"{pack_name}@{invocation.arm}"
@@ -1518,40 +1546,48 @@ async def serve_connection(
             invocation = replace(invocation, run_control=run_context)
             started = time.perf_counter()
             workgroup_cancelled = getattr(workgroup_handler, "invocation_cancelled", None)
-            with use_execution_context(
-                ExecutionContext(
-                    arm=invocation.arm,
-                    expected_execution_identity=invocation.expected_execution_identity,
-                    extension_snapshot_digest=invocation.extension_snapshot_digest,
-                    fp8_matmul=invocation.fp8_matmul,
-                    diffusion_dtype=invocation.diffusion_dtype,
-                    text_dtype=invocation.text_dtype,
-                    vae_dtype=invocation.vae_dtype,
-                    attention_policy=invocation.attention_policy,
-                    attention_route_token=invocation.attention_route_token,
-                    attention_capabilities=(
-                        selected_worker.attention_capabilities
-                        if invocation.attention_route_token is not None
-                        else None
-                    ),
-                    attention_runtime=(
-                        selected_worker.attention_runtime
-                        if invocation.attention_route_token is not None
-                        else None
-                    ),
-                    single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
-                    preview_mode=invocation.preview_mode,
-                    preview_animation=invocation.preview_animation,
-                    cancelled=lambda: (
-                        cancellation.is_set()
-                        or (workgroup_cancelled is not None and workgroup_cancelled(invocation_id))
-                    ),
-                    node_id=invocation.node_id,
-                    job_ref=invocation.job_ref,
-                    export_snapshot=invocation.export_snapshot,
-                    asset_folders=invocation.asset_folders,
-                    materialize_source=(materialize_source if source_staging is not None else None),
-                )
+            with (
+                use_conversion_reservations(reserve_conversion),
+                use_execution_context(
+                    ExecutionContext(
+                        arm=invocation.arm,
+                        expected_execution_identity=invocation.expected_execution_identity,
+                        extension_snapshot_digest=invocation.extension_snapshot_digest,
+                        fp8_matmul=invocation.fp8_matmul,
+                        diffusion_dtype=invocation.diffusion_dtype,
+                        text_dtype=invocation.text_dtype,
+                        vae_dtype=invocation.vae_dtype,
+                        attention_policy=invocation.attention_policy,
+                        attention_route_token=invocation.attention_route_token,
+                        attention_capabilities=(
+                            selected_worker.attention_capabilities
+                            if invocation.attention_route_token is not None
+                            else None
+                        ),
+                        attention_runtime=(
+                            selected_worker.attention_runtime
+                            if invocation.attention_route_token is not None
+                            else None
+                        ),
+                        single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
+                        preview_mode=invocation.preview_mode,
+                        preview_animation=invocation.preview_animation,
+                        cancelled=lambda: (
+                            cancellation.is_set()
+                            or (
+                                workgroup_cancelled is not None
+                                and workgroup_cancelled(invocation_id)
+                            )
+                        ),
+                        node_id=invocation.node_id,
+                        job_ref=invocation.job_ref,
+                        export_snapshot=invocation.export_snapshot,
+                        asset_folders=invocation.asset_folders,
+                        materialize_source=(
+                            materialize_source if source_staging is not None else None
+                        ),
+                    )
+                ),
             ):
                 before_invocation = getattr(workgroup_handler, "before_invocation", None)
                 after_invocation = getattr(workgroup_handler, "after_invocation", None)
@@ -1693,6 +1729,15 @@ async def serve_connection(
             if result_send_locked:
                 result_transfer_lock.release()
                 result_send_locked = False
+            for reservation_id in conversion_reservations:
+                await send(
+                    {
+                        "type": "memoryRelease",
+                        "requestId": invocation_id,
+                        "reservationId": reservation_id,
+                    }
+                )
+            conversion_reservations.clear()
             receipt = result_receipts.get(invocation_id)
             if receipt is not None:
                 # The parent waits for this reservation before decoding/adopting.
@@ -1774,6 +1819,15 @@ async def serve_connection(
                 task.cancel()
             if pending_events:
                 await asyncio.gather(*pending_events, return_exceptions=True)
+            for reservation_id in conversion_reservations:
+                with contextlib.suppress(Exception):
+                    await send(
+                        {
+                            "type": "memoryRelease",
+                            "requestId": invocation_id,
+                            "reservationId": reservation_id,
+                        }
+                    )
             if reserve_sent:
                 # Idempotent on the parent: releases a held lease, or tells a
                 # still-acquiring one to let go the moment it is granted. Sent
@@ -2931,9 +2985,10 @@ async def serve_connection(
                     shed_tasks.add(cancel_task)
                     cancel_task.add_done_callback(shed_tasks.discard)
             elif kind == "memoryGrant":
+                reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:
-                    resume.grant_received(header.get("requestId"))
-                grant_future = pending_grants.get(str(header.get("requestId")))
+                    resume.grant_received(header.get("requestId"), reservation_id)
+                grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
                     grant_future.set_result(None)
             elif kind == "aimdoHeadroom":
@@ -2942,9 +2997,10 @@ async def serve_connection(
                 else:
                     _handle_aimdo_headroom(header.get("extraBytes"))
             elif kind == "memoryDeny":
+                reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:
-                    resume.grant_received(header.get("requestId"))
-                grant_future = pending_grants.get(str(header.get("requestId")))
+                    resume.grant_received(header.get("requestId"), reservation_id)
+                grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
                     grant_future.set_result(str(header.get("message", "denied")))
             elif kind == "memoryDevices":

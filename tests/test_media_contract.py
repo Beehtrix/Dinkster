@@ -10,6 +10,8 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_engine.events import EngineEvent
 from dinkster_graph import Graph, GraphNode, Link
+from dinkster_memory import GovernorReservationService, MemoryGovernor
+from dinkster_protocol import Invocation
 from dinkster_schema import (
     InputSpec,
     Node,
@@ -33,6 +35,7 @@ from dinkster_values import (
     prepare_image_array_encoding,
     validate_image_encoded,
 )
+from dinkster_values.storage import image_input
 from dinkster_workers import InProcessWorker
 
 from tests.async_scenarios import run_scenario
@@ -607,6 +610,7 @@ def register_semantic_types(registry: TypeRegistry) -> None:
             prepare_buffer_encoding=prepare_image_array_encoding,
             validate_encoded=validate_image_encoded,
             validate_encoded_buffer=validate_image_encoded,
+            input_convert=image_input,
         )
 
 
@@ -619,6 +623,8 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
     async def scenario():
         registry = TypeRegistry()
         register_semantic_types(registry)
+        governor = MemoryGovernor({"ram": 4096})
+        reservations = GovernorReservationService(governor)
         manifest = tmp_path / "dinkster-pack.toml"
         manifest.write_text(
             '[pack]\nname = "media-contract"\npublisher = "dinkster"\n'
@@ -631,6 +637,7 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                 manifest,
                 registry,
                 shm_threshold=1,
+                reservations=reservations,
                 extra_env={"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
             )
             if isolated
@@ -640,7 +647,9 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
             await boundary.start()
         try:
             events = []
-            worker = boundary or InProcessWorker(build_node_types(SEMANTIC_NODES), registry)
+            worker = boundary or InProcessWorker(
+                build_node_types(SEMANTIC_NODES), registry, reservations=reservations
+            )
             schemas = boundary.schemas if boundary is not None else build_schemas(SEMANTIC_NODES)
             engine = Engine(
                 schemas=schemas,
@@ -711,6 +720,50 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                     standalone.outputs["source"]["ordinary"].resolve(),
                     result.outputs["source"]["ordinary"].resolve(),
                 )
+            invocation = Invocation(
+                "compact",
+                "source",
+                "test.semantic-source",
+                {},
+                schemas["test.semantic-source"],
+                image_storage_float16=True,
+            )
+            for budget in (4096, 150, 4096):
+                governor.set_budget("ram", budget)
+                compact = await worker.invoke(invocation)
+                if budget == 150:
+                    assert compact.error is not None
+                    continue
+                assert compact.error is None, compact.error
+                assert compact.outputs is not None
+                ordinary = compact.outputs["ordinary"]
+                assert ordinary.meta.get("storage_dtype") == "fp16"
+                np.testing.assert_array_equal(ordinary.resolve(), 0.50146484375)
+                for key in ("image", "mask"):
+                    assert compact.outputs[key].meta.get("storage_dtype") == "fp32"
+                    np.testing.assert_array_equal(
+                        compact.outputs[key].resolve(), SemanticSource.execute()[key]
+                    )
+                consume = Invocation(
+                    "consume",
+                    "pass",
+                    "test.semantic-pass",
+                    {"image": ordinary, "mask": compact.outputs["mask"]},
+                    schemas["test.semantic-pass"],
+                    image_storage_float16=True,
+                )
+                for expansion_budget in (100, 4096):
+                    governor.set_budget("ram", expansion_budget)
+                    expanded = await worker.invoke(consume)
+                    if expansion_budget == 100:
+                        assert expanded.error is not None
+                        continue
+                    assert expanded.error is None, expanded.error
+                    assert expanded.outputs is not None
+                    assert expanded.outputs["image"].meta.get("storage_dtype") == "fp32"
+                    np.testing.assert_array_equal(
+                        expanded.outputs["image"].resolve(), 0.50146484375
+                    )
         finally:
             if boundary is not None:
                 await boundary.close()

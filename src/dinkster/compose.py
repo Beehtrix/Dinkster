@@ -2378,7 +2378,9 @@ class ServingComposer:
         self._publication = asyncio.Lock()
         # Always a RoutingWorker (even before any pack routes exist) so the
         # surface can grow behind the one Worker the engine already holds.
-        self._core_worker = InProcessWorker(build_node_types(core_nodes), registry)
+        self._core_worker = InProcessWorker(
+            build_node_types(core_nodes), registry, reservations=self._reservations
+        )
         self._core_domain = _ResidencyDomain(self._core_worker, "local")
         self._routing = RoutingWorker({}, default=self._core_worker)
 
@@ -5436,6 +5438,7 @@ class ServingComposer:
                     import_from_pack_root=True,
                     registry=current_registry,
                     saved_preview_vault=self._saved_preview_vault,
+                    reservations=self._reservations,
                 )
                 loaded.append(loaded_worker)
                 self._validate_body_arms(manifest, loaded_worker)
@@ -5466,6 +5469,7 @@ class ServingComposer:
                         import_from_pack_root=True,
                         registry=staged_registry,
                         saved_preview_vault=self._saved_preview_vault,
+                        reservations=self._reservations,
                     )
             except BaseException:
                 if tenant_proxy is not None:

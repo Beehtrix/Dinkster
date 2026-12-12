@@ -854,6 +854,8 @@ def encode_invocation(
     header["attentionPolicy"] = invocation.attention_policy
     if invocation.preserve_image_precision:
         header["preserveImagePrecision"] = True
+    if invocation.image_storage_float16:
+        header["imageStorageFloat16"] = True
     if invocation.saved_file_previews_enabled:
         header["savedFilePreviewsEnabled"] = True
     if invocation.preview_mode != "off":
@@ -1032,6 +1034,9 @@ def decode_invocation(
     preserve_image_precision = header.get("preserveImagePrecision", False)
     if type(preserve_image_precision) is not bool:
         raise BoundaryError("preserveImagePrecision must be boolean")
+    image_storage_float16 = header.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise BoundaryError("imageStorageFloat16 must be boolean")
     saved_file_previews_enabled = header.get("savedFilePreviewsEnabled", False)
     if type(saved_file_previews_enabled) is not bool:
         raise BoundaryError("savedFilePreviewsEnabled must be boolean")
@@ -1097,6 +1102,7 @@ def decode_invocation(
             attention_route_token=attention_token,
             media_sources=tuple(media_sources),
             preserve_image_precision=preserve_image_precision,
+            image_storage_float16=image_storage_float16,
             saved_file_previews_enabled=saved_file_previews_enabled,
             preview_mode=preview_mode,
             preview_animation=preview_animation,

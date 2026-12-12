@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping, Sequence
+import math
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
+from dinkster_memory import ReservationRequest
 from dinkster_schema import NodeSchema, OutputSpec
 from dinkster_values import (
     IMAGE_TYPE,
@@ -30,6 +32,126 @@ from dinkster_values import (
     value_children,
 )
 from dinkster_values.model import PyObjPayload
+from dinkster_values.storage import storage_dtype
+
+from .reservations import reserve_image_conversion
+
+
+async def reserve_media_input(value: Value) -> None:
+    """Admit compact pixels and their float32 expansion before input adaptation."""
+    requests: list[ReservationRequest] = []
+    for child in iter_value_tree(value):
+        if child.type_id not in (IMAGE_TYPE, MASK_TYPE):
+            continue
+        if child.meta.get("storage_dtype") != "fp16":
+            continue
+        array = cast("Any", child.resolve())
+        device = str(getattr(array, "device", "cpu"))
+        residency = "ram" if device == "cpu" else f"vram:{device}"
+        requests.append(ReservationRequest(residency, math.prod(array.shape) * 6))
+    if requests:
+        await reserve_image_conversion(requests)
+
+
+def _pixel_chunks(array: Any, limit: int = 65536) -> Iterator[Any]:
+    size = math.prod(array.shape)
+    if size <= limit:
+        yield array
+    elif (row_size := math.prod(array.shape[1:])) <= limit:
+        step = limit // row_size
+        for start in range(0, array.shape[0], step):
+            yield array[start : start + step]
+    else:
+        for index in range(array.shape[0]):
+            yield from _pixel_chunks(array[index], limit)
+
+
+async def store_media_output(obj: object, type_id: str, registry: TypeRegistry) -> object:
+    """Compact declared display pixels without changing their computation dtype."""
+    if isinstance(obj, Value):
+        children = value_children(obj)
+        if children is not None:
+            prepared = tuple(
+                [await store_media_output(child, child.type_id, registry) for child in children]
+            )
+            if all(child is original for child, original in zip(prepared, children, strict=True)):
+                return obj
+            wrapped = registry.wrap(obj.type_id, prepared)
+        elif obj.type_id in (IMAGE_TYPE, MASK_TYPE) and obj.meta.get("preserve_precision") is False:
+            pixels = obj.resolve()
+            stored = await store_media_output(pixels, obj.type_id, registry)
+            if stored is pixels:
+                return obj
+            wrapped = registry.wrap(obj.type_id, stored)
+        else:
+            return obj
+        return replace(wrapped, meta=ValueMeta({**obj.meta.entries, **wrapped.meta.entries}))
+    positions = parse_tuple_type_id(type_id)
+    if positions is not None and isinstance(obj, (list, tuple)):
+        return tuple(
+            [
+                await store_media_output(item, position, registry)
+                for position, item in zip(positions, cast("Sequence[object]", obj), strict=True)
+            ]
+        )
+    element_type = parse_list_type_id(type_id)
+    if element_type is not None and isinstance(obj, (list, tuple)):
+        return [
+            await store_media_output(item, element_type, registry)
+            for item in cast("Sequence[object]", obj)
+        ]
+    if (
+        type_id not in (IMAGE_TYPE, MASK_TYPE)
+        or not hasattr(obj, "shape")
+        or storage_dtype(obj) != "fp32"
+        or media_semantics(obj).get("preserve_precision") is not False
+    ):
+        return obj
+    array = cast("Any", obj)
+    size = math.prod(array.shape)
+    if not size:
+        return obj
+    device = str(getattr(array, "device", "cpu"))
+    residency = "ram" if device == "cpu" else f"vram:{device}"
+    await reserve_image_conversion(
+        (ReservationRequest(residency, size * 4 + min(size, 65536) * 3),)
+    )
+    tensor = hasattr(array, "detach")
+    protected = False
+    for chunk in _pixel_chunks(array):
+        if not (0 <= float(chunk.min()) and float(chunk.max()) <= 1):
+            protected = True
+            break
+    coverage = (
+        array
+        if type_id == MASK_TYPE
+        else array[..., -1]
+        if len(array.shape) in (3, 4) and array.shape[-1] in (2, 4)
+        else None
+    )
+    if not protected and coverage is not None:
+        for chunk in _pixel_chunks(coverage):
+            if bool(((chunk > 0) & (chunk < 2**-14)).any()):
+                protected = True
+                break
+    if protected:
+        if type_id == IMAGE_TYPE:
+            return annotate_image(array, preserve_precision=True)
+        semantics = media_semantics(array)
+        return annotate_mask(
+            array,
+            polarity=cast("str", semantics.get("polarity", "coverage")),
+            semantic=cast("str", semantics.get("semantic", "selection")),
+            preserve_precision=True,
+        )
+    await reserve_image_conversion((ReservationRequest(residency, size * 2),))
+    if tensor:
+        torch = cast("Any", importlib.import_module("torch"))
+        stored = array.to(dtype=torch.float16)
+    else:
+        np = cast("Any", importlib.import_module("numpy"))
+        stored = array.astype(np.float16)
+    return copy_media_semantics(array, stored)
 
 
 def media_input_value(obj: object, type_id: str, original: Value) -> Value:

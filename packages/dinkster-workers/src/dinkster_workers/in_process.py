@@ -22,7 +22,13 @@ from typing import cast
 
 from dinkster_assets import AssetError, AssetVault, resolver_from_env
 from dinkster_assets.declared import VAULT_ENV, use_produced_output_job
-from dinkster_memory import FullReleaseConsumer, Shedder
+from dinkster_memory import (
+    BudgetExceeded,
+    FullReleaseConsumer,
+    ReservationService,
+    ReservationTimeout,
+    Shedder,
+)
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import (
     AdmissionInvocation,
@@ -108,9 +114,17 @@ from dinkster_values import (
 
 from .error_hints import hints_for
 from .execution import ExecutionContext, current_execution_context, use_execution_context
-from .media import apply_alpha_policy, coercion_drops_alpha, media_input_value, prepare_media_output
+from .media import (
+    apply_alpha_policy,
+    coercion_drops_alpha,
+    media_input_value,
+    prepare_media_output,
+    reserve_media_input,
+    store_media_output,
+)
 from .preview_artifacts import capture_saved_file_previews
 from .produced_assets import ProducedAssetAuthority, image_document_values
+from .reservations import ReservationPlanError, image_storage_reservations
 from .run_control import PreparedRunContext
 from .saved_artifacts import SavedArtifactAuthority
 
@@ -226,8 +240,10 @@ class InProcessWorker:
         memory_consumers: Mapping[str, Shedder] | None = None,
         registered_types: tuple[str, ...] = (),
         saved_preview_vault: AssetVault | None = None,
+        reservations: ReservationService | None = None,
     ) -> None:
         self._node_types = dict(node_types)
+        self._reservations = reservations
         self._saved_preview_vault = saved_preview_vault
         self._registry = registry
         self.registered_types = registered_types
@@ -441,7 +457,8 @@ class InProcessWorker:
                     if invocation.run_control is not None:
                         control = PreparedRunContext(invocation.run_control, prepare_values)
                         invocation = replace(invocation, run_control=control)
-                result = await self._invoke_in_context(invocation, on_event)
+                async with image_storage_reservations(self._reservations):
+                    result = await self._invoke_in_context(invocation, on_event)
                 if result.outputs is not None and result.saved_artifact_claims:
                     outputs = await _run_sync(
                         SavedArtifactAuthority(
@@ -459,7 +476,14 @@ class InProcessWorker:
                         documents = await _run_sync(image_document_values, result.image_documents)
                         await _run_sync(authority.capture, documents, None, invocation.inputs)
                 return result
-            except (AssetError, OSError) as error:
+            except (
+                AssetError,
+                OSError,
+                MemoryError,
+                BudgetExceeded,
+                ReservationTimeout,
+                ReservationPlanError,
+            ) as error:
                 return InvocationResult(
                     error=NodeError(invocation.node_id, invocation.node_type, str(error))
                 )
@@ -538,7 +562,7 @@ class InProcessWorker:
         )
         try:
             with self._pack_context(), use_execution_context(execution):
-                kwargs = self._build_kwargs(self._schemas[invocation.node_type], ordinary)
+                kwargs = await self._build_kwargs(self._schemas[invocation.node_type], ordinary)
                 raw = hook(**kwargs)
                 if inspect.isawaitable(raw):
                     raw = await raw
@@ -622,7 +646,7 @@ class InProcessWorker:
                 parameters = inspect.signature(cls.execute).parameters
                 if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
                     decoded_inputs = frozenset(parameters)
-            kwargs = self._build_kwargs(
+            kwargs = await self._build_kwargs(
                 base_schema, invocation, coercion_diagnostics, media_inputs, decoded_inputs
             )
         except (UnresolvablePayload, InputCoercionError) as exc:
@@ -758,7 +782,7 @@ class InProcessWorker:
                 )
             )
         else:
-            result = self._wrap_outputs(invocation, schema, raw, media_inputs)
+            result = await self._wrap_outputs(invocation, schema, raw, media_inputs)
             if result.outputs is not None:
                 diagnostics = media_diagnostics(schema, media_inputs, result.outputs)
                 diagnostics.extend(
@@ -1072,7 +1096,7 @@ class InProcessWorker:
                 f"{plan.result_type_id} failed: {exc}"
             ) from exc
 
-    def _build_kwargs(
+    async def _build_kwargs(
         self,
         base_schema: NodeSchema,
         invocation: Invocation,
@@ -1094,7 +1118,10 @@ class InProcessWorker:
         OutputInterface built from the invocation's canonical provenance.
         """
 
-        def unwrap(input_id: str, value: Value) -> object:
+        async def unwrap(input_id: str, value: Value) -> object:
+            spec = invocation.effective_schema.input(input_id)
+            if invocation.image_storage_float16 and spec is not None and not spec.accepts_storage:
+                await reserve_media_input(value)
             return self._unwrap(invocation, input_id, value, diagnostics, media_inputs)
 
         def wants(name: str) -> bool:
@@ -1126,28 +1153,28 @@ class InProcessWorker:
                 if not wants(input_id if slot.variants is None else slot.id):
                     continue
                 if slot.variants is None:
-                    kwargs[input_id] = unwrap(input_id, value)
+                    kwargs[input_id] = await unwrap(input_id, value)
                     continue
                 assert slot.id in slot_options, (
                     f"slot input {input_id!r} without a slot choice on the "
                     "effective schema (engine/worker skew)"
                 )
                 if local is None:
-                    slot_socket[slot.id] = unwrap(input_id, value)
+                    slot_socket[slot.id] = await unwrap(input_id, value)
                 else:
-                    slot_options[slot.id][local] = unwrap(input_id, value)
+                    slot_options[slot.id][local] = await unwrap(input_id, value)
                 continue
             fam = base_schema.family_of_input(input_id)
             if not wants(input_id if fam is None else fam.id):
                 continue
             if fam is None:
-                kwargs[input_id] = unwrap(input_id, value)
+                kwargs[input_id] = await unwrap(input_id, value)
             else:
                 suffix = fam.member_suffix(input_id)
                 assert suffix is not None
                 members = kwargs[fam.id]
                 assert isinstance(members, dict)
-                members[suffix] = unwrap(input_id, value)
+                members[suffix] = await unwrap(input_id, value)
         for slot_id, options in slot_options.items():
             kwargs[slot_id] = SlotValue(
                 variant=slot_choice[slot_id],
@@ -1192,7 +1219,7 @@ class InProcessWorker:
             kwargs["input_values"] = MappingProxyType(dict(invocation.inputs))
         return kwargs
 
-    def _wrap_outputs(
+    async def _wrap_outputs(
         self,
         invocation: Invocation,
         schema: NodeSchema,
@@ -1218,7 +1245,7 @@ class InProcessWorker:
             if not schema.may_expand_graph:
                 return contract_error("execute() expanded without declaring may_expand_graph")
             try:
-                raw = self._lower_expansion(invocation, schema, raw, media_inputs)
+                raw = await self._lower_expansion(invocation, schema, raw, media_inputs)
             except (KeyError, TypeError, ValueError) as exc:
                 return contract_error(f"invalid expansion: {exc}")
             if isinstance(raw, InvocationResult):
@@ -1250,17 +1277,17 @@ class InProcessWorker:
             }
             for name, value in outputs.items():
                 try:
-                    outputs[name] = self._registry.wrap(
+                    output = prepare_media_output(
+                        value,
                         value.type_id,
-                        prepare_media_output(
-                            value,
-                            value.type_id,
-                            declared_outputs[name],
-                            schema,
-                            media_inputs,
-                            self._registry,
-                        ),
+                        declared_outputs[name],
+                        schema,
+                        media_inputs,
+                        self._registry,
                     )
+                    if invocation.image_storage_float16:
+                        output = await store_media_output(output, value.type_id, self._registry)
+                    outputs[name] = self._registry.wrap(value.type_id, output)
                 except (TypeError, ValueError) as exc:
                     return contract_error(f"output '{name}': {exc}")
             raw = replace(
@@ -1371,6 +1398,8 @@ class InProcessWorker:
                 output = prepare_media_output(
                     raw[out.id], expected, out, schema, media_inputs, self._registry
                 )
+                if invocation.image_storage_float16:
+                    output = await store_media_output(output, expected, self._registry)
                 outputs[out.id] = self._registry.wrap(expected, output)
             except (TypeError, ValueError) as exc:
                 # Shape violations (a list<T> output returning a non-sequence)
@@ -1378,7 +1407,7 @@ class InProcessWorker:
                 return contract_error(f"output '{out.id}': {exc}")
         return InvocationResult(outputs=outputs)
 
-    def _lower_expansion(
+    async def _lower_expansion(
         self,
         invocation: Invocation,
         schema: NodeSchema,
@@ -1459,7 +1488,7 @@ class InProcessWorker:
             if not isinstance(value, ExpansionOutput)
             and not (isinstance(value, AbsentOutput) and value.blocked)
         }
-        result = self._wrap_outputs(
+        result = await self._wrap_outputs(
             invocation,
             replace(schema, outputs=tuple(out for out in schema.outputs if out.id in present)),
             present,
