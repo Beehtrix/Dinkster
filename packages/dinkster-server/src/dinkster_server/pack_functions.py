@@ -58,8 +58,8 @@ def install_pack_functions(
     budget: CallBudget,
     *,
     schemas: Callable[[], Mapping[str, NodeSchema]] | None = None,
-) -> dict[tuple[str, str], str]:
-    """Add the call route; the result maps it to the capability a request needs."""
+) -> None:
+    """Add the call route."""
 
     async def call(request: web.Request) -> web.StreamResponse:
         if dispatch is None:
@@ -110,7 +110,6 @@ def install_pack_functions(
             release()
 
     app.router.add_post(PACK_FUNCTION_PATH, call)
-    return {("POST", PACK_FUNCTION_PATH): "jobs:submit"}
 
 
 async def _stream(

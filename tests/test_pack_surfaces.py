@@ -206,14 +206,14 @@ def test_http_route_capabilities_json_validation_and_generation_retraction() -> 
     async def scenario() -> None:
         nonlocal snapshot
         app = web.Application()
-        capabilities = install_pack_surfaces(app, lambda: snapshot, dispatch, None)
+        install_pack_surfaces(app, lambda: snapshot, dispatch, None)
         auth = StaticBearerAuthenticator(
             {
                 "reader": Principal("reader", grants={"local": frozenset({"jobs:read"})}),
                 "writer": Principal("writer", grants={"local": frozenset({"jobs:submit"})}),
             }
         )
-        install_auth(app, auth, route_capabilities=capabilities)
+        install_auth(app, auth)
         path = "/api/extensions/example/routes/count"
         async with TestClient(TestServer(app)) as client:
             assert (await client.post(path, json={"count": 1})).status == 401

@@ -27,7 +27,7 @@ def install_pack_surfaces(
     snapshot: Callable[[], ExtensionSnapshot],
     dispatch: PackRouteDispatch | None,
     read_module: FrontendModuleRead | None,
-) -> dict[tuple[str, str], str]:
+) -> None:
     """Static host paths resolve only entries selected by the current snapshot."""
 
     async def route(request: web.Request) -> web.Response:
@@ -120,9 +120,3 @@ def install_pack_surfaces(
     app.router.add_get(PACK_ROUTE_PATH, route, allow_head=False)
     app.router.add_post(PACK_ROUTE_PATH, route)
     app.router.add_get(FRONTEND_ASSET_PATH, module)
-    return {
-        ("GET", PACK_ROUTE_PATH): "jobs:read",
-        ("POST", PACK_ROUTE_PATH): "jobs:submit",
-        ("GET", FRONTEND_ASSET_PATH): "jobs:read",
-        ("HEAD", FRONTEND_ASSET_PATH): "jobs:read",
-    }

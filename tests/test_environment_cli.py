@@ -4377,7 +4377,7 @@ def test_runtime_confirmation_assignment_and_stop_first_through_cli(tmp_path: Pa
     try:
         assert result["status"] == "applied"
         assert result["url"] == f"http://127.0.0.1:{port}"
-        with urlopen(result["url"] + "/api/cuda", timeout=5) as response:  # noqa: S310
+        with urlopen(result["url"] + "/api/environment?probe=cuda", timeout=5) as response:  # noqa: S310
             assert json.loads(response.read()) == {"cuda": "0,GPU-aB12"}
         record_path = tmp_path / "runtime/1/main.json"
         original = record_path.read_bytes()
@@ -4453,7 +4453,7 @@ def test_cpu_assignment_masks_inherited_gpu_selection(
     code, started = _run(tmp_path, "start", "--yes")
     assert code == 0
     try:
-        with urlopen(f"http://127.0.0.1:{port}/api/cuda", timeout=5) as response:  # noqa: S310
+        with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=cuda", timeout=5) as response:  # noqa: S310
             assert json.loads(response.read()) == {"cuda": ""}
         assert started["status"] == "applied"
     finally:

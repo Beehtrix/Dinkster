@@ -141,7 +141,7 @@ def install_lookups(
     budgets: CallBudgets | None = None,
     marks: LookupMarks | None = None,
     publish: Callable[[Mapping[str, object]], None] | None = None,
-) -> dict[tuple[str, str], str]:
+) -> None:
     """``POST /api/lookups``: one declared lookup's answer for the editor."""
     calls = None if dispatch is None else LookupCalls(dispatch, budgets)
     if dispatch is not None:
@@ -215,4 +215,3 @@ def install_lookups(
 
         app[ASSET_KINDS_CHANGED_KEY] = asset_kinds_changed
     app.router.add_post(LOOKUPS_PATH, handle)
-    return {("POST", LOOKUPS_PATH): "jobs:read"}

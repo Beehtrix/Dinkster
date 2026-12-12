@@ -13,8 +13,13 @@ Keep Dinkster allocations outside the ComfyUI/comfy-runner port neighborhood
 To run a supervised engine from the contributor runtime:
 
 ```sh
-python scripts/develop.py run -- dinkster-supervisor -- dinkster-serve
+python scripts/develop.py run -- dinkster-supervisor
 ```
+
+The supervisor accepts the default engine, a `python -m dinkster.serve` command,
+or the managed library launcher. It rejects opaque wrappers because it must read
+the same authentication options as the engine. Engines without private-entry
+authentication support fail startup rather than accepting unsigned requests.
 
 The station reads the installations file managed by `dinkster-installs` and
 requires each engine to support `bound-endpoint/1`: the engine binds port 0

@@ -29,6 +29,9 @@ def parse_positive_float(value: str) -> float:
 
 
 def add_entry_arguments(parser: argparse.ArgumentParser) -> None:
+    # Entry and engine parsers have different option sets, so abbreviations
+    # would let the same command select different authentication settings.
+    parser.allow_abbrev = False
     parser.add_argument(
         "--auth",
         metavar="PATH",

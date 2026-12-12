@@ -476,6 +476,8 @@ class EngineProcess:
             from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
             from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
 
+            # Older engines must reject startup, not silently ignore the pin.
+            command.append("--require-entry-authentication")
             environment[ENTRY_PUBLIC_KEY_ENV] = base64.b64encode(
                 self.entry_signer.public_key().public_bytes_raw()
             ).decode("ascii")
@@ -867,6 +869,7 @@ def create_supervisor_app(
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
     browser_binding_path: Path | None = None,
+    user_session_freshness_seconds: float = 600,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -937,6 +940,7 @@ def create_supervisor_app(
             forwarded_by=forwarded_by,
             forward_to=forward_to,
             machine_access=machine_access,
+            user_session_freshness_seconds=user_session_freshness_seconds,
         )
 
     async def manage_session(app: web.Application) -> None:
@@ -976,7 +980,9 @@ def create_supervisor_app(
     # Reserved namespace: registered before the proxy catch-all, so any
     # /supervisor/ path not claimed above answers locally, never proxies.
     app.router.add_route("*", "/supervisor/{tail:.*}", _handle_supervisor_unknown)
-    app.router.add_route("*", "/{tail:.*}", proxy_to_engine)
+    from dinkster_security.auth import FRONTEND_ROUTE_NAME
+
+    app.router.add_route("*", "/{tail:.*}", proxy_to_engine, name=FRONTEND_ROUTE_NAME)
     return app
 
 
@@ -986,7 +992,8 @@ def main() -> None:
         "instantly, start the engine behind it, proxy when ready",
         epilog="Everything after '--' is the engine command (default: "
         "'<this python> -m dinkster.serve'); the supervisor appends "
-        "--host/--port for the internal address the engine must bind.",
+        "--host/--port for the internal address the engine must bind. "
+        "Engine authentication and machine-access options also govern this public entry.",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3639)
@@ -1069,6 +1076,53 @@ def main() -> None:
     if not command:
         command = [sys.executable, "-m", "dinkster.serve"]
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
+    from dinkster_security.configuration import add_entry_arguments, configured_authenticator
+    from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_store import library_lock
+
+    # Only known launchers preserve the arguments and environment used here.
+    # An arbitrary wrapper can hide authentication behind its own '--'.
+    if command[1:3] == ["-m", "dinkster.serve"]:
+        engine_arguments = command[3:]
+    elif command[1:4] == ["-I", "-B", str(library_lock.__file__)] and len(command) >= 6:
+        engine_arguments = command[6:]
+        if engine_arguments[:1] == ["--engine-state"]:
+            if len(engine_arguments) < 5 or engine_arguments[4] != "--":
+                parser.error("invalid managed engine state arguments")
+            engine_arguments = engine_arguments[5:]
+    else:
+        parser.error("engine command must use '-m dinkster.serve' or the managed library launcher")
+    if "--" in engine_arguments:
+        parser.error("engine command must use engine options without an additional '--'")
+
+    entry_parser = argparse.ArgumentParser(add_help=False)
+    add_entry_arguments(entry_parser)
+    entry_args, _ = entry_parser.parse_known_args(engine_arguments)
+    authenticator = configured_authenticator(entry_args, parser)
+    forwarded_by = None
+    encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
+    inherited_browser_path = os.environ.pop(BROWSER_BINDING_PATH_ENV, None)
+    if encoded_entry_key is not None:
+        try:
+            forwarded_by = base64.b64decode(encoded_entry_key, validate=True)
+            if len(forwarded_by) != 32:
+                raise ValueError("invalid public key length")
+        except ValueError:
+            parser.error("invalid private entry public key")
+    machine_access = (
+        MachineAccessPolicy(
+            entry_args.machine_access,
+            path=Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+            / "machine-access.sqlite3",
+        )
+        if forwarded_by is None
+        else None
+    )
+    entry_signer = Ed25519PrivateKey.generate()
+
     from .environment_listener import PublicListener, read_runtime_offline
     from .environment_state import read_document
     from .security.origins import listener_origins
@@ -1093,9 +1147,16 @@ def main() -> None:
         startup_timeout=args.startup_timeout,
         process_family=family,
         bound_endpoint=args.engine_bound_endpoint,
+        entry_signer=entry_signer,
     )
 
     async def serve() -> None:
+        browser_binding_path = (
+            Path(inherited_browser_path)
+            if inherited_browser_path is not None
+            else Path(browser_directory) / "binding.sqlite3"
+        )
+        engine.browser_binding_path = browser_binding_path
         stopped = asyncio.Event()
         if os.name == "posix":
             # Exit through cleanup and the lifecycle receipt, not SystemExit.
@@ -1113,6 +1174,12 @@ def main() -> None:
             shutdown=stopped.set,
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,
+            authenticator=authenticator,
+            machine_access=machine_access,
+            forwarded_by=forwarded_by,
+            forward_to=entry_signer,
+            browser_binding_path=browser_binding_path,
+            user_session_freshness_seconds=entry_args.user_session_freshness_seconds,
         )
 
         async def start_engine(app: web.Application) -> None:
@@ -1243,7 +1310,7 @@ def main() -> None:
             if args.process_state is not None:
                 complete_process(args.process_state, args.instance, descendants=family.proven)
 
-    with family:
+    with family, tempfile.TemporaryDirectory(prefix="dinkster-browser-") as browser_directory:
         if args.process_state is None:
             asyncio.run(serve())
         else:

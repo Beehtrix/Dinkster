@@ -123,7 +123,7 @@ def test_unavailable_library_tools_leave_the_running_engine_untouched(
     _target(tmp_path, 1)
     first = start_engine(tmp_path, 1, "main", free_port())
     try:
-        with urlopen(str(first["url"]) + "/api/pid", timeout=5) as response:
+        with urlopen(str(first["url"]) + "/api/environment?probe=pid", timeout=5) as response:
             original = json.load(response)
         journal = begin_activation(tmp_path, 2, "update")
         target = _target(tmp_path, 2)
@@ -138,7 +138,7 @@ def test_unavailable_library_tools_leave_the_running_engine_untouched(
             activate(tmp_path, journal, revalidate=lambda: None)
         assert read_current(tmp_path) == 1
         assert engine_status(tmp_path) == (first,)
-        with urlopen(str(first["url"]) + "/api/pid", timeout=5) as response:
+        with urlopen(str(first["url"]) + "/api/environment?probe=pid", timeout=5) as response:
             assert json.load(response) == original
     finally:
         stop_engine(tmp_path, "main", generation=1)
@@ -272,7 +272,7 @@ else:
                     "gpus": ["GPU-aB12"],
                 },
             )
-            with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+            with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=cuda") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"cuda": "GPU-aB12"}
             assert Journal.read(path).stage == "complete"
             entries = history(tmp_path)
@@ -544,7 +544,9 @@ def test_update_preserves_previous_tree_and_publishes_selected_settings(
         binding = next(row for row in Journal.read(path).bindings if row["name"] == "main")
         with urlopen(f"http://127.0.0.1:{binding['targetPort']}/api/generation") as response:  # noqa: S310
             assert json.loads(response.read()) == {"generation": str(tmp_path / "builds/2")}
-        with urlopen(f"http://127.0.0.1:{binding['targetPort']}/api/sandbox") as response:  # noqa: S310
+        with urlopen(
+            f"http://127.0.0.1:{binding['targetPort']}/api/environment?probe=sandbox"
+        ) as response:  # noqa: S310
             assert json.loads(response.read()) == {"sandboxPacks": migration}
 
     try:

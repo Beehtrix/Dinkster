@@ -9,6 +9,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--host", required=True)
 parser.add_argument("--port", type=int, required=True)
+parser.add_argument("--require-entry-authentication", action="store_true")
 parser.add_argument("--bound-endpoint", type=Path)
 parser.add_argument("--generation", required=True)
 parser.add_argument("--library-root")
@@ -18,6 +19,8 @@ parser.add_argument("--prepare-stale-catalogs", action="store_true")
 parser.add_argument("--allow-mount-changes", action="store_true")
 parser.add_argument("--allow-origin", action="append", default=[])
 args = parser.parse_args()
+if args.require_entry_authentication and not os.environ.get("DINKSTER_ENTRY_PUBLIC_KEY"):
+    parser.error("private entry authentication requires a public key")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -41,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
                 json.loads(queue.read_bytes()) if queue.exists() else {"running": [], "queued": []}
             )
             body = {"idle": not state["running"] and not state["queued"]}
-        elif self.path == "/api/cuda":
+        elif self.path == "/api/environment?probe=cuda":
             body = {"cuda": os.environ.get("CUDA_VISIBLE_DEVICES")}
         elif self.path == "/api/generation":
             body = {"generation": args.generation}

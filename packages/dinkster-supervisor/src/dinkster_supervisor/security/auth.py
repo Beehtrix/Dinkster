@@ -1162,6 +1162,14 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "jobs:submit"
     if read and path == "/api/health":
         return _AUTHENTICATED
+    if method == "POST" and path == "/api/lookups":
+        return "jobs:read"
+    if method == "POST" and path == "/api/node-functions/call":
+        return "jobs:submit"
+    if method in {"GET", "POST"} and re.fullmatch(r"/api/extensions/[^/]+/routes/[^/]+", path):
+        return "jobs:read" if read else "jobs:submit"
+    if read and re.fullmatch(r"/api/extension-assets/[^/]+/[^/]+/[^/]+\.js", path):
+        return "jobs:read"
     if read and (
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
@@ -1474,6 +1482,7 @@ def install_auth(
             and resource is not None
             and resource.name == FRONTEND_ROUTE_NAME
             and request.method in {"GET", "HEAD"}
+            and not request.path.startswith(("/api/", "/supervisor/"))
         ):
             capability = _AUTHENTICATED
         principal = principal_for(request)

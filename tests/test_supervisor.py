@@ -976,6 +976,17 @@ def test_private_engine_process_admits_only_its_entry_after_restart(
 
     async def scenario() -> None:
         key = Ed25519PrivateKey.generate()
+        legacy_script = tmp_path / "legacy_engine.py"
+        legacy_script.write_text(STUB_ENGINE)
+        legacy_link = EngineLink()
+        legacy = EngineProcess([sys.executable, str(legacy_script)], legacy_link, entry_signer=key)
+        try:
+            await legacy.start()
+            await wait_for(lambda: legacy_link.state in {"ready", "failed"})
+            assert legacy_link.state == "failed"
+            assert legacy_link.reason == {"code": "engine-exited-during-startup"}
+        finally:
+            await legacy.close()
         link = EngineLink()
         engine = EngineProcess(
             [

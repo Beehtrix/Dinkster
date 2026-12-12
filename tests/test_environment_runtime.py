@@ -39,6 +39,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument('--host', required=True)
 parser.add_argument('--port', type=int, required=True)
+parser.add_argument('--require-entry-authentication', action='store_true')
 parser.add_argument('--bound-endpoint', type=Path)
 parser.add_argument('--generation', required=True)
 parser.add_argument('--library-root')
@@ -50,6 +51,8 @@ parser.add_argument('--sandbox-grant-gpu', action='append', default=[])
 parser.add_argument('--sandbox-network-policy')
 parser.add_argument('--allow-origin', action='append')
 args = parser.parse_args()
+if args.require_entry_authentication and not os.environ.get('DINKSTER_ENTRY_PUBLIC_KEY'):
+    parser.error('private entry authentication requires a public key')
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -58,21 +61,21 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == '/api/queue/idle':
             with open('queue.json') as source:
                 body = json.load(source)
-        elif self.path == '/api/pid':
+        elif self.path == '/api/environment?probe=pid':
             body = {'pid': os.getpid()}
-        elif self.path == '/api/cuda':
+        elif self.path == '/api/environment?probe=cuda':
             body = {'cuda': os.environ.get('CUDA_VISIBLE_DEVICES')}
-        elif self.path == '/api/rocm':
+        elif self.path == '/api/environment?probe=rocm':
             body = {key: os.environ.get(key) for key in (
                 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
             )}
         elif self.path == '/api/environment':
             body = json.loads(os.environ['DINKSTER_ENGINE_IDENTITY'])
-        elif self.path == '/api/engine-state':
+        elif self.path == '/api/environment?probe=engine-state':
             body = {'root': args.engine_state_root}
-        elif self.path == '/api/sandbox':
+        elif self.path == '/api/environment?probe=sandbox':
             body = {'sandboxPacks': args.sandbox_packs}
-        elif self.path == '/api/gpu-grants':
+        elif self.path == '/api/environment?probe=gpu-grants':
             body = args.sandbox_grant_gpu
         elif self.path == '/api/generation':
             body = {'generation': args.generation}
@@ -319,7 +322,9 @@ def test_managed_state_selection_requires_helper_capability(
         port = free_port()
         try:
             start_engine(tmp_path, number, "main", port)
-            with urlopen(f"http://127.0.0.1:{port}/api/engine-state", timeout=10) as response:
+            with urlopen(
+                f"http://127.0.0.1:{port}/api/environment?probe=engine-state", timeout=10
+            ) as response:
                 selected = json.load(response)["root"]
             selections.append(selected)
             if helper:
@@ -2042,7 +2047,7 @@ def test_start_status_idempotence_and_stop(
             "url": f"http://127.0.0.1:{port}",
             "gpus": ["0", "GPU-aB12"],
         }
-        with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+        with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=cuda") as response:  # noqa: S310
             assert json.loads(response.read()) == {"cuda": "0,GPU-aB12"}
         with urlopen(f"http://127.0.0.1:{port}/api/generation") as response:  # noqa: S310
             assert json.loads(response.read()) == {"generation": str(tmp_path / "builds/1")}
@@ -2075,13 +2080,13 @@ def test_start_status_idempotence_and_stop(
         monkeypatch.setenv("GPU_DEVICE_ORDINAL", "8")
         try:
             start_engine(tmp_path, 1, "amd", port, ("GPU-aB12", "GPU-cD34"))
-            with urlopen(f"http://127.0.0.1:{port}/api/rocm") as response:  # noqa: S310
+            with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=rocm") as response:  # noqa: S310
                 assert json.loads(response.read()) == {
                     "ROCR_VISIBLE_DEVICES": "GPU-aB12,GPU-cD34",
                     "HIP_VISIBLE_DEVICES": "0,1",
                     "GPU_DEVICE_ORDINAL": None,
                 }
-            with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+            with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=cuda") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"cuda": "0,1"}
         finally:
             stop_engine(tmp_path, "amd")
@@ -2093,7 +2098,7 @@ def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
     serve.write_text(
         SERVE.replace(
             "        if self.path == '/api/health':",
-            """        if self.path == '/api/stream':
+            """        if self.path == '/api/environment?probe=stream':
             import time
             self.send_response(200)
             self.end_headers()
@@ -2109,7 +2114,7 @@ def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
     response = None
     try:
         start_engine(tmp_path, 1, "main", port)
-        connection.request("GET", "/api/stream")
+        connection.request("GET", "/api/environment?probe=stream")
         response = connection.getresponse()
         assert response.status == 200
         assert response.read(9) == b"streaming"
@@ -2253,9 +2258,9 @@ def test_sandbox_selection_reaches_engine_and_cannot_reuse_an_unsandboxed_engine
     try:
         for sandboxed in (False, True):
             start_engine(tmp_path, 1, "main", port, sandbox_packs=sandboxed)
-            with urlopen(f"http://127.0.0.1:{port}/api/sandbox") as response:  # noqa: S310
+            with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=sandbox") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"sandboxPacks": sandboxed}
-            with urlopen(f"http://127.0.0.1:{port}/api/gpu-grants") as response:  # noqa: S310
+            with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=gpu-grants") as response:  # noqa: S310
                 assert json.loads(response.read()) == (
                     ["generation", "part-generation"] if sandboxed else []
                 )
@@ -2692,6 +2697,10 @@ def test_cancelled_delayed_supervisor_cannot_spawn_its_engine(tmp_path: Path) ->
     prepare_process(lifecycle, "cancelled-launch")
     assert not cancel_pending_process(lifecycle, "cancelled-launch")
     sentinel = tmp_path / "engine-started"
+    package = tmp_path / "dinkster"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "serve.py").write_text(f"from pathlib import Path; Path({str(sentinel)!r}).touch()")
     result = subprocess.run(
         [
             sys.executable,
@@ -2702,10 +2711,10 @@ def test_cancelled_delayed_supervisor_cannot_spawn_its_engine(tmp_path: Path) ->
             str(lifecycle),
             "--",
             sys.executable,
-            "-c",
-            "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
-            str(sentinel),
+            "-m",
+            "dinkster.serve",
         ],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=10,

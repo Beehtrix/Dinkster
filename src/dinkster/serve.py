@@ -1016,6 +1016,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3639)
     parser.add_argument(
+        "--require-entry-authentication", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
         "--bound-endpoint",
         type=Path,
         help="write the bound-endpoint/1 announcement after acquiring the listener",
@@ -1836,6 +1839,8 @@ def _serve(
     entry_public_key = None
     encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
     browser_binding_path = os.environ.pop(BROWSER_BINDING_PATH_ENV, None)
+    if args.require_entry_authentication and encoded_entry_key is None:
+        parser.error("private entry authentication requires a public key")
     if browser_binding_path is not None and encoded_entry_key is None:
         parser.error("a shared browser binding requires a private entry public key")
     if encoded_entry_key is not None:

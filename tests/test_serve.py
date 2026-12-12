@@ -429,40 +429,96 @@ def test_execution_cache_layered_mode_requires_a_persistent_root(
     assert "requires --execution-cache-dir" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("launcher", ["direct", "supervised", "managed-state"])
 def test_auth_file_malformed_refuses_serve_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher: str
 ) -> None:
+    from dinkster_store import library_lock
+    from dinkster_supervisor import supervisor
+
     from dinkster import serve
 
     path = tmp_path / "auth.toml"
     path.write_text("version = 1\ntokens = []\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)])
+    arguments = ["--library-root", "", "--auth", str(path)]
+    if launcher == "direct":
+        command = ["dinkster-serve", *arguments]
+    else:
+        prefix = (
+            ["-m", "dinkster.serve"]
+            if launcher == "supervised"
+            else [
+                "-I",
+                "-B",
+                str(library_lock.__file__),
+                "library",
+                "label",
+                "--engine-state",
+                "state",
+                "1",
+                "{}",
+                "--",
+            ]
+        )
+        command = ["dinkster-supervisor", "--", sys.executable, *prefix, *arguments]
+    monkeypatch.setattr(sys, "argv", command)
     with pytest.raises(SystemExit, match="tokens must be a non-empty"):
-        serve.main()
+        (serve.main if launcher == "direct" else supervisor.main)()
 
 
-@pytest.mark.parametrize("encoded_key", ["not-base64", "", "c2hvcnQ="])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["uv", "run", "--", "python", "-m", "dinkster.serve", "--machine-access", "locked"],
+        ["sh", "-c", "python -m dinkster.serve --machine-access locked"],
+        [sys.executable, "-m", "dinkster.serve", "--", "--machine-access", "locked"],
+    ],
+)
+def test_supervisor_refuses_opaque_engine_commands(
+    command: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dinkster_supervisor import supervisor
+
+    monkeypatch.setattr(sys, "argv", ["dinkster-supervisor", "--", *command])
+    with pytest.raises(SystemExit, match="2"):
+        supervisor.main()
+    assert "engine command must use" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoded_key", [None, "not-base64", "", "c2hvcnQ="])
 def test_invalid_private_entry_key_refuses_startup(
-    encoded_key: str,
+    encoded_key: str | None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setenv("DINKSTER_ENTRY_PUBLIC_KEY", encoded_key)
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    if encoded_key is None:
+        monkeypatch.delenv("DINKSTER_ENTRY_PUBLIC_KEY", raising=False)
+    else:
+        monkeypatch.setenv("DINKSTER_ENTRY_PUBLIC_KEY", encoded_key)
+    monkeypatch.setattr(
+        sys, "argv", ["dinkster-serve", "--library-root", "", "--require-entry-authentication"]
+    )
     with pytest.raises(SystemExit, match="2"):
         serve.main()
-    assert "invalid private entry public key" in capsys.readouterr().err
+    assert (
+        "private entry authentication requires a public key"
+        if encoded_key is None
+        else "invalid private entry public key"
+    ) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("level", [None, "locked", "signed-in-people", "open"])
 @pytest.mark.parametrize("project_auth", [False, True])
-def test_standalone_machine_access_preserves_project_authentication(
-    tmp_path: Path, level: str | None, project_auth: bool
+@pytest.mark.parametrize("launcher", ["direct", "supervised", "managed"])
+def test_machine_access_startup_preserves_project_authentication(
+    tmp_path: Path, level: str | None, project_auth: bool, launcher: str
 ) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_store import library_lock
 
+    supervised = launcher != "direct"
     policy = MachineAccessPolicy(path=Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3")
     key_id, key = policy.create_key("machine-person")
     port = free_port()
@@ -481,7 +537,31 @@ def test_standalone_machine_access_preserves_project_authentication(
             '[tokens.grants]\nlocal = ["assets:read"]\n'
         )
         options.extend(["--auth", str(auth)])
-    process, log = start_logged_serve(serve_command(port, *options), tmp_path)
+    command = serve_command(port, *options)
+    if launcher == "managed":
+        command = [
+            sys.executable,
+            "-I",
+            "-B",
+            str(library_lock.__file__),
+            "",
+            "startup test",
+            *command[3:],
+        ]
+    if supervised:
+        command = [
+            sys.executable,
+            "-m",
+            "dinkster_supervisor.supervisor",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(port),
+            "--engine-bound-endpoint",
+            "--",
+            *command,
+        ]
+    process, log = start_logged_serve(command, tmp_path)
     error: BaseException | None = None
 
     async def scenario() -> None:
@@ -509,9 +589,39 @@ def test_standalone_machine_access_preserves_project_authentication(
                     if page.status == 200:
                         assert await page.text() == (bundle / filename).read_text()
             headers = {"Authorization": "Bearer reader"} if project_auth else {}
+            if supervised:
+                status = await client.get(base + "/supervisor/status", headers=headers)
+                assert status.status == (403 if level == "locked" else 200)
+                restarted = await client.post(base + "/supervisor/engine/restart", headers=headers)
+                assert restarted.status == status.status
+                if status.status == 200:
+                    before = await status.json()
+                    assert before["state"] == "ready"
+                    assert (await restarted.json())["engine"]["instance"] != before["engine"][
+                        "instance"
+                    ]
+                    async with asyncio.timeout(60):
+                        while (await client.get(base + "/api/health")).status != 200:
+                            await asyncio.sleep(0.05)
             missing = await client.get(base + "/api/unclassified", headers=headers)
             assert missing.status == 403
             assert (await missing.json())["error"] == "authorization-policy-missing"
+            for method, path, expected in (
+                ("POST", "/api/lookups", 400),
+                ("POST", "/api/node-functions/call", 400),
+                ("GET", "/api/extensions/absent/routes/example", 404),
+                ("POST", "/api/extensions/absent/routes/example", 404),
+                ("GET", "/api/extension-assets/absent/digest/example.js", 404),
+                ("HEAD", "/api/extension-assets/absent/digest/example.js", 404),
+            ):
+                response = await client.request(method, base + path, headers=headers, json={})
+                assert response.status == (403 if project_auth else expected), (
+                    method,
+                    path,
+                    await response.text(),
+                )
+                if not project_auth and path == "/api/lookups":
+                    assert (await response.json())["error"] == "lookup-invalid-arguments"
             details = await client.get(base + "/api/settings", headers=headers)
             changed = await client.put(
                 base + "/api/settings/jobs", headers=headers, json={"maxRunningJobs": 4}
