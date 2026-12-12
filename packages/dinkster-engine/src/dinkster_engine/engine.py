@@ -534,6 +534,7 @@ class Engine:
                 dict[str, str],
                 tuple[str, ...] | None,
                 bool,
+                bool,
             ],
         ] = OrderedDict()
         # Execution dispatch (stage 6): plan_execution decides where an
@@ -566,6 +567,7 @@ class Engine:
         self._run_attempts: dict[str, int] = {}
         self._run_preview_policy: dict[str, PreviewPolicy] = {}
         self._run_full_precision: dict[str, frozenset[str] | None] = {}
+        self._run_image_storage_float16: dict[str, bool] = {}
         self._run_attention_config: dict[str, AttentionPolicyConfig] = {}
         self._run_single_job_multi_gpu: dict[str, SingleJobMultiGpuConfig] = {}
         self._run_artifacts: dict[str, list[SavedArtifact]] = {}
@@ -1015,12 +1017,14 @@ class Engine:
         selection: ExecutionSelection | None,
         connected_undemanded_inputs: tuple[str, ...] | None,
         preserve_image_precision: bool,
+        image_storage_float16: bool,
     ) -> (
         tuple[
             str,
             ExecutionSelection | None,
             dict[str, str],
             tuple[str, ...] | None,
+            bool,
             bool,
         ]
         | None
@@ -1041,6 +1045,7 @@ class Engine:
                 fingerprints,
                 connected_undemanded_inputs,
                 preserve_image_precision,
+                image_storage_float16,
             )
             while len(self._key_memory) > _KEY_MEMORY_CAP:
                 self._key_memory.popitem(last=False)
@@ -1060,9 +1065,11 @@ class Engine:
             dict[str, str],
             tuple[str, ...] | None,
             bool,
+            bool,
         ]
         | None,
         preserve_image_precision: bool,
+        image_storage_float16: bool,
     ) -> dict[str, object]:
         """Why did the store have nothing for this key? Named from the key's
         own composite parts (DESIGN 3.9): 'missed because input X
@@ -1078,9 +1085,14 @@ class Engine:
         if previous is None:
             detail["reason"] = "first-seen"
             return detail
-        prev_signature, prev_selection, prev_fingerprints, prev_lazy_state, prev_precision = (
-            previous
-        )
+        (
+            prev_signature,
+            prev_selection,
+            prev_fingerprints,
+            prev_lazy_state,
+            prev_precision,
+            prev_storage,
+        ) = previous
         changed = sorted(
             input_id
             for input_id, value in inputs.items()
@@ -1098,6 +1110,8 @@ class Engine:
             detail["reason"] = "schema-changed"
         elif prev_precision != preserve_image_precision:
             detail["reason"] = "image-precision-changed"
+        elif prev_storage != image_storage_float16:
+            detail["reason"] = "image-storage-changed"
         elif prev_selection != selection:
             # A deliberate execution-identity rotation (dispatch selected a
             # different arm, or an implementation's identity changed) - name
@@ -1128,12 +1142,15 @@ class Engine:
         connected_undemanded_inputs: tuple[str, ...] | None = None,
         cache_scope: str | None = None,
         preserve_image_precision: bool = False,
+        image_storage_float16: bool = False,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
         parts: list[bytes] = [signature.encode("utf-8")]
         if preserve_image_precision:
             parts.append(b"preserve-image-precision-v1")
+        if image_storage_float16:
+            parts.append(b"image-storage-float16-v1")
         if runtime.require_image_document_publication:
             parts.append(b"required-image-documents")
         if runtime.publish_image_documents is not None:
@@ -1810,6 +1827,7 @@ class Engine:
             else None
         )
         full_precision = self._run_full_precision.get(run_id, frozenset())
+        image_storage_float16 = self._run_image_storage_float16.get(run_id, False)
         preserve_image_precision = (
             full_precision is None or top_level_node_id(label) in full_precision
         ) and any(
@@ -1827,6 +1845,7 @@ class Engine:
             connected_undemanded_inputs,
             cache_scope,
             preserve_image_precision,
+            image_storage_float16,
         )
         previous_components = (
             self._remember_key_components(
@@ -1837,6 +1856,7 @@ class Engine:
                 selection,
                 connected_undemanded_inputs,
                 preserve_image_precision,
+                image_storage_float16,
             )
             if self._explain_misses
             else None
@@ -1974,6 +1994,7 @@ class Engine:
                     connected_undemanded_inputs,
                     previous_components,
                     preserve_image_precision,
+                    image_storage_float16,
                 )
                 if entry_problem is not None:
                     detail["reason"] = entry_problem
@@ -2026,6 +2047,7 @@ class Engine:
                 ),
                 media_sources=self._run_media_sources.get(run_id, ()),
                 preserve_image_precision=preserve_image_precision,
+                image_storage_float16=image_storage_float16,
                 saved_file_previews_enabled=self._runtime().saved_file_previews_enabled,
                 preview_mode=(
                     # Schema capability gates the policy: unflagged node types
@@ -3221,6 +3243,7 @@ class Engine:
         attention_config: AttentionPolicyConfig | None = None,
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute a raw graph, compiling once when this runtime declares compilers."""
         # Preserve legacy raw-run admission order: run-id errors precede a
@@ -3231,6 +3254,8 @@ class Engine:
             raise ValueError("attempt_id must be a positive integer")
         if type(cache_enabled) is not bool:
             raise ValueError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise ValueError("image_storage_float16 must be a boolean")
         run_id = run_id if run_id is not None else uuid.uuid4().hex[:12]
         if run_id in self._run_schemas or run_id in self._compiling_run_ids:
             raise ActiveRunIdError(f"run_id {run_id!r} is already active")
@@ -3254,6 +3279,7 @@ class Engine:
                 attention_config=attention_config,
                 single_job_multi_gpu=single_job_multi_gpu,
                 cache_enabled=cache_enabled,
+                image_storage_float16=image_storage_float16,
             )
         self._compiling_run_ids.add(run_id)
         try:
@@ -3271,6 +3297,7 @@ class Engine:
             attention_config=attention_config,
             single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            image_storage_float16=image_storage_float16,
         )
 
     async def run_compiled(
@@ -3286,12 +3313,15 @@ class Engine:
         attention_config: AttentionPolicyConfig | None = None,
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute a validated artifact without invoking graph compilation."""
         if type(attempt_id) is not int or attempt_id < 1:
             raise ValueError("attempt_id must be a positive integer")
         if type(cache_enabled) is not bool:
             raise ValueError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise ValueError("image_storage_float16 must be a boolean")
         runtime = (
             self.pin_execution() if execution is None else self._normalize_execution(execution)
         )
@@ -3312,6 +3342,7 @@ class Engine:
             attention_config=attention_config,
             single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            image_storage_float16=image_storage_float16,
         )
 
     async def _run_graph(
@@ -3328,6 +3359,7 @@ class Engine:
         attention_config: AttentionPolicyConfig | None = None,
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute targets. run_id defaults to a fresh unique id; a caller
         that owns job identity (the server's queue) supplies its own so
@@ -3375,6 +3407,7 @@ class Engine:
         self._run_schemas[run_id] = schemas
         self._run_media_sources[run_id] = sources
         self._run_attempts[run_id] = attempt_id
+        self._run_image_storage_float16[run_id] = image_storage_float16
         self._run_prepared_types[run_id] = set()
         self._run_prepare_locks[run_id] = asyncio.Lock()
         self._run_blocked_origins[run_id] = set()
@@ -3421,7 +3454,10 @@ class Engine:
                     link.node_id
                     for node_id in needed
                     for spec in effective[node_id].inputs
-                    if spec.preserve_precision
+                    if (
+                        spec.preserve_precision
+                        or any(item.lazy for item in effective[node_id].inputs)
+                    )
                     and isinstance(link := graph.nodes[node_id].inputs.get(spec.id), Link)
                 ]
                 self._run_full_precision[run_id] = frozenset(reachable_from(graph, producers))
@@ -3508,6 +3544,7 @@ class Engine:
             self._run_attempts.pop(run_id, None)
             self._run_preview_policy.pop(run_id, None)
             self._run_full_precision.pop(run_id, None)
+            self._run_image_storage_float16.pop(run_id, None)
             self._run_attention_config.pop(run_id, None)
             self._run_single_job_multi_gpu.pop(run_id, None)
             self._run_artifacts.pop(run_id, None)

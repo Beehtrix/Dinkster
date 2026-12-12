@@ -127,6 +127,8 @@ class Job:
     """Effective run-scoped single-job multi-GPU mode and CUDA lanes."""
     cache_enabled: bool = True
     """Whether native result reuse and single-flight coalescing apply."""
+    image_storage_float16: bool = False
+    """Workflow storage policy captured when the job was accepted."""
     attempt: int = 1
     """Engine-side execution attempt for this jobRef. Retry plumbing is not
     implemented yet, so every current job has exactly one attempt."""
@@ -280,6 +282,7 @@ class JobQueue:
         attention_config: AttentionPolicyConfig | None = None,
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> Job:
         """Queue a lowered graph under an optional pre-pinned execution."""
         if self._closed:
@@ -317,6 +320,8 @@ class JobQueue:
             raise TypeError("single_job_multi_gpu must be a SingleJobMultiGpuConfig")
         if type(cache_enabled) is not bool:
             raise TypeError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise TypeError("image_storage_float16 must be a boolean")
         export_snapshot = deepcopy(export_snapshot)
         if not fingerprint:
             fingerprint_payload: dict[str, object] = {
@@ -345,6 +350,8 @@ class JobQueue:
                 )
             if not cache_enabled:
                 fingerprint_payload["cacheEnabled"] = False
+            if image_storage_float16:
+                fingerprint_payload["imageStorageFloat16"] = True
             fingerprint = hashlib.sha256(
                 json.dumps(
                     fingerprint_payload,
@@ -379,6 +386,7 @@ class JobQueue:
             attention_config=attention_config,
             single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            image_storage_float16=image_storage_float16,
         )
         if self._store is not None:
             # Durability before acknowledgment: if the accepted-job record
@@ -579,6 +587,7 @@ class JobQueue:
                     attention_config=job.attention_config,
                     single_job_multi_gpu=job.single_job_multi_gpu,
                     cache_enabled=job.cache_enabled,
+                    image_storage_float16=job.image_storage_float16,
                 )
             else:
                 result = await self._engine.run(
@@ -592,6 +601,7 @@ class JobQueue:
                     attention_config=job.attention_config,
                     single_job_multi_gpu=job.single_job_multi_gpu,
                     cache_enabled=job.cache_enabled,
+                    image_storage_float16=job.image_storage_float16,
                 )
             if self._complete_result is not None:
                 result = await self._complete_result(job, result)

@@ -822,12 +822,32 @@ def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
         def execute(cls, image):
             return cls.outputs(image=image)
 
+    class Select(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.select-pixels",
+                inputs=(
+                    InputSpec("image", IMAGE, preserve_precision=False),
+                    InputSpec("spare", IMAGE, lazy=True, preserve_precision=False),
+                ),
+                outputs=(OutputSpec("image", IMAGE, preserve_precision=False),),
+            )
+
+        @classmethod
+        def check_lazy_status(cls, image, spare=None):
+            return ["spare"] if float(image[0, 0, 0, 1]) > 0.5013 and spare is None else []
+
+        @classmethod
+        def execute(cls, image, spare=None):
+            return cls.outputs(image=image if spare is None else spare)
+
     async def scenario():
         registry = TypeRegistry()
         register_semantic_types(registry)
         governor = MemoryGovernor({"ram": 4096})
         worker = InProcessWorker(
-            build_node_types((Source, Forward)),
+            build_node_types((Source, Forward, Select)),
             registry,
             reservations=GovernorReservationService(governor),
         )
@@ -875,5 +895,58 @@ def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
             actual = actual.detach().numpy()
         np.testing.assert_array_equal(actual, [[[[0.125, 0.50146484375, 0.75]]]])
         assert governor.reserved("ram") == 0
+
+        governor.set_budget("ram", 4096)
+        events = []
+        engine = Engine(
+            schemas=build_schemas((Source, Forward, Select)),
+            registry=registry,
+            worker=worker,
+            cache=MemoryLRUCache(),
+            on_event=events.append,
+            explain_misses=True,
+        )
+        graph = Graph(
+            nodes={
+                "source": GraphNode("test.exceptional-pixels"),
+                "forward": GraphNode("test.forward-pixels", {"image": Link("source", "ordinary")}),
+            }
+        )
+        for index, compact in enumerate((False, True, False, True)):
+            result = await engine.run(graph, ["forward"], image_storage_float16=compact)
+            assert set(result.cached) == ({"source", "forward"} if index >= 2 else set())
+            value = result.outputs["forward"]["image"]
+            assert value.meta.get("storage_dtype") == ("fp16" if compact else "fp32")
+            actual = cast("Any", value.resolve())
+            if torch is not None:
+                actual = actual.detach().numpy()
+            expected = np.array(
+                [[[[0.125, 0.50146484375 if compact else 0.5012345, 0.75]]]], dtype=np.float32
+            )
+            np.testing.assert_array_equal(actual, expected)
+        assert any(event.detail.get("reason") == "image-storage-changed" for event in events)
+        selective = Graph(
+            nodes={
+                "source": GraphNode("test.exceptional-pixels"),
+                "unused": GraphNode("test.exceptional-pixels"),
+                "select": GraphNode(
+                    "test.select-pixels",
+                    {
+                        "image": Link("source", "ordinary"),
+                        "spare": Link("unused", "ordinary"),
+                    },
+                ),
+            }
+        )
+        selected = await engine.run(selective, ["select"], image_storage_float16=True)
+        assert "unused" not in selected.executed + selected.cached
+        value = selected.outputs["select"]["image"]
+        assert value.meta.get("storage_dtype") == "fp32"
+        actual = cast("Any", value.resolve())
+        if torch is not None:
+            actual = actual.detach().numpy()
+        np.testing.assert_array_equal(
+            actual, np.array([[[[0.125, 0.5012345, 0.75]]]], dtype=np.float32)
+        )
 
     run_scenario(scenario())
