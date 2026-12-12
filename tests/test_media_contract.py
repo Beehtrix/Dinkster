@@ -403,12 +403,19 @@ class SemanticSource(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="test.semantic-source",
-            outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
+            outputs=(
+                OutputSpec("image", IMAGE),
+                OutputSpec("mask", MASK),
+                OutputSpec("ordinary", IMAGE, preserve_precision=False),
+            ),
         )
 
     @classmethod
     def execute(cls):
         return cls.outputs(
+            ordinary=annotate_image(
+                np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32), preserve_precision=False
+            ),
             image=annotate_image(
                 np.full((1, 8, 8, 4), 0.25, dtype=np.float32),
                 alpha="premultiplied",
@@ -428,7 +435,10 @@ class SemanticPass(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="test.semantic-pass",
-            inputs=(InputSpec("image", IMAGE), InputSpec("mask", MASK, mask_polarity="coverage")),
+            inputs=(
+                InputSpec("image", IMAGE, preserve_precision=True),
+                InputSpec("mask", MASK, mask_polarity="coverage"),
+            ),
             outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
         )
 
@@ -542,7 +552,7 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             for root in result.outputs["edit"].values():
                 for value in iter_value_tree(root):
                     if value.type_id in ("IMAGE", "MASK"):
-                        expected = protected_input != "neither"
+                        expected = protected_input != "neither" or return_kind == "expansion"
                         assert value.meta.get("preserve_precision") is expected
                         assert media_semantics(value.resolve())["preserve_precision"] is expected
             pixels = np.asarray(result.outputs["edit"]["image"].resolve())
@@ -608,6 +618,7 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                 worker=worker,
                 cache=MemoryLRUCache(),
                 on_event=events.append,
+                explain_misses=True,
             )
             graph = Graph(
                 nodes={
@@ -624,8 +635,9 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
             )
             for cached in (False, True):
                 events.clear()
-                result = await engine.run(graph, ["pass", "drop"])
+                result = await engine.run(graph, ["source", "pass", "drop"])
                 assert ("pass" in result.cached) == cached
+                assert result.outputs["source"]["ordinary"].meta.get("preserve_precision") is True
                 for key in ("image", "mask"):
                     expected = SemanticSource.execute()[key]
                     value = result.outputs["pass"][key]
@@ -656,6 +668,19 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                         }
                     ],
                 ]
+                events.clear()
+                standalone = await engine.run(graph, ["source"])
+                assert ("source" in standalone.cached) == cached
+                if not cached:
+                    (miss,) = [event for event in events if event.kind == "cache_miss"]
+                    assert miss.detail["reason"] == "image-precision-changed"
+                assert (
+                    standalone.outputs["source"]["ordinary"].meta.get("preserve_precision") is False
+                )
+                np.testing.assert_array_equal(
+                    standalone.outputs["source"]["ordinary"].resolve(),
+                    result.outputs["source"]["ordinary"].resolve(),
+                )
         finally:
             if boundary is not None:
                 await boundary.close()

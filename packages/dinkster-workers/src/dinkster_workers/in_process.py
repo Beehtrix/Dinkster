@@ -1199,6 +1199,12 @@ class InProcessWorker:
         raw: object,
         media_inputs: Mapping[str, Value],
     ) -> InvocationResult:
+        if invocation.preserve_image_precision:
+            schema = replace(
+                schema,
+                outputs=tuple(replace(out, preserve_precision=True) for out in schema.outputs),
+            )
+
         def contract_error(message: str) -> InvocationResult:
             return InvocationResult(
                 error=NodeError(

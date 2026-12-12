@@ -50,10 +50,11 @@ from dinkster_graph import (
     migrate_node_replacements,
     region_interface,
     snapshot_graph,
+    top_level_node_id,
     validate,
     validate_loops,
 )
-from dinkster_graph.plan import output_node_targets
+from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_graph.residency import ResidentTopology
 from dinkster_protocol import (
     GRAPH_COMPILE_ERROR_GENERATION_MISMATCH,
@@ -532,6 +533,7 @@ class Engine:
                 ExecutionSelection | None,
                 dict[str, str],
                 tuple[str, ...] | None,
+                bool,
             ],
         ] = OrderedDict()
         # Execution dispatch (stage 6): plan_execution decides where an
@@ -563,6 +565,7 @@ class Engine:
         self._run_media_sources: dict[str, tuple[MediaSourceAuthority, ...]] = {}
         self._run_attempts: dict[str, int] = {}
         self._run_preview_policy: dict[str, PreviewPolicy] = {}
+        self._run_full_precision: dict[str, frozenset[str] | None] = {}
         self._run_attention_config: dict[str, AttentionPolicyConfig] = {}
         self._run_single_job_multi_gpu: dict[str, SingleJobMultiGpuConfig] = {}
         self._run_artifacts: dict[str, list[SavedArtifact]] = {}
@@ -1011,12 +1014,14 @@ class Engine:
         inputs: Mapping[str, Value],
         selection: ExecutionSelection | None,
         connected_undemanded_inputs: tuple[str, ...] | None,
+        preserve_image_precision: bool,
     ) -> (
         tuple[
             str,
             ExecutionSelection | None,
             dict[str, str],
             tuple[str, ...] | None,
+            bool,
         ]
         | None
     ):
@@ -1035,6 +1040,7 @@ class Engine:
                 selection,
                 fingerprints,
                 connected_undemanded_inputs,
+                preserve_image_precision,
             )
             while len(self._key_memory) > _KEY_MEMORY_CAP:
                 self._key_memory.popitem(last=False)
@@ -1053,8 +1059,10 @@ class Engine:
             ExecutionSelection | None,
             dict[str, str],
             tuple[str, ...] | None,
+            bool,
         ]
         | None,
+        preserve_image_precision: bool,
     ) -> dict[str, object]:
         """Why did the store have nothing for this key? Named from the key's
         own composite parts (DESIGN 3.9): 'missed because input X
@@ -1070,7 +1078,9 @@ class Engine:
         if previous is None:
             detail["reason"] = "first-seen"
             return detail
-        prev_signature, prev_selection, prev_fingerprints, prev_lazy_state = previous
+        prev_signature, prev_selection, prev_fingerprints, prev_lazy_state, prev_precision = (
+            previous
+        )
         changed = sorted(
             input_id
             for input_id, value in inputs.items()
@@ -1086,6 +1096,8 @@ class Engine:
             detail["removed_inputs"] = removed
         if prev_signature != signature:
             detail["reason"] = "schema-changed"
+        elif prev_precision != preserve_image_precision:
+            detail["reason"] = "image-precision-changed"
         elif prev_selection != selection:
             # A deliberate execution-identity rotation (dispatch selected a
             # different arm, or an implementation's identity changed) - name
@@ -1115,10 +1127,13 @@ class Engine:
         selection: ExecutionSelection | None = None,
         connected_undemanded_inputs: tuple[str, ...] | None = None,
         cache_scope: str | None = None,
+        preserve_image_precision: bool = False,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
         parts: list[bytes] = [signature.encode("utf-8")]
+        if preserve_image_precision:
+            parts.append(b"preserve-image-precision-v1")
         if runtime.require_image_document_publication:
             parts.append(b"required-image-documents")
         if runtime.publish_image_documents is not None:
@@ -1794,6 +1809,16 @@ class Engine:
             if lazy_consumer
             else None
         )
+        full_precision = self._run_full_precision.get(run_id, frozenset())
+        preserve_image_precision = (
+            full_precision is None or top_level_node_id(label) in full_precision
+        ) and any(
+            (type_id := output.type.runtime_type_id()) is None
+            or "*" in type_id
+            or (atoms := runtime_type_atoms(type_id)) is None
+            or any(atom in ("IMAGE", "MASK") for atom in atoms)
+            for output in schema.outputs
+        )
         key = self._cache_key(
             schema,
             signatures[node_id],
@@ -1801,6 +1826,7 @@ class Engine:
             selection,
             connected_undemanded_inputs,
             cache_scope,
+            preserve_image_precision,
         )
         previous_components = (
             self._remember_key_components(
@@ -1810,6 +1836,7 @@ class Engine:
                 inputs,
                 selection,
                 connected_undemanded_inputs,
+                preserve_image_precision,
             )
             if self._explain_misses
             else None
@@ -1946,6 +1973,7 @@ class Engine:
                     selection,
                     connected_undemanded_inputs,
                     previous_components,
+                    preserve_image_precision,
                 )
                 if entry_problem is not None:
                     detail["reason"] = entry_problem
@@ -1997,6 +2025,7 @@ class Engine:
                     selection.single_job_multi_gpu if selection is not None else None
                 ),
                 media_sources=self._run_media_sources.get(run_id, ()),
+                preserve_image_precision=preserve_image_precision,
                 saved_file_previews_enabled=self._runtime().saved_file_previews_enabled,
                 preview_mode=(
                     # Schema capability gates the policy: unflagged node types
@@ -3379,6 +3408,23 @@ class Engine:
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)
             await self._validate_admission(graph, effective)
+            needed = reachable_from(graph, targets)
+            if any(
+                isinstance(graph.nodes[node_id], RegionNode) or effective[node_id].may_expand_graph
+                for node_id in needed
+            ):
+                # Nested and runtime-generated interfaces may require precision
+                # before their consumers become visible. Protect upstream work too.
+                self._run_full_precision[run_id] = None
+            else:
+                producers = [
+                    link.node_id
+                    for node_id in needed
+                    for spec in effective[node_id].inputs
+                    if spec.preserve_precision
+                    and isinstance(link := graph.nodes[node_id].inputs.get(spec.id), Link)
+                ]
+                self._run_full_precision[run_id] = frozenset(reachable_from(graph, producers))
             signatures = {node_id: schema_signature(s) for node_id, s in effective.items()}
 
             # Validation above used every edge. Scheduling deliberately starts
@@ -3461,6 +3507,7 @@ class Engine:
             self._run_media_sources.pop(run_id, None)
             self._run_attempts.pop(run_id, None)
             self._run_preview_policy.pop(run_id, None)
+            self._run_full_precision.pop(run_id, None)
             self._run_attention_config.pop(run_id, None)
             self._run_single_job_multi_gpu.pop(run_id, None)
             self._run_artifacts.pop(run_id, None)
