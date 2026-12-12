@@ -145,15 +145,13 @@ def prepare_media_output(
     inputs: Mapping[str, Value],
     registry: TypeRegistry,
 ) -> object:
-    preserve_precision = any(
-        value.meta.get("preserve_precision") is True
+    preserve_precision = spec.preserve_precision or any(
+        value.meta.get("preserve_precision") is not False
         for root in inputs.values()
         for value in iter_value_tree(root)
         if value.type_id in (IMAGE_TYPE, MASK_TYPE)
     )
     if isinstance(obj, Value):
-        if not preserve_precision:
-            return obj
         children = value_children(obj)
         if children is not None:
             prepared = tuple(
@@ -166,18 +164,19 @@ def prepare_media_output(
         elif (
             obj.type_id in (IMAGE_TYPE, MASK_TYPE)
             and obj.meta.get("preserve_precision") is not True
+            and obj.meta.get("preserve_precision") is not preserve_precision
         ):
             pixels = obj.resolve()
             if not hasattr(pixels, "shape"):
                 return obj
             protected = (
-                annotate_image(pixels, preserve_precision=True)
+                annotate_image(pixels, preserve_precision=preserve_precision)
                 if obj.type_id == IMAGE_TYPE
                 else annotate_mask(
                     pixels,
                     polarity=cast("str", obj.meta.get("polarity", "coverage")),
                     semantic=cast("str", obj.meta.get("semantic", "selection")),
-                    preserve_precision=True,
+                    preserve_precision=preserve_precision,
                 )
             )
             wrapped = registry.wrap(obj.type_id, protected)
@@ -195,6 +194,7 @@ def prepare_media_output(
     is_mask = type_id == MASK_TYPE
     if (not is_image and not is_mask) or not hasattr(result, "shape"):
         return result
+    preserve_precision |= media_semantics(result).get("preserve_precision") is True
     explicit = hasattr(result, "_dinkster_media")
     inherited: dict[str, object] = {}
     sources: list[dict[str, object]] = []
@@ -220,6 +220,8 @@ def prepare_media_output(
                 )
     if sources and all(source == sources[0] for source in sources):
         inherited = sources[0]
+    elif sources:
+        preserve_precision = True
     if is_mask:
         current = media_semantics(result) if explicit else inherited
         polarity = spec.mask_polarity or current.get("polarity", "coverage")
@@ -228,22 +230,22 @@ def prepare_media_output(
         if (
             polarity == metadata["polarity"]
             and semantic == metadata["semantic"]
-            and (not preserve_precision or metadata.get("preserve_precision") is True)
+            and metadata.get("preserve_precision") is preserve_precision
         ):
             return result
         return annotate_mask(
             result,
             polarity=cast("str", polarity),
             semantic=cast("str", semantic),
-            preserve_precision=True if preserve_precision else None,
+            preserve_precision=preserve_precision,
         )
     if explicit or not inherited:
-        return annotate_image(result, preserve_precision=True) if preserve_precision else result
+        return annotate_image(result, preserve_precision=preserve_precision)
     shape = cast("Any", result).shape
     alpha = inherited.get("alpha") if shape[-1] in (2, 4) else None
     return annotate_image(
         result,
         alpha=cast("str", alpha) if alpha in ("straight", "premultiplied") else None,
         color=cast("Mapping[str, object] | None", inherited.get("color")),
-        preserve_precision=True if preserve_precision else None,
+        preserve_precision=preserve_precision,
     )

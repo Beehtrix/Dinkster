@@ -440,7 +440,7 @@ class SemanticPass(Node):
 SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
 
 
-@pytest.mark.parametrize("protected_input", ["image", "mask"])
+@pytest.mark.parametrize("protected_input", ["image", "mask", "neither", "undeclared"])
 @pytest.mark.parametrize("return_kind", ["raw", "value", "list", "list_value", "expansion"])
 def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input, return_kind):
     from dinkster_protocol import ExpandedReturn, LocalExpansion, LocalNode, PresentOutput
@@ -463,7 +463,12 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
         def define_schema(cls):
             return NodeSchema(
                 node_type="test.precision-source",
-                outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
+                outputs=tuple(
+                    OutputSpec(name, kind)
+                    if protected_input == "undeclared"
+                    else OutputSpec(name, kind, preserve_precision=False)
+                    for name, kind in (("image", IMAGE), ("mask", MASK))
+                ),
             )
 
         @classmethod
@@ -480,8 +485,14 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
                     InputSpec("mask", MASK),
                 ),
                 outputs=(
-                    OutputSpec("image", TypeExpr.list_of(IMAGE) if listed else IMAGE),
-                    OutputSpec("mask", TypeExpr.list_of(MASK) if listed else MASK),
+                    OutputSpec(
+                        "image",
+                        TypeExpr.list_of(IMAGE) if listed else IMAGE,
+                        preserve_precision=False,
+                    ),
+                    OutputSpec(
+                        "mask", TypeExpr.list_of(MASK) if listed else MASK, preserve_precision=False
+                    ),
                 ),
                 may_expand_graph=return_kind == "expansion",
             )
@@ -531,8 +542,9 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             for root in result.outputs["edit"].values():
                 for value in iter_value_tree(root):
                     if value.type_id in ("IMAGE", "MASK"):
-                        assert value.meta.get("preserve_precision") is True
-                        assert media_semantics(value.resolve())["preserve_precision"] is True
+                        expected = protected_input != "neither"
+                        assert value.meta.get("preserve_precision") is expected
+                        assert media_semantics(value.resolve())["preserve_precision"] is expected
             pixels = np.asarray(result.outputs["edit"]["image"].resolve())
             selection = np.asarray(result.outputs["edit"]["mask"].resolve())
             if listed:

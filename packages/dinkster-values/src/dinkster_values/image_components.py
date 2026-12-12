@@ -216,7 +216,9 @@ def _iter_components(
         if quadrant:
             image = np.rot90(image, k=quadrant, axes=(0, 1)).copy()
         yield ImageComponents(
-            image[..., :3], image[..., -1:] if alpha else None, preserve_precision=not byte_format
+            image[..., :3],
+            image[..., -1:] if alpha else None,
+            preserve_precision=not byte_format or frame.color_trc in (16, 18),
         )
     if not found_frame:
         raise ValueError("image source contains no decodable frame")
