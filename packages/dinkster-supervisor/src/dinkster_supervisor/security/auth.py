@@ -350,9 +350,11 @@ def authenticator_from_configuration(configuration: dict[str, object]) -> Authen
 
 
 def _authority_request(
-    library: LibraryClient, operation: str, **arguments: object
+    library: LibraryClient | Callable[[], LibraryClient], operation: str, **arguments: object
 ) -> dict[str, object]:
     try:
+        if callable(library):
+            library = library()
         return library.call(operation, **arguments)
     except LibraryError as exc:
         if exc.code == "stale":
@@ -371,10 +373,12 @@ def _authority_request(
 class PrincipalPermissionStore:
     """Explicit agent permission overrides in memory, SQLite or a library helper."""
 
-    def __init__(self, path: str | Path | LibraryClient | None = None) -> None:
+    def __init__(
+        self, path: str | Path | LibraryClient | Callable[[], LibraryClient] | None = None
+    ) -> None:
         self.path = path
-        self._helper = path if isinstance(path, LibraryClient) else None
-        if self._helper is not None and "permissions" not in cast(
+        self._helper = path if isinstance(path, LibraryClient) or callable(path) else None
+        if isinstance(self._helper, LibraryClient) and "permissions" not in cast(
             "list[str]", self._helper.hello["capabilities"]
         ):
             raise ValueError("library helper does not support permissions")
@@ -382,7 +386,7 @@ class PrincipalPermissionStore:
         self._values: dict[str, dict[str, bool]] = {}
         self._revisions: dict[str, int] = {}
         self._conn: sqlite3.Connection | None = None
-        if path is not None and not isinstance(path, LibraryClient):
+        if path is not None and not isinstance(path, LibraryClient) and not callable(path):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(str(path), check_same_thread=False)
             with self._lock, self._conn:
@@ -978,16 +982,20 @@ USER_SESSIONS_KEY: web.AppKey[VerifiedUserSessions] = web.AppKey("verified_user_
 class DelegationStore:
     """Durable hash-only credentials with owner permissions stored by principal."""
 
-    def __init__(self, path: str | Path | LibraryClient | None = None) -> None:
-        self._helper = path if isinstance(path, LibraryClient) else None
+    def __init__(
+        self, path: str | Path | LibraryClient | Callable[[], LibraryClient] | None = None
+    ) -> None:
+        self._helper = path if isinstance(path, LibraryClient) or callable(path) else None
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         if self._helper is not None:
-            if "delegations" not in cast("list[str]", self._helper.hello["capabilities"]):
+            if isinstance(self._helper, LibraryClient) and "delegations" not in cast(
+                "list[str]", self._helper.hello["capabilities"]
+            ):
                 raise ValueError("library helper does not support delegations")
             return
         if path is not None:
-            assert not isinstance(path, LibraryClient)
+            assert not isinstance(path, LibraryClient) and not callable(path)
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
             str(path) if path is not None else ":memory:", check_same_thread=False

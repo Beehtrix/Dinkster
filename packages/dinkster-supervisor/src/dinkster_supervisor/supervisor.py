@@ -1080,6 +1080,8 @@ def main() -> None:
         command = [sys.executable, "-m", "dinkster.serve"]
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_security.auth import PrincipalPermissionStore
     from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
     from dinkster_security.configuration import add_entry_arguments, configured_authenticator
     from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
@@ -1103,6 +1105,9 @@ def main() -> None:
 
     entry_parser = argparse.ArgumentParser(add_help=False)
     add_entry_arguments(entry_parser)
+    entry_parser.add_argument(
+        "--library-root", default=os.environ.get("DINKSTER_LIBRARY_ROOT", "dinkster-library")
+    )
     entry_args, _ = entry_parser.parse_known_args(engine_arguments)
     authenticator = configured_authenticator(entry_args, parser)
     forwarded_by = None
@@ -1143,6 +1148,27 @@ def main() -> None:
     tls_context = public_listener.server_context() if public_listener else None
     family = ProcessFamily()
     link = EngineLink()
+    library_root = Path(entry_args.library_root).resolve() if entry_args.library_root else None
+    authority_client: LibraryClient | None = None
+    authority_instance: str | None = None
+
+    def library_authority() -> LibraryClient:
+        nonlocal authority_client, authority_instance
+        # The engine owns compatibility checks and migration. Never open its
+        # library early, or replace unavailable records with empty grants.
+        if link.state != "ready":
+            raise LibraryError("unavailable", "engine authorization records are not ready")
+        if authority_client is not None and authority_instance != link.instance:
+            # Restart reaps every owned child, including the library helper.
+            authority_resources.close()
+            authority_client = None
+        if authority_client is None:
+            assert library_root is not None
+            authority_client = authority_resources.enter_context(LibraryClient(library_root))
+            authority_instance = link.instance
+        return authority_client
+
+    principal_permissions = PrincipalPermissionStore(library_authority if library_root else None)
     engine = EngineProcess(
         command,
         link,
@@ -1178,6 +1204,7 @@ def main() -> None:
             validate_origins=public_listener is not None,
             runtime_offline=runtime_offline,
             authenticator=authenticator,
+            principal_permissions=principal_permissions,
             machine_access=machine_access,
             forwarded_by=forwarded_by,
             forward_to=entry_signer,
@@ -1381,7 +1408,11 @@ def main() -> None:
                 if isinstance(failure, BaseException):
                     raise failure
 
-    with family, tempfile.TemporaryDirectory(prefix="dinkster-browser-") as browser_directory:
+    with (
+        family,
+        contextlib.ExitStack() as authority_resources,
+        tempfile.TemporaryDirectory(prefix="dinkster-browser-") as browser_directory,
+    ):
         if args.process_state is None:
             asyncio.run(serve())
         else:

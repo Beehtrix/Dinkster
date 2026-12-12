@@ -513,10 +513,12 @@ def test_invalid_private_entry_key_refuses_startup(
 @pytest.mark.parametrize("project_auth", [False, True])
 @pytest.mark.parametrize("launcher", ["direct", "supervised", "managed"])
 def test_machine_access_startup_preserves_project_authentication(
-    tmp_path: Path, level: str | None, project_auth: bool, launcher: str
+    tmp_path: Path, published_library: Path, level: str | None, project_auth: bool, launcher: str
 ) -> None:
-    from dinkster_security.auth import authenticator_from_configuration
+    from dinkster_library import LibraryClient
+    from dinkster_security.auth import DelegationStore, authenticator_from_configuration
     from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_security.principals import Principal
     from dinkster_store import library_lock
     from dinkster_supervisor.environment_process import (
         prepare_process,
@@ -538,13 +540,26 @@ def test_machine_access_startup_preserves_project_authentication(
     options.extend(["--frontend-root", str(bundle)])
     if level is not None:
         options.extend(["--machine-access", level])
+    delegation = None
     if project_auth:
         auth = tmp_path / "auth.toml"
         auth.write_text(
             'version = 1\n[[tokens]]\ntoken = "reader"\nprincipalId = "reader"\n'
             '[tokens.grants]\nlocal = ["assets:read"]\n'
+            '[[tokens]]\ntoken = "agent-reader"\nprincipalId = "agent-reader"\nkind = "agent"\n'
+            '[tokens.grants]\nlocal = ["jobs:read"]\n'
         )
-        options.extend(["--auth", str(auth)])
+        options.extend(["--auth", str(auth), "--library-root", str(published_library)])
+        with LibraryClient(published_library) as helper:
+            helper.call(
+                "permissions.patch", principalId="agent-reader", revision=0, patch={"read": False}
+            )
+            delegation = DelegationStore(helper).mint(
+                Principal("reader", {"local": frozenset({"assets:read"})}),
+                "local",
+                "Existing delegation",
+                None,
+            )
     command = serve_command(port, *options)
     if launcher == "managed":
         command = [
@@ -592,6 +607,36 @@ def test_machine_access_startup_preserves_project_authentication(
                     except aiohttp.ClientError:
                         pass
                     await asyncio.sleep(0.05)
+            if project_auth:
+                assert delegation is not None
+                reader_headers = {"Authorization": "Bearer agent-reader"}
+                assert (await client.get(base + "/api/jobs", headers=reader_headers)).status == 403
+                with LibraryClient(published_library) as helper:
+                    helper.call(
+                        "permissions.patch",
+                        principalId="agent-reader",
+                        revision=1,
+                        patch={"read": True},
+                    )
+                assert (await client.get(base + "/api/jobs", headers=reader_headers)).status == 200
+                delegations = await client.get(
+                    base + "/api/auth/delegations", headers={"Authorization": "Bearer reader"}
+                )
+                assert delegations.status == 200
+                assert [row["id"] for row in await delegations.json()] == [delegation["id"]]
+                with LibraryClient(published_library) as helper:
+                    helper.call(
+                        "permissions.patch",
+                        principalId="agent-reader",
+                        revision=2,
+                        patch={"read": False},
+                    )
+                    DelegationStore(helper).revoke("reader", cast(str, delegation["id"]))
+                assert (await client.get(base + "/api/jobs", headers=reader_headers)).status == 403
+                delegations = await client.get(
+                    base + "/api/auth/delegations", headers={"Authorization": "Bearer reader"}
+                )
+                assert await delegations.json() == []
             for credential in (None, key, "reader"):
                 headers = {} if credential is None else {"Authorization": f"Bearer {credential}"}
                 catalog = await client.get(base + "/api/nodes", headers=headers)
@@ -692,6 +737,15 @@ def test_machine_access_startup_preserves_project_authentication(
                 assert (await client.get(base + "/api/nodes")).status == (
                     401 if project_auth else 200
                 )
+                if project_auth:
+                    delegations = await client.get(base + "/api/auth/delegations", headers=headers)
+                    assert delegations.status == 200
+                    assert await delegations.json() == []
+                    assert (
+                        await client.get(
+                            base + "/api/jobs", headers={"Authorization": "Bearer agent-reader"}
+                        )
+                    ).status == 403
                 if level == "locked":
                     shutdown = await client.post(
                         base + "/supervisor/shutdown",
