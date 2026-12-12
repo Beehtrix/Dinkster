@@ -454,7 +454,9 @@ SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
     "protected_input",
     ["image", "mask", "neither", "undeclared", "premultiplied", "unknown_color", "alpha", "other"],
 )
-@pytest.mark.parametrize("return_kind", ["raw", "value", "list", "list_value", "expansion"])
+@pytest.mark.parametrize(
+    "return_kind", ["raw", "value", "list", "list_value", "tuple", "expansion"]
+)
 def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input, return_kind):
     from dinkster_protocol import ExpandedReturn, LocalExpansion, LocalNode, PresentOutput
     from dinkster_values import iter_value_tree
@@ -511,11 +513,21 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
                 outputs=(
                     OutputSpec(
                         "image",
-                        TypeExpr.list_of(IMAGE) if listed else IMAGE,
+                        TypeExpr.tuple_of(IMAGE)
+                        if return_kind == "tuple"
+                        else TypeExpr.list_of(IMAGE)
+                        if listed
+                        else IMAGE,
                         preserve_precision=False,
                     ),
                     OutputSpec(
-                        "mask", TypeExpr.list_of(MASK) if listed else MASK, preserve_precision=False
+                        "mask",
+                        TypeExpr.tuple_of(MASK)
+                        if return_kind == "tuple"
+                        else TypeExpr.list_of(MASK)
+                        if listed
+                        else MASK,
+                        preserve_precision=False,
                     ),
                 ),
                 may_expand_graph=return_kind == "expansion",
@@ -526,6 +538,8 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             arrays = {"image": np.asarray(image).copy(), "mask": np.asarray(mask).copy()}
             if return_kind == "raw":
                 return cls.outputs(**arrays)
+            if return_kind == "tuple":
+                return cls.outputs(**{key: (array,) for key, array in arrays.items()})
             values = {key: registry.wrap(key.upper(), array) for key, array in arrays.items()}
             if return_kind == "expansion":
                 return ExpandedReturn(
@@ -571,7 +585,7 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
                         assert media_semantics(value.resolve())["preserve_precision"] is expected
             pixels = np.asarray(result.outputs["edit"]["image"].resolve())
             selection = np.asarray(result.outputs["edit"]["mask"].resolve())
-            if listed:
+            if listed or return_kind == "tuple":
                 pixels, selection = pixels[0], selection[0]
             np.testing.assert_array_equal(pixels[..., :3], image[..., :3])
             np.testing.assert_array_equal(

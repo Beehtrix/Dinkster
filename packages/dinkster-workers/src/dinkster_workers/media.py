@@ -25,6 +25,7 @@ from dinkster_values import (
     media_semantics,
     parse_asset_type_id,
     parse_list_type_id,
+    parse_tuple_type_id,
     runtime_type_atom,
     value_children,
 )
@@ -183,6 +184,12 @@ def prepare_media_output(
         else:
             return obj
         return replace(wrapped, meta=ValueMeta({**obj.meta.entries, **wrapped.meta.entries}))
+    positions = parse_tuple_type_id(type_id)
+    if positions is not None and isinstance(obj, (list, tuple)):
+        return tuple(
+            prepare_media_output(item, position, spec, schema, inputs, registry)
+            for position, item in zip(positions, cast("Sequence[object]", obj), strict=True)
+        )
     element_type = parse_list_type_id(type_id)
     if element_type is not None and isinstance(obj, (list, tuple)):
         return [
