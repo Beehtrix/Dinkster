@@ -1016,6 +1016,10 @@ class NumberWidget:
     """Shared by every member. Follow-picture state is derived from exactly one zero."""
     auto_value: Formula | None = None
     """The known number shown beside the zero label; never stored or executed."""
+    unit: str | Formula | None = None
+    """Display-only text after the number; empty text draws no unit."""
+    unit_space: bool = False
+    """Separate a non-empty unit from the number with one space."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -1052,6 +1056,7 @@ class NumberWidget:
             and not self.special
             and self.reason is None
             and self.chain is None
+            and self.unit is None
         ):
             raise ValueError(
                 "number widget needs at least one constraint or a display "
@@ -1059,6 +1064,12 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.unit is not None and not isinstance(cast("object", self.unit), (str, Formula)):
+            raise ValueError("number widget unit must be text or a Formula")
+        if isinstance(self.unit, Formula) and self.unit.fallback is not None:
+            raise ValueError("number widget unit Formula must not have a fallback")
+        if type(self.unit_space) is not bool:
+            raise ValueError("number widget unit_space must be a boolean")
         if self.chain is not None:
             if not isinstance(cast("object", self.chain), NumberChain):
                 raise ValueError("number widget chain must be a NumberChain")

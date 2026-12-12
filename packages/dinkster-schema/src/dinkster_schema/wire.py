@@ -218,6 +218,14 @@ def _widget_descriptor_to_wire(
                 if isinstance(widget.precision, body.Formula)
                 else widget.precision
             )
+        if widget.unit is not None:
+            number_wire["unit"] = (
+                _formula_to_wire(widget.unit)
+                if isinstance(widget.unit, body.Formula)
+                else widget.unit
+            )
+        if widget.unit_space:
+            number_wire["unitSpace"] = True
         if widget.multiple is not None:
             number_wire["multiple"] = widget.multiple
         if widget.display is not None:
@@ -585,7 +593,7 @@ def _widget_descriptor_from_wire(
         if strict:
             allowed = {"type", "min", "max", "step"}
             allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
-            allowed.update(("chain", "autoValue"))
+            allowed.update(("chain", "autoValue", "unit", "unitSpace"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -602,6 +610,9 @@ def _widget_descriptor_from_wire(
             precision = _formula_from_wire(
                 cast("dict[str, object]", precision), "NUMBER widget precision"
             )
+        unit = widget_data.get("unit")
+        if isinstance(unit, dict):
+            unit = _formula_from_wire(cast("dict[str, object]", unit), "NUMBER widget unit")
         multiple = widget_data.get("multiple")
         display = widget_data.get("display")
         if "display" in widget_data:
@@ -638,6 +649,8 @@ def _widget_descriptor_from_wire(
             max=bounds["max"],
             step=bounds["step"],
             precision=cast("int | body.Formula | None", precision),
+            unit=cast("str | body.Formula | None", unit),
+            unit_space=cast("bool", widget_data.get("unitSpace", False)),
             multiple=cast("int | float | None", multiple),
             display=cast("Any", display),
             offset=bounds["offset"],
