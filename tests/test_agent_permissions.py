@@ -16,7 +16,6 @@ from dinkster_server import (
 )
 from dinkster_server.auth import (
     AGENT_PERMISSION_DEFAULTS,
-    add_principal_routes,
     install_auth,
 )
 
@@ -205,18 +204,35 @@ def test_agent_mask_defaults_intersect_token_grants_and_humans_are_unmasked() ->
     assert human.allows("queue:control")
 
 
-def test_permission_management_and_runtime_toggle_flow() -> None:
+@pytest.mark.parametrize("supervised", [False, True])
+def test_permission_management_and_runtime_toggle_flow(supervised: bool) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
+
     async def scenario() -> None:
         authenticator = _authenticator()
         store = PrincipalPermissionStore()
+        signer = Ed25519PrivateKey.generate() if supervised else None
         app = web.Application()
-        install_auth(app, authenticator, permission_store=store)
-        add_principal_routes(app, authenticator, store)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=store,
+            forwarded_by=signer.public_key().public_bytes_raw() if signer else None,
+        )
 
         async def write_setting(_: web.Request) -> web.Response:
             return web.json_response({"updated": True})
 
         app.router.add_put("/api/settings/probe", write_setting)
+        engine = TestServer(app) if supervised else None
+        if engine is not None:
+            await engine.start_server()
+            app = create_supervisor_app(
+                EngineLink(state="ready", base_url=str(engine.make_url("")).rstrip("/")),
+                authenticator=authenticator,
+                forward_to=signer,
+            )
         client = TestClient(TestServer(app))
         await client.start_server()
         agent_headers = {"Authorization": "Bearer agent-token"}
@@ -296,6 +312,8 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 403
         finally:
             await client.close()
+            if engine is not None:
+                await engine.close()
             store.close()
 
     run_scenario(scenario())
@@ -310,9 +328,11 @@ def test_machine_access_controls_permission_roster_and_changes() -> None:
         store = PrincipalPermissionStore()
         app = web.Application()
         install_auth(
-            app, permission_store=store, forwarded_by=signer.public_key().public_bytes_raw()
+            app,
+            _authenticator(),
+            permission_store=store,
+            forwarded_by=signer.public_key().public_bytes_raw(),
         )
-        add_principal_routes(app, _authenticator(), store)
         try:
             async with TestClient(TestServer(app)) as client:
                 for manage in (False, True):
@@ -366,7 +386,6 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
             app = web.Application()
             authenticator = _authenticator()
             install_auth(app, authenticator, permission_store=store)
-            add_principal_routes(app, authenticator, store)
 
             async def probe(request: web.Request) -> web.Response:
                 return web.json_response({"allowed": True})

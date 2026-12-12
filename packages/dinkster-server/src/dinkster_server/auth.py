@@ -70,9 +70,6 @@ from dinkster_security.auth import (
     WebSocketTicketStore as WebSocketTicketStore,
 )
 from dinkster_security.auth import (
-    add_principal_routes as add_principal_routes,
-)
-from dinkster_security.auth import (
     authorization_reason as authorization_reason,
 )
 from dinkster_security.auth import (

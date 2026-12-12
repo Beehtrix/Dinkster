@@ -827,12 +827,10 @@ PRINCIPAL_PERMISSIONS_KEY: web.AppKey[PrincipalPermissionStore] = web.AppKey(
 _KNOWN_PRINCIPALS_KEY: web.AppKey[dict[str, Principal]] = web.AppKey("known_principals")
 
 
-def add_principal_routes(
+def _add_principal_routes(
     app: web.Application,
     authenticator: Authenticator | None,
-    store: PrincipalPermissionStore,
 ) -> None:
-    app[PRINCIPAL_PERMISSIONS_KEY] = store
     static_authenticator = None
     if isinstance(authenticator, StaticBearerAuthenticator):
         static_authenticator = authenticator
@@ -1282,6 +1280,7 @@ def install_auth(
     store = permission_store or PrincipalPermissionStore()
     app[PRINCIPAL_PERMISSIONS_KEY] = store
     app[_KNOWN_PRINCIPALS_KEY] = {}
+    _add_principal_routes(app, authenticator)
     app[DELEGATIONS_KEY] = DelegationStore(store.path)
     app[USER_SESSIONS_KEY] = VerifiedUserSessions(user_session_freshness_seconds)
 

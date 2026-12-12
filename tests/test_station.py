@@ -336,7 +336,10 @@ def test_station_authentication_covers_management_install_and_ingress_ports(
                 {
                     "reader-key": Principal(
                         "reader", {"project-a": frozenset({"jobs:read"})}, kind="agent"
-                    )
+                    ),
+                    "operator-key": Principal(
+                        "operator", {"project-a": frozenset({"principals:manage"})}
+                    ),
                 }
             ),
             principal_permissions=permissions,
@@ -375,7 +378,13 @@ def test_station_authentication_covers_management_install_and_ingress_ports(
                 )
                 assert response.status == 403
                 assert await response.json() == {"error": "invalid-forwarded-caller"}
-                permissions.update("reader", {"read": False})
+                response = await session.put(
+                    f"http://127.0.0.1:{management}/api/principals/reader/permissions",
+                    headers={"Authorization": "Bearer operator-key"},
+                    json={"read": False},
+                )
+                assert response.status == 200
+                assert (await response.json())["read"] is False
                 for port in (install.port, ingress.port):
                     response = await session.get(
                         f"http://127.0.0.1:{port}/api/jobs",

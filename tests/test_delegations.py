@@ -18,7 +18,6 @@ from dinkster_server.auth import (
     PrincipalPermissionStore,
     StaticBearerAuthenticator,
     TokenAuthenticator,
-    add_principal_routes,
     install_auth,
     principal_for,
     resolve_scope,
@@ -78,7 +77,6 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
         app = web.Application()
         policy = MachineAccessPolicy() if machine_access else None
         install_auth(app, authenticator, permission_store=permissions, machine_access=policy)
-        add_principal_routes(app, authenticator, permissions)
         add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
         client = TestClient(TestServer(app))
         await client.start_server()

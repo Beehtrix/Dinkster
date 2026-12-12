@@ -341,7 +341,6 @@ from .auth import (
     Authenticator,
     Principal,
     PrincipalPermissionStore,
-    add_principal_routes,
     authorization_reason,
     install_auth,
     principal_for,
@@ -5757,7 +5756,6 @@ def create_app(
         machine_access=machine_access,
     )
     app.router.add_get("/api/health", handle_health)
-    add_principal_routes(app, authenticator, permission_store)
     app.router.add_get("/api/nodes", handle_nodes)
     app.router.add_get("/api/workers", handle_workers)
     app.router.add_get("/api/extensions/snapshot", handle_extension_snapshot)
