@@ -1256,6 +1256,63 @@ def test_rgb_encode_uses_declared_yuv_matrix(
             )
 
 
+@pytest.mark.parametrize("depth", [8, 16])
+@pytest.mark.parametrize("alpha", [False, True])
+@pytest.mark.parametrize("encoded_source", [False, True])
+def test_ffv1_explicit_output_depth_preserves_selected_precision(
+    depth: int, alpha: bool, encoded_source: bool
+) -> None:
+    levels = np.array([1, 32639, 32897, 65535], np.uint16)[: 4 if alpha else 3]
+    pixels = np.broadcast_to(levels, (2, 32, 64, len(levels))).copy()
+    if alpha:
+        pixels[:, :, :32, 3] = 0
+    value = assemble_video(pixels.astype(np.float32) / 65535, fps=7)
+    if encoded_source:
+        source = io.BytesIO()
+        save_video_stream(value, source, codec="ffv1", bit_depth="16")
+        value = video_from_source(source.getvalue())
+    original_depth = cast(dict[str, object], value["probe"])["bit_depth"]
+    output = io.BytesIO()
+    save_video_stream(
+        value, output, codec="auto" if encoded_source else "ffv1", bit_depth=str(depth)
+    )
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+        stream = container.streams.video[0]
+        assert stream.codec_context.codec.canonical_name == "ffv1"
+        pixel_format = stream.codec_context.format
+        assert pixel_format is not None
+        assert pixel_format.components[0].bits == depth
+        frames = list(container.decode(stream))
+        assert len(frames) == 2
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
+            0,
+            Fraction(143, 1000),
+        ]
+        actual = np.stack(
+            [
+                frame.to_ndarray(
+                    format=("rgba64le" if alpha else "rgb48le")
+                    if depth == 16
+                    else "rgba"
+                    if alpha
+                    else "rgb24"
+                )
+                for frame in frames
+            ]
+        )
+    # FFmpeg reduces decoded 16-bit RGB on a 256 scale; image quantization uses 255.
+    reduced = [0, 127, 129 if encoded_source else 128, 255]
+    expected = (
+        pixels
+        if depth == 16
+        else np.broadcast_to(np.array(reduced, np.uint8)[: len(levels)], pixels.shape).copy()
+    )
+    if alpha:
+        expected[:, :, :32, 3] = 0
+    np.testing.assert_array_equal(actual, expected)
+    assert cast(dict[str, object], value["probe"])["bit_depth"] == original_depth
+
+
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:
     pixels = np.random.default_rng(174).integers(0, 256, (3, 32, 64, 3), dtype=np.uint8)
     value = assemble_video(pixels, fps=3)

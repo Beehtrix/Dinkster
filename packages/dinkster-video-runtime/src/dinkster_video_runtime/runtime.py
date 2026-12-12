@@ -1535,6 +1535,7 @@ def save_video_stream(
     hold_first_frame: bool = False,
     ping_pong: bool = False,
     loop_count: int = 0,
+    bit_depth: str = "auto",
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
     import av
@@ -1545,6 +1546,8 @@ def save_video_stream(
     from .formats import metadata_tags
 
     value = coerce_video(obj)
+    if bit_depth not in ("auto", "8", "16"):
+        raise ValueError("bit_depth must be auto, 8 or 16")
     if source_components and ("components" not in value or value["edits"]):
         raise ValueError("source component encoding requires an unedited component VIDEO")
     if preset is not None and not source_components:
@@ -1626,6 +1629,10 @@ def save_video_stream(
         profile = "auto"
     if name not in (*_ENCODERS, "prores", "ffv1", "gif", "mjpeg", "png", "rawvideo"):
         name = "ffv1"
+    if bit_depth != "auto":
+        if name != "ffv1":
+            raise ValueError("explicit bit_depth requires FFV1")
+        depth = int(bit_depth)
     complete_audio = value.get("complete_audio")
     audio_count = (
         _audio_count(value)
@@ -1683,7 +1690,9 @@ def save_video_stream(
         and not plan[0].spatial
         and plan[0].samples is None
     )
-    copy_requested = crf is None and profile == "auto" and audio_layout == "preserve"
+    copy_requested = (
+        crf is None and profile == "auto" and audio_layout == "preserve" and bit_depth == "auto"
+    )
     copy_requested = copy_requested and not trim_to_audio and not ping_pong and not loop_count
     audio_aligned = timeline_stream is None and all(
         mapping(track, "audio")["duration"] == probe["duration"]
@@ -1836,6 +1845,7 @@ def save_video_stream(
     source_format = probe["pix_fmt"]
     if (
         codec == "auto"
+        and bit_depth == "auto"
         and isinstance(source_format, str)
         and source_format in formats
         and (not alpha or any(c.is_alpha for c in av.VideoFormat(source_format).components))
@@ -1957,9 +1967,9 @@ def save_video_stream(
                 video.options = {
                     "level": "3",
                     "coder": "1",
-                    "context": "0",
+                    "context": "1",
                     "slicecrc": "1",
-                    "slices": "4",
+                    "slices": "16",
                 }
                 video.gop_size = 1
             elif name in ("vp8", "vp9"):
