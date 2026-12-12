@@ -115,10 +115,14 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
             raise ValueError("alpha mode does not match image channel count")
         if alpha != "premultiplied":
             metadata.pop("alpha")
+        else:
+            metadata["preserve_precision"] = True
     if "color" in metadata:
         color = image_color(metadata["color"])
         metadata["color"] = color
-        if cast(int, color.get("bit_depth", 8)) > 10 or color["transfer"] in (16, 18):
+        if cast(int, color.get("bit_depth", 8)) > 10 or any(
+            color[key] != expected for key, expected in _DEFAULT_COLOR.items()
+        ):
             metadata["preserve_precision"] = True
         if color == _DEFAULT_COLOR:
             metadata.pop("color")
@@ -132,6 +136,8 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
             raise ValueError("invalid mask semantic")
         if metadata["semantic"] == "selection":
             metadata.pop("semantic")
+        else:
+            metadata["preserve_precision"] = True
     if ("polarity" in metadata or "semantic" in metadata) and (
         "alpha" in metadata or "color" in metadata
     ):

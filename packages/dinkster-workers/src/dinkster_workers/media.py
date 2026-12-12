@@ -161,24 +161,24 @@ def prepare_media_output(
             if all(child is original for child, original in zip(prepared, children, strict=True)):
                 return obj
             wrapped = registry.wrap(obj.type_id, prepared)
-        elif (
-            obj.type_id in (IMAGE_TYPE, MASK_TYPE)
-            and obj.meta.get("preserve_precision") is not True
-            and obj.meta.get("preserve_precision") is not preserve_precision
-        ):
+        elif obj.type_id in (IMAGE_TYPE, MASK_TYPE):
             pixels = obj.resolve()
             if not hasattr(pixels, "shape"):
                 return obj
-            protected = (
-                annotate_image(pixels, preserve_precision=preserve_precision)
-                if obj.type_id == IMAGE_TYPE
-                else annotate_mask(
-                    pixels,
-                    polarity=cast("str", obj.meta.get("polarity", "coverage")),
-                    semantic=cast("str", obj.meta.get("semantic", "selection")),
-                    preserve_precision=preserve_precision,
-                )
+            protected = prepare_media_output(
+                pixels,
+                obj.type_id,
+                replace(
+                    spec,
+                    preserve_precision=spec.preserve_precision
+                    or obj.meta.get("preserve_precision") is True,
+                ),
+                schema,
+                inputs,
+                registry,
             )
+            if protected is pixels:
+                return obj
             wrapped = registry.wrap(obj.type_id, protected)
         else:
             return obj

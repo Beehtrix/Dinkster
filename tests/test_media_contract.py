@@ -436,7 +436,7 @@ class SemanticPass(Node):
         return NodeSchema(
             node_type="test.semantic-pass",
             inputs=(
-                InputSpec("image", IMAGE, preserve_precision=True),
+                InputSpec("image", IMAGE),
                 InputSpec("mask", MASK, mask_polarity="coverage"),
             ),
             outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
@@ -450,7 +450,10 @@ class SemanticPass(Node):
 SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
 
 
-@pytest.mark.parametrize("protected_input", ["image", "mask", "neither", "undeclared"])
+@pytest.mark.parametrize(
+    "protected_input",
+    ["image", "mask", "neither", "undeclared", "premultiplied", "unknown_color", "alpha", "other"],
+)
 @pytest.mark.parametrize("return_kind", ["raw", "value", "list", "list_value", "expansion"])
 def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input, return_kind):
     from dinkster_protocol import ExpandedReturn, LocalExpansion, LocalNode, PresentOutput
@@ -460,11 +463,20 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
     register_semantic_types(registry)
     listed = return_kind in ("list", "list_value")
     image = annotate_image(
-        np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32),
+        np.full(
+            (1, 2, 3, 4 if protected_input == "premultiplied" else 3),
+            1e-8 if protected_input == "premultiplied" else 0.5012345,
+            dtype=np.float32,
+        ),
+        alpha="premultiplied" if protected_input == "premultiplied" else None,
+        color={"primaries": 2, "transfer": 2, "range": 0}
+        if protected_input == "unknown_color"
+        else None,
         preserve_precision=protected_input == "image",
     )
     mask = annotate_mask(
         np.full((1, 2, 3), 0.4321098, dtype=np.float32),
+        semantic=protected_input if protected_input in ("alpha", "other") else "selection",
         preserve_precision=protected_input == "mask",
     )
 
@@ -491,8 +503,10 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             return NodeSchema(
                 node_type="test.precision-edit",
                 inputs=(
-                    InputSpec("image", IMAGE, alpha_policy="create_if_missing"),
-                    InputSpec("mask", MASK),
+                    InputSpec(
+                        "image", IMAGE, alpha_policy="create_if_missing", preserve_precision=False
+                    ),
+                    InputSpec("mask", MASK, preserve_precision=False),
                 ),
                 outputs=(
                     OutputSpec(
@@ -559,8 +573,10 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             selection = np.asarray(result.outputs["edit"]["mask"].resolve())
             if listed:
                 pixels, selection = pixels[0], selection[0]
-            np.testing.assert_array_equal(pixels[..., :3], image)
-            np.testing.assert_array_equal(pixels[..., 3], 1)
+            np.testing.assert_array_equal(pixels[..., :3], image[..., :3])
+            np.testing.assert_array_equal(
+                pixels[..., 3], image[..., 3] if image.shape[-1] == 4 else 1
+            )
             np.testing.assert_array_equal(selection, mask)
 
     run_scenario(scenario())

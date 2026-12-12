@@ -1257,7 +1257,7 @@ class InputSpec:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
-    preserve_precision: bool = False
+    preserve_precision: bool = True
     adjacent_to: str | None = None
     socketless: bool = False
     """Presentation-only label for this input; empty means "derive from the
