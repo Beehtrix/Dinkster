@@ -4398,6 +4398,33 @@ class ServingComposer:
     def _hinted_worker(hints: Mapping[str, str], node_id: str) -> str | None:
         return hints.get(top_level_node_id(node_id))
 
+    def rebind_execution(self, runtime: ExecutionRuntime, graph: Graph) -> ExecutionRuntime:
+        """Move queued dispatch to replacement workers without replacing caller authority.
+
+        The caller must have drained the replaced workers. Submitted schemas,
+        compiled graphs, provider consent and secret/asset checks stay pinned.
+        This is only for worker replacement within the same extension generation.
+        """
+        current = self._runtime_seat.pin()
+        if current.extension_snapshot_digest != runtime.extension_snapshot_digest:
+            raise CompositionError("cannot rebind execution across extension generations")
+        if runtime.placement_worker is not None:
+            hints = {
+                top_level_node_id(node_id): worker
+                for node_id in graph.nodes
+                if (worker := runtime.placement_worker(node_id)) is not None
+            }
+            current = self.place_execution(current, hints)
+        return replace(
+            runtime,
+            worker=current.worker,
+            plan_execution=current.plan_execution,
+            owner_alive=current.owner_alive,
+            resident_topology=current.resident_topology,
+            graph_compile_transport=current.graph_compile_transport,
+            prepare_host_types=current.prepare_host_types,
+        )
+
     def place_execution(
         self,
         runtime: ExecutionRuntime,

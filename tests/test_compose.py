@@ -1888,7 +1888,7 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
             with pytest.raises(CompositionError, match="multipart~duplicate"):
                 await composer.add_pack(PackSpec(manifest, part="duplicate", env=environment))
             assert set(composer.pack_specs()) == {"multipart", "multipart~plain"}
-            for _ in range(2):
+            for attempt in range(2):
                 assert (
                     composer.composition._registry.type_owners()["multipart.main_value"]
                     == "multipart"
@@ -1926,9 +1926,29 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
                 assert (main_pid == os.getpid()) == (hosting == "mixed")
                 assert plain_pid != os.getpid()
                 assert set(composer.composition.node_packs.values()) == {"multipart"}
+                queued_graph = Graph(nodes={"plain": GraphNode("multipart.plain", {})})
+                queued = composer.place_execution(
+                    replace(
+                        engine.pin_execution(),
+                        node_exclusions={"multipart.main": "Caller cannot run main"},
+                    ),
+                    {"plain": "local"} if attempt == 0 else {},
+                )
                 # The replacement's import needs the same exclusive process
                 # lease. Starting it before old-process exit must fail.
                 await composer.reload_pack("multipart~plain", stop_before_start=True)
+                rebound = composer.rebind_execution(queued, queued_graph)
+                after = await engine.run(
+                    queued_graph, ["plain"], execution=rebound, cache_enabled=False
+                )
+                assert after.outputs["plain"]["value"].resolve() == 47
+                assert after.outputs["plain"]["pid"].resolve() != plain_pid
+                with pytest.raises(ExecutionError, match="Caller cannot run main"):
+                    await engine.run(
+                        Graph(nodes={"main": GraphNode("multipart.main", {})}),
+                        ["main"],
+                        execution=rebound,
+                    )
             if hosting != "group":
                 removed = await composer.remove_pack("multipart~plain")
                 assert removed.pack == "multipart~plain"
