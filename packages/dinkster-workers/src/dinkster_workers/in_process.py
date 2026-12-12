@@ -1242,6 +1242,30 @@ class InProcessWorker:
                 for name, binding in raw.bindings
                 if isinstance(binding, PresentOutput)
             }
+            try:
+                for name, value in outputs.items():
+                    outputs[name] = self._registry.wrap(
+                        value.type_id,
+                        prepare_media_output(
+                            value,
+                            value.type_id,
+                            declared_outputs[name],
+                            schema,
+                            media_inputs,
+                            self._registry,
+                        ),
+                    )
+            except (TypeError, ValueError) as exc:
+                return contract_error(f"output '{name}': {exc}")
+            raw = replace(
+                raw,
+                bindings=tuple(
+                    (name, PresentOutput(outputs[name]))
+                    if isinstance(binding, PresentOutput)
+                    else (name, binding)
+                    for name, binding in raw.bindings
+                ),
+            )
             return InvocationResult(outputs=outputs, expansion=raw)
 
         if not isinstance(raw, Mapping):
@@ -1330,8 +1354,7 @@ class InProcessWorker:
                 resolved = resolved_type_expr(out.type, bindings or {}) or out.type
                 if not resolved.accepts_concrete(returned_value.type_id):
                     return contract_error(f"output '{out.id}' rejects {returned_value.type_id}")
-                outputs[out.id] = returned_value
-                continue
+                expected = returned_value.type_id
             if expected is None:
                 # Plain results need a resolved type to wrap. A forwarded
                 # envelope already carries its type and ownership unchanged.
@@ -1339,7 +1362,9 @@ class InProcessWorker:
                     f"output '{out.id}' type could not be resolved from this invocation's inputs"
                 )
             try:
-                output = prepare_media_output(raw[out.id], expected, out, schema, media_inputs)
+                output = prepare_media_output(
+                    raw[out.id], expected, out, schema, media_inputs, self._registry
+                )
                 outputs[out.id] = self._registry.wrap(expected, output)
             except (TypeError, ValueError) as exc:
                 # Shape violations (a list<T> output returning a non-sequence)

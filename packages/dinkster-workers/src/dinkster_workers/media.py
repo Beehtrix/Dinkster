@@ -11,6 +11,7 @@ from dinkster_schema import NodeSchema, OutputSpec
 from dinkster_values import (
     IMAGE_TYPE,
     MASK_TYPE,
+    TypeRegistry,
     Value,
     ValueMeta,
     annotate_image,
@@ -25,6 +26,7 @@ from dinkster_values import (
     parse_asset_type_id,
     parse_list_type_id,
     runtime_type_atom,
+    value_children,
 )
 from dinkster_values.model import PyObjPayload
 
@@ -141,11 +143,51 @@ def prepare_media_output(
     spec: OutputSpec,
     schema: NodeSchema,
     inputs: Mapping[str, Value],
+    registry: TypeRegistry,
 ) -> object:
+    preserve_precision = any(
+        value.meta.get("preserve_precision") is True
+        for root in inputs.values()
+        for value in iter_value_tree(root)
+        if value.type_id in (IMAGE_TYPE, MASK_TYPE)
+    )
+    if isinstance(obj, Value):
+        if not preserve_precision:
+            return obj
+        children = value_children(obj)
+        if children is not None:
+            prepared = tuple(
+                prepare_media_output(child, child.type_id, spec, schema, inputs, registry)
+                for child in children
+            )
+            if all(child is original for child, original in zip(prepared, children, strict=True)):
+                return obj
+            wrapped = registry.wrap(obj.type_id, prepared)
+        elif (
+            obj.type_id in (IMAGE_TYPE, MASK_TYPE)
+            and obj.meta.get("preserve_precision") is not True
+        ):
+            pixels = obj.resolve()
+            if not hasattr(pixels, "shape"):
+                return obj
+            protected = (
+                annotate_image(pixels, preserve_precision=True)
+                if obj.type_id == IMAGE_TYPE
+                else annotate_mask(
+                    pixels,
+                    polarity=cast("str", obj.meta.get("polarity", "coverage")),
+                    semantic=cast("str", obj.meta.get("semantic", "selection")),
+                    preserve_precision=True,
+                )
+            )
+            wrapped = registry.wrap(obj.type_id, protected)
+        else:
+            return obj
+        return replace(wrapped, meta=ValueMeta({**obj.meta.entries, **wrapped.meta.entries}))
     element_type = parse_list_type_id(type_id)
     if element_type is not None and isinstance(obj, (list, tuple)):
         return [
-            prepare_media_output(item, element_type, spec, schema, inputs)
+            prepare_media_output(item, element_type, spec, schema, inputs, registry)
             for item in cast("Sequence[object]", obj)
         ]
     result = apply_alpha_policy(obj, type_id, spec.alpha_policy)
@@ -153,12 +195,6 @@ def prepare_media_output(
     is_mask = type_id == MASK_TYPE
     if (not is_image and not is_mask) or not hasattr(result, "shape"):
         return result
-    preserve_precision = any(
-        value.meta.get("preserve_precision") is True
-        for root in inputs.values()
-        for value in iter_value_tree(root)
-        if value.type_id in (IMAGE_TYPE, MASK_TYPE)
-    )
     explicit = hasattr(result, "_dinkster_media")
     inherited: dict[str, object] = {}
     sources: list[dict[str, object]] = []

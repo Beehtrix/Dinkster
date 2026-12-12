@@ -441,7 +441,14 @@ SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
 
 
 @pytest.mark.parametrize("protected_input", ["image", "mask"])
-def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input):
+@pytest.mark.parametrize("return_kind", ["raw", "value", "list", "list_value", "expansion"])
+def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input, return_kind):
+    from dinkster_protocol import ExpandedReturn, LocalExpansion, LocalNode, PresentOutput
+    from dinkster_values import iter_value_tree
+
+    registry = TypeRegistry()
+    register_semantic_types(registry)
+    listed = return_kind in ("list", "list_value")
     image = annotate_image(
         np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32),
         preserve_precision=protected_input == "image",
@@ -472,16 +479,36 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
                     InputSpec("image", IMAGE, alpha_policy="create_if_missing"),
                     InputSpec("mask", MASK),
                 ),
-                outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
+                outputs=(
+                    OutputSpec("image", TypeExpr.list_of(IMAGE) if listed else IMAGE),
+                    OutputSpec("mask", TypeExpr.list_of(MASK) if listed else MASK),
+                ),
+                may_expand_graph=return_kind == "expansion",
             )
 
         @classmethod
         def execute(cls, image, mask):
-            return cls.outputs(image=np.asarray(image).copy(), mask=np.asarray(mask).copy())
+            arrays = {"image": np.asarray(image).copy(), "mask": np.asarray(mask).copy()}
+            if return_kind == "raw":
+                return cls.outputs(**arrays)
+            values = {key: registry.wrap(key.upper(), array) for key, array in arrays.items()}
+            if return_kind == "expansion":
+                return ExpandedReturn(
+                    LocalExpansion((LocalNode("source", "test.precision-source", ()),)),
+                    tuple((key, PresentOutput(value)) for key, value in values.items()),
+                )
+            if return_kind == "list":
+                return cls.outputs(**{key: [value] for key, value in values.items()})
+            if return_kind == "list_value":
+                return cls.outputs(
+                    **{
+                        key: registry.wrap(f"list<{key.upper()}>", [value])
+                        for key, value in values.items()
+                    }
+                )
+            return cls.outputs(**values)
 
     async def scenario():
-        registry = TypeRegistry()
-        register_semantic_types(registry)
         nodes = (Source, Edit)
         engine = Engine(
             schemas=build_schemas(nodes),
@@ -501,13 +528,18 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
         for cached in (False, True):
             result = await engine.run(graph, ["edit"])
             assert ("edit" in result.cached) == cached
-            for value in result.outputs["edit"].values():
-                assert value.meta.get("preserve_precision") is True
-                assert media_semantics(value.resolve())["preserve_precision"] is True
+            for root in result.outputs["edit"].values():
+                for value in iter_value_tree(root):
+                    if value.type_id in ("IMAGE", "MASK"):
+                        assert value.meta.get("preserve_precision") is True
+                        assert media_semantics(value.resolve())["preserve_precision"] is True
             pixels = np.asarray(result.outputs["edit"]["image"].resolve())
+            selection = np.asarray(result.outputs["edit"]["mask"].resolve())
+            if listed:
+                pixels, selection = pixels[0], selection[0]
             np.testing.assert_array_equal(pixels[..., :3], image)
             np.testing.assert_array_equal(pixels[..., 3], 1)
-            np.testing.assert_array_equal(result.outputs["edit"]["mask"].resolve(), mask)
+            np.testing.assert_array_equal(selection, mask)
 
     run_scenario(scenario())
 
