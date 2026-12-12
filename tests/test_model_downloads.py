@@ -1107,7 +1107,6 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             monkeypatch.setattr(provider_credentials, "time", SimpleNamespace(time=lambda: 2))
             with pytest.raises(provider_credentials.ProviderCredentialsExpired):
                 downloads.credentials.snapshot()
-            downloads.licenses.acknowledge("owner", [chosen["licenseDecision"]["token"]])
             response = await client.post(
                 "/api/models/downloads/start",
                 json={
@@ -1256,7 +1255,6 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
                 plan = await response.json()
                 assert plan["destination"] == str(tmp_path / "archive" / folder / name)
                 plans[kind] = plan
-                downloads.licenses.acknowledge("local", [plan["licenseDecision"]["token"]])
             start = {"planId": plans["model/diffusion"]["planId"], "consent": True}
             mounts.update_project(
                 "work",
@@ -1448,7 +1446,6 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                 assert plan["digest"] == exact["asset"]["digest"]
             else:
                 assert "digest" not in plan
-            downloads.licenses.acknowledge("owner", [plan["licenseDecision"]["token"]])
             start = {"planId": plan["planId"], "consent": True}
             for body, headers, expected in (
                 ({**start, "consent": False}, {}, 400),
@@ -1583,15 +1580,9 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                     restarted_downloads = ModelDownloads(restarted, provenance)
                     vae_target = restarted_downloads.target("model/vae", "work")
                     assert vae_target is not None
-                    from dinkster.model_licenses import LicenseSource
-
                     selection = HuggingFaceFile(
                         "Comfy-Org/flux1-dev", "b" * 40, name, sha256, len(payload), ""
                     )
-                    warning = restarted_downloads.licenses.decision(
-                        LicenseSource.selected(selection), selection.url, "local"
-                    )
-                    restarted_downloads.licenses.acknowledge("local", [warning["token"]])
                     vae_ref = restarted_downloads.download_selected(
                         selection,
                         vae_target,
@@ -3712,10 +3703,6 @@ def test_shared_credential_revocation_stops_stream_before_eof(
         size=len(payload),
         license="unknown",
     )
-    from dinkster.model_licenses import LicenseSource
-
-    warning = downloads.licenses.decision(LicenseSource.selected(selected), selected.url, "local")
-    downloads.licenses.acknowledge("local", [warning["token"]])
 
     @contextmanager
     def respond(_url: str, *, huggingface_token: str | None = None):
@@ -4231,7 +4218,6 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert plan["status"] == "consent-required"
             assert token not in json.dumps(plan)
             assert not list((tmp_path / "models").rglob("*.safetensors"))
-            downloads.licenses.acknowledge("owner", [plan["licenseDecision"]["token"]])
             # A second engine process may change the shared private credentials.
             downloads.credentials.set_token(None)
             downloads.credentials.set_token(token)
@@ -4410,7 +4396,6 @@ def test_model_downloads_publish_change_events(
             )
             assert plan_res.status == 200, await plan_res.text()
             plan = await plan_res.json()
-            downloads.licenses.acknowledge("local", [plan["licenseDecision"]["token"]])
             start_res = await client.post(
                 "/api/models/downloads/start",
                 json={"planId": plan["planId"], "consent": True},

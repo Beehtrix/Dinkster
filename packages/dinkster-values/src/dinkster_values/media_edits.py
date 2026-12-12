@@ -7,9 +7,8 @@ IMAGE, MASK, VIDEO v2, and VIDEO v3 (timeline) values.
 Numerical discipline:
 - Spatial operations execute strictly in recorded order: crop/resize are never
   reordered and repeated resizes are never fused.
-- Resize kernels are explicitly tagged (``torch`` vs ``pyav``) with explicit
-  ``antialias`` and ``align_corners`` parameters so PyAV byte scaling and Torch
-  float32 scaling are never conflated.
+- Resize kernels distinguish Torch float32 scaling, PyAV swscale, and FFmpeg
+  original-format filtering, with explicit ``antialias`` and ``align_corners``.
 - Masks operate directly on ``[B, 1, H, W]`` float32 without RGB conversion,
   require an explicit interpolation method on resize, and preserve soft versus
   categorical interpretation.
@@ -43,7 +42,7 @@ TORCH_RESIZE_METHODS = frozenset(
     {"nearest", "nearest-exact", "bilinear", "bicubic", "area", "lanczos", "bislerp"}
 )
 PYAV_RESIZE_METHODS = frozenset({"nearest", "bilinear", "area", "bicubic", "lanczos"})
-RESIZE_KERNELS = frozenset({"torch", "pyav"})
+RESIZE_KERNELS = frozenset({"torch", "pyav", "ffmpeg"})
 RESIZE_FITS = frozenset({"stretch", "crop", "pad"})
 REPEAT_ORDERS = frozenset({"whole_batch", "each_frame"})
 MASK_INTERPRETATIONS = frozenset({"soft", "categorical"})
@@ -52,6 +51,7 @@ MEDIA_EDIT_OPS = frozenset(
 )
 
 __all__ = [
+    "FFmpegFrameResize",
     "MASK_INTERPRETATIONS",
     "MEDIA_ARRAY_ASSET_LIMIT_BYTES",
     "MEDIA_DEFAULT_WINDOW_BYTES",
@@ -310,6 +310,8 @@ def validate_resize(
     valid_methods = TORCH_RESIZE_METHODS if kernel == "torch" else PYAV_RESIZE_METHODS
     if method not in valid_methods:
         raise ValueError(f"unsupported resize method '{method}' for kernel '{kernel}'")
+    if kernel == "ffmpeg" and method != "bicubic":
+        raise ValueError("ffmpeg resize requires method='bicubic'")
     antialias = _bool(params.get("antialias", False), "resize antialias")
     if antialias and (kernel != "torch" or method not in ("bilinear", "bicubic")):
         raise ValueError("antialias=True is only supported for torch bilinear/bicubic resize")
@@ -325,6 +327,8 @@ def validate_resize(
         raise ValueError(f"resize fit must be one of {sorted(RESIZE_FITS)}")
     if kernel == "pyav" and fit != "stretch" and (out_w % 2 or out_h % 2):
         raise ValueError("pyav crop and pad resize dimensions must be even")
+    if kernel == "ffmpeg" and fit == "pad":
+        raise ValueError("ffmpeg resize supports stretch and crop fitting")
     # Ensure input dimensions are positive for aspect calculations.
     if width < 1 or height < 1:
         raise ValueError("cannot resize empty spatial dimensions")
@@ -543,7 +547,7 @@ def effective_media_facts(
                 f"exceeds limit {MEDIA_MAX_TOTAL_PIXELS}"
             )
         if canonical["op"] == "resize":
-            if canonical["kernel"] == "torch":
+            if canonical["kernel"] in ("torch", "ffmpeg"):
                 effective_storage = "fp32"
             elif effective_storage not in ("uint8", "uint16"):
                 effective_storage = "fp32"
@@ -779,6 +783,82 @@ def _bislerp_torch(samples: Any, width: int, height: int) -> Any:
     return result.to(orig_dtype)
 
 
+class FFmpegFrameResize:
+    """Reuse a crop/scale graph on original-format frames, producing 16-bit RGBA."""
+
+    def __init__(self, params: Mapping[str, object], *, rotation: int = 0) -> None:
+        self._params = dict(params)
+        self._rotation = rotation
+        self._graph: Any = None
+        self._signature: tuple[object, ...] | None = None
+
+    def apply(self, frame: Any) -> Any:
+        signature = (frame.width, frame.height, frame.format.name, frame.time_base)
+        if self._signature != signature:
+            av = importlib.import_module("av")
+            graph = av.filter.Graph()
+            previous = graph.add_buffer(template=frame)
+            rotations = {90: ("cclock",), 180: ("clock", "clock"), 270: ("clock",)}
+            for direction in rotations.get(self._rotation % 360, ()):
+                rotated = graph.add("transpose", direction)
+                previous.link_to(rotated)
+                previous = rotated
+            width, height = self._params["width"], self._params["height"]
+            if self._params.get("fit", "stretch") == "crop":
+                aspect = cast(int, width) / cast(int, height)
+                crop = graph.add(
+                    "crop",
+                    f"w=if(gt({aspect},a),iw,ih*{aspect}):h=if(gt({aspect},a),iw/{aspect},ih)",
+                )
+                previous.link_to(crop)
+                previous = crop
+            scale = graph.add("scale", f"w={width}:h={height}:flags=bicubic")
+            previous.link_to(scale)
+            output_format = graph.add("format", "pix_fmts=rgba64le")
+            scale.link_to(output_format)
+            output_format.link_to(graph.add("buffersink"))
+            graph.configure()
+            self._graph = graph
+            self._signature = signature
+        self._graph.push(frame)
+        return self._graph.pull()
+
+    def apply_array(self, array: Any) -> Any:
+        np = _numpy()
+        av = importlib.import_module("av")
+        from .storage import image_input
+
+        channels = int(array.shape[-1])
+        alpha = channels in (2, 4)
+        if array.dtype == np.uint8:
+            fmt = "rgba" if alpha else "rgb24"
+        elif array.dtype == np.uint16:
+            fmt = "rgba64le" if alpha else "rgb48le"
+        else:
+            fmt = "gbrapf32le" if alpha else "gbrpf32le"
+            array = np.asarray(image_input(array), dtype=np.float32)
+        if channels == 1:
+            array = np.repeat(array, 3, axis=-1)
+        elif channels == 2:
+            array = np.concatenate(
+                (np.repeat(array[..., :1], 3, axis=-1), array[..., 1:2]), axis=-1
+            )
+        frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(array), format=fmt)
+        frame.time_base = Fraction(1)
+        pixels = self.apply(frame).to_ndarray()
+        if channels == 2:
+            pixels = np.concatenate((pixels[..., :1], pixels[..., 3:4]), axis=-1)
+        else:
+            pixels = pixels[..., :channels]
+        return np.ascontiguousarray(pixels.astype(np.float32) / 65535.0)
+
+
+def _apply_resize_ffmpeg(frames: Any, params: Mapping[str, object]) -> Any:
+    np = _numpy()
+    resizer = FFmpegFrameResize(params)
+    return np.ascontiguousarray(np.stack([resizer.apply_array(frame) for frame in frames]))
+
+
 def _apply_resize_pyav(
     frames: Any,
     params: Mapping[str, object],
@@ -892,6 +972,8 @@ def apply_resize_array(
 
     if kernel == "pyav":
         return _apply_resize_pyav(frames, params, premultiplied=premultiplied)
+    if kernel == "ffmpeg":
+        return _apply_resize_ffmpeg(frames, params)
 
     # kernel == "torch": normalize to float32 without early quantization.
     from .storage import image_input

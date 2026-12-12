@@ -161,6 +161,10 @@ def folder_rows(
     memberships = object_value(projects["values"], "project folders")
     outputs = object_value(memberships.get("outputs", {}), "outputs")
     inputs = object_value(memberships.get("inputs", {}), "inputs")
+    mount_paths = {
+        mount: Path(cast(str, object_value(raw, "mount")["path"])).resolve()
+        for mount, raw in mounts.items()
+    }
     model_record = object_value(model_preferences("folders.models.get", {})["folders"], "models")
     model_values = object_value(model_record["values"], "models")
     locations = object_value(
@@ -221,14 +225,12 @@ def folder_rows(
         users.append(
             (
                 {"id": identifier, "name": project["name"]},
-                enabled_models
-                + [
-                    Path(cast(str, object_value(mounts[mount], "mount")["path"])).resolve()
-                    for mount in ids
-                    if mount in mounts
-                ],
+                enabled_models + [mount_paths[mount] for mount in ids if mount in mounts],
             )
         )
+    parents = {
+        path: frozenset(path.parents) for path in {path for _, paths in users for path in paths}
+    }
     made = {
         mount: (project, path, device, inode)
         for mount, project, path, device, inode in records.db.execute(
@@ -241,16 +243,23 @@ def folder_rows(
             location = object_value(raw_location, "model location")
             mounts[f"model:{location_id}"] = location
     names = project_folder_names(records)
-    selections = selected_directories()
+    protected_paths = {
+        parent for selected in selected_directories() for parent in (selected, *selected.parents)
+    }
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
         mount = object_value(raw, "mount")
         path = Path(cast(str, mount["path"]))
+        resolved_path = path.resolve()
+        ancestors = frozenset(resolved_path.parents)
         owner = made.get(identifier)
         used_by = [
             project
             for project, paths in users
-            if any(_overlaps(path.resolve(), other) for other in paths)
+            if any(
+                resolved_path == other or resolved_path in parents[other] or other in ancestors
+                for other in paths
+            )
         ]
         if for_project is not None and not (
             owner is not None
@@ -260,12 +269,7 @@ def folder_rows(
         ):
             continue
         created = (
-            owner is not None
-            and str(path) == owner[1]
-            and not any(
-                selected == path.resolve() or path.resolve() in selected.parents
-                for selected in selections
-            )
+            owner is not None and str(path) == owner[1] and resolved_path not in protected_paths
         )
         files = size = None
         try:

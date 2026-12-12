@@ -944,6 +944,28 @@ _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 
 
 @dataclass(frozen=True)
+class NumberChain:
+    """Number rows in one scope that share a chain control."""
+
+    members: tuple[str, ...]
+    behavior: Literal["follow_picture", "keep_ratio", "share_number"]
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if self.behavior not in ("follow_picture", "keep_ratio", "share_number"):
+            raise ValueError("number chain has an unknown behavior")
+        members = tuple(self.members)
+        if len(members) < 2 or len(set(members)) != len(members):
+            raise ValueError("number chain needs at least two distinct members")
+        if self.behavior != "share_number" and len(members) != 2:
+            raise ValueError("number chain ratio behaviors need exactly two members")
+        for member in members:
+            check_id(member, "number chain member")
+        object.__setattr__(self, "members", members)
+
+
+@dataclass(frozen=True)
 class NumberWidget:
     """Presentation request for a numeric input's editor.
 
@@ -959,9 +981,11 @@ class NumberWidget:
     ``display`` is an explicit editor presentation when present. Bounds and
     step are independent constraints: they never imply a slider or any other
     presentation. For decimals, ``step`` only controls movement. ``precision``
-    limits decimal places at commit (six when absent), and ``multiple`` snaps
-    a committed value to the nearest increment. Display shows the stored value
-    without rounding or trailing zeros, keeping one decimal on whole values.
+    limits decimal places at commit (six when absent) and may be a ``Formula``
+    reading another field. Zero precision shows whole numbers and rounds halves
+    upward at commit. ``multiple`` snaps a committed value to the nearest increment.
+    Otherwise display shows the stored value without rounding or trailing zeros,
+    keeping one decimal on whole values.
     A whole number is on a step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
     ``min`` when not given, and 0 when there is no ``min``. ``special`` maps
     values allowed outside the limits and off the step to their labels.
@@ -981,13 +1005,21 @@ class NumberWidget:
     max: int | float | Formula | Lookup | None = None
     step: int | float | Formula | Lookup | None = None
     display: Literal["number", "slider", "knob", "gradientslider", "color"] | None = None
-    precision: int | None = None
+    precision: int | Formula | None = None
     multiple: int | float | None = None
     offset: int | float | Formula | Lookup | None = None
     special: Mapping[int | float, str] = field(
         default_factory=lambda: cast("Mapping[int | float, str]", {})
     )
     reason: str | None = None
+    chain: NumberChain | None = None
+    """Shared by every member. Follow-picture state is derived from exactly one zero."""
+    auto_value: Formula | None = None
+    """The known number shown beside the zero label; never stored or executed."""
+    unit: str | Formula | None = None
+    """Display-only text after the number; empty text draws no unit."""
+    unit_space: bool = False
+    """Separate a non-empty unit from the number with one space."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -1023,6 +1055,8 @@ class NumberWidget:
             and self.offset is None
             and not self.special
             and self.reason is None
+            and self.chain is None
+            and self.unit is None
         ):
             raise ValueError(
                 "number widget needs at least one constraint or a display "
@@ -1030,6 +1064,25 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.unit is not None and not isinstance(cast("object", self.unit), (str, Formula)):
+            raise ValueError("number widget unit must be text or a Formula")
+        if isinstance(self.unit, Formula) and self.unit.fallback is not None:
+            raise ValueError("number widget unit Formula must not have a fallback")
+        if type(self.unit_space) is not bool:
+            raise ValueError("number widget unit_space must be a boolean")
+        if self.chain is not None:
+            if not isinstance(cast("object", self.chain), NumberChain):
+                raise ValueError("number widget chain must be a NumberChain")
+            if self.chain.behavior == "follow_picture" and 0 not in self.special:
+                raise ValueError("follow-picture chain needs a special label for zero")
+        if self.auto_value is not None:
+            if (
+                not isinstance(cast("object", self.auto_value), Formula)
+                or self.auto_value.fallback is not None
+            ):
+                raise ValueError("number widget auto_value must be a Formula without a fallback")
+            if self.chain is None or self.chain.behavior != "follow_picture":
+                raise ValueError("number widget auto_value needs a follow-picture chain")
         for name in ("min", "max", "step", "offset"):
             value = getattr(self, name)
             if value is not None and type(value) not in (int, float):
@@ -1057,11 +1110,13 @@ class NumberWidget:
                     f"number widget {name} must fit the supported integer range "
                     f"({_DECIMAL_WIRE_INT_MIN}..{_DECIMAL_WIRE_INT_MAX}), got {bound}"
                 )
-        if self.precision is not None and (
-            type(self.precision) is not int or not 0 <= self.precision <= 100
+        if (
+            self.precision is not None
+            and not isinstance(self.precision, Formula)
+            and (type(self.precision) is not int or not 0 <= self.precision <= 100)
         ):
             raise ValueError(
-                "number widget precision must be a whole number from 0 to 100, "
+                "number widget precision must be a whole number from 0 to 100 or a Formula, "
                 f"got {self.precision!r}"
             )
         if self.multiple is not None and (
@@ -3153,14 +3208,14 @@ class ImportSourceSchema(NodeSchema):
 
 
 def _body_has_structure(body: Sequence[object], *, allowed: object = None) -> bool:
-    from .body import Button, Editor, Note, Row, Section, State
+    from .body import Button, Editor, Note, Preview, Row, Section, State
 
     for row in body:
         if isinstance(row, (Section, Row)):
             if _body_has_structure(row.rows, allowed=allowed):
                 return True
         elif row is not allowed and not isinstance(
-            row, (Input, Output, State, Note, Button, Editor)
+            row, (Input, Output, State, Note, Button, Editor, Preview)
         ):
             return True
     return False

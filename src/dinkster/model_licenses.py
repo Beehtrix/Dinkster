@@ -57,11 +57,7 @@ class LicenseSource:
 class ModelLicenseError(AssetError):
     def __init__(self, decision: dict[str, object]) -> None:
         self.decision = decision
-        super().__init__(
-            "Model license refused by this instance's rules"
-            if decision["action"] == "refuse"
-            else "Review the model license warning before continuing"
-        )
+        super().__init__("Model license refused by this instance's rules")
 
 
 class ModelLicenseRules:
@@ -86,24 +82,25 @@ class ModelLicenseRules:
             "CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY CHECK(id=1), "
             "revision INTEGER NOT NULL, actions TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS bindings (identity TEXT PRIMARY KEY, source TEXT NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS acknowledgements (principal TEXT NOT NULL, "
-            "token TEXT NOT NULL, PRIMARY KEY(principal, token));"
         )
-        if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
                     row = connection.execute("SELECT actions FROM rules WHERE id=1").fetchone()
-                    if row and json.loads(row[0]) == {
-                        "commercial": "allow",
-                        "non-commercial": "warn",
-                        "unknown": "warn",
-                    }:
-                        connection.execute(
-                            "UPDATE rules SET revision=revision+1, actions=? WHERE id=1",
-                            (json.dumps(DEFAULT_RULES, sort_keys=True),),
-                        )
-                    connection.execute("PRAGMA user_version=1")
+                    if row:
+                        saved = json.loads(row[0])
+                        migrated = {
+                            category: "allow" if action == "warn" else action
+                            for category, action in saved.items()
+                        }
+                        if migrated != saved:
+                            connection.execute(
+                                "UPDATE rules SET revision=revision+1, actions=? WHERE id=1",
+                                (json.dumps(migrated, sort_keys=True),),
+                            )
+                    connection.execute("DROP TABLE IF EXISTS acknowledgements")
+                    connection.execute("PRAGMA user_version=2")
         return connection
 
     def settings(self) -> dict[str, object]:
@@ -120,7 +117,7 @@ class ModelLicenseRules:
             not isinstance(rules, dict)
             or set(cast("dict[object, object]", rules)) != set(DEFAULT_RULES)
             or any(
-                not isinstance(value, str) or value not in {"allow", "warn", "refuse"}
+                not isinstance(value, str) or value not in {"allow", "refuse"}
                 for value in rules.values()
             )
             or type(revision) is not int
@@ -137,22 +134,6 @@ class ModelLicenseRules:
                 (current + 1, json.dumps(rules, sort_keys=True)),
             )
         return self.settings()
-
-    def acknowledge(self, principal: str, tokens: object) -> None:
-        if (
-            not isinstance(tokens, list)
-            or not 1 <= len(tokens) <= 256
-            or any(
-                not isinstance(token, str) or re.fullmatch(r"[a-f0-9]{64}", token) is None
-                for token in cast("list[object]", tokens)
-            )
-        ):
-            raise ValueError("expected model license warning tokens")
-        with closing(self._connect()) as connection, connection:
-            connection.executemany(
-                "INSERT OR IGNORE INTO acknowledgements VALUES (?, ?)",
-                [(principal, token) for token in cast("list[str]", tokens)],
-            )
 
     def classify(self, source: LicenseSource | None) -> tuple[Category, str]:
         if source is None:
@@ -202,14 +183,6 @@ class ModelLicenseRules:
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
-        with closing(self._connect()) as connection:
-            acknowledged = (
-                connection.execute(
-                    "SELECT 1 FROM acknowledgements WHERE principal=? AND token=?",
-                    (principal, token),
-                ).fetchone()
-                is not None
-            )
         action = rules[category]
         return {
             "category": category,
@@ -217,8 +190,7 @@ class ModelLicenseRules:
             "evidence": evidence,
             "source": source.wire() if source else None,
             "token": token,
-            "acknowledged": acknowledged,
-            "permitted": action == "allow" or action == "warn" and acknowledged,
+            "permitted": action == "allow",
         }
 
     def require(self, source: LicenseSource | None, identity: str, principal: str) -> None:

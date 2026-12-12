@@ -1306,6 +1306,7 @@ class MountTable:
             logging.getLogger(__name__).info(
                 "Mount %s local binding capability: %s", mount_id, row.local_binding_capability
             )
+            self.write_snapshot()
         try:
             if not row.mount.path.is_dir():
                 raise AssetError(f"asset library root is not a directory: {row.mount.path}")
@@ -1364,6 +1365,7 @@ class MountTable:
                     row.progress = None
                     row.scan_started = None
                     self._bump_catalog_locked(invalidate_sizes=mount_id)
+                    self.write_snapshot()
             raise
         with self._lock:
             if self._rows.get(mount_id) is not row:
@@ -1569,9 +1571,10 @@ class MountTable:
         return library.list_folder(prefix)
 
     def writable_root(self, mount_id: str) -> Path:
-        """Require a writable grant; model publication need not await hash enrichment.
+        """Require a writable grant without waiting for unrelated catalog scans.
 
-        Other saves retain the ready-state gate used by MountSnapshotWriter.
+        Probe unscanned destinations directly; active non-model scans and failed
+        destinations retain their readiness gate.
         """
         with self._lock:
             row = self._rows.get(mount_id)
@@ -1583,6 +1586,13 @@ class MountTable:
                 )
             if row.save_error is not None:
                 raise AssetError(row.save_error)
+            if row.state == "pending" and not row.kind.startswith("model/"):
+                try:
+                    row.mount.require_writable()
+                except MountsError as exc:
+                    raise AssetError(str(exc)) from exc
+                self._library_for(row)
+                return row.mount.path
             if row.state != "ready" and not (
                 row.kind.startswith("model/")
                 and row.state in {"pending", "scanning"}
@@ -2016,6 +2026,7 @@ class MountTable:
                     "root": str(row.mount.path),
                     "index": str(row.library.index_path) if row.library is not None else "",
                     "mode": row.mount.mode,
+                    "state": row.state,
                     "saveError": row.save_error,
                     "kind": row.kind,
                     "priority": row.mount.priority,

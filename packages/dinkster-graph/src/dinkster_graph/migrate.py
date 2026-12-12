@@ -91,6 +91,9 @@ def _matches(
         return any(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "inputConnected":
         return isinstance(node.inputs.get(predicate.input), Link)
+    if predicate.kind == "inputControlled":
+        # Controllers are resolved before lowering to an executable graph.
+        return False
     if predicate.kind == "inputTypeNotIn":
         # Executable graphs carry no saved ComfyUI source-output types.
         return False
@@ -544,8 +547,11 @@ def _migrate(
             failures: list[str] = []
             for rule in candidates:
                 case = next(
-                    case for case in rule.cases if _matches(case.when, node, connected_outputs)
+                    (case for case in rule.cases if _matches(case.when, node, connected_outputs)),
+                    None,
                 )
+                if case is None:
+                    continue
                 try:
                     if case.indexed_inputs is not None:
                         chain = case.indexed_inputs
@@ -560,7 +566,11 @@ def _migrate(
                 current = migrated
                 break
             else:
-                raise ValueError(f"no replacement for {node.node_type!r}: {'; '.join(failures)}")
+                if failures:
+                    raise ValueError(
+                        f"no replacement for {node.node_type!r}: {'; '.join(failures)}"
+                    )
+                break
             output_moves[node_id] = ports
             connected_outputs = frozenset(
                 ports[output].output_id

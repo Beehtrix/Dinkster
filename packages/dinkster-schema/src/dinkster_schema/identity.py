@@ -12,6 +12,7 @@ from .body import (
     Editor,
     Group,
     Note,
+    Preview,
     Row,
     Section,
     State,
@@ -83,7 +84,7 @@ def _body_interfaces(rows: Sequence[BodyRow | Use], prefix: str = "") -> list[_I
                         (inputs, ((path, option.key), *variants), (predicate, *predicates))
                     )
             branches = [*starting, *others]
-        elif isinstance(row, (Output, Button, Note, Editor)):
+        elif isinstance(row, (Output, Button, Note, Editor, Preview)):
             continue
         elif isinstance(row, Group) and not prefix:
             continue

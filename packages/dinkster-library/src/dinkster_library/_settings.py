@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Generator, Iterable
 from contextlib import closing, contextmanager
@@ -28,14 +29,34 @@ def project_folder_names(records: Records) -> dict[str, str]:
     mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
     by_path = {object_value(raw, "mount")["path"]: mount for mount, raw in mounts.items()}
     names: dict[str, str] = {}
+    active: set[str] = set()
     for (raw,) in records.db.execute("SELECT document FROM projects"):
         project = object_value(json.loads(raw), "project")
+        active.add(cast(str, project["id"]))
         parent = project.get("filesFolder")
         if isinstance(parent, str):
             for kind in ("input", "output"):
                 mount = by_path.get(str(Path(parent) / kind))
                 if mount is not None:
                     names[mount] = f"{project['name']} {kind}"
+    deleted = {
+        identifier for (identifier,) in records.db.execute("SELECT id FROM deleted_project_ids")
+    }
+    identifier = re.compile(r"(?:p-)?[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}", re.IGNORECASE)
+    for raw_path, mount in by_path.items():
+        path = Path(cast(str, raw_path))
+        kind = path.name
+        if mount in names or kind not in ("input", "output"):
+            continue
+        owner, separator, suffix = mount.rpartition(f"-{kind}")
+        if not separator or suffix and re.fullmatch(r"-[0-9]+", suffix) is None:
+            continue
+        if owner in active or owner not in deleted and identifier.fullmatch(owner) is None:
+            continue
+        parent_name = path.parent.name
+        if not parent_name or identifier.fullmatch(parent_name):
+            parent_name = "Deleted project"
+        names[mount] = f"{parent_name} {kind}"
     return names
 
 

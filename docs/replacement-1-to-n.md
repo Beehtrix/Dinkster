@@ -15,7 +15,7 @@ document's existing connections.
 ## 1. Single-target replacement invariants
 
 - One `ReplacementRule` migrates one source type; guarded cases
-  evaluate top-down, first match wins, last case unconditional.
+  evaluate top-down, first match wins, and no match keeps the source unchanged.
 - Without helpers, a case is 1->1: `to` names ONE target type;
   `inputs` maps target input id -> MappingSource (copy/value/link/constant,
   closed transforms); `outputs` maps target output id -> source output id.

@@ -638,7 +638,7 @@ file = "assets/preview.bin"
                     AssetRef(model_digest, "model.bin", len(model_bytes), resolver=vault), "local"
                 )["permitted"]
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"}, 0
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 0
                 )
                 app = create_app(
                     composition.make_engine,
@@ -675,15 +675,6 @@ file = "assets/preview.bin"
                 assert license_body["models"][0]["category"] == "unknown"
                 assert source_requests == 0
                 assert not AssetVault(daemon_vault).has(model_digest)
-                rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}, 1
-                )
-                warning = await client.post("/api/jobs", json=body)
-                warning_body = await warning.json()
-                assert warning.status == 409, warning_body
-                assert warning_body["error"] == "model-license-required"
-                rules.acknowledge("local", [item["token"] for item in warning_body["models"]])
-
                 body["assetSources"] = {model_digest: [str(source.make_url("/alternate.bin"))]}
                 changed_source = await client.post(
                     "/api/jobs", json={**body, "acquireAssets": [model_digest]}
@@ -692,12 +683,12 @@ file = "assets/preview.bin"
                 assert changed_source.status == 409, changed_source_body
                 assert changed_source_body["error"] == "model-license-required"
                 assert (
-                    changed_source_body["models"][0]["token"] != warning_body["models"][0]["token"]
+                    changed_source_body["models"][0]["token"] != license_body["models"][0]["token"]
                 )
                 assert source_requests == 0
                 assert not AssetVault(daemon_vault).has(model_digest)
-                rules.acknowledge(
-                    "local", [item["token"] for item in changed_source_body["models"]]
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 1
                 )
 
                 refused = await client.post("/api/jobs", json=body)
@@ -742,7 +733,7 @@ file = "assets/preview.bin"
                 assert AssetVault(daemon_vault).has(model_digest)
 
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"}, 2
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 2
                 )
                 held_refused = await client.post(
                     "/api/jobs", json={**body, "jobId": "held-refused"}
@@ -751,14 +742,14 @@ file = "assets/preview.bin"
                 assert (await held_refused.json())["error"] == "model-license-required"
                 assert source_requests == 2
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "allow"}, 3
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 3
                 )
 
                 app[STATE_KEY].queue.pause()
                 changed = await client.post("/api/jobs", json={**body, "jobId": "policy-changed"})
                 assert changed.status == 202, await changed.text()
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"}, 4
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 4
                 )
                 app[STATE_KEY].queue.resume()
                 changed_job = await wait_for_job(client, "provider", "policy-changed")
@@ -768,7 +759,7 @@ file = "assets/preview.bin"
                 assert "Model license refused" in changed_error["message"]
                 assert source_requests == 2
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": "allow"}, 5
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 5
                 )
 
                 app[STATE_KEY].queue.pause()

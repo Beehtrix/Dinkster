@@ -293,6 +293,43 @@ def mirror_engine(client, release: Path, work: Path) -> None:
         raise ValueError("public engine index differs after publication")
 
 
+def stage_engine(release: Path) -> None:
+    engine = json.loads((release / "release-manifest.json").read_bytes())
+    commit = engine["commit"]
+    if (
+        os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
+        or os.environ.get("GITHUB_EVENT_NAME") != "push"
+        or os.environ.get("GITHUB_REF") != f"refs/tags/engine-node-declaration-artifacts-{commit}"
+        or os.environ.get("GITHUB_SHA") != commit
+        or re.fullmatch(r"[0-9a-f]{40}", commit) is None
+    ):
+        raise ValueError("engine staging requires the exact repository artifact tag and source")
+    subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, "origin/feature/node-declaration"],
+        check=True,
+    )
+    identity = content_digest(release / "release-manifest.json")
+    name, tag = engine_publication_names(engine, identity, "nightly")
+    github = "https://github.com/Kosinkadink/Dinkster/releases/download/"
+    with urlopen(github + quote(tag, safe="") + "/release-manifest.json", timeout=120) as response:
+        if response.read() != (release / "release-manifest.json").read_bytes():
+            raise ValueError("GitHub engine manifest differs from staging input")
+    with tempfile.TemporaryDirectory(prefix="engine-staging-") as directory:
+        mirror_engine(object_store(), release, Path(directory))
+    public = os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
+    rows = json.loads(read_metadata(public, "engine/index.json"))
+    matches = [row for row in rows if row["path"] == f"engine/{name}"]
+    if len(matches) != 1 or any(
+        matches[0][key] != expected
+        for key, expected in (
+            ("sha256", identity[7:]),
+            ("commit", commit),
+            ("version", engine["version"]),
+        )
+    ):
+        raise ValueError("public engine index does not uniquely identify the staged release")
+
+
 def recover_engine_mirrors(report_path: Path) -> None:
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
@@ -368,7 +405,7 @@ def recover_engine_mirrors(report_path: Path) -> None:
                     and (
                         "engine" not in pin
                         or SpecifierSet(pin["engine"]).contains(
-                            manifest["version"], prereleases=True
+                            cast("str", manifest["version"]), prereleases=True
                         )
                     )
                 ]
@@ -515,10 +552,10 @@ def publish(
             for row in artifact_rows(tools_manifest["artifacts"], "name"):
                 fetch_artifact(
                     (tools_url,),
-                    row["name"],
-                    work / "verified-tools" / row["name"],
-                    row["sha256"],
-                    row["size"],
+                    cast("str", row["name"]),
+                    work / "verified-tools" / cast("str", row["name"]),
+                    cast("str", row["sha256"]),
+                    cast("int", row["size"]),
                 )
             document = parse_metadata(path.read_bytes())
             document["tools"] = tools_reference(
@@ -666,6 +703,7 @@ if __name__ == "__main__":
         "--recover-engine-mirrors", type=Path, help="fresh retention dry-run report"
     )
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--stage-engine", action="store_true")
     parser.add_argument("--base-manifest", type=Path, action="append")
     parser.add_argument("--channel", choices=("nightly", "stable"))
     parser.add_argument("--minimum-desktop-version")
@@ -676,6 +714,7 @@ if __name__ == "__main__":
         if (
             args.release
             or args.preflight
+            or args.stage_engine
             or args.channel
             or args.base_manifest
             or args.tools
@@ -685,6 +724,10 @@ if __name__ == "__main__":
         recover_engine_mirrors(args.recover_engine_mirrors)
     elif args.release is None:
         parser.error("publication requires a release directory")
+    elif args.stage_engine:
+        if args.preflight or args.channel or args.base_manifest or args.tools or args.frontend:
+            parser.error("engine staging cannot select tools, bases or a channel")
+        stage_engine(args.release)
     elif args.preflight:
         check_collision(object_store(), content_digest(args.release / "release-manifest.json"))
     elif not args.base_manifest or not args.channel or not args.minimum_desktop_version:

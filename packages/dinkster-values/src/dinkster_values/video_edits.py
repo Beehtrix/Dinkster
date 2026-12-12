@@ -10,7 +10,7 @@ from typing import cast
 
 from .builtin_types import VIDEO_EDIT_TYPE
 from .limits import MEDIA_MAX_BATCH
-from .media_edits import rotate_90_dimensions, validate_flip, validate_rotate_90
+from .media_edits import rotate_90_dimensions, validate_flip, validate_resize, validate_rotate_90
 from .registry import TypeRegistry
 
 VIDEO_TREE_CLIP_LIMIT = 256
@@ -415,6 +415,7 @@ def effective_video_facts(
             "trim",
             "crop",
             "scale",
+            "resize",
             "concat",
             "frames",
             "flip",
@@ -448,6 +449,9 @@ def effective_video_facts(
             _, _, width, height = crop_rectangle(width, height, mapping(edit[op], "crop"))
         elif op == "scale":
             *_, width, height = scale_geometry(width, height, mapping(edit[op], "scale"))
+        elif op == "resize":
+            resize, _ = validate_resize(width, height, mapping(edit[op], "resize"))
+            width, height = cast(int, resize["width"]), cast(int, resize["height"])
         elif op == "flip":
             validate_flip(mapping(edit[op], "flip"))
         elif op == "rotate_90":

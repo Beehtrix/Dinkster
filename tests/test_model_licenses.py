@@ -9,7 +9,7 @@ from dinkster_assets import MountDef, MountTable
 from dinkster.model_licenses import LicenseSource, ModelLicenseError, ModelLicenseRules
 
 
-def test_license_enforcement_is_opt_in_and_preserves_administrator_choices(
+def test_saved_warning_rules_migrate_once_preserving_explicit_choices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
@@ -18,11 +18,14 @@ def test_license_enforcement_is_opt_in_and_preserves_administrator_choices(
     allowed = {"commercial": "allow", "non-commercial": "allow", "unknown": "allow"}
     old_defaults = {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}
     custom = {"commercial": "warn", "non-commercial": "refuse", "unknown": "allow"}
+    explicit = {"commercial": "refuse", "non-commercial": "allow", "unknown": "refuse"}
     source = LicenseSource("huggingface", "publisher/model", "a" * 40, "weights", "cc-by-nc-4.0")
-    for name, saved, expected in (
-        ("fresh", None, allowed),
-        ("old-defaults", old_defaults, allowed),
-        ("configured", custom, custom),
+    for name, saved, expected, version, revision in (
+        ("fresh", None, allowed, 0, 0),
+        ("old-defaults", old_defaults, allowed, 0, 8),
+        ("configured", custom, {**custom, "commercial": "allow"}, 0, 8),
+        ("upgraded-configured", custom, {**custom, "commercial": "allow"}, 1, 8),
+        ("explicit", explicit, explicit, 1, 7),
     ):
         home = tmp_path / name
         home.mkdir()
@@ -33,14 +36,19 @@ def test_license_enforcement_is_opt_in_and_preserves_administrator_choices(
                     "CREATE TABLE rules (id INTEGER PRIMARY KEY, revision INTEGER, actions TEXT)"
                 )
                 connection.execute("INSERT INTO rules VALUES (1, 7, ?)", (json.dumps(saved),))
+                connection.execute(f"PRAGMA user_version={version}")
         rules = ModelLicenseRules()
         settings = rules.settings()
         assert settings["rules"] == expected
-        assert settings["revision"] == (0 if saved is None else 8 if saved == old_defaults else 7)
-        assert rules.decision(source, "weights", "alice")["permitted"] == (expected == allowed)
-        # Choosing the former defaults after migration must remain an explicit opt-in.
-        rules.update(old_defaults, settings["revision"])
-        assert ModelLicenseRules().settings()["rules"] == old_defaults
+        assert settings["revision"] == revision
+        assert ModelLicenseRules().settings() == settings
+        assert rules.decision(source, "weights", "alice")["permitted"] == (
+            expected["non-commercial"] == "allow"
+        )
+        with pytest.raises(ValueError):
+            rules.update(old_defaults, settings["revision"])
+        rules.update({**allowed, "non-commercial": "refuse"}, settings["revision"])
+        assert ModelLicenseRules().settings()["rules"] == {**allowed, "non-commercial": "refuse"}
         with pytest.raises(ModelLicenseError):
             ModelLicenseRules().require(source, "weights", "alice")
 
@@ -56,22 +64,17 @@ def test_source_rules_do_not_inherit_permission_from_identical_bytes(
     restricted = LicenseSource(
         "huggingface", "publisher/restricted", "b" * 40, "weights.safetensors", "cc-by-nc-4.0"
     )
-    rules.update({"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}, 0)
+    rules.update({"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 0)
     assert rules.decision(permitted, "same-bytes", "alice")["permitted"] is True
     warning = rules.decision(restricted, "same-bytes", "alice")
     assert warning["category"] == "non-commercial"
     assert warning["permitted"] is False
     with pytest.raises(ModelLicenseError):
         rules.require(restricted, "same-bytes", "alice")
-    rules.acknowledge("alice", [warning["token"]])
-    rules.require(restricted, "same-bytes", "alice")
     with pytest.raises(ModelLicenseError):
         rules.require(restricted, "same-bytes", "bob")
     with pytest.raises(ModelLicenseError):
         rules.require(replace(restricted, revision="c" * 40), "same-bytes", "alice")
-    rules.update({"commercial": "allow", "non-commercial": "refuse", "unknown": "warn"}, 1)
-    with pytest.raises(ModelLicenseError):
-        rules.require(restricted, "same-bytes", "alice")
     assert rules.decision(permitted, "same-bytes", "alice")["permitted"] is True
     custom = rules.decision(
         replace(permitted, reported_license="MIT OR custom-license"), "same-bytes", "alice"
@@ -99,37 +102,6 @@ def test_source_rules_do_not_inherit_permission_from_identical_bytes(
         "blob/45d95c497444bbaebe766e1528792fc9158c0c3a/README.md"
     )
     assert rules.decision(None, "same-bytes", "alice")["evidence"] == ""
-
-
-def test_local_model_review_survives_restart_but_not_file_or_policy_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
-    folder = tmp_path / "models"
-    folder.mkdir()
-    path = folder / "weights.safetensors"
-    path.write_bytes(b"original model weights")
-    table = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
-    table.add(MountDef("models", folder, kind="model/checkpoint"))
-    ref = table.bind_name(path.name, "model/checkpoint")
-    assert ref is not None
-    rules = ModelLicenseRules()
-    rules.update({"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}, 0)
-    warning = rules.inspect(ref, "alice")
-    assert warning["category"] == "unknown"
-    assert warning["permitted"] is False
-    rules.acknowledge("alice", [warning["token"]])
-    assert ModelLicenseRules().inspect(ref, "alice")["permitted"] is True
-    path.write_bytes(b"replacement model weights with a new revision")
-    changed = table.bind_name(path.name, "model/checkpoint")
-    assert changed is not None
-    assert rules.inspect(changed, "alice")["permitted"] is False
-    assert rules.inspect(changed, "alice")["token"] != warning["token"]
-    rules.update({"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"}, 1)
-    refused = rules.inspect(changed, "alice")
-    rules.acknowledge("alice", [refused["token"]])
-    assert rules.inspect(changed, "alice")["permitted"] is False
-    assert rules.inspect(changed, "alice")["action"] == "refuse"
 
 
 def test_linked_model_use_rechecks_rules_before_cached_output(
@@ -223,9 +195,9 @@ def test_linked_model_use_rechecks_rules_before_cached_output(
             }
         )
         async with TestClient(TestServer(app)) as client:
-            for index, action in enumerate(("refuse", "allow", "refuse", "warn")):
+            for index, action in enumerate(("refuse", "allow", "refuse")):
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": action},
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": action},
                     index,
                 )
                 response = await client.post(
@@ -251,21 +223,6 @@ def test_linked_model_use_rechecks_rules_before_cached_output(
                     decision = error["models"][0]
                     assert decision["name"] == "weights.safetensors"
                     assert decision["action"] == action
-                    if action == "warn":
-                        rules.acknowledge("local", [decision["token"]])
-                        response = await client.post(
-                            "/api/jobs", json=submit_body(graph, ["load"], jobId="retry")
-                        )
-                        assert response.status == 202, await response.text()
-                        retried = app[STATE_KEY].queue.get("c1", "retry")
-                        assert retried is not None
-                        await wait_for_state(retried, "completed", "failed")
-                        assert retried.state == "completed"
-                        assert retried.result is not None
-                        assert (
-                            retried.result.outputs["load"]["loaded"].resolve()
-                            == "existing local weights"
-                        )
 
     run_scenario(scenario())
 
@@ -288,19 +245,19 @@ def test_multi_file_model_selections_review_each_current_member(
     for key, value in grants(tmp_path, (grant_kind, root)).items():
         monkeypatch.setenv(key, value)
     rules = ModelLicenseRules()
-    rules.update({"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}, 0)
+    rules.update({"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 0)
     reviewed = rules.review_selection(name, kind, "alice")
     assert len(reviewed) == 2
     assert all(not item["permitted"] for item in reviewed)
-    rules.acknowledge("alice", [item["token"] for item in reviewed])
+    rules.update({"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 1)
     assert all(item["permitted"] for item in rules.review_selection(name, kind, "alice"))
-    assert all(not item["permitted"] for item in rules.review_selection(name, kind, "bob"))
+    assert all(item["permitted"] for item in rules.review_selection(name, kind, "bob"))
     changed.write_bytes(b"replacement with different terms and bytes")
     current = rules.review_selection(name, kind, "alice")
-    assert sum(not item["permitted"] for item in current) == 1
+    assert all(item["permitted"] for item in current)
 
 
-def test_http_license_authority_and_acknowledgements_follow_current_policy(
+def test_http_license_authority_follows_current_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
@@ -361,7 +318,7 @@ def test_http_license_authority_and_acknowledgements_follow_current_policy(
                         "revision": revision,
                         "rules": {
                             "commercial": "allow",
-                            "non-commercial": "warn",
+                            "non-commercial": "refuse",
                             "unknown": action,
                         },
                     },
@@ -369,22 +326,11 @@ def test_http_license_authority_and_acknowledgements_follow_current_policy(
                 )
                 return response.status
 
-            async def acknowledge(who: str, token: object) -> None:
-                response = await client.post(
-                    "/api/models/licenses/acknowledge?scope=local",
-                    json={"tokens": [token]},
-                    headers={"Authorization": f"Bearer {who}"},
-                )
-                assert response.status == 200, await response.text()
-
             initial = await review("alice")
             assert initial["permitted"] is True
-            assert initial["acknowledged"] is False
-            assert await save("operator", 0, "warn") == 200
-            warning = await review("alice")
-            assert warning["permitted"] is False
-            await acknowledge("alice", warning["token"])
-            assert (await review("alice"))["permitted"] is True
+            assert await save("operator", 0, "warn") == 409
+            assert await save("operator", 0, "refuse") == 200
+            assert (await review("alice"))["permitted"] is False
             assert (await review("bob"))["permitted"] is False
             assert await save("alice", 1, "allow") == 403
             assert await save("agent", 1, "allow") == 403
@@ -393,14 +339,9 @@ def test_http_license_authority_and_acknowledgements_follow_current_policy(
             refused = await review("alice")
             assert refused["action"] == "refuse"
             assert refused["permitted"] is False
-            await acknowledge("alice", refused["token"])
-            assert (await review("alice"))["permitted"] is False
-            assert await save("operator", 2, "warn") == 200
+            assert await save("operator", 2, "allow") == 200
             current = await review("alice")
-            assert current["token"] != warning["token"]
-            assert current["permitted"] is False
-            await acknowledge("alice", current["token"])
-            assert (await review("alice"))["permitted"] is True
+            assert current["permitted"] is True
 
     run_scenario(scenario())
 
@@ -545,7 +486,7 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
                 rules.update(
                     {
                         "commercial": "allow",
-                        "non-commercial": "warn",
+                        "non-commercial": "refuse",
                         "unknown": "allow" if change_during_run else action,
                     },
                     revision,
@@ -556,7 +497,7 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
                 if change_during_run and action == "refuse":
                     await asyncio.wait_for(gate_started.wait(), 10)
                     rules.update(
-                        {"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"},
+                        {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"},
                         revision + 1,
                     )
                     gate_release.set()

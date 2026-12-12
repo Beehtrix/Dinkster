@@ -1549,7 +1549,7 @@ asyncio.run(upload())
     async def scenario() -> None:
         mounts = MountTable()
         mounts.add(MountDef("imports", folder, "readwrite"))
-        # Start recovery before scan readiness, then retry without a catalog write.
+        # Recover a published upload before the destination's first scan.
         client = await make_client(
             tmp_path,
             resolver=mounts,
@@ -1557,8 +1557,7 @@ asyncio.run(upload())
             project_folders_for=lambda _project: AssetFolderContext(("imports",)),
         )
         try:
-            # Finish the startup pass before scanning so its late result cannot
-            # be mistaken for the post-scan recovery requested below.
+            # Finish startup recovery before isolating the read-only catalog request.
             async with asyncio.timeout(10):
                 while True:
                     status = await (await client.get("/api/library/storage")).json()
@@ -1568,12 +1567,15 @@ asyncio.run(upload())
             # Isolate the catalog read from legitimate background recovery once
             # the mount is ready. The GET must not need the publication lock.
             async with client.app[LIBRARY_KEY].media_ingest_lock, asyncio.timeout(5):
+                response = await client.get("/api/assets/catalog?scope=local")
+                assert response.status == 200
+                assert len((await response.json())["assets"]) == int(published and not changed)
                 mounts.scan("imports")
                 with sqlite3.connect(tmp_path / "library.sqlite") as connection:
                     before = tuple(connection.iterdump())
                 response = await client.get("/api/assets/catalog?scope=local")
                 assert response.status == 200
-                assert (await response.json())["assets"] == []
+                assert len((await response.json())["assets"]) == int(published and not changed)
                 with sqlite3.connect(tmp_path / "library.sqlite") as connection:
                     assert tuple(connection.iterdump()) == before
 

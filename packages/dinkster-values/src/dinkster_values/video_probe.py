@@ -131,7 +131,7 @@ def _container_facts(data: MediaBuffer, format_name: str, track_id: int) -> tupl
         if header[0] != 0x1A45DFA3:
             raise ValueError("Matroska source has no EBML header")
         types = [
-            data[s:e]
+            data[s:e].split(b"\x00", 1)[0]
             for k, s, e in ebml_elements(data, header[1], header[2])
             if k == 0x4282 and e - s <= 32
         ]

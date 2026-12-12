@@ -8,8 +8,8 @@ are testable against golden corpora, and are safe on a wire.
 
 Shape: one rule migrates one source node type (``ReplacementRule.from_type``,
 ``"from"`` on the wire). Its cases are evaluated top-down against the source
-node's document state; the FIRST matching case wins and the last case must be
-unconditional (the required fallback). Each case names its own target ``to``,
+node's document state; the FIRST matching case wins. If no case matches, the
+source node stays unchanged. Each case names its own target ``to``,
 so one predecessor can fan out to different successors under guards - a rule
 carried on a successor's schema is deliberately NOT constrained to target
 that schema.
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always",
     "inputConnected",
+    "inputControlled",
     "inputTypeNotIn",
     "outputConnected",
     "valuePresent",
@@ -58,7 +59,9 @@ MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
 
-_INPUT_PREDICATES = frozenset({"inputConnected", "inputTypeNotIn", "valuePresent", "valueEquals"})
+_INPUT_PREDICATES = frozenset(
+    {"inputConnected", "inputControlled", "inputTypeNotIn", "valuePresent", "valueEquals"}
+)
 _COMPOSITE_PREDICATES = frozenset({"not", "all", "any"})
 _STRUCTURAL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -129,6 +132,11 @@ class ReplacementPredicate:
     @classmethod
     def input_connected(cls, input_id: str) -> ReplacementPredicate:
         return cls(kind="inputConnected", input=input_id)
+
+    @classmethod
+    def input_controlled(cls, input_id: str) -> ReplacementPredicate:
+        """Match a document controller on this source input."""
+        return cls(kind="inputControlled", input=input_id)
 
     @classmethod
     def input_type_not_in(cls, input_id: str, *types: str) -> ReplacementPredicate:
@@ -881,8 +889,7 @@ class ReplacementMigration:
 @dataclass(frozen=True)
 class ReplacementRule:
     """One rule migrates one source node type. Cases evaluate top-down,
-    first match wins, and the last case must be unconditional so every node
-    receives a deterministic migration target."""
+    first match wins, and a node with no matching case stays unchanged."""
 
     from_type: str  # "from" on the wire (Python keyword)
     cases: tuple[ReplacementCase, ...] = ()
@@ -913,11 +920,6 @@ class ReplacementRule:
             self.migration, ReplacementMigration
         ):
             raise ValueError("replacement rule migration must be ReplacementMigration")
-        if not self.cases[-1].unconditional:
-            raise ValueError(
-                f"rule for {self.from_type}: the last case must be unconditional "
-                "(the required fallback)"
-            )
 
 
 # -- wire encoding (exact field names of replace/model.ts) --------------------
@@ -1670,7 +1672,7 @@ def validate_replacement_references(
     plus the rule's declared historical inputs. Active source
     branches and values are the importer's responsibility. For an installed
     predecessor, source_body describes its historical interface instead of today's schema.
-    Source output references name static ids.
+    Source output references name static ids or declared non-family choice paths.
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
     source outputs, and target member bounds. A case with ``slotVariants`` is
@@ -1843,6 +1845,8 @@ def validate_replacement_references(
                     if case.when is not None:
                         output_refs.extend(_predicate_refs(case.when, "output"))
                     for source_output in output_refs:
+                        if _is_non_family_output_path(source.body, source_output):
+                            continue
                         detail = _check_static_id(
                             source_output,
                             src_outputs,

@@ -57,11 +57,7 @@ from .library import ServerLibrary, acquire_library_asset
 class ModelLicenseRequired(AssetError):
     def __init__(self, decisions: list[dict[str, object]]) -> None:
         self.decisions = decisions
-        super().__init__(
-            "Model license refused by this instance's rules"
-            if any(decision["action"] == "refuse" for decision in decisions)
-            else "Review the model license warning before continuing"
-        )
+        super().__init__("Model license refused by this instance's rules")
 
 
 __all__ = [

@@ -33,6 +33,7 @@ from .body import (
     Note,
     Numbered,
     Option,
+    Preview,
     Row,
     Section,
     State,
@@ -1069,7 +1070,7 @@ class _Flattener:
         elif isinstance(row, Described):
             self.described(row, path)
         else:
-            assert isinstance(row, (Note, Button, Editor))
+            assert isinstance(row, (Note, Button, Editor, Preview))
 
     def member_keys(self, group: Group, path: str) -> list[str]:
         assert group.keys is not None

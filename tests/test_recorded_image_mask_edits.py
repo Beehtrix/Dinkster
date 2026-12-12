@@ -8,10 +8,12 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
+import av
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from av.filter import Graph
 from dinkster_api.v1 import (
     MEDIA_EDIT_LIMIT,
     MEDIA_MAX_BATCH,
@@ -278,6 +280,62 @@ def test_resize_kernels_match_reference_eager_and_chunked(
             )
         )
         assert not np.allclose(chunked, no_aa)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "channels", "fit"),
+    [
+        ("uint8", 3, "stretch"),
+        ("uint8", 4, "crop"),
+        ("uint16", 3, "crop"),
+        ("float32", 4, "stretch"),
+    ],
+)
+def test_ffmpeg_resize_preserves_filter_precision_and_window_values(
+    dtype: str, channels: int, fit: str
+) -> None:
+    pixels = _asymmetric_uint8_image(batch=3, height=17, width=23, channels=channels)
+    if dtype == "uint16":
+        pixels = pixels.astype(np.uint16) * 251
+    elif dtype == "float32":
+        pixels = pixels.astype(np.float32) / 263.0
+    original = pixels.copy()
+    expected = []
+    fmt = {
+        "uint8": "rgba" if channels == 4 else "rgb24",
+        "uint16": "rgb48le",
+        "float32": "gbrapf32le",
+    }[dtype]
+    for index, array in enumerate(pixels):
+        frame = av.VideoFrame.from_ndarray(array, format=fmt)
+        frame.pts, frame.time_base = index, Fraction(1)
+        graph = Graph()
+        filters = [
+            graph.add_buffer(
+                width=frame.width,
+                height=frame.height,
+                format=frame.format,
+                time_base=frame.time_base,
+            )
+        ]
+        if fit == "crop":
+            filters.append(graph.add("crop", "if(gt(14/9,a),iw,ih*14/9):if(gt(14/9,a),iw*9/14,ih)"))
+        filters.extend(
+            (graph.add("scale", "14:9"), graph.add("format", "rgba64le"), graph.add("buffersink"))
+        )
+        graph.link_nodes(*filters)
+        graph.configure()
+        graph.push(frame)
+        expected.append(graph.pull().to_ndarray()[..., :channels].astype(np.float32) / 65535)
+    edited = edited_image_from_array(
+        pixels, edits=[resize_edit(14, 9, method="bicubic", kernel="ffmpeg", fit=fit)]
+    )
+    assert edited.effective_storage_dtype == "fp32"
+    np.testing.assert_array_equal(materialize_media(edited), expected)
+    with open_media_window(edited) as reader:
+        np.testing.assert_array_equal(reader.read(2, 1), expected[2:3])
+        np.testing.assert_array_equal(reader.read(0, 2), expected[:2])
+    np.testing.assert_array_equal(pixels, original)
 
 
 def test_complex_chain_odd_batches_endpoints_reverse_repeat_and_swaps() -> None:

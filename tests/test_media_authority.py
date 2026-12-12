@@ -28,6 +28,7 @@ from dinkster_assets import (
     MediaClassification,
     MediaGrant,
     MountDef,
+    MountSnapshotWriter,
     MountTable,
     classify_media,
     classify_media_file,
@@ -234,8 +235,8 @@ def _element(element_id: bytes, payload: bytes) -> bytes:
     return element_id + _vint(len(payload)) + payload
 
 
-def _webm_container(track: bytes) -> bytes:
-    ebml = _element(b"\x1aE\xdf\xa3", _element(b"B\x82", b"webm"))
+def _webm_container(track: bytes, *, doc_type: bytes = b"webm") -> bytes:
+    ebml = _element(b"\x1aE\xdf\xa3", _element(b"B\x82", doc_type))
     info = _element(
         b"\x15I\xa9f",
         _element(b"M\x80", b"dinkster") + _element(b"WA", b"dinkster"),
@@ -246,14 +247,14 @@ def _webm_container(track: bytes) -> bytes:
     return ebml + segment
 
 
-def _video_webm_track() -> bytes:
+def _video_webm_track(*, codec: bytes = b"V_VP9") -> bytes:
     video = _element(b"\xe0", _element(b"\xb0", b"\x01") + _element(b"\xba", b"\x01"))
     return _element(
         b"\xae",
         _element(b"\xd7", b"\x01")
         + _element(b"s\xc5", b"\x01")
         + _element(b"\x83", b"\x01")
-        + _element(b"\x86", b"V_VP9")
+        + _element(b"\x86", codec)
         + video,
     )
 
@@ -414,6 +415,32 @@ def test_classify_media_uses_webm_track_type_and_rejects_trackless_container() -
     )
     with pytest.raises(AssetError):
         classify_media(_webm_container(b""))
+
+
+@pytest.mark.parametrize(
+    ("doc_type", "codec", "media_type"),
+    [
+        (b"webm\x00", b"V_VP8", "video/webm"),
+        (b"webm", b"V_VP8\x00", "video/webm"),
+        (b"webm\x00ignored", b"V_VP8\x00ignored", "video/webm"),
+        (b"matroska\x00", b"V_FFV1\x00", "video/x-matroska"),
+        (b"webmore\x00", b"V_VP8\x00", None),
+        (b"webm\x00", b"V_VP8more\x00", None),
+    ],
+)
+def test_classify_media_honors_ebml_string_termination(
+    tmp_path: Path, doc_type: bytes, codec: bytes, media_type: str | None
+) -> None:
+    data = _webm_container(_video_webm_track(codec=codec), doc_type=doc_type)
+    path = tmp_path / "chosen-video"
+    path.write_bytes(data)
+    for classify in (lambda: classify_media(data), lambda: classify_media_file(path)):
+        if media_type is None:
+            with pytest.raises(AssetError):
+                classify()
+        else:
+            extension = "mkv" if media_type == "video/x-matroska" else "webm"
+            assert classify() == MediaClassification("media/video", media_type, extension)
 
 
 def test_classify_media_accepts_speex_and_flac_ogg_identification() -> None:
@@ -1096,18 +1123,37 @@ def _media_headers(media_type: str, token: str | None = None) -> dict[str, str]:
         (_glb(), "media/model3d", "model/gltf-binary"),
     ),
 )
+@pytest.mark.parametrize("unrelated_scan", (False, True))
 def test_named_media_upload_uses_project_folder_without_vault_copy(
-    tmp_path: Path, data: bytes, kind: str, media_type: str
+    tmp_path: Path, data: bytes, kind: str, media_type: str, unrelated_scan: bool
 ) -> None:
     async def scenario() -> None:
         mounts = MountTable()
+        entered, release = threading.Event(), threading.Event()
+
+        def held_scan(_root: Path, _index: Path, _progress: object) -> None:
+            entered.set()
+            if not release.wait(30):
+                raise RuntimeError("model scan barrier deadline")
+
+        scan = None
+        if unrelated_scan:
+            models = tmp_path / "models"
+            models.mkdir()
+            mounts.add(MountDef(id="models", path=models, mode="readwrite", kind="model/diffusion"))
+            scan = asyncio.create_task(
+                asyncio.to_thread(mounts.scan, "models", scan_index=held_scan)
+            )
         for mount_id in ("imports", "project"):
             root = tmp_path / mount_id
             root.mkdir()
             mounts.add(MountDef(id=mount_id, path=root, mode="readwrite"))
-            mounts.scan(mount_id)
+            if not unrelated_scan:
+                mounts.scan(mount_id)
         client, library = await _media_client(tmp_path, mounts=mounts)
         try:
+            if unrelated_scan:
+                assert await asyncio.to_thread(entered.wait, 10)
             # The same bytes added to a folder again reuse the copy already there.
             for destination, folder, expected, status in (
                 (None, None, "mounts/imports/portrait.png", 201),
@@ -1158,14 +1204,31 @@ def test_named_media_upload_uses_project_folder_without_vault_copy(
                 "mounts/project/plates/portrait.png",
             ]
             assert str(tmp_path) not in json.dumps(catalog)
+            if unrelated_scan:
+                assert not release.is_set()
         finally:
+            release.set()
+            if scan is not None:
+                await asyncio.wait_for(scan, 10)
             await client.close()
+            mounts.close()
 
     run_scenario(scenario())
 
 
 @pytest.mark.parametrize(
-    "condition", ("readonly", "offline", "revoked", "other-project", "traversal", "symlink")
+    "condition",
+    (
+        "readonly",
+        "offline",
+        "pending-offline",
+        "failed",
+        "scanning",
+        "revoked",
+        "other-project",
+        "traversal",
+        "symlink",
+    ),
 )
 @pytest.mark.parametrize("route", ("/api/assets/media", "/api/assets"))
 def test_named_media_upload_refuses_destination_without_fallback(
@@ -1174,15 +1237,33 @@ def test_named_media_upload_refuses_destination_without_fallback(
     async def scenario() -> None:
         root = tmp_path / "project"
         root.mkdir()
-        mounts = MountTable()
+        snapshot = tmp_path / "mounts.json"
+        mounts = MountTable(snapshot)
         mounts.add(
             MountDef(
                 id="project", path=root, mode="read" if condition == "readonly" else "readwrite"
             )
         )
-        mounts.scan("project")
-        if condition == "offline":
+        if condition != "pending-offline":
+            mounts.scan("project")
+        entered, release = threading.Event(), threading.Event()
+
+        def held_scan(_root: Path, _index: Path, _progress: object) -> None:
+            entered.set()
+            if not release.wait(30):
+                raise RuntimeError("destination scan barrier deadline")
+
+        scan = None
+        if condition == "scanning":
+            scan = asyncio.create_task(
+                asyncio.to_thread(mounts.scan, "project", scan_index=held_scan)
+            )
+        if condition in {"offline", "pending-offline", "failed"}:
             root.rename(tmp_path / "disconnected")
+            if condition == "failed":
+                with pytest.raises(AssetError):
+                    mounts.scan("project")
+                (tmp_path / "disconnected").rename(root)
         elif condition == "revoked":
             mounts.remove("project")
         elif condition == "symlink":
@@ -1193,6 +1274,24 @@ def test_named_media_upload_refuses_destination_without_fallback(
             symlink_or_skip(root / "plates", outside, target_is_directory=True)
         client, library = await _media_client(tmp_path, mounts=mounts)
         try:
+            if condition == "scanning":
+                assert await asyncio.to_thread(entered.wait, 10)
+            if condition in {
+                "readonly",
+                "offline",
+                "pending-offline",
+                "failed",
+                "scanning",
+                "revoked",
+            }:
+                worker = AssetWriter(MountSnapshotWriter(snapshot))
+                with pytest.raises(AssetError):
+                    worker.save_bytes(
+                        {"mount": "project", "prefix": "plates/worker"},
+                        b"worker bytes",
+                        suffix=".bin",
+                    )
+                assert not list(root.glob("plates/worker*"))
             params = {
                 "scope": "local",
                 "name": "portrait.png",
@@ -1216,10 +1315,14 @@ def test_named_media_upload_refuses_destination_without_fallback(
             assert not (root / "plates" / "portrait.png").exists()
             assert not (tmp_path / "outside" / "portrait.png").exists()
             assert library.store.media_grant("local", digest_bytes(_png()), "media/image") is None
-            if condition == "offline":
+            if condition in {"offline", "pending-offline"}:
                 assert not root.exists()
         finally:
+            release.set()
+            if scan is not None:
+                await asyncio.wait_for(scan, 10)
             await client.close()
+            mounts.close()
 
     run_scenario(scenario())
 
@@ -2286,6 +2389,7 @@ def test_media_ingest_accepts_every_canonical_format(
         ("matroska", "ffv1", "video/x-matroska", "mkv"),
         ("matroska", "ffv1", "video/matroska", "mkv"),
         ("mp4", "libx264", "video/mp4", "mp4"),
+        ("webm", "libvpx", "video/webm", "webm"),
     ],
 )
 def test_chosen_video_has_facts_and_browser_pictures_without_execution(
@@ -2306,6 +2410,15 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
         for packet in stream.encode():
             output.mux(packet)
     data = source.getvalue()
+    if container == "webm":
+        # Grow only the EBML header; Segment-relative seek offsets stay valid.
+        assert 0x80 <= data[4] < 0xFE
+        header_end = 5 + (data[4] & 0x7F)
+        header = data[5:header_end].replace(
+            _element(b"B\x82", b"webm"), _element(b"B\x82", b"webm\x00"), 1
+        )
+        assert len(header) == header_end - 4
+        data = _element(b"\x1aE\xdf\xa3", header) + data[header_end:]
 
     async def scenario() -> None:
         client, library = await _media_client(tmp_path)

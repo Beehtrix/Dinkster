@@ -397,6 +397,7 @@ def coerce_video(obj: object) -> dict[str, object]:
                     "trim",
                     "crop",
                     "scale",
+                    "resize",
                     "frames",
                     "flip",
                     "rotate_90",
@@ -416,7 +417,7 @@ def coerce_video(obj: object) -> dict[str, object]:
                 params["fps"] = float(seconds(params.get("fps", 0), "fps"))
                 if "pick" in params:
                     params["pick"] = dict(mapping(params["pick"], "pick"))
-            elif key == "scale" and "pad_color" in params:
+            elif key in {"scale", "resize"} and "pad_color" in params:
                 params["pad_color"] = list(cast("list[object]", params["pad_color"]))
             elif key == "flip":
                 from .media_edits import validate_flip

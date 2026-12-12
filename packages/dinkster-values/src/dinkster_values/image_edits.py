@@ -35,6 +35,7 @@ from .media_edits import (
     MEDIA_MAX_DIMENSION,
     MEDIA_MAX_WINDOW_BYTES,
     MEDIA_RECIPE_VERSION,
+    FFmpegFrameResize,
     apply_spatial_edits,
     effective_media_facts,
     map_output_indices,
@@ -916,6 +917,10 @@ def edited_image_from_video(
                 resize_op["pad_color"] = list(cast("Sequence[float]", params["pad_color"]))
             translated_edits.append(resize_op)
             cur_w, cur_h = out_w, out_h
+        elif "resize" in edit:
+            params = mapping(edit["resize"], "resize")
+            translated_edits.append({"op": "resize", **params})
+            cur_w, cur_h = cast(int, params["width"]), cast(int, params["height"])
         elif "flip" in edit:
             params = mapping(edit["flip"], "flip")
             translated_edits.append(
@@ -1121,6 +1126,7 @@ def _decode_video_frames_by_index(
     needed_raw_indices: set[int],
     *,
     cached_state: dict[str, Any],
+    resizers: Sequence[FFmpegFrameResize] = (),
 ) -> dict[int, Any]:
     """Decode only the requested raw video frame indices, keeping memory bounded to the window."""
     if not needed_raw_indices:
@@ -1198,9 +1204,21 @@ def _decode_video_frames_by_index(
                 f"video stream ended at frame {idx} before requested frame {max_needed}"
             ) from exc
         if idx in needed_raw_indices:
-            arr = _video_frame_to_pixels(frame, depth, has_alpha)
-            if rotation:
-                arr = np.rot90(arr, rotation // 90)
+            if resizers:
+                matrix = probe.get("matrix")
+                if matrix not in (None, 2) and (
+                    probe.get("video_codec") == "vp8" or frame.colorspace in (0, 2)
+                ):
+                    frame.colorspace = matrix
+                if frame.color_range == 0 and probe.get("range"):
+                    frame.color_range = probe["range"]
+                for resizer in resizers:
+                    frame = resizer.apply(frame)
+                arr = frame.to_ndarray()[..., : 4 if has_alpha else 3].astype(np.float32) / 65535.0
+            else:
+                arr = _video_frame_to_pixels(frame, depth, has_alpha)
+                if rotation:
+                    arr = np.rot90(arr, rotation // 90)
             if source.channel == "gray":
                 arr = arr[..., :1]
             decoded[idx] = np.ascontiguousarray(arr)
@@ -1233,6 +1251,7 @@ class MediaWindowReader:
         self._npy_handle_cm: Any = None
         self._npy_handle: Any = None
         self._video_state: dict[str, Any] = {}
+        self._video_resizers: list[FFmpegFrameResize] = []
 
         if isinstance(value, EditedMedia):
             self._value: EditedMedia | None = value
@@ -1250,6 +1269,14 @@ class MediaWindowReader:
             self._spatial_edits = tuple(
                 e for e in value.edits if e["op"] in ("crop", "flip", "rotate_90", "resize")
             )
+            if isinstance(value.source, VideoFileSource):
+                rotation = int(cast(float, value.source.probe.get("rotation", 0)))
+                for edit in self._spatial_edits:
+                    if edit["op"] != "resize" or edit.get("kernel") != "ffmpeg":
+                        break
+                    self._video_resizers.append(FFmpegFrameResize(edit, rotation=rotation))
+                    rotation = 0
+                self._spatial_edits = self._spatial_edits[len(self._video_resizers) :]
             self._has_torch_resize = any(
                 e["op"] == "resize" and e.get("kernel", "torch") == "torch"
                 for e in self._spatial_edits
@@ -1359,7 +1386,10 @@ class MediaWindowReader:
                     raw_idx = source.clip_start_frame + idx
                 raw_map[idx] = raw_idx
             decoded_raw = _decode_video_frames_by_index(
-                source, set(raw_map.values()), cached_state=self._video_state
+                source,
+                set(raw_map.values()),
+                cached_state=self._video_state,
+                resizers=self._video_resizers,
             )
             return {idx: decoded_raw[raw_idx] for idx, raw_idx in raw_map.items()}
 

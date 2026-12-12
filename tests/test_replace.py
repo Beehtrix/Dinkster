@@ -94,7 +94,30 @@ def test_historical_source_pins_do_not_relax_native_reserved_names(input_id: str
     assert join.to_wire()["joins"] == [{"input": input_id, "output": "MASK"}]
 
 
-# -- predicate wire shapes ----------------------------------------------------
+def test_controller_guard_keeps_resolved_executable_inputs_convertible() -> None:
+    from dinkster_graph import Graph, GraphNode
+    from dinkster_graph.migrate import migrate_node_replacements
+
+    rule = _rule(
+        ReplacementCase.build(
+            "new.node",
+            when=ReplacementPredicate.not_(ReplacementPredicate.input_controlled("amount")),
+            inputs={"amount": MappingSource.copy("amount")},
+        )
+    )
+    schema = schema_from_wire(
+        schema_to_wire(NodeSchema("new.node", body=(Input("amount", INT),), replacements=(rule,)))
+    )
+    # Executable inputs have already resolved document controllers. A null
+    # literal must not be mistaken for a controller by the predicate fallback.
+    for value in (None, 7):
+        original = Graph({"n": GraphNode("old.node", {"amount": value})})
+        migrated = migrate_node_replacements(original, {"new.node": schema})
+        result = migrated.nodes["n"]
+        assert isinstance(result, GraphNode)
+        assert result.node_type == "new.node"
+        assert dict(result.inputs) == {"amount": value}
+        assert original.nodes["n"] == GraphNode("old.node", {"amount": value})
 
 
 # -- transforms and mapping sources -------------------------------------------
@@ -671,17 +694,26 @@ def test_reference_check_flags_unknown_static_ids() -> None:
     assert by_ref["missing_out"].ref_kind == "output"
 
 
-def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> None:
+@pytest.mark.parametrize("conditional_source", (False, True))
+def test_same_type_replacement_checks_historical_rows_and_selected_outputs(
+    conditional_source: bool,
+) -> None:
     node_type = "images.load"
+    source_output = "original.images" if conditional_source else "images"
     rule = ReplacementRule(
         from_type=node_type,
         from_signature="old-interface",
-        source_body=(Input("folder", INT), Output("images", INT)),
+        source_body=(
+            Input("folder", INT),
+            Choice("original", options=(Option("list", rows=(Output("images", INT),)),))
+            if conditional_source
+            else Output("images", INT),
+        ),
         cases=(
             ReplacementCase.build(
                 node_type,
                 inputs={"path": MappingSource.copy("folder")},
-                outputs={"load_as.images": "images"},
+                outputs={"load_as.images": source_output},
                 slot_variants={"load_as": "list"},
             ),
         ),
@@ -705,8 +737,8 @@ def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> 
     assert validate_replacement_references({node_type: target}) == ()
 
     for output, predecessor in (
-        ("load_as.batch", "images"),
-        ("parts.first", "images"),
+        ("load_as.batch", source_output),
+        ("parts.first", source_output),
         ("load_as.images", "missing"),
     ):
         invalid_case = dataclasses.replace(rule.cases[0], outputs=((output, predecessor),))

@@ -1091,7 +1091,9 @@ def _validate_ebml(data: bytes) -> str:
         raise ValueError("WebM Segment must contain the remaining bytes")
     header = _ebml_elements(data, top[0][1], top[0][2])
     doc_types = [
-        data[start:end] for kind, start, end in header if kind == 0x4282 and end - start <= 32
+        data[start:end].split(b"\x00", 1)[0]
+        for kind, start, end in header
+        if kind == 0x4282 and end - start <= 32
     ]
     if doc_types not in ([b"webm"], [b"matroska"]):
         raise ValueError("EBML DocType is not webm or matroska")
@@ -1132,7 +1134,9 @@ def _validate_ebml(data: bytes) -> str:
             int.from_bytes(data[start:end], "big") for field, start, end in fields if field == 0x83
         ]
         codecs = [
-            data[start:end] for field, start, end in fields if field == 0x86 and end - start <= 64
+            data[start:end].split(b"\x00", 1)[0]
+            for field, start, end in fields
+            if field == 0x86 and end - start <= 64
         ]
         videos = [(start, end) for field, start, end in fields if field == 0xE0]
         audios = [(start, end) for field, start, end in fields if field == 0xE1]

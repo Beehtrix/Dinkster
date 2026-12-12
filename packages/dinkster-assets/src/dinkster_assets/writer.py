@@ -100,9 +100,9 @@ class MountSnapshotWriter:
     Stdlib-only and stateless: the snapshot is re-read on every call, so
     grants and revokes made while this process runs apply to the next
     save with no restart and no control-channel message (the same
-    contract MountSnapshotResolver gives reads). Only READY mounts appear
-    in the snapshot, so writing into a mount that never scanned - or
-    whose directory is gone - refuses with a reason."""
+    contract MountSnapshotResolver gives reads). Catalog presence does not
+    grant write readiness: failed destinations and active non-model scans
+    refuse even when previously indexed files remain readable."""
 
     def __init__(self, snapshot_path: Path | str) -> None:
         self._path = Path(snapshot_path)
@@ -163,6 +163,11 @@ class MountSnapshotWriter:
                 )
             if entry.get("saveError"):
                 raise AssetError(str(entry["saveError"]))
+            state = entry.get("state", "ready")
+            if state not in {"ready", "pending"} and not (
+                str(entry.get("kind", "")).startswith("model/") and state == "scanning"
+            ):
+                raise AssetError(f"mount {mount_id!r} is not ready (state {state!r})")
             return entry
         raise AssetError(
             f"no ready mount {mount_id!r}: it was never granted, was "

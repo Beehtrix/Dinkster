@@ -54,6 +54,54 @@ SCHEMAS["test.list_input"] = NodeSchema(
 )
 
 
+@pytest.mark.parametrize("mode", ["unmatched", "matched", "fallback", "later-rule"])
+def test_guarded_replacement_keeps_unmatched_source_and_unknown_diagnostic(mode: str) -> None:
+    integer = TypeExpr.concrete("INT")
+    guarded = ReplacementCase.build(
+        "current",
+        when=ReplacementPredicate.value_equals("value", 7),
+        inputs={"value": MappingSource.copy("value")},
+        outputs={"result": "result"},
+    )
+    fallback = ReplacementCase.build(
+        "current",
+        inputs={"value": MappingSource.copy("value")},
+        outputs={"result": "result"},
+    )
+    cases = (guarded, fallback) if mode == "fallback" else (guarded,)
+    rules = (ReplacementRule("retired", cases),)
+    if mode == "later-rule":
+        rules += (ReplacementRule("retired", (fallback,)),)
+    current = schema_from_wire(
+        schema_to_wire(
+            NodeSchema(
+                "current",
+                body=(Input("value", integer), Output("result", integer)),
+                replacements=rules,
+            )
+        )
+    )
+    sink = NodeSchema("sink", body=(Input("value", integer),))
+    original = Graph(
+        {
+            "old": GraphNode("retired", {"value": 7 if mode == "matched" else 19}),
+            "sink": GraphNode("sink", {"value": Link("old", "result")}),
+        }
+    )
+    available = {"current": current, "sink": sink}
+    migrated = migrate_node_replacements(original, available)
+    assert migrated.nodes["sink"] == original.nodes["sink"]
+    diagnostics = validate(migrated, available, ["sink"])
+    if mode == "unmatched":
+        assert migrated == original
+        assert any(d.code == "unknown-node-type" and d.node_id == "old" for d in diagnostics)
+    else:
+        replaced = migrated.nodes["old"]
+        assert isinstance(replaced, GraphNode) and replaced.node_type == "current"
+        assert replaced.inputs == original.nodes["old"].inputs
+        assert diagnostics == []
+
+
 @pytest.mark.parametrize("inputs", [{}, {"batch": None}, {"batch": Link("source", "batch")}])
 def test_saved_wire_type_guard_does_not_guess_from_native_values_or_schemas(
     inputs: dict[str, object],

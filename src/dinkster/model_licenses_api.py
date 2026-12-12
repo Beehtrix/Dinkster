@@ -1,4 +1,4 @@
-"""Administrator rules and explicit, principal-scoped license acknowledgements."""
+"""Administrator model license rules and model details."""
 
 from __future__ import annotations
 
@@ -37,18 +37,6 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
         except ValueError as error:
             return web.json_response({"error": str(error)}, status=409)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
-
-    async def acknowledge(request: web.Request) -> web.Response:
-        principal = principal_for(request)
-        resolve_scope(principal, "jobs:submit", request.query.get("scope"))
-        try:
-            body = await request.json()
-            if not isinstance(body, dict) or set(body) != {"tokens"}:
-                raise ValueError("expected model license warning tokens")
-            await asyncio.to_thread(rules.acknowledge, principal.principal_id, body["tokens"])
-        except ValueError as error:
-            return web.json_response({"error": str(error)}, status=400)
-        return web.json_response({"acknowledged": True}, headers={"Cache-Control": "no-store"})
 
     async def review(request: web.Request) -> web.Response:
         principal = principal_for(request)
@@ -110,5 +98,4 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
     app.middlewares.append(unavailable)
     app.router.add_get("/api/models/licenses", settings)
     app.router.add_put("/api/models/licenses", settings)
-    app.router.add_post("/api/models/licenses/acknowledge", acknowledge)
     app.router.add_post("/api/models/licenses/review", review)

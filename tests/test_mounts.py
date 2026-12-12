@@ -4427,11 +4427,19 @@ def test_mounts_list_warm_cache_and_invalidation(
 def test_project_folder_names_follow_renames_without_changing_mounts(tmp_path: Path) -> None:
     async def scenario() -> None:
         with LibraryClient(tmp_path / "library") as helper:
-            MountConfiguration.load(helper).save((MountDef("film-output", tmp_path / "other"),))
+            legacy_id = "p-952187ef-32b1-4fad-85aa-0eb7f32d530e-input"
+            legacy_path = tmp_path / "mp4-drop-check-2031" / "input"
+            legacy_path.mkdir(parents=True)
+            MountConfiguration.load(helper).save(
+                (
+                    MountDef("film-output", tmp_path / "other"),
+                    MountDef(legacy_id, legacy_path),
+                )
+            )
             parent = tmp_path / "film"
             (parent / "input").mkdir(parents=True)
             helper.call("projects.register", id="film", name="KiryuAnims", filesFolder=str(parent))
-            service = MountService(MountTable(), library=helper)
+            service = MountService(MountTable(), library=helper, allow_changes=True)
             client = await make_client(service)
             try:
                 first = await (await client.get("/api/mounts?project=film")).json()
@@ -4459,6 +4467,26 @@ def test_project_folder_names_follow_renames_without_changing_mounts(tmp_path: P
                     "Night shots input",
                     "Night shots output",
                 }
+                helper.call("projects.delete", id="film", revision=2)
+                anonymous = tmp_path / "p-9f6ea9ef-237c-4c89-a41e-b5ef3fc028d6"
+                helper.call(
+                    "projects.register", id="deleted", name="Old name", filesFolder=str(anonymous)
+                )
+                helper.call("projects.delete", id="deleted", revision=1)
+                orphaned = await (await client.get("/api/mounts/removal")).json()
+                orphan_rows = {row["id"]: row for row in orphaned["folders"]}
+                assert orphan_rows["film-input"].get("name") == "film input"
+                assert orphan_rows["film-output-2"].get("name") == "film output"
+                assert orphan_rows["deleted-input"].get("name") == "Deleted project input"
+                assert orphan_rows["deleted-output"].get("name") == "Deleted project output"
+                assert orphan_rows[legacy_id].get("name") == "mp4-drop-check-2031 input"
+                assert orphan_rows["film-output"]["name"] == "film-output"
+                for mount in ("film-input", "film-output-2", "deleted-input", "deleted-output"):
+                    assert orphan_rows[mount]["usedBy"] == []
+                assert orphan_rows[legacy_id]["createdByProject"] is None
+                assert service.table.get("film-input") == MountDef(
+                    "film-input", parent / "input", "readwrite"
+                )
             finally:
                 await service.close()
                 await client.close()

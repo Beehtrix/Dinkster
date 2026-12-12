@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import struct
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -12,6 +13,7 @@ from typing import Any, BinaryIO, cast
 import av
 import numpy as np
 import pytest
+from av.filter import Graph
 from dinkster_api.v1 import VIDEO_TYPE
 from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_video_value_type
 from dinkster_assets.value import value_asset_references
@@ -39,26 +41,37 @@ from dinkster_video_runtime import (
 from tests.async_scenarios import run_scenario
 
 
-def _source(*, depth: int = 8, b_frames: int = 0, container: str = "mp4", offset: int = 0) -> bytes:
+def _source(
+    *,
+    depth: int = 8,
+    b_frames: int = 0,
+    container: str = "mp4",
+    offset: int = 0,
+    patterned: bool = False,
+    codec: str = "libx264",
+) -> bytes:
     output = io.BytesIO()
     with av.open(output, "w", format=container) as opened:
         mux = cast(Any, opened)
-        stream = mux.add_stream("libx264", rate=10)
+        stream = mux.add_stream(codec, rate=10)
         stream.width, stream.height = 64, 32
         stream.pix_fmt = "yuv420p10le" if depth == 10 else "yuv420p"
         stream.codec_context.thread_count = 1
         stream.codec_context.max_b_frames = b_frames
         stream.gop_size = 5
-        stream.options = {"crf": "0", "x264-params": "scenecut=0"}
-        if depth == 10:
+        if codec == "libx264":
+            stream.options = {"crf": "0", "x264-params": "scenecut=0"}
+        if depth == 10 or codec == "libvpx":
             stream.codec_context.color_primaries = 9
             stream.codec_context.color_trc = 18
             stream.codec_context.colorspace = 9
             stream.codec_context.color_range = 1
         for i in range(20):
-            frame = av.VideoFrame.from_ndarray(
-                np.full((32, 64, 3), (i * 10 + offset) % 256, np.uint8), format="rgb24"
-            )
+            pixels = np.full((32, 64, 3), (i * 10 + offset) % 256, np.uint8)
+            if patterned:
+                y, x, c = np.indices(pixels.shape)
+                pixels = ((x * 17 + y * 31 + c * 71 + i * 19) % 256).astype(np.uint8)
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame.pts, frame.time_base = i, Fraction(1, 10)
             for packet in stream.encode(frame):
                 mux.mux(packet)
@@ -438,6 +451,178 @@ def test_public_pixel_iterator_applies_edits_to_components_and_encoded_video(enc
     for (_time, frame), wanted in zip(actual, expected, strict=True):
         assert frame.dtype == np.float32
         np.testing.assert_array_equal(frame, wanted)
+
+
+@pytest.mark.parametrize("encoded", (False, True))
+@pytest.mark.parametrize("reverse", (False, True))
+def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
+    encoded: bool, reverse: bool
+) -> None:
+    from PIL import Image
+
+    y, x = np.indices((46, 70))
+    pixels = np.stack(
+        [
+            np.stack(
+                ((x * 13 + i * 19) % 256, (y * 29 + i * 7) % 256, ((x + y) * 37 + i * 11) % 256),
+                axis=-1,
+            )
+            for i in range(3)
+        ]
+    ).astype(np.uint8)
+    value = assemble_video(pixels, fps=12)
+    if encoded:
+        output = io.BytesIO()
+        save_video_stream(value, output, codec="ffv1", container="mkv")
+        value = video_from_source(output.getvalue())
+    original_probe = dict(cast(Mapping[str, object], value["probe"]))
+    if reverse:
+        value = edit_video(value, {"reverse": {}})
+    value = edit_video(
+        value,
+        {"resize": {"width": 44, "height": 28, "method": "lanczos", "fit": "crop"}},
+    )
+    value = decode_video(encode_video(value))
+    expected = (
+        np.stack(
+            [
+                np.asarray(
+                    Image.fromarray(frame)
+                    .crop((0, 1, 70, 45))
+                    .resize((44, 28), Image.Resampling.LANCZOS)
+                )
+                for frame in (pixels[::-1] if reverse else pixels)
+            ]
+        ).astype(np.float32)
+        / 255
+    )
+    facts = effective_video_facts(value)
+    assert (facts["width"], facts["height"], facts["frame_count"], facts["fps"]) == (
+        44,
+        28,
+        3,
+        None if encoded and reverse else Fraction(12),
+    )
+    assert value["probe"] == original_probe
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected
+        )
+    output = io.BytesIO()
+    save_video_stream(value, output, codec="ffv1", container="mkv")
+    np.testing.assert_array_equal(
+        image_input(disassemble_video(video_from_source(output.getvalue()))["images"]), expected
+    )
+    with pytest.raises(ValueError, match="unsupported resize method"):
+        edit_video(value, {"resize": {"width": 44, "height": 28, "method": "unknown"}})
+
+
+@pytest.mark.parametrize(("depth", "codec"), ((8, "libx264"), (10, "libx264"), (8, "libvpx")))
+@pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.parametrize("components", (False, True))
+def test_ffmpeg_resize_filters_yuv_before_rgb_across_readers(
+    depth: int, codec: str, reverse: bool, components: bool
+) -> None:
+    from dinkster_api.v1 import open_media_window
+
+    data = _source(
+        depth=depth,
+        patterned=True,
+        codec=codec,
+        container="matroska" if codec == "libvpx" else "mp4",
+    )
+    expected = []
+    source_pixels = []
+    with av.open(io.BytesIO(data), mode="r") as container:
+        graph = None
+        for frame in container.decode(video=0):
+            if codec == "libvpx":
+                frame.colorspace = 9
+            if components:
+                pixels = frame.to_ndarray(format="rgb24")
+                source_pixels.append(pixels)
+                original = frame
+                frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+                frame.pts, frame.time_base = original.pts, original.time_base
+            if graph is None:
+                graph = Graph()
+                graph.link_nodes(
+                    graph.add_buffer(
+                        width=frame.width,
+                        height=frame.height,
+                        format=frame.format,
+                        time_base=frame.time_base,
+                    ),
+                    graph.add("crop", "if(gt(23/15,a),iw,ih*23/15):if(gt(23/15,a),iw*15/23,ih)"),
+                    graph.add("scale", "23:15"),
+                    graph.add("format", "rgba64le"),
+                    graph.add("buffersink"),
+                )
+                graph.configure()
+            graph.push(frame)
+            expected.append(graph.pull().to_ndarray()[..., :3].astype(np.float32) / 65535)
+    expected = np.stack(expected)
+    source = (
+        assemble_video(np.stack(source_pixels), fps=10) if components else video_from_source(data)
+    )
+    if codec != "libvpx":
+        expected = expected[[2, 5, 8]]
+        source = edit_video(
+            source,
+            {
+                "frames": {
+                    "start_frame": 2,
+                    "frame_count": 8,
+                    "pick": {"kind": "every-nth", "nth": 3},
+                }
+            },
+        )
+    if reverse:
+        source = edit_video(source, {"reverse": {}})
+        expected = expected[::-1]
+    value = edit_video(
+        source,
+        {
+            "resize": {
+                "width": 23,
+                "height": 15,
+                "method": "bicubic",
+                "kernel": "ffmpeg",
+                "fit": "crop",
+            }
+        },
+    )
+    value = decode_video(encode_video(value))
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        images = disassemble_video(value, deferred=deferred)["images"]
+        np.testing.assert_array_equal(image_input(images), expected)
+        with open_media_window(images) as reader:
+            np.testing.assert_array_equal(reader.read(2, 1, normalize=False), expected[2:3])
+            np.testing.assert_array_equal(reader.read(0, 2), expected[:2])
+
+
+def test_explicit_shared_resize_keeps_unchanged_size_precision_consistent() -> None:
+    from dinkster_values import annotate_image
+
+    pixels = np.broadcast_to(np.array([8193, 16385, 32769], np.uint16), (2, 4, 6, 3)).copy()
+    value = assemble_video(
+        annotate_image(pixels, color={"primaries": 1, "transfer": 13, "range": 2, "bit_depth": 16}),
+        fps=12,
+    )
+    output = io.BytesIO()
+    save_video_stream(value, output, codec="ffv1", container="mkv")
+    value = edit_video(
+        video_from_source(output.getvalue()),
+        {"resize": {"width": 6, "height": 4, "method": "lanczos"}},
+    )
+    expected = np.broadcast_to(np.array([31, 63, 127], np.float32) / 255, (2, 4, 6, 3))
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected
+        )
 
 
 def test_public_pixel_iterator_early_close_releases_encoded_asset(
@@ -1030,14 +1215,25 @@ def test_concat_trim_to_second_source_never_exports_first_source() -> None:
 
 
 @pytest.mark.parametrize(
-    "color,depth,kr", [("sRGB", 8, 0.2126), ("HDR", 10, 0.2627), ("HDR PQ", 10, 0.2627)]
+    "color,depth,kr",
+    [(None, 8, 0.2126), ("sRGB", 8, 0.2126), ("HDR", 10, 0.2627), ("HDR PQ", 10, 0.2627)],
 )
-def test_rgb_encode_uses_declared_yuv_matrix(color: str, depth: int, kr: float) -> None:
+@pytest.mark.parametrize("source_components", [False, True])
+def test_rgb_encode_uses_declared_yuv_matrix(
+    color: str | None, depth: int, kr: float, source_components: bool
+) -> None:
+    from dinkster_values import annotate_image
+
     images = np.zeros((1, 32, 64, 3), np.float32)
     images[..., 0] = 1
+    if color is None:
+        images = annotate_image(images, color={"primaries": 2, "transfer": 2, "range": 0})
     output = io.BytesIO()
     save_video_stream(
-        assemble_video(images, bit_depth=str(depth), color_space=color), output, crf=0
+        assemble_video(images, bit_depth=str(depth), color_space=color),
+        output,
+        crf=0,
+        source_components=source_components,
     )
     with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
         frame = next(container.decode(video=0))
@@ -1046,6 +1242,75 @@ def test_rgb_encode_uses_declared_yuv_matrix(color: str, depth: int, kr: float) 
         y = y.reshape(plane.height, plane.line_size // (1 if depth == 8 else 2))[:, :64]
         expected = round((16 + 219 * kr) * 2 ** (depth - 8))
         assert np.max(np.abs(y.astype(int) - expected)) <= 1
+        if color is None:
+            assert (
+                frame.color_primaries,
+                frame.color_trc,
+                frame.colorspace,
+                frame.color_range,
+            ) == (
+                1,
+                1,
+                1,
+                1,
+            )
+
+
+@pytest.mark.parametrize("depth", [8, 16])
+@pytest.mark.parametrize("alpha", [False, True])
+@pytest.mark.parametrize("encoded_source", [False, True])
+def test_ffv1_explicit_output_depth_preserves_selected_precision(
+    depth: int, alpha: bool, encoded_source: bool
+) -> None:
+    levels = np.array([1, 32639, 32897, 65535], np.uint16)[: 4 if alpha else 3]
+    pixels = np.broadcast_to(levels, (2, 32, 64, len(levels))).copy()
+    if alpha:
+        pixels[:, :, :32, 3] = 0
+    value = assemble_video(pixels.astype(np.float32) / 65535, fps=7)
+    if encoded_source:
+        source = io.BytesIO()
+        save_video_stream(value, source, codec="ffv1", bit_depth="16")
+        value = video_from_source(source.getvalue())
+    original_depth = cast(dict[str, object], value["probe"])["bit_depth"]
+    output = io.BytesIO()
+    save_video_stream(
+        value, output, codec="auto" if encoded_source else "ffv1", bit_depth=str(depth)
+    )
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+        stream = container.streams.video[0]
+        assert stream.codec_context.codec.canonical_name == "ffv1"
+        pixel_format = stream.codec_context.format
+        assert pixel_format is not None
+        assert pixel_format.components[0].bits == depth
+        frames = list(container.decode(stream))
+        assert len(frames) == 2
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
+            0,
+            Fraction(143, 1000),
+        ]
+        actual = np.stack(
+            [
+                frame.to_ndarray(
+                    format=("rgba64le" if alpha else "rgb48le")
+                    if depth == 16
+                    else "rgba"
+                    if alpha
+                    else "rgb24"
+                )
+                for frame in frames
+            ]
+        )
+    # FFmpeg reduces decoded 16-bit RGB on a 256 scale; image quantization uses 255.
+    reduced = [0, 127, 129 if encoded_source else 128, 255]
+    expected = (
+        pixels
+        if depth == 16
+        else np.broadcast_to(np.array(reduced, np.uint8)[: len(levels)], pixels.shape).copy()
+    )
+    if alpha:
+        expected[:, :, :32, 3] = 0
+    np.testing.assert_array_equal(actual, expected)
+    assert cast(dict[str, object], value["probe"])["bit_depth"] == original_depth
 
 
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:

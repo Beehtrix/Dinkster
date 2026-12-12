@@ -15,6 +15,7 @@ from dinkster_values import (
     coerce_audio,
     coerce_video,
     copy_media_semantics,
+    edit_video,
     effective_video_facts,
     media_semantics,
     open_video_source,
@@ -153,9 +154,9 @@ def _base_timed_frames(
 
     from .runtime import (
         _decoded_video,  # pyright: ignore[reportPrivateUsage]
+        _FrameTransform,  # pyright: ignore[reportPrivateUsage]
         _pixels,  # pyright: ignore[reportPrivateUsage]
         _plan,  # pyright: ignore[reportPrivateUsage]
-        _transform,  # pyright: ignore[reportPrivateUsage]
         _video_frames,  # pyright: ignore[reportPrivateUsage]
     )
 
@@ -170,6 +171,7 @@ def _base_timed_frames(
             and "timeline_value" not in seg_val
             and "components" not in seg_val
         ):
+            transform = _FrameTransform(segment, depth)
             end = segment.start + segment.duration if segment.duration is not None else None
             with open_video_source(video_source(seg_val)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
@@ -202,9 +204,7 @@ def _base_timed_frames(
                     )
                     if end is not None and pkt_dur is not None:
                         pkt_dur = min(pkt_dur, end - t)
-                    pixels = _pixels(frame, depth, bool(probe["alpha"]))
-                    if segment.spatial or probe["rotation"]:
-                        pixels = _transform(pixels, segment, depth)
+                    pixels = transform.apply(frame)
                     yield offset + t - segment.start, pkt_dur, pixels
             if segment.duration is not None:
                 offset += segment.duration
@@ -245,6 +245,14 @@ def temporal_timed_frames(
     prefix = _prefix_value(value, idx)
     op_edit = edits[idx]
     trailing = edits[idx + 1 :]
+    # Index/time-only edits preserve samples. Filter before them to retain decoded YUV,
+    # without crossing another spatial edit or combining repeated resizes.
+    if "concat" not in op_edit:
+        while (
+            trailing and mapping(trailing[0].get("resize", {}), "resize").get("kernel") == "ffmpeg"
+        ):
+            prefix = edit_video(prefix, trailing[0])
+            trailing = trailing[1:]
     prefix_facts = effective_video_facts(prefix)
     prefix_rate = cast("Fraction | None", prefix_facts["fps"])
     prefix_duration = cast("Fraction | None", prefix_facts["duration"])
@@ -275,7 +283,7 @@ def temporal_timed_frames(
                 end = start + length if length is not None else (start + req if req else None)
                 trim_windows.append((start, end))
                 cur_duration = length
-            elif any(k in tr for k in ("crop", "scale", "flip", "rotate_90")):
+            elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90")):
                 spatial_ops.append(tr)
             else:
                 raise ValueError(f"unsupported trailing edit after temporal op: {list(tr)}")
