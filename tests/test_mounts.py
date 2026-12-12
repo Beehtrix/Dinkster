@@ -3948,6 +3948,7 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             selected = service.settings_table.bind_name("pending.bin", "media/model3d")
             assert isinstance(selected, LocalAssetRef)
             assert selected.read_bytes() == b"pending submission"
+            table.import_local_bindings(service.settings_table)
             assert table.resolve_local(selected.binding) is None
             submitting_resolver, _ = service.submission_assets("default")
             response = await client.put(
@@ -3996,10 +3997,18 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             assert service.apply_pending_grants() == ("next",)
             assert table.get("old") is None
             assert table.output_mount == "next"
+            (tmp_path / "next" / "after-apply.bin").write_bytes(b"submission after replacement")
+            after_apply = submitting_resolver.bind_name("after-apply.bin", "media/model3d")
+            assert isinstance(after_apply, LocalAssetRef)
+            table.import_local_bindings(service.settings_table)
             resolver = MountSnapshotResolver(snapshot)
             assert resolver.resolve(old_digest) is None
             assert replace(selected, resolver=resolver).read_bytes() == b"pending submission"
             assert replace(overlapping, resolver=resolver).read_bytes() == b"overlapping submission"
+            assert (
+                replace(after_apply, resolver=resolver).read_bytes()
+                == b"submission after replacement"
+            )
             assert table.ref("mounts/kept/file.bin").read_bytes() == b"kept"
             assert resolver.resolve(digest_bytes(b"kept")) == tmp_path / "kept" / "file.bin"
             table.scan("next")

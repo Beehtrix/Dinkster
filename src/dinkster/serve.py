@@ -2881,6 +2881,7 @@ def _serve(
                         )
                         await composer.replace_sandbox_grants(policy, writable)
                         sandbox_replacement_pending = False
+                mount_service.table.import_local_bindings(mount_service.settings_table)
                 if job.execution is not None:
                     job.execution = composer.rebind_execution(job.execution, job.graph)
                 return True

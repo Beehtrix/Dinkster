@@ -1042,6 +1042,23 @@ class MountTable:
             self._bump_catalog_locked(invalidate_sizes=True)
         self.write_snapshot()
 
+    def import_local_bindings(self, candidate: MountTable) -> None:
+        """Publish submitted selections only where this table already grants their mount."""
+        with candidate._lock:
+            bindings = dict(candidate._local_bindings)
+        with self._lock:
+            additions = {
+                token: binding
+                for token, binding in bindings.items()
+                if token not in self._local_bindings
+                and (row := self._rows.get(binding[0].id)) is not None
+                and row.mount is binding[0]
+            }
+            if not additions:
+                return
+            self._local_bindings.update(additions)
+        self.write_snapshot()
+
     def get(self, mount_id: str) -> MountDef | None:
         with self._lock:
             row = self._rows.get(mount_id)
