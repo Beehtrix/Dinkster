@@ -2026,6 +2026,8 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "from dinkster_api.v1 import "
             "CORE_STRING, AssetWidget, Input, Node, NodeSchema, Output, TypeExpr\n"
             "from dinkster_assets import MountSnapshotResolver, register_asset_type\n"
+            "with (Path(os.environ['DINKSTER_PACK_SCRATCH']) / 'starts').open('a') as handle:\n"
+            "    handle.write('start\\n')\n"
             "def register_types(registry):\n"
             "    register_asset_type(registry, "
             "MountSnapshotResolver(os.environ['DINKSTER_MOUNTS_SNAPSHOT']))\n"
@@ -2194,6 +2196,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 }
                 assert write_mount_file.read_text("utf-8") == "sandbox-write"
                 assert own_scratch_output.read_text("utf-8") == "sandbox-write"
+                initial_starts = (own_scratch / "starts").read_text().splitlines()
 
                 (own_scratch / "hold").touch()
                 async with session.post(
@@ -2242,6 +2245,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                             json={"id": "late-test", "path": str(late_mount)},
                         ) as response:
                             assert response.status == 201, await response.text()
+                        assert (own_scratch / "starts").read_text().splitlines() == initial_starts
                         (own_scratch / "hold").unlink()
                     async with asyncio.timeout(30):
                         while True:
@@ -2299,6 +2303,49 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     "late_mount_read": True,
                     "mount_write": True,
                 }
+                (own_scratch / "entered").unlink()
+                (own_scratch / "hold").touch()
+                async with session.post(
+                    base + "/api/jobs", json={**job, "jobId": "resumed-probe"}
+                ) as response:
+                    assert response.status == 202, await response.text()
+                async with asyncio.timeout(30):
+                    while not (own_scratch / "entered").exists():
+                        await asyncio.sleep(0.01)
+                async with session.post(
+                    base + "/api/jobs", json={**model_job, "jobId": "resumed-model"}
+                ) as response:
+                    assert response.status == 202, await response.text()
+                async with asyncio.timeout(30):
+                    while True:
+                        async with session.get(
+                            base + "/api/jobs/sandbox-e2e/resumed-model"
+                        ) as response:
+                            status = await response.json()
+                        if status["state"] != "queued":
+                            break
+                        await asyncio.sleep(0.01)
+                assert status["state"] in ("running", "completed"), status.get("error")
+                (own_scratch / "hold").unlink()
+                for job_id in ("resumed-probe", "resumed-model"):
+                    async with asyncio.timeout(30):
+                        while True:
+                            async with session.get(
+                                base + f"/api/jobs/sandbox-e2e/{job_id}"
+                            ) as response:
+                                status = await response.json()
+                            if status["state"] in ("completed", "failed"):
+                                break
+                            await asyncio.sleep(0.01)
+                    assert status["state"] == "completed", status.get("error")
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=resumed-model"
+                    "&nodeId=probe&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    assert await response.text() == "existing model bytes"
+                starts = (own_scratch / "starts").read_text().splitlines()
+                assert starts == [*initial_starts, "start"]
                 assert process.poll() is None
 
         try:
