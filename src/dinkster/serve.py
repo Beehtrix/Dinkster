@@ -131,6 +131,7 @@ from dinkster_server import (
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.image_document import InvalidDocument, validate_document
 from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
+from dinkster_server.queue import Job
 from dinkster_server.workflow_facts import is_node_number, number_write_refusal
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
@@ -2506,6 +2507,8 @@ def _serve(
             assert mount_service is not None
         sandbox_policy: SandboxPolicy | None = None
         sandbox_writable_mounts: list[str] = []
+        sandbox_static_ro_binds: tuple[str, ...] = ()
+        sandbox_static_ro_exceptions: tuple[str, ...] = ()
         if args.sandbox_packs:
             sandbox_ro_binds: list[str] = []
             protected_roots: list[str] = []
@@ -2539,6 +2542,8 @@ def _serve(
                 # remains visible without exposing the library root beside it.
                 sandbox_ro_binds.append(str(mounts_snapshot.parent))
                 protected_ro_exceptions.append(str(mounts_snapshot.parent))
+            sandbox_static_ro_binds = tuple(sandbox_ro_binds)
+            sandbox_static_ro_exceptions = tuple(protected_ro_exceptions)
             for mount in sandbox_mounts:
                 sandbox_ro_binds.append(str(mount.path))
                 protected_ro_exceptions.append(str(mount.path))
@@ -2824,6 +2829,57 @@ def _serve(
                     ):
                         await mount_service.scan(app, output, pending_only=True)
 
+            sandbox_replacement_pending = False
+
+            async def admit_sandbox_job(job: Job, running: Sequence[Job]) -> bool:
+                nonlocal sandbox_replacement_pending
+                assert mount_service is not None and sandbox_policy is not None
+                mount_service.refresh_models()
+
+                def uses_grants(candidate: Job) -> bool:
+                    return candidate.execution is None or composer.uses_host_grants(
+                        candidate.execution,
+                        candidate.compiled_graph.graph
+                        if candidate.compiled_graph is not None
+                        else candidate.graph,
+                    )
+
+                if not uses_grants(job):
+                    return True
+                if (
+                    sandbox_replacement_pending
+                    or mount_service.pending_changes()["restartRequired"]
+                ):
+                    if any(uses_grants(active) for active in running):
+                        return False
+                    async with composer.publication_transaction():
+                        sandbox_replacement_pending = True
+                        changed = mount_service.apply_pending_grants()
+                        for mount_id in changed:
+                            mount_service.scan_soon(app, mount_id)
+                        mounts = tuple(
+                            mount
+                            for mount_id in mount_service.mount_ids()
+                            if (mount := mount_service.table.get(mount_id)) is not None
+                        )
+                        paths = tuple(str(mount.path) for mount in mounts)
+                        writable = tuple(
+                            str(mount.path) for mount in mounts if mount.mode == "readwrite"
+                        )
+                        policy = replace(
+                            sandbox_policy,
+                            ro_binds=tuple(dict.fromkeys((*sandbox_static_ro_binds, *paths))),
+                            protected_ro_exceptions=tuple(
+                                dict.fromkeys((*sandbox_static_ro_exceptions, *paths))
+                            ),
+                            protected_rw_exceptions=writable,
+                        )
+                        await composer.replace_sandbox_grants(policy, writable)
+                        sandbox_replacement_pending = False
+                if job.execution is not None:
+                    job.execution = composer.rebind_execution(job.execution, job.graph)
+                return True
+
             redactor = PathRedactor(redaction_roots)
             app = create_app(
                 make_engine,
@@ -2899,6 +2955,11 @@ def _serve(
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
                 prepare_project_run=prepare_project_run,
+                admit_job=(
+                    admit_sandbox_job
+                    if mount_service is not None and sandbox_policy is not None
+                    else None
+                ),
                 prepare_remote_run=prepare_remote_run if account is not None else None,
                 finish_remote_run=finish_remote_run if account is not None else None,
                 federated_asset_paths=(

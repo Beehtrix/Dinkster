@@ -2193,28 +2193,9 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     assert response.status == 201, await response.text()
                 async with session.delete(base + "/api/mounts/read-test") as response:
                     assert response.status == 200, await response.text()
-                job["jobId"] = "changed-folders"
-                async with session.post(base + "/api/jobs", json=job) as response:
-                    assert response.status == 202, await response.text()
-                async with asyncio.timeout(30):
-                    while True:
-                        async with session.get(
-                            base + "/api/jobs/sandbox-e2e/changed-folders"
-                        ) as response:
-                            status = await response.json()
-                        if status["state"] in ("completed", "failed"):
-                            break
-                        await asyncio.sleep(0.05)
-                assert status["state"] == "completed", status.get("error")
-                async with session.get(
-                    base + "/api/values?clientId=sandbox-e2e&jobId=changed-folders"
-                    "&nodeId=probe&outputId=report&rendition=text"
-                ) as response:
-                    assert response.status == 200, await response.text()
-                    changed = json.loads(await response.text())
                 for name, expected in (
-                    ("existing", "existing model bytes"),
                     ("weights", "newly granted model bytes"),
+                    ("existing", "existing model bytes"),
                 ):
                     model_job = {
                         **job,
@@ -2247,6 +2228,25 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     ) as response:
                         assert response.status == 200, await response.text()
                         assert await response.text() == expected
+                job["jobId"] = "changed-folders"
+                async with session.post(base + "/api/jobs", json=job) as response:
+                    assert response.status == 202, await response.text()
+                async with asyncio.timeout(30):
+                    while True:
+                        async with session.get(
+                            base + "/api/jobs/sandbox-e2e/changed-folders"
+                        ) as response:
+                            status = await response.json()
+                        if status["state"] in ("completed", "failed"):
+                            break
+                        await asyncio.sleep(0.05)
+                assert status["state"] == "completed", status.get("error")
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=changed-folders"
+                    "&nodeId=probe&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    changed = json.loads(await response.text())
                 assert {
                     key: changed[key] for key in ("mount_read", "added_mount_read", "mount_write")
                 } == {"mount_read": False, "added_mount_read": True, "mount_write": True}

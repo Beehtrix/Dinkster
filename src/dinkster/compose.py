@@ -4398,6 +4398,67 @@ class ServingComposer:
     def _hinted_worker(hints: Mapping[str, str], node_id: str) -> str | None:
         return hints.get(top_level_node_id(node_id))
 
+    def uses_host_grants(self, runtime: ExecutionRuntime, graph: Graph) -> bool:
+        """Whether this execution can dispatch to a host-local worker."""
+        if runtime.resolve_providers is not None:
+            graph = runtime.resolve_providers(graph)
+
+        def visit(current: Graph, inherited: str | None = None) -> bool:
+            for node_id, node in current.nodes.items():
+                preferred = inherited or (
+                    runtime.placement_worker(node_id) if runtime.placement_worker else None
+                )
+                if isinstance(node, RegionNode):
+                    if visit(node.body, preferred):
+                        return True
+                    continue
+                arms = self._topology.get(node.node_type)
+                if arms is None or any(
+                    arm.remote is None for arm in _provider_arms(arms, preferred, self._remotes)
+                ):
+                    return True
+            return False
+
+        return visit(graph)
+
+    async def replace_sandbox_grants(
+        self, policy: SandboxPolicy, writable_mounts: Sequence[str]
+    ) -> None:
+        """Replace drained local sandboxes, closing all old workers before starting any."""
+        if (
+            policy == self._sandbox_policy
+            and tuple(writable_mounts) == self._sandbox_writable_mounts
+        ):
+            return
+        previous_policy = self._sandbox_policy
+        previous_writable = self._sandbox_writable_mounts
+        async with self._mutate:
+            records = tuple(
+                (name, record)
+                for name, record in self._records.items()
+                if not record.spec.in_process
+            )
+            closed: set[int] = set()
+            for _name, record in records:
+                if id(record.worker) not in closed:
+                    await record.worker.close()
+                    closed.add(id(record.worker))
+            self._sandbox_policy = policy
+            self._sandbox_writable_mounts = tuple(writable_mounts)
+        groups: set[str] = set()
+        try:
+            for name, record in records:
+                group = record.spec.worker_group
+                if group is not None:
+                    if group in groups:
+                        continue
+                    groups.add(group)
+                await self.reload_pack(name, stop_before_start=True)
+        except BaseException:
+            self._sandbox_policy = previous_policy
+            self._sandbox_writable_mounts = previous_writable
+            raise
+
     def rebind_execution(self, runtime: ExecutionRuntime, graph: Graph) -> ExecutionRuntime:
         """Move queued dispatch to replacement workers without replacing caller authority.
 
