@@ -87,7 +87,8 @@ async def serve_process_requests(
                         and isinstance(expiry, int | float)
                         and expiry > time.time()
                         and isinstance(operation, str)
-                        and operation in {"status", "health", "idle", "restart", "shutdown"}
+                        and operation
+                        in {"status", "health", "idle", "restart", "shutdown", "security"}
                     ):
                         try:
                             response["result"] = await handle(operation)

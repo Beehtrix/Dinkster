@@ -1709,6 +1709,14 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             assert rows[0]["gpus"] == (["GPU-aB12"] if assigned else [])
 
             before_restart = await asyncio.to_thread(control_engine, root, "main", "status")
+            security = await asyncio.to_thread(
+                control_engine, root, "main", "security", cast(str, before_restart["instance"])
+            )
+            assert security["forwardedBy"] == (
+                base64.b64encode(entry.public_key().public_bytes_raw()).decode() if entry else None
+            )
+            with pytest.raises(EnvironmentError, match="requires a verified"):
+                await asyncio.to_thread(control_engine, root, "main", "security")
             assert (await client.post("/supervisor/engine/restart")).status == 200
             await wait_for(client, lambda s: s["state"] == "ready")
             after_restart = await asyncio.to_thread(control_engine, root, "main", "status")
@@ -1733,10 +1741,15 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             await home_module.start_managed_engine(OpenTarget(root, "main"), lambda _: None)
             replacement = await asyncio.to_thread(control_engine, root, "main", "status")
             assert replacement["instance"] != after_restart["instance"]
-            with pytest.raises(EnvironmentError, match="identity changed"):
-                await asyncio.to_thread(
-                    control_engine, root, "main", "restart", cast(str, after_restart["instance"])
-                )
+            for operation in ("restart", "security"):
+                with pytest.raises(EnvironmentError, match="identity changed"):
+                    await asyncio.to_thread(
+                        control_engine,
+                        root,
+                        "main",
+                        operation,
+                        cast(str, after_restart["instance"]),
+                    )
             unchanged = await asyncio.to_thread(control_engine, root, "main", "status")
             assert (
                 cast(dict, unchanged["engine"])["instance"]

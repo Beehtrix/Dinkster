@@ -347,7 +347,13 @@ def test_static_principal_management_survives_composition() -> None:
     run_scenario(scenario())
 
 
-def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
+@pytest.mark.parametrize("handoff", [False, True])
+def test_identity_accounts_administer_only_the_engine_owner_scope(handoff: bool) -> None:
+    from dinkster_security.auth import (
+        authentication_configuration,
+        authenticator_from_configuration,
+    )
+
     # Identity gives every account the project admin set on its own projects.
     admin = sorted(CAPABILITIES - {"secrets:use"})
     owner_scope = "project:01900000-0000-7000-8000-00000000000a"
@@ -357,10 +363,27 @@ def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
         key = OKPKey.generate_key("Ed25519")
         service = _JwksService(key)
         url = await service.start()
+        authenticator = CompositeAuthenticator(
+            StaticBearerAuthenticator(
+                {
+                    "static-reader": Principal(
+                        "reader", {other_scope: frozenset({"jobs:read"})}, kind="agent"
+                    )
+                }
+            ),
+            TokenAuthenticator(url, ISSUER, AUDIENCE, owner_scope=owner_scope),
+        )
+        restored = (
+            authenticator_from_configuration(
+                json.loads(json.dumps(authentication_configuration(authenticator)))
+            )
+            if handoff
+            else authenticator
+        )
         app = create_app(
             make_engine,
             SCHEMAS,
-            authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE, owner_scope=owner_scope),
+            authenticator=restored,
         )
         owner = {"Authorization": "Bearer " + _sign(key, _claims(grants={owner_scope: admin}))}
         other = {
@@ -369,6 +392,16 @@ def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
         }
         try:
             async with TestClient(TestServer(app)) as client:
+                assert (
+                    await client.get("/api/jobs", headers={"Authorization": "Bearer static-reader"})
+                ).status == 200
+                for changes in ({"iss": "https://other.example"}, {"aud": "other-audience"}):
+                    assert (
+                        await client.get(
+                            "/api/jobs",
+                            headers={"Authorization": "Bearer " + _sign(key, _claims(**changes))},
+                        )
+                    ).status == 401
                 deployment = {"value": "other-value", "scope": "deployment"}
                 response = await client.put("/api/secrets/api-key", json=deployment, headers=other)
                 assert response.status == 403

@@ -23,10 +23,10 @@ import threading
 import time
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
@@ -159,15 +159,37 @@ class StaticBearerAuthenticator:
     """Operator-managed static bearer credentials loaded from auth.toml."""
 
     def __init__(self, principals: Mapping[str, Principal]) -> None:
-        self._principals = dict(principals)
+        self._principals = {
+            hashlib.sha256(token.encode()).hexdigest(): principal
+            for token, principal in principals.items()
+        }
+
+    @classmethod
+    def from_token_digests(cls, principals: Mapping[str, Principal]) -> StaticBearerAuthenticator:
+        if any(re.fullmatch("[0-9a-f]{64}", digest) is None for digest in principals):
+            raise AuthError("invalid static credential digest")
+        authenticator = cls({})
+        authenticator._principals = dict(principals)
+        return authenticator
+
+    def native_configuration(self) -> dict[str, object]:
+        """Loaded credentials for OS-private handoff, never public status or logs."""
+        tokens: dict[str, object] = {}
+        for digest, principal in self._principals.items():
+            record = {field.name: getattr(principal, field.name) for field in fields(Principal)}
+            record["grants"] = {scope: sorted(grants) for scope, grants in principal.grants.items()}
+            record["machine_permissions"] = sorted(principal.machine_permissions)
+            tokens[digest] = record
+        return {"kind": "static", "tokenDigests": tokens}
 
     async def authenticate(self, token: str) -> Principal | None:
         # Compare opaque secrets without reflecting them in diagnostics.
         if _BEARER_TOKEN.fullmatch(token) is None:
             return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
         found = None
         for candidate, principal in self._principals.items():
-            if secrets.compare_digest(token, candidate):
+            if secrets.compare_digest(digest, candidate):
                 found = principal
         return found
 
@@ -202,13 +224,24 @@ class TokenAuthenticator:
     def __init__(
         self, jwks_url: str, issuer: str, audience: str, owner_scope: str | None = None
     ) -> None:
+        self._jwks_url = jwks_url
         self._issuer = issuer
+        self._audience = audience
         self._verifier = TokenVerifier(
             jwks_url=jwks_url,
             issuer=issuer,
             audience=audience,
         )
         self._owner_scope = owner_scope
+
+    def native_configuration(self) -> dict[str, object]:
+        return {
+            "kind": "identity",
+            "jwksUrl": self._jwks_url,
+            "issuer": self._issuer,
+            "audience": self._audience,
+            "ownerScope": self._owner_scope,
+        }
 
     async def authenticate(self, token: str) -> Principal | None:
         verified = await self._verifier.verify(token)
@@ -240,6 +273,14 @@ class CompositeAuthenticator:
             raise ValueError("at least one authenticator is required")
         self._authenticators = authenticators
 
+    def native_configuration(self) -> dict[str, object]:
+        return {
+            "kind": "composite",
+            "authenticators": [
+                authentication_configuration(component) for component in self._authenticators
+            ],
+        }
+
     async def authenticate(self, token: str) -> Principal | None:
         for authenticator in self._authenticators:
             principal = await authenticator.authenticate(token)
@@ -258,6 +299,54 @@ class CompositeAuthenticator:
             ),
             None,
         )
+
+
+def authentication_configuration(authenticator: Authenticator | None) -> dict[str, object]:
+    """Capture loaded credentials for OS-private handoff, never public status or logs."""
+    if authenticator is None:
+        return {"kind": "none"}
+    if isinstance(
+        authenticator, StaticBearerAuthenticator | TokenAuthenticator | CompositeAuthenticator
+    ):
+        return authenticator.native_configuration()
+    raise AuthError("unsupported authentication handoff")
+
+
+def authenticator_from_configuration(configuration: dict[str, object]) -> Authenticator | None:
+    """Restore an OS-private configuration without rereading mutable startup files."""
+    kind = configuration.get("kind")
+    if kind == "none" and set(configuration) == {"kind"}:
+        return None
+    if kind == "static" and set(configuration) == {"kind", "tokenDigests"}:
+        tokens = _object(configuration["tokenDigests"], "authentication token digests")
+        principals = {
+            token: Principal(**cast("dict[str, Any]", _object(record, "authentication principal")))
+            for token, record in tokens.items()
+        }
+        return StaticBearerAuthenticator.from_token_digests(principals)
+    if kind == "identity" and set(configuration) == {
+        "kind",
+        "jwksUrl",
+        "issuer",
+        "audience",
+        "ownerScope",
+    }:
+        values = [configuration[name] for name in ("jwksUrl", "issuer", "audience")]
+        owner_scope = configuration["ownerScope"]
+        if all(isinstance(value, str) and value for value in values) and (
+            owner_scope is None or isinstance(owner_scope, str)
+        ):
+            return TokenAuthenticator(*cast("list[str]", values), owner_scope=owner_scope)
+    if kind == "composite" and set(configuration) == {"kind", "authenticators"}:
+        components = configuration["authenticators"]
+        if isinstance(components, list) and components:
+            restored = [
+                authenticator_from_configuration(_object(component, "authentication component"))
+                for component in cast("list[object]", components)
+            ]
+            if all(component is not None for component in restored):
+                return CompositeAuthenticator(*cast("list[Authenticator]", restored))
+    raise AuthError("invalid authentication handoff")
 
 
 def _authority_request(

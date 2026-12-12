@@ -830,10 +830,12 @@ def control_engine(
     root: Path, name: str, operation: str, expected_instance: str | None = None
 ) -> dict[str, object]:
     """Read or restart the recorded supervisor through its native lifecycle channel."""
-    if operation not in {"status", "restart"}:
+    if operation not in {"status", "restart", "security"}:
         raise EnvironmentError("unsupported engine control operation")
     if operation == "restart" and expected_instance is None:
         raise EnvironmentError("engine restart requires a verified supervisor identity")
+    if operation == "security" and expected_instance is None:
+        raise EnvironmentError("security handoff requires a verified supervisor identity")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
@@ -850,12 +852,14 @@ def control_engine(
         raise EnvironmentError("engine supervisor identity is not verified")
     if operation == "status":
         return cast("dict[str, object]", inspected["_supervisorStatus"])
+    if operation == "security" and inspected.get("nativeControl") is not True:
+        raise EnvironmentError("security handoff requires native supervisor control")
     try:
         status = _lifecycle_request(inspected, operation)
         if inspected.get("nativeControl") is not True:
             status = _lifecycle_request(inspected, "status")
     except (HTTPError, URLError, ValueError) as error:
-        raise EnvironmentError("engine restart did not finish") from error
+        raise EnvironmentError(f"engine {operation} did not finish") from error
     if (
         not isinstance(status, dict)
         or cast("dict[str, object]", status).get("instance") != inspected["instance"]

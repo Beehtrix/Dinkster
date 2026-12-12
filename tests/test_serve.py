@@ -515,6 +515,7 @@ def test_invalid_private_entry_key_refuses_startup(
 def test_machine_access_startup_preserves_project_authentication(
     tmp_path: Path, level: str | None, project_auth: bool, launcher: str
 ) -> None:
+    from dinkster_security.auth import authenticator_from_configuration
     from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_store import library_lock
     from dinkster_supervisor.environment_process import (
@@ -611,6 +612,31 @@ def test_machine_access_startup_preserves_project_authentication(
                 )
                 assert native_status["state"] == "ready"
                 assert native_status["supervisor"] == {"pid": process.pid}
+                auth_path = tmp_path / "auth.toml"
+                original_auth = auth_path.read_text() if project_auth else None
+                if original_auth is not None:
+                    auth_path.write_text("invalid replacement")
+                try:
+                    security = await asyncio.to_thread(
+                        request_process, lifecycle, "startup-test", "security"
+                    )
+                finally:
+                    if original_auth is not None:
+                        auth_path.write_text(original_auth)
+                restored = authenticator_from_configuration(cast(dict, security["authentication"]))
+                if project_auth:
+                    assert restored is not None
+                    reader = await restored.authenticate("reader")
+                    assert reader is not None and reader.allows_in("local", "assets:read")
+                    assert not reader.allows("assets:write")
+                    assert await restored.authenticate("unknown") is None
+                else:
+                    assert restored is None
+                assert security["machineAccess"] == (level or "this-computer-only")
+                assert (
+                    await client.get(base + "/supervisor/security", headers=headers)
+                ).status in {403, 404}
+                assert not (lifecycle / "response.json").exists()
                 assert (
                     await asyncio.to_thread(request_process, lifecycle, "startup-test", "health")
                 )["ok"] is True
@@ -647,6 +673,7 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert await pending == {"idle": True}
                 for instance, operation in (
                     ("wrong-instance", "shutdown"),
+                    ("wrong-instance", "security"),
                     ("startup-test", "execute"),
                 ):
                     with pytest.raises(EnvironmentError):

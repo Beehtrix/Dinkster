@@ -1200,9 +1200,22 @@ def main() -> None:
         listeners: list[socket.socket] = []
 
         async def native_request(operation: str) -> dict[str, object]:
+            from dinkster_security.auth import authentication_configuration
             from dinkster_security.forwarding import CALLER_HEADER, sign_caller
             from dinkster_security.principals import Principal
 
+            if operation == "security":
+                return {
+                    "format": "dinkster.entry-security/1",
+                    "instance": args.instance,
+                    "authentication": authentication_configuration(authenticator),
+                    "machineAccess": entry_args.machine_access,
+                    "forwardedBy": base64.b64encode(forwarded_by).decode("ascii")
+                    if forwarded_by is not None
+                    else None,
+                    "browserBindingPath": str(browser_binding_path),
+                    "userSessionFreshnessSeconds": entry_args.user_session_freshness_seconds,
+                }
             if operation == "status":
                 return _status_document(link, args.instance)
             if operation == "restart":
