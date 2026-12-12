@@ -200,6 +200,7 @@ class JobQueue:
         debug_errors: bool = False,
         redactor: PathRedactor | None = None,
         store: QueuePersistence | None = None,
+        admit_job: Callable[[Job, Sequence[Job]], Awaitable[bool]] | None = None,
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
@@ -225,6 +226,7 @@ class JobQueue:
         self._debug_errors = debug_errors
         self._redactor = redactor if redactor is not None else PathRedactor()
         self._store = store
+        self._admit_job = admit_job
         self._prepare_job = prepare_job
         self._complete_result = complete_result
         self._settle_job = settle_job
@@ -599,7 +601,41 @@ class JobQueue:
                 and len(self._running) < self._max_running
             ):
                 self._pending.sort(key=lambda j: (-j.priority, self._order[j.key]))
-                job = self._pending.pop(0)
+                admitted: Job | None = None
+                for candidate in tuple(self._pending):
+                    if candidate not in self._pending:
+                        continue
+                    if self._admit_job is not None:
+                        try:
+                            ready = await self._admit_job(
+                                candidate, tuple(self._jobs[key] for key in self._running)
+                            )
+                        except Exception as exc:  # noqa: BLE001 - keep other jobs dispatchable
+                            log.exception("job admission failed for %s", candidate.key)
+                            if candidate in self._pending:
+                                self._pending.remove(candidate)
+                                self._finish(
+                                    candidate, "failed", error={"message": self._clean(str(exc))}
+                                )
+                            continue
+                        if not ready:
+                            continue
+                    # Admission may await worker exit. Cancellation, pause and
+                    # concurrency changes during that wait still take effect.
+                    if (
+                        self._closed
+                        or self._paused
+                        or self._maintenance_active
+                        or len(self._running) >= self._max_running
+                    ):
+                        break
+                    if candidate in self._pending:
+                        admitted = candidate
+                        break
+                if admitted is None:
+                    break
+                job = admitted
+                self._pending.remove(job)
                 job.state = "running"
                 job.started_at = time.time()
                 if self._store is not None:

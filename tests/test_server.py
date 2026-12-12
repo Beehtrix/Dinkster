@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -3223,7 +3223,21 @@ def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> No
 def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         reset_sleeper()
-        client = await make_client()
+        admission_checked = asyncio.Event()
+        replacement_started = asyncio.Event()
+        replacement_finished = asyncio.Event()
+
+        async def admit_job(job: Job, running: Sequence[Job]) -> bool:
+            if job.key.job_id == "waiting":
+                admission_checked.set()
+                return not any(other.key.job_id == "holding" for other in running)
+            if job.key.job_id == "cancel-during-admission":
+                replacement_started.set()
+                await replacement_finished.wait()
+            return True
+
+        client = TestClient(TestServer(create_app(make_engine, SCHEMAS, admit_job=admit_job)))
+        await client.start_server()
         queue = client.app[STATE_KEY].queue
         dispatch_checked = asyncio.Event()
         original_clear = queue._wakeup.clear
@@ -3275,7 +3289,56 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
             assert {(j["clientId"], j["jobId"]) for j in jobs} == {("c1", "j1"), ("c2", "other")}
             jobs = (await (await client.get("/api/jobs?clientId=c2")).json())["jobs"]
             assert [(j["clientId"], j["jobId"]) for j in jobs] == [("c2", "other")]
+
+            reset_sleeper()
+            queue.set_max_running(2)
+            body = submit_body(graph, ["n"], jobId="holding")
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            await asyncio.wait_for(Sleeper.entered.wait(), 5)
+            body = submit_body(echo_graph("after replacement"), ["s"], jobId="waiting")
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            await asyncio.wait_for(admission_checked.wait(), 5)
+            status = await (await client.get("/api/queue")).json()
+            assert [j["jobId"] for j in status["queued"]] == ["waiting"]
+            assert [j["jobId"] for j in status["running"]] == ["holding"]
+
+            # A blocked worker does not occupy a slot or block unrelated work.
+            body = submit_body(echo_graph("unaffected"), ["s"], jobId="unaffected")
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            async with asyncio.timeout(5):
+                while (await (await client.get("/api/jobs/c1/unaffected")).json())[
+                    "state"
+                ] != "running":
+                    await asyncio.sleep(0.01)
+            assert (await (await client.get("/api/jobs/c1/waiting")).json())["state"] == "queued"
+            Sleeper.gate.set()
+            async with asyncio.timeout(5):
+                while (await (await client.get("/api/jobs/c1/waiting")).json())[
+                    "state"
+                ] != "completed":
+                    await asyncio.sleep(0.01)
+            assert (await (await client.get("/api/jobs/c1/holding")).json())["state"] == "completed"
+            completed = queue.get("c1", "waiting")
+            assert completed is not None and completed.result is not None
+            assert completed.result.outputs["s"]["out"].resolve() == "AFTER REPLACEMENT"
+
+            body = submit_body(echo_graph(), ["s"], jobId="cancel-during-admission")
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            await asyncio.wait_for(replacement_started.wait(), 5)
+            queue.cancel("c1", "cancel-during-admission")
+            replacement_finished.set()
+            body = submit_body(echo_graph("still serving"), ["s"], jobId="after-cancel")
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            async with asyncio.timeout(5):
+                while (await (await client.get("/api/jobs/c1/after-cancel")).json())[
+                    "state"
+                ] != "completed":
+                    await asyncio.sleep(0.01)
+            cancelled = await (await client.get("/api/jobs/c1/cancel-during-admission")).json()
+            assert cancelled["state"] == "cancelled"
         finally:
+            Sleeper.gate.set()
+            replacement_finished.set()
             await client.close()
 
     run_scenario(scenario())
