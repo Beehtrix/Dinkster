@@ -1994,6 +1994,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
+        worker_starts = write_mount / "worker-starts.txt"
         (write_mount / "existing.safetensors").write_bytes(b"existing model bytes")
         (library / "mounts.toml").write_text(
             "[mounts.read-test]\n"
@@ -2033,6 +2034,8 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "    raise RuntimeError('injected replacement startup failure')\n"
             "with (Path(os.environ['DINKSTER_PACK_SCRATCH']) / 'starts').open('a') as handle:\n"
             "    handle.write('start\\n')\n"
+            f"with Path({str(worker_starts)!r}).open('a') as handle:\n"
+            "    handle.write(Path(os.environ['DINKSTER_PACK_SCRATCH']).name + '\\n')\n"
             "def register_types(registry):\n"
             "    register_asset_type(registry, "
             "MountSnapshotResolver(os.environ['DINKSTER_MOUNTS_SNAPSHOT']))\n"
@@ -2108,6 +2111,20 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "NODES = (Inspect, ReadModel)\n",
             encoding="utf-8",
         )
+        companion = tmp_path / "companion-pack"
+        companion.mkdir()
+        (companion / "dinkster-pack.toml").write_text(
+            (pack / "dinkster-pack.toml")
+            .read_text()
+            .replace("sandbox-probe", "sandbox-companion")
+            .replace("sandboxprobe", "companionprobe")
+            .replace("probe_nodes", "companion_nodes"),
+            encoding="utf-8",
+        )
+        (companion / "companion_nodes.py").write_text(
+            (pack / "probe_nodes.py").read_text().replace("sandboxprobe.", "companionprobe."),
+            encoding="utf-8",
+        )
 
         stderr_path = tmp_path / "serve.stderr"
         stderr_log = stderr_path.open("w", encoding="utf-8")
@@ -2131,12 +2148,14 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 "--no-default-packs",
                 "--pack",
                 str(pack),
+                "--pack",
+                str(companion),
             ],
             cwd=tmp_path,
             env={
                 **os.environ,
                 "DINKSTER_SERVING_PYTHON": sys.executable,
-                "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(pack))),
+                "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(pack), str(companion))),
             },
             stdout=subprocess.DEVNULL,
             stderr=stderr_log,
@@ -2153,10 +2172,14 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                         try:
                             async with session.get(base + "/api/composition") as response:
                                 report = await response.json()
-                            pack_state = report["packs"]["sandbox-probe"]
-                            if pack_state["state"] == "failed":
-                                raise worker_failure(pack_state["error"], stderr_path)
-                            if pack_state["state"] == "announced":
+                            pack_states = [
+                                report["packs"][name]
+                                for name in ("sandbox-probe", "sandbox-companion")
+                            ]
+                            for pack_state in pack_states:
+                                if pack_state["state"] == "failed":
+                                    raise worker_failure(pack_state["error"], stderr_path)
+                            if all(row["state"] == "announced" for row in pack_states):
                                 break
                         except (aiohttp.ClientError, KeyError):
                             pass
@@ -2173,9 +2196,14 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     "clientId": "sandbox-e2e",
                     "jobId": "probe",
                     "graph": graph_to_wire(
-                        Graph(nodes={"probe": GraphNode("sandboxprobe.inspect", {})})
+                        Graph(
+                            nodes={
+                                "probe": GraphNode("sandboxprobe.inspect", {}),
+                                "companion": GraphNode("companionprobe.inspect", {}),
+                            }
+                        )
                     ),
-                    "targets": ["probe"],
+                    "targets": ["probe", "companion"],
                 }
                 async with session.post(base + "/api/jobs", json=job) as response:
                     assert response.status == 202
@@ -2241,6 +2269,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     model_job = {
                         **job,
                         "jobId": name,
+                        "targets": ["probe"],
                         "graph": graph_to_wire(
                             Graph(
                                 nodes={
@@ -2382,7 +2411,10 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     json={"id": "retry-test", "path": str(read_mount)},
                 ) as response:
                     assert response.status == 201, await response.text()
-                (own_scratch / "fail-start").touch()
+                before_failure = worker_starts.read_text().splitlines()
+                assert set(before_failure[-2:]) == {"sandbox-probe", "sandbox-companion"}
+                failure_marker = state / "scratch" / "packs" / before_failure[-1] / "fail-start"
+                failure_marker.touch()
                 for job_id, expected_state in (
                     ("replacement-failure", "failed"),
                     ("replacement-retry", "completed"),
@@ -2404,13 +2436,24 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                                 break
                             await asyncio.sleep(0.01)
                     assert status["state"] == expected_state, status.get("error")
-                    assert not (own_scratch / "fail-start").exists()
+                    assert not failure_marker.exists()
+                    if expected_state == "failed":
+                        assert worker_starts.read_text().splitlines() == [
+                            *before_failure,
+                            before_failure[-2],
+                        ]
                 async with session.get(
                     base + "/api/values?clientId=sandbox-e2e&jobId=replacement-retry"
                     "&nodeId=probe&outputId=report&rendition=text"
                 ) as response:
                     assert response.status == 200, await response.text()
                     assert json.loads(await response.text()) == changed
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=replacement-retry"
+                    "&nodeId=companion&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    assert json.loads(await response.text()) == {**changed, "scratch": "010"}
                 assert process.poll() is None
 
         try:
