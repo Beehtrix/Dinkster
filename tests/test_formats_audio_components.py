@@ -1,4 +1,5 @@
 import io
+from fractions import Fraction
 from pathlib import Path
 from typing import cast
 
@@ -12,10 +13,44 @@ from dinkster_values import (
     AudioWindowReader,
     append_audio_edit,
     audio_from_source,
+    audio_window,
     edit_video,
+    effective_audio_facts,
 )
 from dinkster_values.audio_lazy import LazyAudio
 from dinkster_video_runtime import assemble_video, save_video_stream
+
+
+@pytest.mark.parametrize("samples", [3201, 16001])
+@pytest.mark.parametrize("codec", ["pcm_s16le", "flac"])
+def test_audio_from_video_keeps_the_audio_stream_extent(samples: int, codec: str) -> None:
+    pcm = np.arange(samples * 2, dtype=np.int16).reshape(1, -1)
+    output = io.BytesIO()
+    with av.open(output, "w", format="matroska") as writer:
+        video = writer.add_stream("ffv1", rate=10)
+        video.width, video.height, video.pix_fmt = 16, 16, "bgr0"
+        audio = cast(AudioStream, writer.add_stream(codec, rate=8000))
+        audio.layout = "stereo"
+        for index in range(8):
+            picture = av.VideoFrame.from_ndarray(np.zeros((16, 16, 3), np.uint8), format="rgb24")
+            picture.pts, picture.time_base = index, Fraction(1, 10)
+            writer.mux(video.encode(picture))
+        writer.mux(video.encode())
+        frame = av.AudioFrame.from_ndarray(pcm, format="s16", layout="stereo")
+        frame.sample_rate = 8000
+        frame.pts, frame.time_base = 0, Fraction(1, 8000)
+        writer.mux(audio.encode(frame))
+        writer.mux(audio.encode())
+
+    encoded = output.getvalue()
+    with av.open(io.BytesIO(encoded)) as reader:
+        assert reader.streams.audio[0].duration is None
+    value = audio_from_source(encoded)
+    facts = effective_audio_facts(value)
+    assert facts["frames"] == samples
+    assert facts["duration"] == samples / 8000
+    expected = pcm.reshape(samples, 2).T[None].astype(np.float32) / 32768
+    np.testing.assert_array_equal(audio_window(value, 0, samples + 8000)["waveform"], expected)
 
 
 def test_declared_six_channel_component_audio_encodes_through_shared_windows() -> None:
