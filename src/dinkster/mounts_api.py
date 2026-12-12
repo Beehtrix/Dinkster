@@ -224,7 +224,7 @@ class MountService:
         candidate = self.copy_settings(refresh=False)
         candidate.apply_configuration(configuration.mounts, output_mount=selected)
         if self.restart_for_changes:
-            self.settings_table = candidate
+            self.settings_table.apply_grants(candidate)
         else:
             self.table.apply_configuration(configuration.mounts, output_mount=selected)
             self.settings_table = self.table
@@ -391,7 +391,7 @@ class MountService:
                 if candidate.get(mount_id) is None:
                     candidate.add(mount, source="shared-models")
             if self.restart_for_changes:
-                self.settings_table = candidate
+                self.settings_table.apply_grants(candidate)
                 changed = ()
             else:
                 for row in self.table.descriptors():
@@ -1659,7 +1659,7 @@ async def handle_mount_add(request: web.Request) -> web.Response:
         service.persist()
         raise
     if service.restart_for_changes:
-        service.settings_table = candidate
+        service.settings_table.apply_grants(candidate)
     else:
         service.table.add(mount, source="config")
     service.publish(request.app)
@@ -1718,7 +1718,7 @@ async def handle_mount_access(request: web.Request) -> web.Response:
         candidate.apply_configuration(mounts, output_mount=candidate.output_mount)
         service.persist(candidate, expected_revision=body["revision"])
         if service.restart_for_changes:
-            service.settings_table = candidate
+            service.settings_table.apply_grants(candidate)
         else:
             service.table.apply_configuration(mounts, output_mount=candidate.output_mount)
             service.scan_soon(request.app, mount_id)
@@ -1763,7 +1763,7 @@ async def handle_mount_remove(request: web.Request) -> web.Response:
     except MountsError as exc:
         return _folder_error(exc, invalid_status=409)
     if service.restart_for_changes:
-        service.settings_table = candidate
+        service.settings_table.apply_grants(candidate)
     else:
         service.table.remove(mount_id)
     service.refresh_resolution_store()
@@ -1849,7 +1849,7 @@ async def handle_output_mount_update(request: web.Request) -> web.Response:
     except MountsError as exc:
         return _folder_error(exc)
     if service.restart_for_changes:
-        service.settings_table = candidate
+        service.settings_table.apply_grants(candidate)
     else:
         service.table.select_output_mount(mount_id)
     service.publish(request.app)

@@ -3949,6 +3949,7 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             assert isinstance(selected, LocalAssetRef)
             assert selected.read_bytes() == b"pending submission"
             assert table.resolve_local(selected.binding) is None
+            submitting_resolver, _ = service.submission_assets("default")
             response = await client.put(
                 "/api/mounts/projects/default",
                 json={"mounts": ["next"], "outputMount": None},
@@ -3962,6 +3963,13 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             removed = await response.json()
             assert removed["restartRequired"] is True
             assert removed["pendingRemovals"] == ["old"]
+            (tmp_path / "next" / "late.bin").write_bytes(b"overlapping submission")
+            overlapping = submitting_resolver.bind_name("late.bin", "media/model3d")
+            assert isinstance(overlapping, LocalAssetRef)
+            assert (
+                replace(overlapping, resolver=service.settings_table).read_bytes()
+                == b"overlapping submission"
+            )
             assert (
                 replace(selected, resolver=service.settings_table).read_bytes()
                 == b"pending submission"
@@ -3991,6 +3999,7 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             resolver = MountSnapshotResolver(snapshot)
             assert resolver.resolve(old_digest) is None
             assert replace(selected, resolver=resolver).read_bytes() == b"pending submission"
+            assert replace(overlapping, resolver=resolver).read_bytes() == b"overlapping submission"
             assert table.ref("mounts/kept/file.bin").read_bytes() == b"kept"
             assert resolver.resolve(digest_bytes(b"kept")) == tmp_path / "kept" / "file.bin"
             table.scan("next")
