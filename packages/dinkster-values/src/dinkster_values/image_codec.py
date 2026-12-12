@@ -102,8 +102,10 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
     if not isinstance(value, Mapping):
         raise ValueError("media semantics must be an object")
     metadata = dict(cast("Mapping[str, object]", value))
-    if set(metadata) - {"alpha", "color", "polarity", "semantic"}:
+    if set(metadata) - {"alpha", "color", "polarity", "semantic", "preserve_precision"}:
         raise ValueError("unknown media semantic field")
+    if "preserve_precision" in metadata and type(metadata["preserve_precision"]) is not bool:
+        raise ValueError("preserve_precision must be a bool")
     alpha = metadata.get("alpha")
     if alpha is not None:
         if alpha not in ("straight", "premultiplied", "none"):
@@ -116,6 +118,8 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
     if "color" in metadata:
         color = image_color(metadata["color"])
         metadata["color"] = color
+        if cast(int, color.get("bit_depth", 8)) > 10 or color["transfer"] in (16, 18):
+            metadata["preserve_precision"] = True
         if color == _DEFAULT_COLOR:
             metadata.pop("color")
     if "polarity" in metadata:
@@ -142,7 +146,10 @@ def _shape(obj: object) -> tuple[int, ...]:
 
 def media_semantics(obj: object) -> dict[str, object]:
     """Explicit semantics of this object; array operations do not infer new claims."""
-    return _canonical_semantics(getattr(obj, "_dinkster_media", {}), _shape(obj))
+    metadata = _canonical_semantics(getattr(obj, "_dinkster_media", {}), _shape(obj))
+    if storage_dtype(obj) in ("uint16", "float64"):
+        metadata["preserve_precision"] = True
+    return metadata
 
 
 def _annotate(obj: object, metadata: Mapping[str, object]) -> Any:
@@ -159,18 +166,38 @@ def _annotate(obj: object, metadata: Mapping[str, object]) -> Any:
 
 
 def annotate_image(
-    obj: object, *, alpha: str | None = None, color: Mapping[str, object] | None = None
+    obj: object,
+    *,
+    alpha: str | None = None,
+    color: Mapping[str, object] | None = None,
+    preserve_precision: bool | None = None,
 ) -> Any:
     metadata = media_semantics(obj)
     if alpha is not None:
         metadata["alpha"] = alpha
     if color is not None:
         metadata["color"] = dict(color)
+    if preserve_precision is not None:
+        metadata["preserve_precision"] = (
+            metadata.get("preserve_precision") is True or preserve_precision
+        )
     return _annotate(obj, metadata)
 
 
-def annotate_mask(obj: object, *, polarity: str = "coverage", semantic: str = "selection") -> Any:
-    return _annotate(obj, {"polarity": polarity, "semantic": semantic})
+def annotate_mask(
+    obj: object,
+    *,
+    polarity: str = "coverage",
+    semantic: str = "selection",
+    preserve_precision: bool | None = None,
+) -> Any:
+    metadata = media_semantics(obj)
+    metadata.update(polarity=polarity, semantic=semantic)
+    if preserve_precision is not None:
+        metadata["preserve_precision"] = (
+            metadata.get("preserve_precision") is True or preserve_precision
+        )
+    return _annotate(obj, metadata)
 
 
 def copy_media_semantics(source: object, result: object) -> Any:
@@ -379,8 +406,14 @@ def _resident_array_meta(obj: object, *, mask: bool) -> dict[str, object]:
 def _array_meta(
     shape: tuple[int, ...], dtype: str, semantics: Mapping[str, object], *, mask: bool
 ) -> dict[str, object]:
+    precision = (
+        {"preserve_precision": semantics["preserve_precision"]}
+        if "preserve_precision" in semantics
+        else {}
+    )
     if mask:
         return {
+            **precision,
             "shape": shape,
             "dtype": dtype,
             "polarity": semantics.get("polarity", "coverage"),
@@ -388,6 +421,7 @@ def _array_meta(
         }
     channels = shape[-1] if len(shape) in (3, 4) else 1
     return {
+        **precision,
         "shape": shape,
         "dtype": dtype,
         "channels": {
@@ -597,6 +631,9 @@ def merge_image_batches(batches: Sequence[object]) -> object:
         result,
         alpha="premultiplied" if premultiplied else None,
         color=color,
+        preserve_precision=True
+        if any(meta.get("preserve_precision") is True for meta in semantics)
+        else None,
     )
 
 

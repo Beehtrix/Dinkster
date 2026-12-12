@@ -80,6 +80,7 @@ def test_decode_image_components_preserves_rgb_rgba_and_odd_width(tmp_path: Path
         decoded = decode_image_components(_asset(path))
 
         assert isinstance(decoded, ImageComponents)
+        assert decoded.preserve_precision is False
         assert decoded.pixels.dtype == np.float32
         np.testing.assert_array_equal(decoded.pixels, pixels[..., :3].astype(np.float32) / 255)
         if expected_alpha is None:
@@ -96,6 +97,7 @@ def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path)
 
     decoded = decode_image_components(_asset(path))
 
+    assert decoded.preserve_precision is True
     assert decoded.pixels.dtype == np.float32
     np.testing.assert_allclose(
         decoded.pixels,

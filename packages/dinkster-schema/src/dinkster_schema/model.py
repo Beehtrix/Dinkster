@@ -1257,6 +1257,7 @@ class InputSpec:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
+    preserve_precision: bool = False
     adjacent_to: str | None = None
     socketless: bool = False
     """Presentation-only label for this input; empty means "derive from the
@@ -1314,6 +1315,8 @@ class InputSpec:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
         if type(self.accepts_list) is not bool:
             raise ValueError(f"input {self.id}: accepts_list must be a bool")
+        if type(self.preserve_precision) is not bool:
+            raise ValueError(f"input {self.id}: preserve_precision must be a bool")
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)
@@ -1499,9 +1502,13 @@ class OutputSpec:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
+    preserve_precision: bool = True
+    """Unknown outputs keep their precision; display-image producers may opt into compaction."""
 
     def __post_init__(self) -> None:
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
+        if type(self.preserve_precision) is not bool:
+            raise ValueError(f"output {self.id}: preserve_precision must be a bool")
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
         if self.represents is not None and not isinstance(

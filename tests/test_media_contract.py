@@ -258,6 +258,7 @@ def test_semantic_codec_and_shared_memory_roundtrip(mask: bool, monkeypatch) -> 
         {"color": {"primaries": -1, "transfer": 13, "range": 2}},
         {"color": {"primaries": "sRGB", "transfer": "sRGB", "range": "full"}},
         {"polarity": "opacity"},
+        {"preserve_precision": "true"},
         {"unknown": "value"},
     ],
 )
@@ -301,7 +302,7 @@ def test_merge_preserves_semantics_and_normalizes_mixed_alpha_modes() -> None:
     mixed = merge_image_batches(
         [image, annotate_image(np.ones((1, 2, 2, 3), dtype=np.float32), color=color)]
     )
-    assert media_semantics(mixed) == {"color": color}
+    assert media_semantics(mixed) == {"color": color, "preserve_precision": True}
     np.testing.assert_array_equal(np.asarray(mixed)[0, ..., :3], 1)
     np.testing.assert_array_equal(np.asarray(mixed)[0, ..., 3], 0.5)
     np.testing.assert_array_equal(np.asarray(mixed)[1], 1)
@@ -417,6 +418,7 @@ class SemanticSource(Node):
                 np.full((1, 8, 8), 0.75, dtype=np.float32),
                 polarity="transparency",
                 semantic="alpha",
+                preserve_precision=True,
             ),
         )
 
@@ -436,6 +438,78 @@ class SemanticPass(Node):
 
 
 SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
+
+
+@pytest.mark.parametrize("protected_input", ["image", "mask"])
+def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_input):
+    image = annotate_image(
+        np.full((1, 2, 3, 3), 0.5012345, dtype=np.float32),
+        preserve_precision=protected_input == "image",
+    )
+    mask = annotate_mask(
+        np.full((1, 2, 3), 0.4321098, dtype=np.float32),
+        preserve_precision=protected_input == "mask",
+    )
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.precision-source",
+                outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
+            )
+
+        @classmethod
+        def execute(cls):
+            return cls.outputs(image=image, mask=mask)
+
+    class Edit(Node):
+        @classmethod
+        def define_schema(cls):
+            return NodeSchema(
+                node_type="test.precision-edit",
+                inputs=(
+                    InputSpec("image", IMAGE, alpha_policy="create_if_missing"),
+                    InputSpec("mask", MASK),
+                ),
+                outputs=(OutputSpec("image", IMAGE), OutputSpec("mask", MASK)),
+            )
+
+        @classmethod
+        def execute(cls, image, mask):
+            return cls.outputs(image=np.asarray(image).copy(), mask=np.asarray(mask).copy())
+
+    async def scenario():
+        registry = TypeRegistry()
+        register_semantic_types(registry)
+        nodes = (Source, Edit)
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        graph = Graph(
+            nodes={
+                "source": GraphNode("test.precision-source"),
+                "edit": GraphNode(
+                    "test.precision-edit",
+                    {"image": Link("source", "image"), "mask": Link("source", "mask")},
+                ),
+            }
+        )
+        for cached in (False, True):
+            result = await engine.run(graph, ["edit"])
+            assert ("edit" in result.cached) == cached
+            for value in result.outputs["edit"].values():
+                assert value.meta.get("preserve_precision") is True
+                assert media_semantics(value.resolve())["preserve_precision"] is True
+            pixels = np.asarray(result.outputs["edit"]["image"].resolve())
+            np.testing.assert_array_equal(pixels[..., :3], image)
+            np.testing.assert_array_equal(pixels[..., 3], 1)
+            np.testing.assert_array_equal(result.outputs["edit"]["mask"].resolve(), mask)
+
+    run_scenario(scenario())
 
 
 def register_semantic_types(registry: TypeRegistry) -> None:

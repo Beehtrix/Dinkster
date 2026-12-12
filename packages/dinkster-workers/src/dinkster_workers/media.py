@@ -15,6 +15,7 @@ from dinkster_values import (
     ValueMeta,
     annotate_image,
     annotate_mask,
+    copy_media_semantics,
     image_array_meta,
     iter_value_tree,
     list_children,
@@ -131,7 +132,7 @@ def apply_alpha_policy(
         result = np.concatenate(
             (array, np.ones((*array.shape[:-1], 1), dtype=array.dtype)), axis=-1
         )
-    return annotate_image(result, color=cast("Any", media_semantics(obj).get("color")))
+    return copy_media_semantics(obj, result)
 
 
 def prepare_media_output(
@@ -152,6 +153,12 @@ def prepare_media_output(
     is_mask = type_id == MASK_TYPE
     if (not is_image and not is_mask) or not hasattr(result, "shape"):
         return result
+    preserve_precision = any(
+        value.meta.get("preserve_precision") is True
+        for root in inputs.values()
+        for value in iter_value_tree(root)
+        if value.type_id in (IMAGE_TYPE, MASK_TYPE)
+    )
     explicit = hasattr(result, "_dinkster_media")
     inherited: dict[str, object] = {}
     sources: list[dict[str, object]] = []
@@ -182,15 +189,25 @@ def prepare_media_output(
         polarity = spec.mask_polarity or current.get("polarity", "coverage")
         semantic = spec.mask_semantic or current.get("semantic", "selection")
         metadata = mask_array_meta(result)
-        if polarity == metadata["polarity"] and semantic == metadata["semantic"]:
+        if (
+            polarity == metadata["polarity"]
+            and semantic == metadata["semantic"]
+            and (not preserve_precision or metadata.get("preserve_precision") is True)
+        ):
             return result
-        return annotate_mask(result, polarity=cast("str", polarity), semantic=cast("str", semantic))
+        return annotate_mask(
+            result,
+            polarity=cast("str", polarity),
+            semantic=cast("str", semantic),
+            preserve_precision=True if preserve_precision else None,
+        )
     if explicit or not inherited:
-        return result
+        return annotate_image(result, preserve_precision=True) if preserve_precision else result
     shape = cast("Any", result).shape
     alpha = inherited.get("alpha") if shape[-1] in (2, 4) else None
     return annotate_image(
         result,
         alpha=cast("str", alpha) if alpha in ("straight", "premultiplied") else None,
         color=cast("Mapping[str, object] | None", inherited.get("color")),
+        preserve_precision=True if preserve_precision else None,
     )

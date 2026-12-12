@@ -21,6 +21,7 @@ class ReadableImageSource(Protocol):
 class ImageComponents:
     pixels: np.ndarray
     alpha: np.ndarray | None
+    preserve_precision: bool = True
 
 
 def _rotation_quadrant(frame: Any) -> int:
@@ -214,6 +215,8 @@ def _iter_components(
         quadrant = _rotation_quadrant(frame)
         if quadrant:
             image = np.rot90(image, k=quadrant, axes=(0, 1)).copy()
-        yield ImageComponents(image[..., :3], image[..., -1:] if alpha else None)
+        yield ImageComponents(
+            image[..., :3], image[..., -1:] if alpha else None, preserve_precision=not byte_format
+        )
     if not found_frame:
         raise ValueError("image source contains no decodable frame")

@@ -763,6 +763,8 @@ def _media_policy_to_wire(spec: InputSpec | OutputSpec, wire_version: int) -> di
         result["maskPolarity"] = spec.mask_polarity
     if spec.mask_semantic is not None:
         result["maskSemantic"] = spec.mask_semantic
+    if spec.preserve_precision != isinstance(spec, OutputSpec):
+        result["preservePrecision"] = spec.preserve_precision
     return result
 
 
@@ -775,6 +777,11 @@ def _media_policy_from_wire(entry: dict[str, Any], wire_version: int) -> dict[st
         "mask_semantic": _expect_str(entry["maskSemantic"], "maskSemantic")
         if "maskSemantic" in entry
         else None,
+        **(
+            {"preserve_precision": _expect_bool(entry["preservePrecision"], "preservePrecision")}
+            if "preservePrecision" in entry
+            else {}
+        ),
     }
 
 
