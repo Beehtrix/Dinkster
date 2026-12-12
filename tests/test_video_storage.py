@@ -310,3 +310,30 @@ def test_pcm16_components_encode_like_normalized_audio(
         )
         results.append(decoded["waveform"])
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("container", ["mp4", "mov"])
+@pytest.mark.parametrize(
+    "rate,count,frames",
+    [(48000, 96006, 25), (48000, 98000, 25), (44100, 88205, 25), (8000, 16000, 24)],
+)
+def test_saved_audio_duration_retains_partial_millisecond(
+    container: str, rate: int, count: int, frames: int
+) -> None:
+    images = np.full((26, 16, 16, 3), 128, np.uint8)
+    waveform = (np.sin(np.arange(count) * 2 * np.pi * 440 / rate) * 0.25).astype(np.float32)
+    audio = {"waveform": waveform[None, None, :], "sample_rate": rate}
+    output = io.BytesIO()
+    save_video_stream(
+        assemble_video(images, fps=12, audio=audio),
+        output,
+        container=container,
+        crf=0,
+        trim_to_audio=True,
+    )
+    output.seek(0)
+    with av.open(output, mode="r") as saved:
+        track = saved.streams.audio[0]
+        assert track.duration is not None and track.time_base is not None
+        assert track.duration * track.time_base == Fraction(count, rate)
+        assert len(list(saved.decode(video=0))) == frames

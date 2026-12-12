@@ -1338,6 +1338,16 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
     return safe
 
 
+def _set_movie_timescale(output: Any) -> None:
+    if output.format.name not in ("mp4", "mov") or not output.streams.audio:
+        return
+    # Edit-list durations use the movie clock, not the audio stream clock.
+    # Represent whole samples and milliseconds exactly when the common clock
+    # fits FFmpeg's int32 limit; otherwise use its finest supported clock.
+    timescale = math.lcm(1000, *(stream.rate for stream in output.streams.audio))
+    output.options["movie_timescale"] = str(min(timescale, 2**31 - 1))
+
+
 def _copy_packets(
     segments: list[_Segment], output: Any, tags: Mapping[str, str], *, video_only: bool = False
 ) -> Generator[tuple[Fraction, Any]]:
@@ -1360,6 +1370,8 @@ def _copy_packets(
                 output.metadata.update(source.metadata)
                 output.metadata.update(tags)
                 streams = [output.add_stream_from_template(s) for s in incoming]
+                if not video_only:
+                    _set_movie_timescale(output)
             destinations = {s.index: target for s, target in zip(incoming, streams, strict=True)}
             for packet in source.demux():
                 if not packet.size or packet.stream.index not in destinations:
@@ -1726,6 +1738,7 @@ def save_video_stream(
                     for s in incoming.streams
                     if s.type in ("video", "audio")
                 }
+                _set_movie_timescale(outgoing)
                 for packet in incoming.demux():
                     if packet.dts is not None and packet.stream.index in streams:
                         packet.stream = streams[packet.stream.index]
@@ -2107,6 +2120,7 @@ def save_video_stream(
                     rate=audio.rate,
                 )
             )
+        _set_movie_timescale(output)
         frame_intervals: dict[Fraction, Fraction] = {}
 
         def mux_packet(index: int, packet: Any) -> None:
