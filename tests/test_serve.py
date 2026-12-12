@@ -517,8 +517,15 @@ def test_machine_access_startup_preserves_project_authentication(
 ) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_store import library_lock
+    from dinkster_supervisor.environment_process import (
+        prepare_process,
+        process_document,
+        request_process,
+    )
+    from dinkster_supervisor.environment_state import EnvironmentError
 
     supervised = launcher != "direct"
+    lifecycle = tmp_path / "process"
     policy = MachineAccessPolicy(path=Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3")
     key_id, key = policy.create_key("machine-person")
     port = free_port()
@@ -549,10 +556,17 @@ def test_machine_access_startup_preserves_project_authentication(
             *command[3:],
         ]
     if supervised:
+        prepare_process(lifecycle, "startup-test")
         command = [
             sys.executable,
             "-m",
             "dinkster_supervisor.supervisor",
+            "--process-state",
+            str(lifecycle),
+            "--instance",
+            "startup-test",
+            "--shutdown-token",
+            "startup-shutdown",
             "--host",
             "0.0.0.0",
             "--port",
@@ -592,6 +606,61 @@ def test_machine_access_startup_preserves_project_authentication(
             if supervised:
                 status = await client.get(base + "/supervisor/status", headers=headers)
                 assert status.status == (403 if level == "locked" else 200)
+                native_status = await asyncio.to_thread(
+                    request_process, lifecycle, "startup-test", "status"
+                )
+                assert native_status["state"] == "ready"
+                assert native_status["supervisor"] == {"pid": process.pid}
+                assert (
+                    await asyncio.to_thread(request_process, lifecycle, "startup-test", "health")
+                )["ok"] is True
+                assert await asyncio.to_thread(
+                    request_process, lifecycle, "startup-test", "idle"
+                ) == {"idle": True}
+                if launcher == "supervised" and project_auth and level == "locked":
+                    from filelock import FileLock
+
+                    with FileLock(lifecycle / ".request.lock", timeout=0):
+                        await asyncio.sleep(0.1)
+                        response = await client.get(
+                            base + "/supervisor/status",
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=1),
+                        )
+                        assert response.status == 403
+                        await asyncio.sleep(5.1)
+                    assert (
+                        await asyncio.to_thread(
+                            request_process, lifecycle, "startup-test", "status"
+                        )
+                    )["state"] == "ready"
+                    response_path = lifecycle / "response.json"
+                    response_path.mkdir()
+                    pending = asyncio.create_task(
+                        asyncio.to_thread(request_process, lifecycle, "startup-test", "idle")
+                    )
+                    try:
+                        await asyncio.sleep(0.2)
+                        assert (await client.get(base + "/api/health")).status == 200
+                    finally:
+                        response_path.rmdir()
+                    assert await pending == {"idle": True}
+                for instance, operation in (
+                    ("wrong-instance", "shutdown"),
+                    ("startup-test", "restart"),
+                ):
+                    with pytest.raises(EnvironmentError):
+                        await asyncio.to_thread(request_process, lifecycle, instance, operation)
+                if level == "locked":
+                    shutdown = await client.post(
+                        base + "/supervisor/shutdown",
+                        headers=headers
+                        | {
+                            "X-Dinkster-Instance": "startup-test",
+                            "X-Dinkster-Shutdown-Token": "startup-shutdown",
+                        },
+                    )
+                    assert shutdown.status == 403
                 restarted = await client.post(base + "/supervisor/engine/restart", headers=headers)
                 assert restarted.status == status.status
                 if status.status == 200:
@@ -636,6 +705,12 @@ def test_machine_access_startup_preserves_project_authentication(
                 base + "/api/nodes", headers={"Authorization": f"Bearer {key}"}
             )
             assert revoked.status == 401
+            if supervised:
+                assert await asyncio.to_thread(
+                    request_process, lifecycle, "startup-test", "shutdown"
+                ) == {"state": "stopping"}
+                assert await asyncio.to_thread(process.wait, timeout=30) == 0
+                assert process_document(lifecycle)["state"] == "stopped"
 
     try:
         run_scenario(scenario())

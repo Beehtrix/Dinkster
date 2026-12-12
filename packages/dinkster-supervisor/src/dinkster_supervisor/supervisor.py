@@ -654,12 +654,15 @@ class EngineProcess:
 
 
 async def _handle_status(request: web.Request) -> web.Response:
-    status = request.app[LINK_KEY].status_wire()
+    return web.json_response(_status_document(request.app[LINK_KEY], request.app[INSTANCE_KEY]))
+
+
+def _status_document(link: EngineLink, instance: str | None) -> dict[str, object]:
+    status = link.status_wire()
     status["supervisor"] = {"pid": os.getpid()}
-    instance = request.app[INSTANCE_KEY]
     if instance is not None:
         status["instance"] = instance
-    return web.json_response(status)
+    return status
 
 
 async def _handle_supervisor_unknown(request: web.Request) -> web.Response:
@@ -1193,7 +1196,45 @@ def main() -> None:
         app.on_shutdown.append(stop_engine)
         runner = web.AppRunner(app, access_log_class=SupervisorAccessLogger)
         maintenance: asyncio.Task[None] | None = None
+        control: asyncio.Task[None] | None = None
         listeners: list[socket.socket] = []
+
+        async def native_request(operation: str) -> dict[str, object]:
+            from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+            from dinkster_security.principals import Principal
+
+            if operation == "status":
+                return _status_document(link, args.instance)
+            if operation == "shutdown":
+                stopped.set()
+                return {"state": "stopping"}
+            if link.state != "ready":
+                raise ValueError("engine is not ready")
+            target = "/api/health" if operation == "health" else "/api/queue/idle"
+            headers = {
+                CALLER_HEADER: sign_caller(
+                    entry_signer,
+                    Principal("supervisor-lifecycle", {"local": frozenset({"queue:control"})}),
+                    method="GET",
+                    target=target,
+                    local_to_machine=False,
+                    machine_access_enabled=True,
+                )
+            }
+            try:
+                async with app[SESSION_KEY].get(
+                    link.base_url + target,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=2),
+                    allow_redirects=False,
+                ) as response:
+                    response.raise_for_status()
+                    body = await response.json()
+                    if not isinstance(body, dict):
+                        raise ValueError("invalid engine lifecycle response")
+                    return cast("dict[str, object]", body)
+            except aiohttp.ClientError as exc:
+                raise ValueError("engine lifecycle request failed") from exc
 
         def bind_listeners(port: int) -> list[socket.socket]:
             return (
@@ -1286,6 +1327,15 @@ def main() -> None:
                     await web.SockSite(runner, bound, ssl_context=tls_context).start()
             else:
                 await web.TCPSite(runner, args.host, args.port).start()
+            if args.process_state is not None:
+                from .environment_process import serve_process_requests
+
+                control = asyncio.create_task(
+                    serve_process_requests(
+                        args.process_state, args.instance, stopped, native_request
+                    )
+                )
+                control.add_done_callback(lambda _: stopped.set())
             if args.environment_root is not None:
                 from .environment_collection import maintain_generations
 
@@ -1296,8 +1346,10 @@ def main() -> None:
         finally:
             stopped.set()
             try:
-                if maintenance is not None:
-                    await maintenance
+                failures = await asyncio.gather(
+                    *(task for task in (control, maintenance) if task is not None),
+                    return_exceptions=True,
+                )
             finally:
                 try:
                     await runner.cleanup()
@@ -1309,6 +1361,9 @@ def main() -> None:
                             bound.close()
             if args.process_state is not None:
                 complete_process(args.process_state, args.instance, descendants=family.proven)
+            for failure in failures:
+                if isinstance(failure, BaseException):
+                    raise failure
 
     with family, tempfile.TemporaryDirectory(prefix="dinkster-browser-") as browser_directory:
         if args.process_state is None:

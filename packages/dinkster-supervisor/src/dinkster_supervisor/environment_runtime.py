@@ -34,6 +34,7 @@ from .environment_process import (
     prepare_process,
     process_document,
     process_state,
+    request_process,
 )
 from .environment_sandbox import (
     internet_addresses,
@@ -455,6 +456,7 @@ def _start_engine(
         "pid": 0,
         "url": url,
         "state": "starting",
+        "nativeControl": True,
         "_processState": lifecycle,
         "sandboxPacks": sandbox_packs,
         "packSelection": pack_selection,
@@ -720,10 +722,7 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
         "X-Dinkster-Shutdown-Token": cast("str", inspected["shutdownToken"]),
     }
     try:
-        shutdown_url = cast("str", inspected["url"]) + "/supervisor/shutdown"
-        _request(
-            shutdown_url, method="POST", headers=headers, listener=inspected.get("publicListener")
-        )
+        _lifecycle_request(inspected, "shutdown", headers=headers)
     except (HTTPError, URLError, ValueError):
         # GracefulExit may close the listener before an HTTP response reaches us.
         pass
@@ -983,10 +982,7 @@ def require_idle(root: Path) -> None:
         if not _identity_matches(inspected) or inspected["state"] != "ready":
             raise EnvironmentError("cannot verify an engine is idle")
         try:
-            queue = _request(
-                cast("str", inspected["url"]) + "/api/queue/idle",
-                listener=inspected.get("publicListener"),
-            )
+            queue = _lifecycle_request(inspected, "idle")
         except (HTTPError, URLError, ValueError) as exc:
             raise EnvironmentError("cannot verify an engine is idle") from exc
         if not isinstance(queue, dict):
@@ -1172,6 +1168,7 @@ def _parse_record(path: Path) -> dict[str, object]:
         or type(pid) is not int
         or pid < 0
         or type(record.get("sandboxPacks", False)) is not bool
+        or type(record.get("nativeControl", False)) is not bool
     ):
         raise EnvironmentError(f"runtime record {path.name} is invalid")
     record["_processState"] = _process_directory(path, instance)
@@ -1227,10 +1224,7 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
             port=port, url=PublicListener.read(record.get("publicListener", {})).url(port)
         )
     try:
-        status = _request(
-            cast("str", inspected["url"]) + "/supervisor/status",
-            listener=inspected.get("publicListener"),
-        )
+        status = _lifecycle_request(inspected, "status")
     except (HTTPError, URLError, ValueError):
         inspected["state"] = "failed"
         return inspected
@@ -1277,9 +1271,7 @@ def _health_is_ready(record: dict[str, object]) -> bool:
     if not _identity_matches(record):
         return False
     try:
-        health = _request(
-            cast("str", record["url"]) + "/api/health", listener=record.get("publicListener")
-        )
+        health = _lifecycle_request(record, "health")
     except (HTTPError, URLError, ValueError):
         return False
     return (
@@ -1362,6 +1354,30 @@ def _public_row(record: dict[str, object]) -> dict[str, object]:
         {key: record[key] for key in ("name", "generation", "state", "url", "gpus")}
         | ({"sandboxPacks": True} if record.get("sandboxPacks") is True else {})
         | ({"runtimeOffline": True} if record.get("runtimeOffline") is True else {})
+    )
+
+
+def _lifecycle_request(
+    record: dict[str, object], operation: str, *, headers: dict[str, str] | None = None
+) -> object:
+    if record.get("nativeControl") is True:
+        try:
+            return request_process(
+                cast("Path", record["_processState"]), cast("str", record["instance"]), operation
+            )
+        except (EnvironmentError, OSError) as exc:
+            raise URLError(str(exc)) from exc
+    paths = {
+        "status": "/supervisor/status",
+        "health": "/api/health",
+        "idle": "/api/queue/idle",
+        "shutdown": "/supervisor/shutdown",
+    }
+    return _request(
+        cast("str", record["url"]) + paths[operation],
+        method="POST" if operation == "shutdown" else "GET",
+        headers=headers,
+        listener=record.get("publicListener"),
     )
 
 

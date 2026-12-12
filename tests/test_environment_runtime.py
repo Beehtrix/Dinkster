@@ -1989,28 +1989,45 @@ def test_development_frontend_refuses_unsafe_saved_selection_before_start(
 
 
 @pytest.mark.parametrize(
-    ("redirecting_launcher", "health_body_timeout"),
+    ("redirecting_launcher", "private_entry"),
     [(False, False), (True, False), (False, True)],
 )
 def test_start_status_idempotence_and_stop(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     redirecting_launcher: bool,
-    health_body_timeout: bool,
+    private_entry: bool,
 ) -> None:
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, ENTRY_PUBLIC_KEY_ENV, sign_caller
+    from dinkster_security.principals import Principal
+
     monkeypatch.setattr(
         "dinkster_supervisor.environment_runtime.secrets.token_urlsafe", lambda _: "-token"
     )
-    if health_body_timeout:
-        original_read = http.client.HTTPResponse.read
+    entry = Ed25519PrivateKey.generate()
+    if private_entry:
+        monkeypatch.setenv(
+            ENTRY_PUBLIC_KEY_ENV, base64.b64encode(entry.public_key().public_bytes_raw()).decode()
+        )
 
-        def read(response, *args, **kwargs):
-            if response.geturl().endswith("/api/health"):
-                monkeypatch.setattr(http.client.HTTPResponse, "read", original_read)
-                raise TimeoutError("health response body stalled")
-            return original_read(response, *args, **kwargs)
+    def request(path: str) -> Request:
+        headers = {}
+        if private_entry:
+            headers[CALLER_HEADER] = sign_caller(
+                entry,
+                Principal(
+                    "entry-reader", {}, machine_permissions=frozenset({"see-machine-details"})
+                ),
+                method="GET",
+                target=path,
+                local_to_machine=False,
+                machine_access_enabled=True,
+            )
+        return Request(f"http://127.0.0.1:{port}{path}", headers=headers)
 
-        monkeypatch.setattr(http.client.HTTPResponse, "read", read)
     if redirecting_launcher:
         launcher = tmp_path / "launcher.py"
         launcher.write_text(
@@ -2047,12 +2064,19 @@ def test_start_status_idempotence_and_stop(
             "url": f"http://127.0.0.1:{port}",
             "gpus": ["0", "GPU-aB12"],
         }
-        with urlopen(f"http://127.0.0.1:{port}/api/environment?probe=cuda") as response:  # noqa: S310
+        with urlopen(request("/api/environment?probe=cuda")) as response:  # noqa: S310
             assert json.loads(response.read()) == {"cuda": "0,GPU-aB12"}
-        with urlopen(f"http://127.0.0.1:{port}/api/generation") as response:  # noqa: S310
-            assert json.loads(response.read()) == {"generation": str(tmp_path / "builds/1")}
-        with urlopen(f"http://127.0.0.1:{port}/supervisor/status") as response:  # noqa: S310
+        with urlopen(request("/supervisor/status")) as response:  # noqa: S310
             supervisor_pid = json.loads(response.read())["supervisor"]["pid"]
+        if private_entry:
+            from urllib.error import HTTPError
+
+            with pytest.raises(HTTPError) as denied:
+                urlopen(f"http://127.0.0.1:{port}/supervisor/status")  # noqa: S310
+            assert denied.value.code == 403
+        else:
+            with urlopen(f"http://127.0.0.1:{port}/api/generation") as response:  # noqa: S310
+                assert json.loads(response.read()) == {"generation": str(tmp_path / "builds/1")}
         persisted = json.loads((tmp_path / "runtime/1/main.json").read_bytes())
         assert persisted["pid"] == supervisor_pid and supervisor_pid > 0
         with monkeypatch.context() as patch:
@@ -2071,7 +2095,7 @@ def test_start_status_idempotence_and_stop(
     stopped = engine_status(tmp_path)[0]
     assert stopped["state"] == "stopped"
     assert stopped["gpus"] == ["0", "GPU-aB12"]
-    if sys.platform == "linux" and not redirecting_launcher and not health_body_timeout:
+    if sys.platform == "linux" and not redirecting_launcher and not private_entry:
         (tmp_path / "builds/1/base-manifest.json").write_text(
             json.dumps({"amd": {"minimumDriver": "6.8"}})
         )

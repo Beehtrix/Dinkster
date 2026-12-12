@@ -53,7 +53,9 @@ chain; its names must cover the public hostname clients
 use. Clients must trust its issuing CA (or explicitly trust a self-signed
 certificate). HTTPS is the only public protocol when TLS is configured:
 there is no cleartext fallback. Missing, unreadable, or mismatched TLS files
-fail startup. Managed lifecycle probes trust the configured certificate
+fail startup. Native lifecycle clients use the private process-state directory,
+so public authentication and Locked do not prevent local startup and cleanup.
+For an older running supervisor, the client trusts the configured certificate
 rather than requiring its DNS names to include the numeric interface address.
 Certificate paths, not private key contents, are saved in environment settings.
 
@@ -862,6 +864,9 @@ Per-instance process receipts are private runtime state under
 the instance, lifecycle state and supervisor PID. A launch guard holds the
 directory's OS lock through child cleanup. Recovery may cancel a still-pending
 launch under that lock; a delayed supervisor then exits without an engine.
+Native status, readiness, idle checks and shutdown use instance-bound requests
+in this directory. They open no network listener and grant no public HTTP
+exception. Only the OS owner with access to this private state can use them.
 The supervisor writes a stopped receipt only after cleanup, so interruption
 of the updater before its own record write cannot erase shutdown evidence.
 A stopped receipt must also carry `descendantsStopped: true` for collection.

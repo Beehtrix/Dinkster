@@ -2,15 +2,108 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
+from uuid import uuid4
 
 from filelock import FileLock
 
 from .environment_state import EnvironmentError, read_document, write_document, writer_lock
+
+
+def request_process(directory: Path, instance: str, operation: str) -> dict[str, object]:
+    """Use the OS-owned process directory, never the public HTTP listener."""
+    if not directory.is_dir():
+        raise EnvironmentError("supervisor control directory is unavailable")
+    with FileLock(directory / ".control.lock", timeout=30):
+        request_id = uuid4().hex
+        deadline = time.monotonic() + 5
+        with FileLock(directory / ".request.lock", timeout=5):
+            write_document(
+                directory / "request.json",
+                {
+                    "id": request_id,
+                    "instance": instance,
+                    "operation": operation,
+                    "expiresAt": time.time() + 5,
+                },
+            )
+        try:
+            while time.monotonic() < deadline:
+                with FileLock(directory / ".response.lock", timeout=5):
+                    path = directory / "response.json"
+                    response = read_document(path) if path.is_file() else {}
+                if response.get("id") == request_id:
+                    if response.get("instance") != instance:
+                        raise EnvironmentError("supervisor control identity mismatch")
+                    result = response.get("result")
+                    if not isinstance(result, dict):
+                        raise EnvironmentError("supervisor control request failed")
+                    return cast("dict[str, object]", result)
+                time.sleep(0.05)
+            raise EnvironmentError("supervisor control request timed out")
+        finally:
+            with FileLock(directory / ".request.lock", timeout=5):
+                with FileLock(directory / ".response.lock", timeout=5):
+                    (directory / "request.json").unlink(missing_ok=True)
+                    path = directory / "response.json"
+                    if path.is_file() and read_document(path).get("id") == request_id:
+                        path.unlink()
+
+
+async def serve_process_requests(
+    directory: Path,
+    instance: str,
+    stopped: asyncio.Event,
+    handle: Callable[[str], Awaitable[dict[str, object]]],
+) -> None:
+    """Serve bounded native lifecycle operations without opening a network bypass."""
+    last_id: object = None
+    response: dict[str, object] | None = None
+    while not stopped.is_set():
+        try:
+            if response is None:
+                path = directory / "request.json"
+                # Never block the public listener behind a suspended native client.
+                with FileLock(directory / ".request.lock", timeout=0):
+                    request = read_document(path) if path.is_file() else {}
+                request_id = request.get("id")
+                if request_id and request_id != last_id:
+                    last_id = request_id
+                    expiry = request.get("expiresAt")
+                    operation = request.get("operation")
+                    response = {"id": request_id, "instance": instance}
+                    if (
+                        request.get("instance") == instance
+                        and isinstance(expiry, int | float)
+                        and expiry > time.time()
+                        and isinstance(operation, str)
+                        and operation in {"status", "health", "idle", "shutdown"}
+                    ):
+                        try:
+                            response["result"] = await handle(operation)
+                        except (OSError, ValueError, EnvironmentError):
+                            pass
+            if response is not None:
+                with FileLock(directory / ".request.lock", timeout=0):
+                    with FileLock(directory / ".response.lock", timeout=0):
+                        path = directory / "request.json"
+                        current = read_document(path) if path.is_file() else {}
+                        if current.get("id") == response["id"]:
+                            write_document(directory / "response.json", response)
+                response = None
+        except (OSError, EnvironmentError):
+            # Retry transient lock/I/O failures without replaying the operation.
+            pass
+        try:
+            await asyncio.wait_for(stopped.wait(), timeout=0.05)
+        except TimeoutError:
+            pass
 
 
 def prepare_process(directory: Path, instance: str) -> None:
