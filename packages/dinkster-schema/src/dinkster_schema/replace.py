@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always",
     "inputConnected",
+    "inputControlled",
     "inputTypeNotIn",
     "outputConnected",
     "valuePresent",
@@ -58,7 +59,9 @@ MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
 
-_INPUT_PREDICATES = frozenset({"inputConnected", "inputTypeNotIn", "valuePresent", "valueEquals"})
+_INPUT_PREDICATES = frozenset(
+    {"inputConnected", "inputControlled", "inputTypeNotIn", "valuePresent", "valueEquals"}
+)
 _COMPOSITE_PREDICATES = frozenset({"not", "all", "any"})
 _STRUCTURAL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -129,6 +132,11 @@ class ReplacementPredicate:
     @classmethod
     def input_connected(cls, input_id: str) -> ReplacementPredicate:
         return cls(kind="inputConnected", input=input_id)
+
+    @classmethod
+    def input_controlled(cls, input_id: str) -> ReplacementPredicate:
+        """Match a document controller on this source input."""
+        return cls(kind="inputControlled", input=input_id)
 
     @classmethod
     def input_type_not_in(cls, input_id: str, *types: str) -> ReplacementPredicate:

@@ -91,6 +91,9 @@ def _matches(
         return any(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "inputConnected":
         return isinstance(node.inputs.get(predicate.input), Link)
+    if predicate.kind == "inputControlled":
+        # Controllers are resolved before lowering to an executable graph.
+        return False
     if predicate.kind == "inputTypeNotIn":
         # Executable graphs carry no saved ComfyUI source-output types.
         return False

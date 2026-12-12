@@ -94,7 +94,30 @@ def test_historical_source_pins_do_not_relax_native_reserved_names(input_id: str
     assert join.to_wire()["joins"] == [{"input": input_id, "output": "MASK"}]
 
 
-# -- predicate wire shapes ----------------------------------------------------
+def test_controller_guard_keeps_resolved_executable_inputs_convertible() -> None:
+    from dinkster_graph import Graph, GraphNode
+    from dinkster_graph.migrate import migrate_node_replacements
+
+    rule = _rule(
+        ReplacementCase.build(
+            "new.node",
+            when=ReplacementPredicate.not_(ReplacementPredicate.input_controlled("amount")),
+            inputs={"amount": MappingSource.copy("amount")},
+        )
+    )
+    schema = schema_from_wire(
+        schema_to_wire(NodeSchema("new.node", body=(Input("amount", INT),), replacements=(rule,)))
+    )
+    # Executable inputs have already resolved document controllers. A null
+    # literal must not be mistaken for a controller by the predicate fallback.
+    for value in (None, 7):
+        original = Graph({"n": GraphNode("old.node", {"amount": value})})
+        migrated = migrate_node_replacements(original, {"new.node": schema})
+        result = migrated.nodes["n"]
+        assert isinstance(result, GraphNode)
+        assert result.node_type == "new.node"
+        assert dict(result.inputs) == {"amount": value}
+        assert original.nodes["n"] == GraphNode("old.node", {"amount": value})
 
 
 # -- transforms and mapping sources -------------------------------------------
