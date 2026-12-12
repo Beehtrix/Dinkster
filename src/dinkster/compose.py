@@ -6994,7 +6994,13 @@ class ServingComposer:
             same_instance=same_instance,
         )
 
-    async def reload_pack(self, name: str, spec: PackSpec | None = None) -> ReloadResult:
+    async def reload_pack(
+        self,
+        name: str,
+        spec: PackSpec | None = None,
+        *,
+        stop_before_start: bool = False,
+    ) -> ReloadResult:
         """Replace one pack's validated declarations and execution routes.
 
         Cold managed packs remain cold. A dynamic worker with a newer live
@@ -7012,6 +7018,11 @@ class ServingComposer:
         - closes the new worker and leaves the running surface exactly as
         it was. Only after every validation passes do routes swap (one
         reference swap), the registries rewrite, and the old worker close.
+
+        ``stop_before_start`` requires the caller to drain this worker's jobs
+        and prevent new admission. It awaits the old process's exit before
+        starting its replacement, so resident models never overlap. A failed
+        replacement in this mode cannot leave the old worker serving.
 
         Validation is add_pack's, minus this pack's own prior claims and
         node types (a pack cannot collide with itself). Renaming the pack
@@ -7063,7 +7074,9 @@ class ServingComposer:
                         "reload; replace the hosting snapshot"
                     )
                 self.validate_specs((spec,))
-                return await self._reload_group_locked(name, record, spec)
+                return await self._reload_group_locked(
+                    name, record, spec, stop_before_start=stop_before_start
+                )
             _order, staged_generation = self._resolve_contract_inputs(
                 self._contract_inputs(replacing=(manifest, spec), removing=name)
             )
@@ -7088,7 +7101,8 @@ class ServingComposer:
                         f"overlaps {held!r} claimed by {holder!r}"
                     )
             promoted = (
-                isinstance(record.worker, LazyWorker)
+                not stop_before_start
+                and isinstance(record.worker, LazyWorker)
                 and record.worker.declarations_changed
                 and spec == record.spec
                 and source_digest(manifest) == record.worker.catalog.source
@@ -7123,6 +7137,8 @@ class ServingComposer:
                 )
                 worker = self._isolated_worker(launch_spec, manifest, composition._registry)
             try:
+                if stop_before_start:
+                    await record.worker.close()
                 if not promoted:
                     await worker.start()
                 self._validate_body_arms(manifest, worker)
@@ -7353,7 +7369,12 @@ class ServingComposer:
             )
 
     async def _reload_group_locked(
-        self, name: str, record: _PackRecord, replacement: PackSpec
+        self,
+        name: str,
+        record: _PackRecord,
+        replacement: PackSpec,
+        *,
+        stop_before_start: bool = False,
     ) -> ReloadResult:
         """Replace every session in one process group at one commit point."""
         group_name = replacement.worker_group
@@ -7451,6 +7472,8 @@ class ServingComposer:
                 }
             for pack, member in members.items():
                 self._track_security_worker(specs[pack], member, owner)
+            if stop_before_start:
+                await old_owner.close()
             if not catalogs:
                 await owner.start()
             for member in members.values():

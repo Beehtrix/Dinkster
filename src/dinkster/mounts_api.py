@@ -242,6 +242,41 @@ class MountService:
             table.add(mount, source=str(row["source"]), kind=self.settings_table.kind(mount_id))
         return table
 
+    def apply_pending_grants(self) -> tuple[str, ...]:
+        """Publish saved grants after their running users and old sandboxes have drained."""
+        with self._model_lock:
+            self.refresh_models()
+            changed = tuple(
+                mount_id
+                for mount_id in self.mount_ids(settings=True)
+                if self.table.get(mount_id) != self.settings_table.get(mount_id)
+                or self.table.kind(mount_id) != self.settings_table.kind(mount_id)
+            )
+            self.table.apply_grants(self.settings_table)
+            self._live_model_settings = self.model_settings(settings=True)
+            self._live_folder_modes = self._settings_folder_modes
+            self._cached_file_selections_key = None
+            settings = self._live_model_settings
+            if settings is not None:
+                self.projects.initialize(
+                    self.mount_ids(),
+                    shared_defaults=tuple(
+                        mount.id for mount in settings.mounts(include_absent=True)
+                    ),
+                    groups=tuple(
+                        tuple(
+                            mount.id
+                            for mount in replace(location, kind="").mounts(0, include_absent=True)
+                            if self.table.get(mount.id) is None
+                            or self.table.source(mount.id) == "shared-models"
+                        )
+                        for location in settings.locations
+                    ),
+                )
+            self.refresh_resolution_store()
+            self.invalidate_mounts_cache()
+            return changed
+
     def mount_ids(self, *, settings: bool = False) -> tuple[str, ...]:
         table = self.settings_table if settings else self.table
         rows = sorted(

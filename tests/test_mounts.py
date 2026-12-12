@@ -3912,14 +3912,16 @@ def test_asset_locations_refuse_changed_files_and_grants(
         store.close()
 
 
-def test_sandbox_folder_edits_preserve_live_grants_until_restart(tmp_path: Path) -> None:
+def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path) -> None:
     config = tmp_path / "mounts.toml"
     snapshot = tmp_path / "snapshot.json"
-    for name in ("old", "next"):
+    for name in ("old", "next", "kept"):
         seed(tmp_path / name, {"file.bin": name.encode()})
     table = MountTable(snapshot, output_mount="old")
     table.add(MountDef("old", tmp_path / "old", "readwrite"))
     table.scan("old")
+    table.add(MountDef("kept", tmp_path / "kept"), source="derived")
+    table.scan("kept")
     old_digest = table.ref("mounts/old/file.bin").digest
     original_snapshot = snapshot.read_bytes()
     service = MountService(table, config, allow_changes=True, restart_for_changes=True)
@@ -3954,10 +3956,11 @@ def test_sandbox_folder_edits_preserve_live_grants_until_restart(tmp_path: Path)
             assert listing["outputMount"] == "next"
             assert listing["activeOutputMount"] == "old"
             locations = await (await client.get("/api/mounts/locations")).json()
-            assert [row["id"] for row in locations["mounts"]] == ["next"]
-            assert [(row["id"], row["path"]) for row in locations["activeMounts"]] == [
-                ("old", str(tmp_path / "old"))
-            ]
+            assert {row["id"] for row in locations["mounts"]} == {"kept", "next"}
+            assert {(row["id"], row["path"]) for row in locations["activeMounts"]} == {
+                ("old", str(tmp_path / "old")),
+                ("kept", str(tmp_path / "kept")),
+            }
             response = await client.post(
                 "/api/mounts", json={"id": "old", "path": str(tmp_path / "next")}
             )
@@ -3967,19 +3970,25 @@ def test_sandbox_folder_edits_preserve_live_grants_until_restart(tmp_path: Path)
                 MountSnapshotResolver(snapshot).resolve(old_digest) == tmp_path / "old" / "file.bin"
             )
             assert snapshot.read_bytes() == original_snapshot
+            assert service.apply_pending_grants() == ("next",)
+            assert table.get("old") is None
+            assert table.output_mount == "next"
+            resolver = MountSnapshotResolver(snapshot)
+            assert resolver.resolve(old_digest) is None
+            assert table.ref("mounts/kept/file.bin").read_bytes() == b"kept"
+            assert resolver.resolve(digest_bytes(b"kept")) == tmp_path / "kept" / "file.bin"
+            table.scan("next")
+            assert table.ref("mounts/next/file.bin").digest == digest_bytes(b"next")
+            assert MountSnapshotResolver(snapshot).resolve(digest_bytes(b"next")) == (
+                tmp_path / "next" / "file.bin"
+            )
+            assert service.pending_changes() == {"restartRequired": False, "pendingRemovals": []}
         finally:
             await service.close()
             await client.close()
 
     run_scenario(scenario())
     assert [mount.id for mount in load_mounts(config)] == ["next"]
-    restarted = MountTable(output_mount=load_output_mount(config))
-    for mount in load_mounts(config):
-        restarted.add(mount)
-        restarted.scan(mount.id)
-    assert restarted.get("old") is None
-    assert restarted.output_mount == "next"
-    assert restarted.ref("mounts/next/file.bin").digest == digest_bytes(b"next")
     assert (tmp_path / "old" / "file.bin").read_bytes() == b"old"
 
 

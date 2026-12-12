@@ -1799,7 +1799,10 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     manifest = tmp_path / "dinkster-pack.toml"
     module = "sibling_entries_" + hosting
     (tmp_path / f"{module}.py").write_text(
-        "import os\n"
+        "import os, sqlite3\n"
+        "if lease_path := os.environ.get('PROCESS_LEASE'):\n"
+        "    lease = sqlite3.connect(lease_path, timeout=0)\n"
+        "    lease.execute('BEGIN EXCLUSIVE')\n"
         "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
         "def main_types(registry): registry.register('multipart.main_value')\n"
         "def plain_types(registry): registry.register('multipart.plain_value')\n"
@@ -1838,7 +1841,12 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
         PackSpec(
             manifest,
             part=part,
-            env=environment,
+            env={
+                **environment,
+                "PROCESS_LEASE": str(
+                    tmp_path / ("group" if hosting == "group" else part or "main")
+                ),
+            },
             in_process=hosting == "mixed" and part is None,
             require_catalog=hosting == "catalog",
             worker_group="siblings" if hosting == "group" else None,
@@ -1918,7 +1926,9 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
                 assert (main_pid == os.getpid()) == (hosting == "mixed")
                 assert plain_pid != os.getpid()
                 assert set(composer.composition.node_packs.values()) == {"multipart"}
-                await composer.reload_pack("multipart~plain")
+                # The replacement's import needs the same exclusive process
+                # lease. Starting it before old-process exit must fail.
+                await composer.reload_pack("multipart~plain", stop_before_start=True)
             if hosting != "group":
                 removed = await composer.remove_pack("multipart~plain")
                 assert removed.pack == "multipart~plain"

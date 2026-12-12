@@ -2514,7 +2514,7 @@ def test_model_group_refresh_preserves_similarly_named_config_grants(
 
 @pytest.mark.parametrize("sandboxed", [False, True])
 @pytest.mark.parametrize("change", ["remove", "layout", "narrow", "visibility"])
-def test_model_settings_preserve_fixed_project_authority_until_restart(
+def test_model_settings_preserve_fixed_project_authority_until_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool, change: str
 ) -> None:
     from dinkster_assets import MountTable
@@ -2639,6 +2639,21 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
                         if change == "remove"
                         else 200
                     )
+            if sandboxed:
+                service.apply_pending_grants()
+                enabled = service.project_context("enabled").mounts
+                disabled = service.project_context("disabled").mounts
+                if change == "remove":
+                    assert enabled == disabled == ()
+                elif change == "visibility":
+                    assert enabled == disabled == ("studio-checkpoint",)
+                elif change == "layout":
+                    assert "studio-checkpoint" in enabled and "studio-lora" in enabled
+                    assert "other-checkpoint" not in enabled
+                    assert disabled == ()
+                else:
+                    assert enabled == ("studio-checkpoint",) and disabled == ()
+                assert not service.pending_changes()["restartRequired"]
         finally:
             await service.close()
             await client.close()

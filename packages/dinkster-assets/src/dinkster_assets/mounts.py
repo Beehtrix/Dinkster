@@ -1007,6 +1007,21 @@ class MountTable:
                 candidate.add(mount)
             if output_mount is not None:
                 candidate.select_output_mount(output_mount, require_config=False)
+            self.apply_grants(candidate)
+
+    def apply_grants(self, candidate: MountTable) -> None:
+        """Replace validated grants together, retaining unchanged scans and local bindings."""
+        with candidate._lock:
+            definitions = tuple(
+                (row.mount, row.source, row.kind) for row in candidate._rows.values()
+            )
+            output_mount = candidate.output_mount
+        staged = MountTable(output_mount=output_mount)
+        for mount, source, kind in definitions:
+            staged.add(mount, source=source, kind=kind)
+        if output_mount is not None:
+            staged.select_output_mount(output_mount, require_config=False)
+        with self._lock:
             rows = {
                 mount_id: self._rows[mount_id]
                 if mount_id in self._rows
@@ -1014,7 +1029,7 @@ class MountTable:
                 and self._rows[mount_id].source == row.source
                 and self._rows[mount_id].kind == row.kind
                 else row
-                for mount_id, row in candidate._rows.items()
+                for mount_id, row in staged._rows.items()
             }
             self._rows = rows
             self._output_mount = output_mount
