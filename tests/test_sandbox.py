@@ -1962,6 +1962,8 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         and private scratch remain usable, while sibling library state,
         another pack's scratch and venv, and host loopback stay hidden."""
         from dinkster_graph import Graph, GraphNode, graph_to_wire
+        from test_isolated import write_iso_manifest
+        from test_remote import start_service, stop_service
 
         library = tmp_path / "library"
         library.mkdir()
@@ -2128,43 +2130,64 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
 
         stderr_path = tmp_path / "serve.stderr"
         stderr_log = stderr_path.open("w", encoding="utf-8")
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "dinkster.serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--library-root",
-                str(library),
-                "--engine-state-root",
-                str(state),
-                "--sandbox-packs",
-                "--max-running-jobs",
-                "2",
-                "--allow-mount-changes",
-                "--no-default-packs",
-                "--pack",
-                str(pack),
-                "--pack",
-                str(companion),
-            ],
-            cwd=tmp_path,
-            env={
-                **os.environ,
-                "DINKSTER_SERVING_PYTHON": sys.executable,
-                "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(pack), str(companion))),
-            },
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_log,
-            text=True,
-        )
+        engine_command = [
+            sys.executable,
+            "-m",
+            "dinkster.serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--library-root",
+            str(library),
+            "--engine-state-root",
+            str(state),
+            "--sandbox-packs",
+            "--max-running-jobs",
+            "2",
+            "--allow-mount-changes",
+            "--no-default-packs",
+            "--pack",
+            str(pack),
+            "--pack",
+            str(companion),
+        ]
 
-        async def scenario() -> None:
+        async def exercise(process: subprocess.Popen[str]) -> None:
             base = f"http://127.0.0.1:{port}"
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+
+                async def remote_job(job_id: str, value: str, expected: str) -> None:
+                    async with session.post(
+                        base + "/api/jobs",
+                        json={
+                            "clientId": "sandbox-e2e",
+                            "jobId": job_id,
+                            "graph": graph_to_wire(
+                                Graph({"remote": GraphNode("iso.chatty", {"value": value})})
+                            ),
+                            "targets": ["remote"],
+                            "placement": {"remote": "box1"},
+                        },
+                    ) as response:
+                        assert response.status == 202, await response.text()
+                    async with asyncio.timeout(30):
+                        while True:
+                            async with session.get(
+                                base + f"/api/jobs/sandbox-e2e/{job_id}"
+                            ) as response:
+                                status = await response.json()
+                            if status["state"] in ("completed", "failed"):
+                                break
+                            await asyncio.sleep(0.01)
+                    assert status["state"] == "completed", status.get("error")
+                    async with session.get(
+                        base + f"/api/values?clientId=sandbox-e2e&jobId={job_id}"
+                        "&nodeId=remote&outputId=value&rendition=text"
+                    ) as response:
+                        assert response.status == 200, await response.text()
+                        assert await response.text() == expected
+
                 async with asyncio.timeout(60):
                     while True:
                         if process.poll() is not None:
@@ -2269,14 +2292,16 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     model_job = {
                         **job,
                         "jobId": name,
-                        "targets": ["probe"],
+                        "targets": ["probe", "remote"],
+                        "placement": {"remote": "box1"},
                         "graph": graph_to_wire(
                             Graph(
                                 nodes={
                                     "probe": GraphNode(
                                         "sandboxprobe.read_model",
                                         {"model": f"{name}.safetensors", "save_prefix": name},
-                                    )
+                                    ),
+                                    "remote": GraphNode("iso.chatty", {"value": "remote model"}),
                                 }
                             )
                         ),
@@ -2299,6 +2324,9 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                             base + "/api/mounts/output", json={"id": "late-test"}
                         ) as response:
                             assert response.status == 200, await response.text()
+                        await remote_job("remote-during-drain", "during drain", "DURING DRAIN")
+                        async with session.get(base + "/api/jobs/sandbox-e2e/weights") as response:
+                            assert (await response.json())["state"] == "queued"
                         assert (own_scratch / "starts").read_text().splitlines() == initial_starts
                         (own_scratch / "hold").unlink()
                     async with asyncio.timeout(30):
@@ -2317,6 +2345,12 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     ) as response:
                         assert response.status == 200, await response.text()
                         assert await response.text() == expected
+                    async with session.get(
+                        base + f"/api/values?clientId=sandbox-e2e&jobId={name}"
+                        "&nodeId=remote&outputId=value&rendition=text"
+                    ) as response:
+                        assert response.status == 200, await response.text()
+                        assert await response.text() == "REMOTE MODEL"
                 assert (
                     write_mount / "weights_00001.bin"
                 ).read_bytes() == b"newly granted model bytes"
@@ -2454,17 +2488,49 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 ) as response:
                     assert response.status == 200, await response.text()
                     assert json.loads(await response.text()) == {**changed, "scratch": "010"}
+                await remote_job("remote-after-recovery", "after recovery", "AFTER RECOVERY")
                 assert process.poll() is None
+
+        async def scenario() -> None:
+            remote_root = tmp_path / "remote"
+            remote_root.mkdir()
+            remote, host, remote_port = await start_service(
+                write_iso_manifest(remote_root), remote_root
+            )
+            try:
+                (library / "remotes.toml").write_text(
+                    f'[worker.box1]\nendpoint = "{host}:{remote_port}"\n'
+                    f"token_file = {json.dumps(str(remote_root / 'remote-token.txt'))}\n",
+                    encoding="utf-8",
+                )
+                process = subprocess.Popen(
+                    engine_command,
+                    cwd=tmp_path,
+                    env={
+                        **os.environ,
+                        "DINKSTER_SERVING_PYTHON": sys.executable,
+                        "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(pack), str(companion))),
+                    },
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_log,
+                    text=True,
+                )
+                try:
+                    await exercise(process)
+                    assert remote.returncode is None
+                finally:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=30)
+            finally:
+                await stop_service(remote)
 
         try:
             run_scenario(scenario())
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=30)
             stderr_log.close()
 
 
