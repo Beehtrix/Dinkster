@@ -235,11 +235,7 @@ class MountService:
         if refresh:
             self.refresh_grants()
         table = MountTable(output_mount=self.settings_table.output_mount)
-        for row in self.settings_table.descriptors():
-            mount_id = str(row["id"])
-            mount = self.settings_table.get(mount_id)
-            assert mount is not None
-            table.add(mount, source=str(row["source"]), kind=self.settings_table.kind(mount_id))
+        table.apply_grants(self.settings_table)
         return table
 
     def apply_pending_grants(self) -> tuple[str, ...]:

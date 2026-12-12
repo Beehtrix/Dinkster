@@ -1016,6 +1016,7 @@ class MountTable:
                 (row.mount, row.source, row.kind) for row in candidate._rows.values()
             )
             output_mount = candidate.output_mount
+            bindings = dict(candidate._local_bindings)
         staged = MountTable(output_mount=output_mount)
         for mount, source, kind in definitions:
             staged.add(mount, source=source, kind=kind)
@@ -1035,7 +1036,7 @@ class MountTable:
             self._output_mount = output_mount
             self._local_bindings = {
                 token: binding
-                for token, binding in self._local_bindings.items()
+                for token, binding in (self._local_bindings | bindings).items()
                 if binding[0].id in rows and rows[binding[0].id].mount == binding[0]
             }
             self._bump_catalog_locked(invalidate_sizes=True)

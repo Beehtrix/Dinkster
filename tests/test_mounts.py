@@ -3932,13 +3932,23 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
         try:
             response = await client.post(
                 "/api/mounts",
-                json={"id": "next", "path": str(tmp_path / "next"), "mode": "readwrite"},
+                json={
+                    "id": "next",
+                    "path": str(tmp_path / "next"),
+                    "mode": "readwrite",
+                    "kind": "media/model3d",
+                },
             )
             assert response.status == 201
             added = await response.json()
             assert added["state"] == "restart-required"
             assert added["restartRequired"] is True
             assert (await client.get("/api/mounts/next/list")).status == 404
+            (tmp_path / "next" / "pending.bin").write_bytes(b"pending submission")
+            selected = service.settings_table.bind_name("pending.bin", "media/model3d")
+            assert isinstance(selected, LocalAssetRef)
+            assert selected.read_bytes() == b"pending submission"
+            assert table.resolve_local(selected.binding) is None
             response = await client.put(
                 "/api/mounts/projects/default",
                 json={"mounts": ["next"], "outputMount": None},
@@ -3952,6 +3962,11 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             removed = await response.json()
             assert removed["restartRequired"] is True
             assert removed["pendingRemovals"] == ["old"]
+            assert (
+                replace(selected, resolver=service.settings_table).read_bytes()
+                == b"pending submission"
+            )
+            assert table.resolve_local(selected.binding) is None
             listing = await (await client.get("/api/mounts")).json()
             assert listing["outputMount"] == "next"
             assert listing["activeOutputMount"] == "old"
@@ -3975,6 +3990,7 @@ def test_sandbox_folder_edits_preserve_live_grants_until_applied(tmp_path: Path)
             assert table.output_mount == "next"
             resolver = MountSnapshotResolver(snapshot)
             assert resolver.resolve(old_digest) is None
+            assert replace(selected, resolver=resolver).read_bytes() == b"pending submission"
             assert table.ref("mounts/kept/file.bin").read_bytes() == b"kept"
             assert resolver.resolve(digest_bytes(b"kept")) == tmp_path / "kept" / "file.bin"
             table.scan("next")
