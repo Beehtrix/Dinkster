@@ -575,6 +575,7 @@ def test_home_status_answers_when_the_wsl_transport_cannot_start(
 def test_wsl_home_requires_the_guest_instance_at_its_windows_address(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guest_instance: str
 ) -> None:
+    from dinkster_supervisor import environment_runtime as runtime
     from dinkster_supervisor import home as module
     from dinkster_supervisor.home_context import WslContext
     from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
@@ -588,14 +589,26 @@ def test_wsl_home_requires_the_guest_instance_at_its_windows_address(
             url = str(server.make_url("")).rstrip("/")
             context = WslContext("Dinkster-Desktop-0123456789ab", "/home/dinkster/tools/python3")
             monkeypatch.setattr(module, "installation_context", lambda _: context)
+            monkeypatch.setattr(runtime, "installation_context", lambda _: context)
             monkeypatch.setattr(
-                WslContext, "call", lambda *_: {"url": url, "instance": guest_instance}
+                WslContext,
+                "call",
+                lambda _self, _root, operation, *_: (
+                    [{"name": "main", "state": "ready"}]
+                    if operation == "status"
+                    else {"url": url, "instance": guest_instance, "state": "ready"}
+                ),
             )
 
             async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
                 return url
 
-            home = Home(installations=lambda: frozenset({root.resolve()}), start=start)
+            home = Home(
+                installations=lambda: frozenset({root.resolve()}),
+                start=start,
+                control=runtime.control_engine,
+                watch_interval=0.02,
+            )
             async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
                 assert (
                     await client.post("/supervisor/engine", json={"root": str(root)})
@@ -603,6 +616,11 @@ def test_wsl_home_requires_the_guest_instance_at_its_windows_address(
                 status = await wait_for(client, lambda s: s["state"] in {"ready", "failed"})
                 if guest_instance == "windows-listener":
                     assert status["state"] == "ready"
+                    await server.close()
+                    await wait_for(client, lambda s: s["state"] == "failed")
+                    assert (
+                        await client.post("/api/projects", json={"id": "private"})
+                    ).status == 503
                 else:
                     assert status["state"] == "failed"
                     assert "Windows address" in status["detail"]
@@ -1591,14 +1609,31 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("assigned", [False, True])
+@pytest.mark.parametrize(
+    ("assigned", "private_entry"), [(False, False), (True, False), (True, True)]
+)
 def test_open_starts_a_managed_snapshot_registered_in_the_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool, private_entry: bool
 ) -> None:
+    import base64
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
     from dinkster_supervisor import home as home_module
-    from dinkster_supervisor.environment_runtime import engine_status, start_engine, stop_engine
+    from dinkster_supervisor.environment_runtime import (
+        control_engine,
+        engine_status,
+        start_engine,
+        stop_engine,
+    )
+    from dinkster_supervisor.environment_state import EnvironmentError
     from test_environment_runtime import free_port, make_generation
 
+    entry = Ed25519PrivateKey.generate() if private_entry else None
+    if entry is not None:
+        monkeypatch.setenv(
+            ENTRY_PUBLIC_KEY_ENV, base64.b64encode(entry.public_key().public_bytes_raw()).decode()
+        )
     root = tmp_path / "installation"
     make_generation(root)
     (root / "current").write_text("1\n")
@@ -1645,7 +1680,10 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
 
         monkeypatch.setattr(home_module, "progress_from_health", progress)
         app = create_home_app(
-            Home(start=start, watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
+            Home(start=start, control=control_engine, watch_interval=0.05),
+            frontend=None,
+            exit=lambda: exits.append(None),
+            forward_to=entry,
         )
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1670,11 +1708,40 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             rows = await asyncio.to_thread(engine_status, root)
             assert rows[0]["gpus"] == (["GPU-aB12"] if assigned else [])
 
+            before_restart = await asyncio.to_thread(control_engine, root, "main", "status")
+            assert (await client.post("/supervisor/engine/restart")).status == 200
+            await wait_for(client, lambda s: s["state"] == "ready")
+            after_restart = await asyncio.to_thread(control_engine, root, "main", "status")
+            assert after_restart["supervisor"] == before_restart["supervisor"]
+            assert (
+                cast(dict, after_restart["engine"])["instance"]
+                != cast(dict, before_restart["engine"])["instance"]
+            )
+            assert await (await client.get("/api/generation")).json() == generation
+            if private_entry:
+                async with aiohttp.ClientSession() as direct:
+                    assert (
+                        await direct.get(str(rows[0]["url"]) + "/supervisor/status")
+                    ).status == 403
+
             # A deliberate stop of the open engine reads as stopped, not as a failure.
             await asyncio.to_thread(stop_engine, root, "main")
             status = await wait_for(client, lambda s: s["state"] == "stopped")
             assert "detail" not in status, status
             assert status["open"] == {"root": str(root.resolve()), "engine": "main"}
+
+            await home_module.start_managed_engine(OpenTarget(root, "main"), lambda _: None)
+            replacement = await asyncio.to_thread(control_engine, root, "main", "status")
+            assert replacement["instance"] != after_restart["instance"]
+            with pytest.raises(EnvironmentError, match="identity changed"):
+                await asyncio.to_thread(
+                    control_engine, root, "main", "restart", cast(str, after_restart["instance"])
+                )
+            unchanged = await asyncio.to_thread(control_engine, root, "main", "status")
+            assert (
+                cast(dict, unchanged["engine"])["instance"]
+                == cast(dict, replacement["engine"])["instance"]
+            )
 
             # Shutdown stops what this process opened, even an engine it restarted.
             assert (await client.post("/supervisor/engine/restart")).status == 200

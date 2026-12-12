@@ -20,9 +20,11 @@ def request_process(directory: Path, instance: str, operation: str) -> dict[str,
     """Use the OS-owned process directory, never the public HTTP listener."""
     if not directory.is_dir():
         raise EnvironmentError("supervisor control directory is unavailable")
-    with FileLock(directory / ".control.lock", timeout=30):
+    # Restart waits for the child's bounded graceful shutdown before spawning it.
+    timeout = 45 if operation == "restart" else 5
+    with FileLock(directory / ".control.lock", timeout=45):
         request_id = uuid4().hex
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + timeout
         with FileLock(directory / ".request.lock", timeout=5):
             write_document(
                 directory / "request.json",
@@ -30,7 +32,7 @@ def request_process(directory: Path, instance: str, operation: str) -> dict[str,
                     "id": request_id,
                     "instance": instance,
                     "operation": operation,
-                    "expiresAt": time.time() + 5,
+                    "expiresAt": time.time() + timeout,
                 },
             )
         try:
@@ -45,6 +47,8 @@ def request_process(directory: Path, instance: str, operation: str) -> dict[str,
                     if not isinstance(result, dict):
                         raise EnvironmentError("supervisor control request failed")
                     return cast("dict[str, object]", result)
+                if process_state(directory, instance) in {"stopped", "cancelled"}:
+                    raise EnvironmentError("supervisor control process stopped")
                 time.sleep(0.05)
             raise EnvironmentError("supervisor control request timed out")
         finally:
@@ -83,7 +87,7 @@ async def serve_process_requests(
                         and isinstance(expiry, int | float)
                         and expiry > time.time()
                         and isinstance(operation, str)
-                        and operation in {"status", "health", "idle", "shutdown"}
+                        and operation in {"status", "health", "idle", "restart", "shutdown"}
                     ):
                         try:
                             response["result"] = await handle(operation)

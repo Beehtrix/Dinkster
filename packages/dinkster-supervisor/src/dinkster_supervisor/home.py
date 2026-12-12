@@ -708,6 +708,7 @@ class Home:
         start: StartEngine = start_managed_engine,
         stop: StopEngine = stop_managed_engine,
         stopped: EngineStopped = managed_engine_stopped,
+        control: Callable[[Path, str, str, str | None], dict[str, object]] | None = None,
         watch_interval: float = _WATCH_INTERVAL,
         default_root: Path | None = None,
     ) -> None:
@@ -723,6 +724,8 @@ class Home:
         self._start = start
         self._stop = stop
         self._stopped = stopped
+        self._control = control
+        self._supervisor_instance: str | None = None
         self._watch_interval = watch_interval
         self._task: asyncio.Task[None] | None = None
         self._on_change: list[Callable[[], Awaitable[None]]] = []
@@ -844,6 +847,18 @@ class Home:
             await self._replace(target)
             return
         if self._task is not None and not self._task.done() and self.link.state != "starting":
+            if self._control is not None:
+                task = self._task
+                await asyncio.to_thread(
+                    self._control,
+                    self.target.root,
+                    self.target.engine,
+                    "restart",
+                    self._supervisor_instance,
+                )
+                if self._task is task:
+                    self._set(state="starting")
+                return
             timeout = aiohttp.ClientTimeout(total=10)
             with contextlib.suppress(aiohttp.ClientError, TimeoutError):
                 async with (
@@ -943,6 +958,7 @@ class Home:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        self._supervisor_instance = None
 
     async def _replace(self, target: OpenTarget) -> None:
         async with self._changing:
@@ -988,12 +1004,27 @@ class Home:
         expected_instance: str | None = None
         async with aiohttp.ClientSession(timeout=timeout) as session:
 
-            async def engine_status() -> dict[str, object] | None:
+            async def engine_status(*, check_endpoint: bool = False) -> dict[str, object] | None:
                 """The engine supervisor's status, or None once it does not answer."""
+                nonlocal expected_instance
                 try:
-                    async with session.get(self.link.base_url + STATUS_PATH) as response:
-                        status = await response.json()
-                except (aiohttp.ClientError, TimeoutError, ValueError):
+                    if self._control is not None and not check_endpoint:
+                        status = await asyncio.to_thread(
+                            self._control, target.root, target.engine, "status", expected_instance
+                        )
+                        if expected_instance is None:
+                            expected_instance = cast("str", status["instance"])
+                        self._supervisor_instance = expected_instance
+                        if (
+                            installation_context(target.root) is not None
+                            and await engine_status(check_endpoint=True) is None
+                        ):
+                            return None
+                    else:
+                        async with session.get(self.link.base_url + STATUS_PATH) as response:
+                            response.raise_for_status()
+                            status = await response.json()
+                except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
                     return None
                 if not isinstance(status, dict):
                     return None
@@ -1026,12 +1057,14 @@ class Home:
                     self.link.base_url = url.rstrip("/")
                     if (
                         connection["url"].rstrip("/") != self.link.base_url
-                        or await engine_status() is None
+                        or await engine_status(check_endpoint=True) is None
                     ):
                         raise RuntimeError(
                             "The WSL engine is not reachable at its Windows address. "
                             "Another Windows process may be using its port."
                         )
+                if self._control is not None and await engine_status() is None:
+                    raise RuntimeError("engine supervisor identity is not verified")
             except Exception as error:  # noqa: BLE001 - every start failure is reported in status
                 from .environment_state import EnvironmentError
 
@@ -2780,12 +2813,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         candidates = [args.installation_frontend_port]
 
     async def serve() -> None:
+        from .environment_runtime import control_engine
+
         stopped = asyncio.Event()
         if os.name == "posix":
             loop = asyncio.get_running_loop()
             for signum in (signal.SIGTERM, signal.SIGINT):
                 loop.add_signal_handler(signum, stopped.set)
-        home = Home()
+        home = Home(control=control_engine)
         frontends = Frontends(shared)
         runners: list[web.AppRunner] = []
         for installation in (False, True):

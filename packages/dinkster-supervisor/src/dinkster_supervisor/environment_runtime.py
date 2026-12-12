@@ -57,6 +57,7 @@ from .environment_state import (
 from .home_context import installation_context
 
 __all__ = [
+    "control_engine",
     "engine_assignments",
     "engine_connection",
     "engine_provenance",
@@ -825,6 +826,44 @@ def engine_connection(root: Path, name: str) -> dict[str, str]:
     return {key: cast("str", inspected[key]) for key in ("url", "instance")}
 
 
+def control_engine(
+    root: Path, name: str, operation: str, expected_instance: str | None = None
+) -> dict[str, object]:
+    """Read or restart the recorded supervisor through its native lifecycle channel."""
+    if operation not in {"status", "restart"}:
+        raise EnvironmentError("unsupported engine control operation")
+    if operation == "restart" and expected_instance is None:
+        raise EnvironmentError("engine restart requires a verified supervisor identity")
+    _validate_name(name)
+    if (context := installation_context(root)) is not None:
+        return cast(
+            "dict[str, object]", context.call(root, "control", name, operation, expected_instance)
+        )
+    generation = read_current(root)
+    record = None if generation is None else _load_record(root, name, generation)
+    if record is None:
+        raise EnvironmentError("engine has no supervisor record")
+    if expected_instance is not None and record["instance"] != expected_instance:
+        raise EnvironmentError("engine supervisor identity changed")
+    inspected = _inspect(record)
+    if not _identity_matches(inspected):
+        raise EnvironmentError("engine supervisor identity is not verified")
+    if operation == "status":
+        return cast("dict[str, object]", inspected["_supervisorStatus"])
+    try:
+        status = _lifecycle_request(inspected, operation)
+        if inspected.get("nativeControl") is not True:
+            status = _lifecycle_request(inspected, "status")
+    except (HTTPError, URLError, ValueError) as error:
+        raise EnvironmentError("engine restart did not finish") from error
+    if (
+        not isinstance(status, dict)
+        or cast("dict[str, object]", status).get("instance") != inspected["instance"]
+    ):
+        raise EnvironmentError("engine supervisor identity changed")
+    return cast("dict[str, object]", status)
+
+
 def engine_assignments(root: Path, generation: int) -> list[dict[str, object]]:
     """Snapshot the assignments that a generation transaction must preserve."""
     rows: list[dict[str, object]] = []
@@ -1254,6 +1293,7 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
         return inspected
     inspected["state"] = state
     inspected["_verifiedIdentity"] = True
+    inspected["_supervisorStatus"] = status_document
     reason = status_document.get("reason")
     inspected["_engineReason"] = reason if isinstance(reason, dict) else None
     engine = status_document.get("engine")
@@ -1371,13 +1411,15 @@ def _lifecycle_request(
         "status": "/supervisor/status",
         "health": "/api/health",
         "idle": "/api/queue/idle",
+        "restart": "/supervisor/engine/restart",
         "shutdown": "/supervisor/shutdown",
     }
     return _request(
         cast("str", record["url"]) + paths[operation],
-        method="POST" if operation == "shutdown" else "GET",
+        method="POST" if operation in {"restart", "shutdown"} else "GET",
         headers=headers,
         listener=record.get("publicListener"),
+        timeout=10 if operation == "restart" else 2,
     )
 
 
@@ -1387,6 +1429,7 @@ def _request(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     listener: object = None,
+    timeout: float = 2,
 ) -> object:
     request = Request(url, method=method, headers=headers or {})
     opener = OpenerDirector()
@@ -1408,7 +1451,7 @@ def _request(
     ):
         opener.add_handler(handler)
     try:
-        with opener.open(request, timeout=2) as response:
+        with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except (TimeoutError, ConnectionError) as exc:
         # Disconnects and response-body timeouts can escape urllib without wrapping.

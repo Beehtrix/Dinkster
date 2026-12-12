@@ -1205,6 +1205,9 @@ def main() -> None:
 
             if operation == "status":
                 return _status_document(link, args.instance)
+            if operation == "restart":
+                await engine.restart()
+                return _status_document(link, args.instance)
             if operation == "shutdown":
                 stopped.set()
                 return {"state": "stopping"}

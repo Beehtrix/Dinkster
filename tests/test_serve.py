@@ -647,10 +647,24 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert await pending == {"idle": True}
                 for instance, operation in (
                     ("wrong-instance", "shutdown"),
-                    ("startup-test", "restart"),
+                    ("startup-test", "execute"),
                 ):
                     with pytest.raises(EnvironmentError):
                         await asyncio.to_thread(request_process, lifecycle, instance, operation)
+                native_restart = await asyncio.to_thread(
+                    request_process, lifecycle, "startup-test", "restart"
+                )
+                assert native_restart["supervisor"] == native_status["supervisor"]
+                assert (
+                    cast(dict, native_restart["engine"])["instance"]
+                    != cast(dict, native_status["engine"])["instance"]
+                )
+                async with asyncio.timeout(60):
+                    while (await client.get(base + "/api/health")).status != 200:
+                        await asyncio.sleep(0.05)
+                assert (await client.get(base + "/api/nodes")).status == (
+                    401 if project_auth else 200
+                )
                 if level == "locked":
                     shutdown = await client.post(
                         base + "/supervisor/shutdown",

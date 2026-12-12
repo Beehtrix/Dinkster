@@ -259,6 +259,13 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         return runtime.engine_status(root)
     if operation == "connection":
         return runtime.engine_connection(root, cast("str", arguments[0]))
+    if operation == "control":
+        return runtime.control_engine(
+            root,
+            cast("str", arguments[0]),
+            cast("str", arguments[1]),
+            cast("str | None", arguments[2]),
+        )
     if operation == "stop":
         runtime.stop_engine(
             root, cast("str", arguments[0]), generation=cast("int | None", arguments[1])
