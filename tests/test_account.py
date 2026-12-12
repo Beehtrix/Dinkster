@@ -45,6 +45,7 @@ from dinkster_server.auth import (
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
+from dinkster_supervisor.home import Home, create_home_app
 from dinkster_supervisor.supervisor import EngineLink, EngineProcess, create_supervisor_app
 
 from dinkster.account import (
@@ -1268,13 +1269,13 @@ async def _machine_sign_in_code(identity, tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("proxied", [False, True])
+@pytest.mark.parametrize("entry_kind", ["direct", "supervisor", "home"])
 def test_browser_account_native_flow_cancel_profile_and_local_logout(
-    identity, tmp_path, legacy, proxied
+    identity, tmp_path, legacy, entry_kind
 ):
     if legacy:
         identity["scope"] = "projects:gateway offline_access"
-    run_scenario(_browser_account_native_flow(identity, tmp_path, proxied))
+    run_scenario(_browser_account_native_flow(identity, tmp_path, entry_kind))
 
 
 @pytest.mark.parametrize("replace_account", [False, True])
@@ -1405,7 +1406,8 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
     run_scenario(scenario())
 
 
-async def _browser_account_native_flow(identity, tmp_path, proxied):
+async def _browser_account_native_flow(identity, tmp_path, entry_kind):
+    proxied = entry_kind != "direct"
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
     session = AccountSession(services, home=tmp_path)
@@ -1436,9 +1438,24 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
         client = await stack.enter_async_context(TestClient(TestServer(app)))
         if proxied:
             link = EngineLink(state="ready", base_url=str(client.make_url("")).rstrip("/"))
+            home_signer = Ed25519PrivateKey.generate() if entry_kind == "home" else None
             entry = create_supervisor_app(
-                link, forward_to=signer, browser_binding_path=binding_path
+                link,
+                forward_to=signer,
+                browser_binding_path=binding_path,
+                forwarded_by=home_signer.public_key().public_bytes_raw() if home_signer else None,
             )
+            if home_signer is not None:
+                private = await stack.enter_async_context(TestClient(TestServer(entry)))
+                home = Home()
+                home.link.state = "ready"
+                home.link.base_url = str(private.make_url("")).rstrip("/")
+                entry = create_home_app(
+                    home,
+                    frontend=None,
+                    forward_to=home_signer,
+                    browser_binding_path=binding_path,
+                )
             server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server_tls.load_cert_chain(tls_dir / "service-cert.pem", tls_dir / "service-key.pem")
             public = TestServer(entry)

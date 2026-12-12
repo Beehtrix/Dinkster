@@ -2444,6 +2444,7 @@ def create_home_app(
     authenticator: Authenticator | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    browser_binding_path: Path | None = None,
 ) -> web.Application:
     """The process's web app for one of its addresses.
 
@@ -2497,9 +2498,17 @@ def create_home_app(
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
-    if authenticator is not None or forward_to is not None or machine_access is not None:
-        from dinkster_security.auth import install_auth
+    if (
+        authenticator is not None
+        or forward_to is not None
+        or machine_access is not None
+        or browser_binding_path is not None
+    ):
+        from dinkster_security.auth import BROWSER_AUTH_KEY, install_auth
+        from dinkster_security.browser_account import BrowserAccount
 
+        if browser_binding_path is not None:
+            app[BROWSER_AUTH_KEY] = BrowserAccount(path=browser_binding_path)
         install_auth(app, authenticator, forward_to=forward_to, machine_access=machine_access)
 
     async def disconnect_engine_clients() -> None:

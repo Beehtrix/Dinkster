@@ -497,6 +497,7 @@ _CREDENTIAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("credential_caller
 _MACHINE_ACCESS_KEY: web.AppKey[MachineAccessPolicy] = web.AppKey("machine_access")
 _FORWARD_SIGNER_KEY: web.AppKey[Ed25519PrivateKey] = web.AppKey("forward_signer")
 _REQUEST_ID_KEY: web.RequestKey[str] = web.RequestKey("entry_request_id")
+_BROWSER_ORIGIN_KEY: web.RequestKey[str | None] = web.RequestKey("entry_browser_origin")
 
 
 def entry_request_id(request: web.Request) -> str:
@@ -522,7 +523,7 @@ def browser_origin_for(request: web.Request) -> str | None:
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     if forwarded is not None:
         return forwarded.browser_origin
-    return request.headers.get("Origin")
+    return request.get(_BROWSER_ORIGIN_KEY, request.headers.get("Origin"))
 
 
 def browser_owner_for(request: web.Request) -> str | None:
@@ -1400,6 +1401,8 @@ def install_auth(
         canonical = resource.canonical if resource is not None else None
         is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
         request[_CREDENTIAL_CALLER_KEY] = False
+        # Home may rewrite Origin for a legacy engine after admission.
+        request[_BROWSER_ORIGIN_KEY] = request.headers.get("Origin")
         forwarded = None
         if forwarded_by is not None:
             try:
@@ -1424,6 +1427,8 @@ def install_auth(
                 )
             except ValueError:
                 request[_LOCAL_CALLER_KEY] = False
+        # Request clones used by proxies must share this transition identity.
+        entry_request_id(request)
         browser = request.app.get(BROWSER_AUTH_KEY)
         browser_principal = (
             browser.authenticate(request)
