@@ -1986,15 +1986,17 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         added_mount.mkdir()
         added_mount_file = added_mount / "sentinel.txt"
         added_mount_file.write_text("added", encoding="utf-8")
+        (added_mount / "weights.safetensors").write_bytes(b"newly granted model bytes")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
+        (write_mount / "existing.safetensors").write_bytes(b"existing model bytes")
         (library / "mounts.toml").write_text(
             "[mounts.read-test]\n"
             f"path = {json.dumps(str(read_mount))}\n\n"
             "[mounts.write-test]\n"
             f"path = {json.dumps(str(write_mount))}\n"
-            'mode = "readwrite"\n',
+            'mode = "readwrite"\nkind = "model/checkpoint"\n',
             encoding="utf-8",
         )
 
@@ -2008,7 +2010,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             '[pack]\nname = "sandbox-probe"\npublisher = "dinkster"\n'
             'namespaces = ["sandboxprobe"]\n'
             "[pack.sandbox]\nwritable-mounts = true\n"
-            '[pack.entry]\nnodes = "probe_nodes:NODES"\n',
+            '[pack.entry]\nnodes = "probe_nodes:NODES"\ntypes = "probe_nodes:register_types"\n',
             encoding="utf-8",
         )
         principals = library / "principals.sqlite"
@@ -2017,7 +2019,12 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "import json, os, resource, socket\n"
             "from pathlib import Path\n"
             "from collections.abc import Mapping\n"
-            "from dinkster_api.v1 import CORE_STRING, Node, NodeSchema, Output, TypeExpr\n"
+            "from dinkster_api.v1 import "
+            "CORE_STRING, AssetWidget, Input, Node, NodeSchema, Output, TypeExpr\n"
+            "from dinkster_assets import MountSnapshotResolver, register_asset_type\n"
+            "def register_types(registry):\n"
+            "    register_asset_type(registry, "
+            "MountSnapshotResolver(os.environ['DINKSTER_MOUNTS_SNAPSHOT']))\n"
             "STRING = TypeExpr.concrete(CORE_STRING)\n"
             "def readable(path):\n"
             "    try:\n"
@@ -2064,7 +2071,17 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "            'process_limit': resource.getrlimit(resource.RLIMIT_NPROC)[0],\n"
             "        }\n"
             "        return cls.outputs(report=json.dumps(report, sort_keys=True))\n"
-            "NODES = (Inspect,)\n",
+            "class ReadModel(Node):\n"
+            "    @classmethod\n"
+            "    def define_schema(cls):\n"
+            "        return NodeSchema(node_type='sandboxprobe.read_model', body=(\n"
+            "            Input('model', TypeExpr.concrete('ASSET'),\n"
+            "                  widget=AssetWidget(kind='model/checkpoint')),\n"
+            "            Output('report', STRING)), idempotent=False)\n"
+            "    @classmethod\n"
+            "    def execute(cls, *, model):\n"
+            "        return cls.outputs(report=model.read_bytes().decode('ascii'))\n"
+            "NODES = (Inspect, ReadModel)\n",
             encoding="utf-8",
         )
 
@@ -2167,7 +2184,11 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
 
                 async with session.post(
                     base + "/api/mounts",
-                    json={"id": "added-test", "path": str(added_mount)},
+                    json={
+                        "id": "added-test",
+                        "path": str(added_mount),
+                        "kind": "model/checkpoint",
+                    },
                 ) as response:
                     assert response.status == 201, await response.text()
                 async with session.delete(base + "/api/mounts/read-test") as response:
@@ -2191,6 +2212,41 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 ) as response:
                     assert response.status == 200, await response.text()
                     changed = json.loads(await response.text())
+                for name, expected in (
+                    ("existing", "existing model bytes"),
+                    ("weights", "newly granted model bytes"),
+                ):
+                    model_job = {
+                        **job,
+                        "jobId": name,
+                        "graph": graph_to_wire(
+                            Graph(
+                                nodes={
+                                    "probe": GraphNode(
+                                        "sandboxprobe.read_model", {"model": f"{name}.safetensors"}
+                                    )
+                                }
+                            )
+                        ),
+                    }
+                    async with session.post(base + "/api/jobs", json=model_job) as response:
+                        assert response.status == 202, await response.text()
+                    async with asyncio.timeout(30):
+                        while True:
+                            async with session.get(
+                                base + f"/api/jobs/sandbox-e2e/{name}"
+                            ) as response:
+                                status = await response.json()
+                            if status["state"] in ("completed", "failed"):
+                                break
+                            await asyncio.sleep(0.05)
+                    assert status["state"] == "completed", json.dumps(status.get("error"))
+                    async with session.get(
+                        base + f"/api/values?clientId=sandbox-e2e&jobId={name}"
+                        "&nodeId=probe&outputId=report&rendition=text"
+                    ) as response:
+                        assert response.status == 200, await response.text()
+                        assert await response.text() == expected
                 assert {
                     key: changed[key] for key in ("mount_read", "added_mount_read", "mount_write")
                 } == {"mount_read": False, "added_mount_read": True, "mount_write": True}
