@@ -1590,6 +1590,7 @@ async def serve_connection(
                         single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
                         preview_mode=invocation.preview_mode,
                         preview_animation=invocation.preview_animation,
+                        image_storage_float16=invocation.image_storage_float16,
                         cancelled=lambda: (
                             cancellation.is_set()
                             or (

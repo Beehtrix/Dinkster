@@ -728,6 +728,7 @@ class InProcessWorker:
                     asset_folders=invocation.asset_folders,
                     artifact_sink=capture_artifact,
                     started_at_ns=started_at_ns,
+                    image_storage_float16=invocation.image_storage_float16,
                 )
             else:
                 execution = ExecutionContext(
@@ -761,6 +762,7 @@ class InProcessWorker:
                     materialize_source=outer_context.materialize_source,
                     artifact_sink=capture_artifact,
                     started_at_ns=started_at_ns,
+                    image_storage_float16=invocation.image_storage_float16,
                 )
             with (
                 use_execution_context(execution),
