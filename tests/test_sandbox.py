@@ -2026,6 +2026,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "from dinkster_api.v1 import "
             "CORE_STRING, AssetWidget, Input, Node, NodeSchema, Output, TypeExpr\n"
             "from dinkster_assets import MountSnapshotResolver, register_asset_type\n"
+            "from dinkster_assets import AssetWriter, MountSnapshotWriter\n"
             "failure = Path(os.environ['DINKSTER_PACK_SCRATCH']) / 'fail-start'\n"
             "if failure.exists():\n"
             "    failure.unlink()\n"
@@ -2093,10 +2094,17 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "        return NodeSchema(node_type='sandboxprobe.read_model', body=(\n"
             "            Input('model', TypeExpr.concrete('ASSET'),\n"
             "                  widget=AssetWidget(kind='model/checkpoint')),\n"
+            "            Input('save_prefix', STRING, default=''),\n"
             "            Output('report', STRING)), idempotent=False)\n"
             "    @classmethod\n"
-            "    def execute(cls, *, model):\n"
-            "        return cls.outputs(report=model.read_bytes().decode('ascii'))\n"
+            "    def execute(cls, *, model, save_prefix):\n"
+            "        data = model.read_bytes()\n"
+            "        if save_prefix:\n"
+            "            writer = AssetWriter(MountSnapshotWriter(\n"
+            "                Path(os.environ['DINKSTER_MOUNTS_SNAPSHOT'])))\n"
+            "            writer.save_bytes(\n"
+            "                writer.output_target(save_prefix), data, suffix='.bin')\n"
+            "        return cls.outputs(report=data.decode('ascii'))\n"
             "NODES = (Inspect, ReadModel)\n",
             encoding="utf-8",
         )
@@ -2157,6 +2165,10 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                 own_scratch_seed.write_text("persistent", encoding="utf-8")
                 other_scratch.parent.mkdir()
                 other_scratch.write_text("other-scratch-secret", encoding="utf-8")
+                async with session.put(
+                    base + "/api/mounts/output", json={"id": "write-test"}
+                ) as response:
+                    assert response.status == 200, await response.text()
                 job = {
                     "clientId": "sandbox-e2e",
                     "jobId": "probe",
@@ -2233,7 +2245,8 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                             Graph(
                                 nodes={
                                     "probe": GraphNode(
-                                        "sandboxprobe.read_model", {"model": f"{name}.safetensors"}
+                                        "sandboxprobe.read_model",
+                                        {"model": f"{name}.safetensors", "save_prefix": name},
                                     )
                                 }
                             )
@@ -2246,9 +2259,17 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                             assert (await response.json())["state"] == "queued"
                         async with session.post(
                             base + "/api/mounts",
-                            json={"id": "late-test", "path": str(late_mount)},
+                            json={
+                                "id": "late-test",
+                                "path": str(late_mount),
+                                "mode": "readwrite",
+                            },
                         ) as response:
                             assert response.status == 201, await response.text()
+                        async with session.put(
+                            base + "/api/mounts/output", json={"id": "late-test"}
+                        ) as response:
+                            assert response.status == 200, await response.text()
                         assert (own_scratch / "starts").read_text().splitlines() == initial_starts
                         (own_scratch / "hold").unlink()
                     async with asyncio.timeout(30):
@@ -2267,6 +2288,12 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     ) as response:
                         assert response.status == 200, await response.text()
                         assert await response.text() == expected
+                assert (
+                    write_mount / "weights_00001.bin"
+                ).read_bytes() == b"newly granted model bytes"
+                assert not tuple(late_mount.glob("weights*.bin"))
+                assert (late_mount / "existing_00001.bin").read_bytes() == b"existing model bytes"
+                assert not tuple(write_mount.glob("existing*.bin"))
                 async with session.get(base + "/api/jobs/sandbox-e2e/running-probe") as response:
                     assert (await response.json())["state"] == "completed"
                 async with session.get(
