@@ -487,7 +487,7 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
             )
 
         @classmethod
-        def execute(cls, image, mask):
+        def execute(cls, image, mask) -> Any:
             arrays = {"image": np.asarray(image).copy(), "mask": np.asarray(mask).copy()}
             if return_kind == "raw":
                 return cls.outputs(**arrays)

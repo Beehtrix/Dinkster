@@ -1242,8 +1242,8 @@ class InProcessWorker:
                 for name, binding in raw.bindings
                 if isinstance(binding, PresentOutput)
             }
-            try:
-                for name, value in outputs.items():
+            for name, value in outputs.items():
+                try:
                     outputs[name] = self._registry.wrap(
                         value.type_id,
                         prepare_media_output(
@@ -1255,8 +1255,8 @@ class InProcessWorker:
                             self._registry,
                         ),
                     )
-            except (TypeError, ValueError) as exc:
-                return contract_error(f"output '{name}': {exc}")
+                except (TypeError, ValueError) as exc:
+                    return contract_error(f"output '{name}': {exc}")
             raw = replace(
                 raw,
                 bindings=tuple(
