@@ -827,19 +827,34 @@ def engine_connection(root: Path, name: str) -> dict[str, str]:
 
 
 def control_engine(
-    root: Path, name: str, operation: str, expected_instance: str | None = None
+    root: Path,
+    name: str,
+    operation: str,
+    expected_instance: str | None = None,
+    *,
+    entry_public_key: str | None = None,
 ) -> dict[str, object]:
     """Read or restart the recorded supervisor through its native lifecycle channel."""
-    if operation not in {"status", "restart", "security"}:
+    if operation not in {"status", "restart", "security", "bind-entry"}:
         raise EnvironmentError("unsupported engine control operation")
     if operation == "restart" and expected_instance is None:
         raise EnvironmentError("engine restart requires a verified supervisor identity")
-    if operation == "security" and expected_instance is None:
+    if operation in {"security", "bind-entry"} and expected_instance is None:
         raise EnvironmentError("security handoff requires a verified supervisor identity")
+    if (operation == "bind-entry") != (entry_public_key is not None):
+        raise EnvironmentError("entry binding requires a public key")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
-            "dict[str, object]", context.call(root, "control", name, operation, expected_instance)
+            "dict[str, object]",
+            context.call(
+                root,
+                "control",
+                name,
+                operation,
+                expected_instance,
+                *([entry_public_key] if entry_public_key is not None else []),
+            ),
         )
     generation = read_current(root)
     record = None if generation is None else _load_record(root, name, generation)
@@ -852,10 +867,14 @@ def control_engine(
         raise EnvironmentError("engine supervisor identity is not verified")
     if operation == "status":
         return cast("dict[str, object]", inspected["_supervisorStatus"])
-    if operation == "security" and inspected.get("nativeControl") is not True:
+    if operation in {"security", "bind-entry"} and inspected.get("nativeControl") is not True:
         raise EnvironmentError("security handoff requires native supervisor control")
     try:
-        status = _lifecycle_request(inspected, operation)
+        status = (
+            _lifecycle_request(inspected, operation, entry_public_key=entry_public_key)
+            if entry_public_key is not None
+            else _lifecycle_request(inspected, operation)
+        )
         if inspected.get("nativeControl") is not True:
             status = _lifecycle_request(inspected, "status")
     except (HTTPError, URLError, ValueError) as error:
@@ -1402,12 +1421,19 @@ def _public_row(record: dict[str, object]) -> dict[str, object]:
 
 
 def _lifecycle_request(
-    record: dict[str, object], operation: str, *, headers: dict[str, str] | None = None
+    record: dict[str, object],
+    operation: str,
+    *,
+    headers: dict[str, str] | None = None,
+    entry_public_key: str | None = None,
 ) -> object:
     if record.get("nativeControl") is True:
         try:
             return request_process(
-                cast("Path", record["_processState"]), cast("str", record["instance"]), operation
+                cast("Path", record["_processState"]),
+                cast("str", record["instance"]),
+                operation,
+                entry_public_key=entry_public_key,
             )
         except (EnvironmentError, OSError) as exc:
             raise URLError(str(exc)) from exc

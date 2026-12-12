@@ -869,6 +869,7 @@ def create_supervisor_app(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     forwarded_by: bytes | None = None,
+    trusted_entry: Callable[[], bytes | None] | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
     browser_binding_path: Path | None = None,
@@ -927,6 +928,7 @@ def create_supervisor_app(
     if (
         authenticator is not None
         or forwarded_by is not None
+        or trusted_entry is not None
         or forward_to is not None
         or machine_access is not None
         or browser_binding_path is not None
@@ -941,6 +943,7 @@ def create_supervisor_app(
             authenticator,
             permission_store=principal_permissions,
             forwarded_by=forwarded_by,
+            trusted_entry=trusted_entry,
             forward_to=forward_to,
             machine_access=machine_access,
             user_session_freshness_seconds=user_session_freshness_seconds,
@@ -1111,6 +1114,7 @@ def main() -> None:
     entry_args, _ = entry_parser.parse_known_args(engine_arguments)
     authenticator = configured_authenticator(entry_args, parser)
     forwarded_by = None
+    trusted_entry_key: bytes | None = None
     encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
     inherited_browser_path = os.environ.pop(BROWSER_BINDING_PATH_ENV, None)
     if encoded_entry_key is not None:
@@ -1207,6 +1211,7 @@ def main() -> None:
             principal_permissions=principal_permissions,
             machine_access=machine_access,
             forwarded_by=forwarded_by,
+            trusted_entry=lambda: trusted_entry_key,
             forward_to=entry_signer,
             browser_binding_path=browser_binding_path,
             user_session_freshness_seconds=entry_args.user_session_freshness_seconds,
@@ -1226,12 +1231,23 @@ def main() -> None:
         control: asyncio.Task[None] | None = None
         listeners: list[socket.socket] = []
 
-        async def native_request(operation: str) -> dict[str, object]:
+        async def native_request(operation: str, entry_public_key: str | None) -> dict[str, object]:
+            nonlocal trusted_entry_key
             from dinkster_security.auth import authentication_configuration
             from dinkster_security.forwarding import CALLER_HEADER, sign_caller
             from dinkster_security.principals import Principal
 
-            if operation == "security":
+            if operation == "bind-entry":
+                if entry_public_key is None or len(entry_public_key) != 44:
+                    raise ValueError("invalid entry public key")
+                key = base64.b64decode(entry_public_key, validate=True)
+                if len(key) != 32:
+                    raise ValueError("invalid entry public key")
+                existing = forwarded_by or trusted_entry_key
+                if existing is not None and existing != key:
+                    raise ValueError("supervisor already belongs to another entry")
+                trusted_entry_key = key
+            if operation in {"security", "bind-entry"}:
                 return {
                     "format": "dinkster.entry-security/1",
                     "instance": args.instance,
@@ -1242,6 +1258,9 @@ def main() -> None:
                     else None,
                     "forwardedBy": base64.b64encode(forwarded_by).decode("ascii")
                     if forwarded_by is not None
+                    else None,
+                    "trustedEntry": base64.b64encode(trusted_entry_key).decode("ascii")
+                    if trusted_entry_key is not None
                     else None,
                     "browserBindingPath": str(browser_binding_path),
                     "userSessionFreshnessSeconds": entry_args.user_session_freshness_seconds,

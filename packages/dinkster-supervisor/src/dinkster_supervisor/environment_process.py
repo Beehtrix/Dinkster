@@ -16,7 +16,9 @@ from filelock import FileLock
 from .environment_state import EnvironmentError, read_document, write_document, writer_lock
 
 
-def request_process(directory: Path, instance: str, operation: str) -> dict[str, object]:
+def request_process(
+    directory: Path, instance: str, operation: str, *, entry_public_key: str | None = None
+) -> dict[str, object]:
     """Use the OS-owned process directory, never the public HTTP listener."""
     if not directory.is_dir():
         raise EnvironmentError("supervisor control directory is unavailable")
@@ -32,6 +34,7 @@ def request_process(directory: Path, instance: str, operation: str) -> dict[str,
                     "id": request_id,
                     "instance": instance,
                     "operation": operation,
+                    "entryPublicKey": entry_public_key,
                     "expiresAt": time.time() + timeout,
                 },
             )
@@ -64,7 +67,7 @@ async def serve_process_requests(
     directory: Path,
     instance: str,
     stopped: asyncio.Event,
-    handle: Callable[[str], Awaitable[dict[str, object]]],
+    handle: Callable[[str, str | None], Awaitable[dict[str, object]]],
 ) -> None:
     """Serve bounded native lifecycle operations without opening a network bypass."""
     last_id: object = None
@@ -81,6 +84,7 @@ async def serve_process_requests(
                     last_id = request_id
                     expiry = request.get("expiresAt")
                     operation = request.get("operation")
+                    public_key = request.get("entryPublicKey")
                     response = {"id": request_id, "instance": instance}
                     if (
                         request.get("instance") == instance
@@ -88,10 +92,19 @@ async def serve_process_requests(
                         and expiry > time.time()
                         and isinstance(operation, str)
                         and operation
-                        in {"status", "health", "idle", "restart", "shutdown", "security"}
+                        in {
+                            "status",
+                            "health",
+                            "idle",
+                            "restart",
+                            "shutdown",
+                            "security",
+                            "bind-entry",
+                        }
+                        and (public_key is None or isinstance(public_key, str))
                     ):
                         try:
-                            response["result"] = await handle(operation)
+                            response["result"] = await handle(operation, public_key)
                         except (OSError, ValueError, EnvironmentError):
                             pass
             if response is not None:

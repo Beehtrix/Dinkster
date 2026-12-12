@@ -1366,6 +1366,7 @@ def install_auth(
     permission_store: PrincipalPermissionStore | None = None,
     user_session_freshness_seconds: float = 600,
     forwarded_by: bytes | None = None,
+    trusted_entry: Callable[[], bytes | None] | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
 ) -> None:
@@ -1404,13 +1405,16 @@ def install_auth(
         # Home may rewrite Origin for a legacy engine after admission.
         request[_BROWSER_ORIGIN_KEY] = request.headers.get("Origin")
         forwarded = None
-        if forwarded_by is not None:
+        public_key = forwarded_by
+        if public_key is None and trusted_entry is not None and CALLER_HEADER in request.headers:
+            public_key = trusted_entry()
+        if public_key is not None:
             try:
                 headers = request.headers.getall(CALLER_HEADER, [])
                 if len(headers) != 1:
                     raise ValueError("missing forwarded caller")
                 forwarded = verify_caller(
-                    forwarded_by,
+                    public_key,
                     headers[0],
                     method=request.method,
                     target=request.rel_url.raw_path_qs,
@@ -1618,7 +1622,10 @@ def install_auth(
         if (
             capability is None
             and (
-                authenticator is not None or forwarded_by is not None or machine_access is not None
+                authenticator is not None
+                or forwarded_by is not None
+                or trusted_entry is not None
+                or machine_access is not None
             )
             and not isinstance(request.match_info.route, SystemRoute)
         ):

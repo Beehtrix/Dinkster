@@ -1733,6 +1733,54 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                         assert response.status == 401
             with pytest.raises(EnvironmentError, match="requires a verified"):
                 await asyncio.to_thread(control_engine, root, "main", "security")
+            from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+            from dinkster_security.principals import Principal
+
+            home_key = entry or Ed25519PrivateKey.generate()
+            public_key = base64.b64encode(home_key.public_key().public_bytes_raw()).decode()
+            for _ in range(2):
+                binding = await asyncio.to_thread(
+                    control_engine,
+                    root,
+                    "main",
+                    "bind-entry",
+                    cast(str, before_restart["instance"]),
+                    entry_public_key=public_key,
+                )
+                assert binding["trustedEntry"] == public_key
+            foreign_key = Ed25519PrivateKey.generate()
+            for rejected in (
+                "invalid",
+                base64.b64encode(foreign_key.public_key().public_bytes_raw()).decode(),
+            ):
+                with pytest.raises(EnvironmentError):
+                    await asyncio.to_thread(
+                        control_engine,
+                        root,
+                        "main",
+                        "bind-entry",
+                        cast(str, before_restart["instance"]),
+                        entry_public_key=rejected,
+                    )
+            async with aiohttp.ClientSession() as direct:
+                endpoint = str(rows[0]["url"]) + "/supervisor/status"
+                for signer, permissions, expected in (
+                    (home_key, frozenset(), 403),
+                    (home_key, frozenset({"see-machine-details"}), 200),
+                    (foreign_key, frozenset({"see-machine-details"}), 403),
+                ):
+                    assertion = sign_caller(
+                        signer,
+                        Principal("home-caller", {}, machine_permissions=permissions),
+                        method="GET",
+                        target="/supervisor/status",
+                        local_to_machine=False,
+                        machine_access_enabled=True,
+                    )
+                    async with direct.get(endpoint, headers={CALLER_HEADER: assertion}) as response:
+                        assert response.status == expected
+                async with direct.get(endpoint) as response:
+                    assert response.status == (403 if private_entry else 200)
             assert (await client.post("/supervisor/engine/restart")).status == 200
             await wait_for(client, lambda s: s["state"] == "ready")
             after_restart = await asyncio.to_thread(control_engine, root, "main", "status")
@@ -1757,7 +1805,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             await home_module.start_managed_engine(OpenTarget(root, "main"), lambda _: None)
             replacement = await asyncio.to_thread(control_engine, root, "main", "status")
             assert replacement["instance"] != after_restart["instance"]
-            for operation in ("restart", "security"):
+            for operation in ("restart", "security", "bind-entry"):
                 with pytest.raises(EnvironmentError, match="identity changed"):
                     await asyncio.to_thread(
                         control_engine,
@@ -1765,6 +1813,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                         "main",
                         operation,
                         cast(str, after_restart["instance"]),
+                        **({"entry_public_key": public_key} if operation == "bind-entry" else {}),
                     )
             unchanged = await asyncio.to_thread(control_engine, root, "main", "status")
             assert (
