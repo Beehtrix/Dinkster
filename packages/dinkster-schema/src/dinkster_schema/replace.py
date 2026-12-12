@@ -1672,7 +1672,7 @@ def validate_replacement_references(
     plus the rule's declared historical inputs. Active source
     branches and values are the importer's responsibility. For an installed
     predecessor, source_body describes its historical interface instead of today's schema.
-    Source output references name static ids.
+    Source output references name static ids or declared non-family choice paths.
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
     source outputs, and target member bounds. A case with ``slotVariants`` is
@@ -1845,6 +1845,8 @@ def validate_replacement_references(
                     if case.when is not None:
                         output_refs.extend(_predicate_refs(case.when, "output"))
                     for source_output in output_refs:
+                        if _is_non_family_output_path(source.body, source_output):
+                            continue
                         detail = _check_static_id(
                             source_output,
                             src_outputs,

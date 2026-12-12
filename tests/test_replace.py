@@ -694,17 +694,26 @@ def test_reference_check_flags_unknown_static_ids() -> None:
     assert by_ref["missing_out"].ref_kind == "output"
 
 
-def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> None:
+@pytest.mark.parametrize("conditional_source", (False, True))
+def test_same_type_replacement_checks_historical_rows_and_selected_outputs(
+    conditional_source: bool,
+) -> None:
     node_type = "images.load"
+    source_output = "original.images" if conditional_source else "images"
     rule = ReplacementRule(
         from_type=node_type,
         from_signature="old-interface",
-        source_body=(Input("folder", INT), Output("images", INT)),
+        source_body=(
+            Input("folder", INT),
+            Choice("original", options=(Option("list", rows=(Output("images", INT),)),))
+            if conditional_source
+            else Output("images", INT),
+        ),
         cases=(
             ReplacementCase.build(
                 node_type,
                 inputs={"path": MappingSource.copy("folder")},
-                outputs={"load_as.images": "images"},
+                outputs={"load_as.images": source_output},
                 slot_variants={"load_as": "list"},
             ),
         ),
@@ -728,8 +737,8 @@ def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> 
     assert validate_replacement_references({node_type: target}) == ()
 
     for output, predecessor in (
-        ("load_as.batch", "images"),
-        ("parts.first", "images"),
+        ("load_as.batch", source_output),
+        ("parts.first", source_output),
         ("load_as.images", "missing"),
     ):
         invalid_case = dataclasses.replace(rule.cases[0], outputs=((output, predecessor),))
