@@ -2026,6 +2026,10 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "from dinkster_api.v1 import "
             "CORE_STRING, AssetWidget, Input, Node, NodeSchema, Output, TypeExpr\n"
             "from dinkster_assets import MountSnapshotResolver, register_asset_type\n"
+            "failure = Path(os.environ['DINKSTER_PACK_SCRATCH']) / 'fail-start'\n"
+            "if failure.exists():\n"
+            "    failure.unlink()\n"
+            "    raise RuntimeError('injected replacement startup failure')\n"
             "with (Path(os.environ['DINKSTER_PACK_SCRATCH']) / 'starts').open('a') as handle:\n"
             "    handle.write('start\\n')\n"
             "def register_types(registry):\n"
@@ -2346,6 +2350,40 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     assert await response.text() == "existing model bytes"
                 starts = (own_scratch / "starts").read_text().splitlines()
                 assert starts == [*initial_starts, "start"]
+                async with session.post(
+                    base + "/api/mounts",
+                    json={"id": "retry-test", "path": str(read_mount)},
+                ) as response:
+                    assert response.status == 201, await response.text()
+                (own_scratch / "fail-start").touch()
+                for job_id, expected_state in (
+                    ("replacement-failure", "failed"),
+                    ("replacement-retry", "completed"),
+                ):
+                    if job_id == "replacement-retry":
+                        async with session.delete(base + "/api/mounts/retry-test") as response:
+                            assert response.status == 200, await response.text()
+                    async with session.post(
+                        base + "/api/jobs", json={**job, "jobId": job_id}
+                    ) as response:
+                        assert response.status == 202, await response.text()
+                    async with asyncio.timeout(30):
+                        while True:
+                            async with session.get(
+                                base + f"/api/jobs/sandbox-e2e/{job_id}"
+                            ) as response:
+                                status = await response.json()
+                            if status["state"] in ("completed", "failed"):
+                                break
+                            await asyncio.sleep(0.01)
+                    assert status["state"] == expected_state, status.get("error")
+                    assert not (own_scratch / "fail-start").exists()
+                async with session.get(
+                    base + "/api/values?clientId=sandbox-e2e&jobId=replacement-retry"
+                    "&nodeId=probe&outputId=report&rendition=text"
+                ) as response:
+                    assert response.status == 200, await response.text()
+                    assert json.loads(await response.text()) == changed
                 assert process.poll() is None
 
         try:

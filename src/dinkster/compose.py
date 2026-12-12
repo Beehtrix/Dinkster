@@ -2313,6 +2313,7 @@ class ServingComposer:
             lambda: {name: importlib.metadata.version(name) for name in ("torch", "comfy-aimdo")}
         )
         self._sandbox_policy = sandbox_policy
+        self._sandbox_replacement_incomplete = False
         self._sandbox_gpu_grants = frozenset(canonical_name(name) for name in sandbox_gpu_grants)
         network_grants: dict[str, list[str]] = {}
         for name, origins in (sandbox_network_grants or {}).items():
@@ -4426,7 +4427,8 @@ class ServingComposer:
     ) -> None:
         """Replace drained local sandboxes, closing all old workers before starting any."""
         if (
-            policy == self._sandbox_policy
+            not self._sandbox_replacement_incomplete
+            and policy == self._sandbox_policy
             and tuple(writable_mounts) == self._sandbox_writable_mounts
         ):
             return
@@ -4438,6 +4440,7 @@ class ServingComposer:
                 for name, record in self._records.items()
                 if not record.spec.in_process
             )
+            self._sandbox_replacement_incomplete = True
             closed: set[int] = set()
             for _name, record in records:
                 if id(record.worker) not in closed:
@@ -4458,6 +4461,7 @@ class ServingComposer:
             self._sandbox_policy = previous_policy
             self._sandbox_writable_mounts = previous_writable
             raise
+        self._sandbox_replacement_incomplete = False
 
     def rebind_execution(self, runtime: ExecutionRuntime, graph: Graph) -> ExecutionRuntime:
         """Move queued dispatch to replacement workers without replacing caller authority.
