@@ -5177,6 +5177,23 @@ def test_partner_plan_reads_fixed_selectors_and_loop_bounds_without_queuing() ->
                     {"map[0]/paid": ("second", 1), "map[1]/paid": ("first", 1)},
                     [],
                 ),
+                (
+                    Graph(
+                        {
+                            "already_planned": GraphNode(paid.node_type, {"model": "first"}),
+                            "map": mapped(["second", "first"] * 10_000),
+                        }
+                    ),
+                    ["already_planned", "map"],
+                    {},
+                    [("map", "partner-plan-too-large", "")],
+                ),
+                (
+                    Graph({"map": mapped(["second", "first"] * 10_000, linked_model=False)}),
+                    ["map"],
+                    {"map[*]/paid": ("first", 20_000)},
+                    [],
+                ),
                 (Graph({"map": mapped([])}), ["map"], {}, []),
                 (
                     Graph({"map": mapped(["second", "first"], maximum=1)}),

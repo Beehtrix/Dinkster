@@ -30,6 +30,11 @@ _MEDIA = (
     "reference_audios",
 )
 _ITERATION_VALUE = object()
+_MAX_PLAN_VISITS = 10_000
+
+
+class _PlanTooLarge(Exception):
+    pass
 
 
 @dataclass
@@ -123,6 +128,7 @@ def partner_call_plan(
     calls: list[dict[str, object]] = []
     problems: dict[tuple[str, str], dict[str, object]] = {}
     binding_reads = 0
+    remaining_visits = _MAX_PLAN_VISITS
 
     def problem(path: str, code: str, port: str = "") -> None:
         problems[path, port] = {"code": code, "nodeId": path, "inputId": port}
@@ -136,10 +142,14 @@ def partner_call_plan(
         requested: Mapping[str, Sequence[str]] | None = None,
         unbounded_loops: tuple[str, ...] = (),
     ) -> None:
-        nonlocal binding_reads
+        nonlocal binding_reads, remaining_visits
         if maximum == 0:
             return
         needed = reachable_from(scope.graph, wanted)
+        # Invariant loops cost one body visit regardless of their invocation count.
+        remaining_visits -= max(1, len(needed))
+        if remaining_visits < 0:
+            raise _PlanTooLarge(document_prefix.rstrip("/"))
         demands: dict[str, set[str]] = {node_id: set() for node_id in needed}
         for node_id in needed:
             for value in scope.graph.nodes[node_id].inputs.values():
@@ -351,5 +361,9 @@ def partner_call_plan(
                 }
             )
 
-    visit(_Scope(graph, schemas), targets, "", "", 1)
+    try:
+        visit(_Scope(graph, schemas), targets, "", "", 1)
+    except _PlanTooLarge as exc:
+        calls.clear()
+        problem(str(exc), "partner-plan-too-large")
     return {"calls": calls, "problems": list(problems.values())}
