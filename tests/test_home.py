@@ -1058,9 +1058,11 @@ def test_engine_selection_rechecks_authority_after_registry_lookup(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("action", ["stop", "restart"])
+@pytest.mark.parametrize("action", ["stop", "restart", "shutdown"])
 def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
+
+    path = "/supervisor/shutdown" if action == "shutdown" else f"/supervisor/engine/{action}"
 
     async def scenario() -> None:
         changing, release, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1080,7 +1082,7 @@ def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -
 
         @web.middleware
         async def observe_control(request: web.Request, handler: Any) -> web.StreamResponse:
-            if request.path == f"/supervisor/engine/{action}":
+            if request.path == path:
                 asyncio.get_running_loop().call_soon(admitted.set)
             return await handler(request)
 
@@ -1104,9 +1106,7 @@ def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -
             await asyncio.wait_for(changing.wait(), timeout=5)
             key_id, token = policy.create_key("stop-engine")
             stopping = asyncio.ensure_future(
-                client.post(
-                    f"/supervisor/engine/{action}", headers={"Authorization": f"Bearer {token}"}
-                )
+                client.post(path, headers={"Authorization": f"Bearer {token}"})
             )
             await asyncio.wait_for(admitted.wait(), timeout=5)
             policy.revoke_key(key_id)
@@ -1118,12 +1118,12 @@ def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -
             await wait_for(client, lambda status: status["state"] == "ready")
             assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
             _, replacement = policy.create_key("stop-engine")
-            allowed = await client.post(
-                f"/supervisor/engine/{action}", headers={"Authorization": f"Bearer {replacement}"}
-            )
+            allowed = await client.post(path, headers={"Authorization": f"Bearer {replacement}"})
             assert allowed.status == 200, await allowed.text()
-            if action == "stop":
-                assert (await allowed.json())["state"] == "stopped"
+            if action != "restart":
+                assert (await allowed.json())[
+                    "status" if action == "shutdown" else "state"
+                ] == "stopped"
                 assert stopped == [OpenTarget(tmp_path, "main")]
             else:
                 await wait_for(client, lambda status: status["state"] == "ready")
@@ -1140,20 +1140,35 @@ def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -
 
 
 @pytest.mark.parametrize(
-    "method,path", [("GET", "/api/nodes"), ("POST", "/supervisor/engine/stop")]
+    "method,path,pause_response",
+    [
+        ("GET", "/api/nodes", False),
+        ("POST", "/supervisor/engine/stop", False),
+        ("GET", "/supervisor/status", True),
+    ],
 )
-def test_authenticating_request_cannot_follow_an_installation_switch(
-    tmp_path: Path, method: str, path: str
+def test_request_cannot_follow_an_installation_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, path: str, pause_response: bool
 ) -> None:
     from dinkster_security.auth import LOCAL_PRINCIPAL, Principal
     from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_supervisor import home as module
 
     async def scenario() -> None:
         started, release = asyncio.Event(), asyncio.Event()
+        handle_status = module._handle_status
+
+        async def paused_status(request: web.Request) -> web.Response:
+            if pause_response and request.headers.get("Authorization") == "Bearer paused":
+                started.set()
+                await release.wait()
+            return await handle_status(request)
+
+        monkeypatch.setattr(module, "_handle_status", paused_status)
 
         class PausingAuthenticator:
             async def authenticate(self, token: str) -> Principal | None:
-                if token == "paused":
+                if token == "paused" and not pause_response:
                     started.set()
                     await release.wait()
                 return LOCAL_PRINCIPAL if token in {"owner", "paused"} else None
@@ -2437,13 +2452,32 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             assert security["forwardedBy"] == (
                 base64.b64encode(entry.public_key().public_bytes_raw()).decode() if entry else None
             )
-            if not private_entry:
-                from dinkster_security.machine_access import MachineAccessPolicy
+            from dinkster_security.machine_access import MachineAccessPolicy
 
-                policy = MachineAccessPolicy(path=Path(cast(str, security["machineAccessPath"])))
-                key_id, secret = policy.create_key("home-adoption")
+            policy = MachineAccessPolicy(path=Path(cast(str, security["machineAccessPath"])))
+            key_id, secret = policy.create_key("home-adoption")
+            headers = {"Authorization": f"Bearer {secret}"}
+            if private_entry:
+                response = await client.get("/supervisor/status", headers=headers)
+                assert response.status == 200
+                response = await client.get("/api/principals", headers=headers)
+                assert response.status == 200
+                person = next(row for row in await response.json() if row["self"])
+                assert person["principalId"] == "home-adoption"
+                response = await client.put(
+                    "/api/principals/home-adoption/permissions",
+                    json={"execute": False},
+                    headers=headers,
+                )
+                assert response.status == 200
+                response = await client.get("/api/principals", headers=headers)
+                person = next(row for row in await response.json() if row["self"])
+                assert person["categories"]["execute"] is False
+                policy.revoke_key(key_id)
+                response = await client.get("/supervisor/status", headers=headers)
+                assert response.status == 401
+            else:
                 async with aiohttp.ClientSession() as direct:
-                    headers = {"Authorization": f"Bearer {secret}"}
                     endpoint = str(rows[0]["url"]) + "/supervisor/status"
                     async with direct.get(endpoint, headers=headers) as response:
                         assert response.status == 200

@@ -875,7 +875,7 @@ class Home:
         _require_admitted_selection(request)
 
         async def call(operation: str, arguments: dict[str, object]) -> dict[str, object]:
-            return await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 control,
                 target.root,
                 target.engine,
@@ -884,6 +884,9 @@ class Home:
                 entry_public_key=key,
                 arguments=arguments,
             )
+            if operation == "current-caller" and request.method in {"GET", "HEAD"}:
+                _require_admitted_selection(request)
+            return result
 
         caller = await NativeCaller.resolve(
             call,
@@ -1047,10 +1050,16 @@ class Home:
             await callback()
         await asyncio.to_thread(self._stop, target)
 
-    async def shutdown(self) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
+    async def shutdown(
+        self, *, authorize: Callable[[], Awaitable[None]] | None = None
+    ) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
         """Stop every engine this process opened; return those stopped and those that failed."""
+        if authorize is not None:
+            await authorize()
         await self.setup.close()
         async with self._changing:
+            if authorize is not None:
+                await authorize()
             self.selection_epoch += 1
             await self._cancel()
             self._set(state="stopped", base_url="")
@@ -2628,7 +2637,13 @@ async def _handle_engine_log(request: web.Request) -> web.Response:
 
 
 async def _handle_shutdown(request: web.Request) -> web.Response:
-    stopped, failed = await request.app[HOME_KEY].shutdown()
+    from dinkster_security.auth import require_current_machine_permission
+
+    async def authorize() -> None:
+        await require_current_machine_permission(request)
+        _require_admitted_selection(request)
+
+    stopped, failed = await request.app[HOME_KEY].shutdown(authorize=authorize)
     # Exit after this answer is sent; the runner's cleanup waits for it.
     asyncio.get_running_loop().call_soon(request.app[EXIT_KEY])
     return web.json_response(
@@ -2728,13 +2743,14 @@ def create_home_app(
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
-    if (
+    security_enabled = (
         authenticator is not None
         or principal_permissions is not None
         or forward_to is not None
         or machine_access is not None
         or browser_binding_path is not None
-    ):
+    )
+    if security_enabled:
         from dinkster_security.auth import BROWSER_AUTH_KEY, install_auth
         from dinkster_security.browser_account import BrowserAccount
 
@@ -2763,7 +2779,10 @@ def create_home_app(
             or request.path.startswith(("/api/auth/", "/api/principals/", "/api/account/"))
         ):
             return await _route(request)
-        return await handler(request)
+        response = await handler(request)
+        if security_enabled and request.method in {"GET", "HEAD"} and not response.prepared:
+            _require_admitted_selection(request)
+        return response
 
     app.middlewares.append(selection_boundary)
 
