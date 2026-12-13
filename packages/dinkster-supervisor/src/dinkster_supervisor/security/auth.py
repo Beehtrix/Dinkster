@@ -657,38 +657,9 @@ def _resource_principal_for(request: web.Request) -> Principal:
         return principal
     principal = request[_RAW_PRINCIPAL_KEY]
     authority = request[_REQUEST_AUTHORITY_KEY]
-    if principal.machine_key_id is not None:
-        policy = authority.machine_access
-        if policy is None or not policy.key_is_current(principal):
-            return replace(principal, grants={}, authorization_error="machine-key-revoked")
-    if principal.browser_session_id is not None:
-        browser = authority.browser
-        if browser is None or not browser.current(principal):
-            return replace(principal, grants={}, authorization_error="account-session-ended")
-    if principal.expires_at is not None and principal.expires_at <= time.time():
-        return replace(principal, grants={})
-    try:
-        if principal.delegation_id is not None:
-            authorization_error = authority.delegations.authorization_error(principal.delegation_id)
-            if authorization_error is not None:
-                return replace(principal, grants={}, authorization_error=authorization_error)
-        if principal.delegation_id is not None and not principal.local:
-            user = authority.user_sessions.current(principal.principal_id)
-            if user is None:
-                return replace(principal, grants={}, authorization_error="user-session-required")
-            principal = replace(
-                principal,
-                grants={
-                    scope: user.grants.get(scope, frozenset()) - {"principals:manage"}
-                    for scope in principal.grants
-                },
-            )
-        return authority.permissions.apply(principal)
-    except web.HTTPServiceUnavailable:
-        if request.headers.get("Upgrade", "").lower() != "websocket":
-            raise
-        # Streams must withdraw authority, not write an HTTP error into a WebSocket.
-        return replace(principal, grants={}, authorization_error="authorization-store-unavailable")
+    return authority.current(
+        principal, stream=request.headers.get("Upgrade", "").lower() == "websocket"
+    )
 
 
 def authorization_reason(principal: Principal) -> str:
@@ -1377,6 +1348,45 @@ class _RequestAuthority:
     browser: BrowserAuthenticator | None
     machine_access: MachineAccessPolicy | None
     signer: Ed25519PrivateKey | None
+
+    def current(self, principal: Principal, *, stream: bool = False) -> Principal:
+        """Resolve live authority using the stores that admitted this caller."""
+        if principal.machine_key_id is not None and (
+            self.machine_access is None or not self.machine_access.key_is_current(principal)
+        ):
+            return replace(principal, grants={}, authorization_error="machine-key-revoked")
+        if principal.browser_session_id is not None and (
+            self.browser is None or not self.browser.current(principal)
+        ):
+            return replace(principal, grants={}, authorization_error="account-session-ended")
+        if principal.expires_at is not None and principal.expires_at <= time.time():
+            return replace(principal, grants={})
+        try:
+            if principal.delegation_id is not None:
+                error = self.delegations.authorization_error(principal.delegation_id)
+                if error is not None:
+                    return replace(principal, grants={}, authorization_error=error)
+            if principal.delegation_id is not None and not principal.local:
+                user = self.user_sessions.current(principal.principal_id)
+                if user is None:
+                    return replace(
+                        principal, grants={}, authorization_error="user-session-required"
+                    )
+                principal = replace(
+                    principal,
+                    grants={
+                        scope: user.grants.get(scope, frozenset()) - {"principals:manage"}
+                        for scope in principal.grants
+                    },
+                )
+            return self.permissions.apply(principal)
+        except web.HTTPServiceUnavailable:
+            if not stream:
+                raise
+            # Streams withdraw authority rather than writing an HTTP error into a WebSocket.
+            return replace(
+                principal, grants={}, authorization_error="authorization-store-unavailable"
+            )
 
 
 _REQUEST_AUTHORITY_KEY: web.RequestKey[_RequestAuthority] = web.RequestKey("request_authority")
