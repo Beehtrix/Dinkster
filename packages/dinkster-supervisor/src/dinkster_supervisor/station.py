@@ -305,8 +305,6 @@ async def start_station(
     stopped install's port 503s honestly. An autostart engine that fails
     leaves its link "failed" and the station serving - a broken install
     is a queryable fact, never a dead station."""
-    if native_authority and ingress is not None:
-        raise InstallsError("native installation authority is not available for ingress")
     if native_authority and machine_access is None:
         from dinkster_security.machine_access import MachineAccessPolicy
 
@@ -379,30 +377,38 @@ async def start_station(
             ),
             port,
         )
-        for entry in managed.values():
-            await bind(
-                create_supervisor_app(
-                    entry.link,
-                    restart=entry.engine.restart,
-                    host=host,
-                    allow_hosts=allow_hosts,
-                    allow_origins=allow_origins,
-                    authenticator=authenticator,
-                    principal_permissions=principal_permissions,
-                    forward_to=entry_signer,
-                    machine_access=machine_access,
-                    native_resolver=entry.engine.resolve_native
-                    if isinstance(entry.engine, NativeStationProcess)
-                    else None,
-                ),
-                entry.install.port,
+        install_apps: dict[str, web.Application] = {}
+        for name, entry in managed.items():
+            install_apps[name] = create_supervisor_app(
+                entry.link,
+                restart=entry.engine.restart,
+                host=host,
+                allow_hosts=allow_hosts,
+                allow_origins=allow_origins,
+                authenticator=authenticator,
+                principal_permissions=principal_permissions,
+                forward_to=entry_signer,
+                machine_access=machine_access,
+                native_resolver=entry.engine.resolve_native
+                if isinstance(entry.engine, NativeStationProcess)
+                else None,
             )
+            await bind(install_apps[name], entry.install.port)
         if ingress is not None:
+            from dinkster_security.auth import REQUEST_AUTHORIZER_KEY
+
             store = LeaseStore(
                 ingress.state_path or DEFAULT_INSTALLS_FILE.with_name("ingress.sqlite3")
             )
             await store.initialize()
-            members = {name: IngressMember(name, managed[name].link) for name in ingress.members}
+            members = {
+                name: IngressMember(
+                    name,
+                    managed[name].link,
+                    install_apps[name][REQUEST_AUTHORIZER_KEY] if native_authority else None,
+                )
+                for name in ingress.members
+            }
             await bind(
                 create_ingress_app(
                     members,

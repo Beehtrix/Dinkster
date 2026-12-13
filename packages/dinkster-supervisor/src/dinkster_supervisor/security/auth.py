@@ -2196,6 +2196,12 @@ class NativeCaller:
 
 
 _NATIVE_CALLER_KEY: web.RequestKey[NativeCaller] = web.RequestKey("native_caller")
+RequestAuthorizer = Callable[
+    [web.Request, Callable[[web.Request], Awaitable[web.StreamResponse]]],
+    Awaitable[web.StreamResponse],
+]
+REQUEST_AUTHORIZER_KEY: web.AppKey[RequestAuthorizer] = web.AppKey("request_authorizer")
+REQUEST_LIFETIME_KEY: web.RequestKey[asyncio.Task[object]] = web.RequestKey("request_lifetime")
 
 
 async def prepare_shutdown_completion(request: web.Request) -> str | None:
@@ -2478,7 +2484,7 @@ def install_auth(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        response_task = asyncio.current_task()
+        response_task = request.get(REQUEST_LIFETIME_KEY, asyncio.current_task())
         assert response_task is not None
         check_transmission = False
         try:
@@ -2538,4 +2544,5 @@ def install_auth(
 
     if federated_asset_paths:
         app.middlewares.append(federated_authority_errors)
+    app[REQUEST_AUTHORIZER_KEY] = authenticate
     app.middlewares.append(authenticate)

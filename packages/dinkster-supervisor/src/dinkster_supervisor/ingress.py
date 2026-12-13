@@ -19,7 +19,7 @@ from yarl import URL
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.auth import Authenticator, PrincipalPermissionStore, RequestAuthorizer
     from dinkster_security.machine_access import MachineAccessPolicy
 
 from .leases import LeaseStore, LeaseStoreError
@@ -37,6 +37,7 @@ from .supervisor import EngineLink, install_cors, install_host_validation
 class IngressMember:
     owner_id: str
     link: EngineLink
+    authorize: RequestAuthorizer | None = None
 
 
 MEMBERS_KEY: web.AppKey[Mapping[str, IngressMember]] = web.AppKey("ingress_members")
@@ -47,6 +48,8 @@ DESTINATIONS_KEY: web.RequestKey[dict[str, tuple[str, str | None]]] = web.Reques
     "ingress_destinations"
 )
 USED_DESTINATIONS_KEY: web.RequestKey[set[str]] = web.RequestKey("ingress_used_destinations")
+ADMITTED_REQUESTS_KEY: web.RequestKey[dict[str, web.Request]] = web.RequestKey("ingress_admitted")
+SUBMISSION_KEY: web.RequestKey[tuple[bytes, str, str]] = web.RequestKey("ingress_submission")
 
 _HOP_BY_HOP = frozenset(
     {
@@ -144,10 +147,24 @@ async def _request_headers(
     from dinkster_security.auth import forwarding_headers
 
     _destination(request, owner)
+    contexts = request.get(ADMITTED_REQUESTS_KEY)
+    if contexts is not None and owner not in contexts:
+        raise web.HTTPConflict(text="ingress owner changed during admission")
     hop_by_hop = _hop_by_hop_names(request.headers.items())
-    headers = await forwarding_headers(request, target=target)
+    headers = await forwarding_headers(
+        contexts[owner] if contexts is not None else request, target=target
+    )
     _destination(request, owner)
     return {name: value for name, value in headers.items() if not _is_hop_by_hop(name, hop_by_hop)}
+
+
+async def _require_current_authority(request: web.Request) -> None:
+    from dinkster_security.auth import require_current_forwarding_authority
+
+    contexts = request.get(ADMITTED_REQUESTS_KEY)
+    for context in contexts.values() if contexts is not None else (request,):
+        await require_current_forwarding_authority(context)
+    _check_destinations(request)
 
 
 def _hop_by_hop_names(headers: Iterable[tuple[str, str]]) -> frozenset[str]:
@@ -177,8 +194,6 @@ async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> bytes | No
 
 
 async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
-    from dinkster_security.auth import require_current_forwarding_authority
-
     found = _member_or_response(request, owner)
     if isinstance(found, web.Response):
         return found
@@ -197,22 +212,20 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
             for name, value in upstream.headers.items():
                 if name.lower() != "content-length" and not _is_hop_by_hop(name, hop_by_hop):
                     response.headers.add(name, value)
-            await require_current_forwarding_authority(request)
-            _check_destinations(request)
+            await _require_current_authority(request)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
-                await require_current_forwarding_authority(request)
-                _check_destinations(request)
+                await _require_current_authority(request)
                 await response.write(chunk)
             await response.write_eof()
             return response
-    except (TimeoutError, aiohttp.ClientError, ConnectionResetError, web.HTTPConflict) as exc:
+    except (TimeoutError, aiohttp.ClientError, ConnectionResetError, web.HTTPException) as exc:
         if response is not None and response.prepared:
             response.force_close()
             if request.transport is not None:
                 request.transport.close()
             return response
-        if isinstance(exc, web.HTTPConflict):
+        if isinstance(exc, web.HTTPException):
             raise
         return _not_ready(member)
 
@@ -245,7 +258,9 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
         return _not_ready(member)
 
 
-async def _submit(request: web.Request) -> web.Response:
+async def _submission(request: web.Request) -> tuple[bytes, str, str] | web.Response:
+    if SUBMISSION_KEY in request:
+        return request[SUBMISSION_KEY]
     try:
         raw = await _read_bounded(request.content, INGRESS_JOB_SUBMISSION_LIMIT_BYTES)
         if raw is None:
@@ -259,9 +274,19 @@ async def _submit(request: web.Request) -> web.Response:
             raise ValueError
     except (ValueError, KeyError, json.JSONDecodeError):
         return web.json_response({"error": "invalid-job-key"}, status=400)
-    owner = await request.app[STORE_KEY].claim_key(
-        "default", client_id, job_id, request.app[PRIMARY_KEY]
-    )
+    request[SUBMISSION_KEY] = (raw, client_id, job_id)
+    return request[SUBMISSION_KEY]
+
+
+async def _submit(request: web.Request) -> web.Response:
+    submission = await _submission(request)
+    if isinstance(submission, web.Response):
+        return submission
+    raw, client_id, job_id = submission
+    await _require_current_authority(request)
+    contexts = request.get(ADMITTED_REQUESTS_KEY)
+    candidate = next(iter(contexts)) if contexts is not None else request.app[PRIMARY_KEY]
+    owner = await request.app[STORE_KEY].claim_key("default", client_id, job_id, candidate)
     response = await _forward_submit(request, owner, raw)
     if response.status == 202:
         try:
@@ -274,6 +299,7 @@ async def _submit(request: web.Request) -> web.Response:
             job_ref = wire["jobRef"]
             if not isinstance(job_ref, str) or not job_ref:
                 raise ValueError
+            await _require_current_authority(request)
             await request.app[STORE_KEY].record_job(job_ref, owner)
         except LeaseStoreError:
             return web.json_response({"error": "ownership-store-unavailable"}, status=503)
@@ -579,8 +605,6 @@ def _correlated(data: str | bytes, binary: bool) -> bool:
 
 
 async def _events(request: web.Request) -> web.WebSocketResponse:
-    from dinkster_security.auth import require_current_forwarding_authority
-
     downstream = web.WebSocketResponse(heartbeat=_WS_HEARTBEAT)
     await downstream.prepare(request)
     queue = _FrameQueue(_WS_QUEUE_FRAMES, INGRESS_EVENT_QUEUE_LIMIT_BYTES)
@@ -645,10 +669,9 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     async def writer() -> None:
         while not downstream.closed:
             binary, data = await queue.get()
-            await require_current_forwarding_authority(request)
             try:
-                _check_destinations(request)
-            except web.HTTPConflict:
+                await _require_current_authority(request)
+            except web.HTTPException:
                 await downstream.close(code=WSCloseCode.POLICY_VIOLATION)
                 return
             if binary:
@@ -698,6 +721,105 @@ async def _session(app: web.Application):  # type: ignore[no-untyped-def]
     await app[SESSION_KEY].close()
 
 
+async def _native_destinations(request: web.Request) -> list[str] | web.Response:
+    handler = request.match_info.handler
+    store = request.app[STORE_KEY]
+    owner: str | None = None
+    if handler in {_aggregate, _history, _events, _health}:
+        return list(request.app[MEMBERS_KEY])
+    if handler is _submit:
+        submission = await _submission(request)
+        if isinstance(submission, web.Response):
+            return submission
+        _, client_id, job_id = submission
+        owner = await store.lookup_key("default", client_id, job_id)
+    elif handler is _by_key:
+        owner = await store.lookup_key(
+            "default", request.match_info["client_id"], request.match_info["job_id"]
+        )
+    elif handler is _value_by_key:
+        client_id, job_id = request.query.get("clientId"), request.query.get("jobId")
+        if client_id is not None and job_id is not None:
+            owner = await store.lookup_key("default", client_id, job_id)
+    elif handler in {_by_ref_status, _by_ref_assignment}:
+        ref = request.match_info["job_ref"]
+        owner = await store.lookup_job(ref)
+        if owner is None and handler is _by_ref_status:
+            owner = await store.lookup_key("default", "by-ref", ref)
+    return [owner if owner is not None else request.app[PRIMARY_KEY]]
+
+
+@web.middleware
+async def _native_admission(
+    request: web.Request,
+    handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+) -> web.StreamResponse:
+    from dinkster_security.auth import REQUEST_LIFETIME_KEY
+
+    lifetime = asyncio.current_task()
+    assert lifetime is not None
+    copies = {owner: request.clone() for owner in request.app[MEMBERS_KEY]}
+    selected = await _native_destinations(request)
+    if isinstance(selected, web.Response):
+        return selected
+    for owner in selected:
+        if owner not in copies:
+            return _owner_unavailable(owner)
+        _destination(request, owner)
+    request[ADMITTED_REQUESTS_KEY] = {}
+    loop = asyncio.get_running_loop()
+    ready = {owner: loop.create_future() for owner in selected}
+    finished: asyncio.Future[web.StreamResponse] = loop.create_future()
+
+    async def authorize(owner: str) -> web.StreamResponse:
+        context = copies[owner]
+        context[REQUEST_LIFETIME_KEY] = lifetime
+        authorizer = request.app[MEMBERS_KEY][owner].authorize
+        assert authorizer is not None
+
+        async def admitted(context: web.Request) -> web.StreamResponse:
+            _destination(request, owner)
+            request[ADMITTED_REQUESTS_KEY][owner] = context
+            ready[owner].set_result(None)
+            return await asyncio.shield(finished)
+
+        return await authorizer(context, admitted)
+
+    admissions = [asyncio.create_task(authorize(owner)) for owner in selected]
+    routed: asyncio.Future[web.StreamResponse] | None = None
+    try:
+        while not all(signal.done() for signal in ready.values()):
+            done, _ = await asyncio.wait(
+                [*admissions, *(signal for signal in ready.values() if not signal.done())],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in admissions:
+                if task in done:
+                    return await task
+        routed = asyncio.ensure_future(handler(request))
+        done, _ = await asyncio.wait([routed, *admissions], return_when=asyncio.FIRST_COMPLETED)
+        for task in admissions:
+            if task in done:
+                # An admitted stream may already have sent headers. Never append
+                # an authorization error to that stream as if it were its body.
+                if request.transport is not None:
+                    request.transport.close()
+                return await task
+        response = await routed
+        finished.set_result(response)
+        await asyncio.gather(*admissions)
+        await _require_current_authority(request)
+        return response
+    finally:
+        tasks = [*admissions, *([routed] if routed is not None else [])]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if not finished.done():
+            finished.cancel()
+
+
 def create_ingress_app(
     members: Mapping[str, IngressMember],
     primary: str,
@@ -715,6 +837,9 @@ def create_ingress_app(
         raise ValueError("ingress members must be non-empty and contain the primary")
     if any(name != member.owner_id for name, member in members.items()):
         raise ValueError("ingress member keys must match their owner ids")
+    native = any(member.authorize is not None for member in members.values())
+    if native and any(member.authorize is None for member in members.values()):
+        raise ValueError("every ingress member must provide its native authority")
 
     @web.middleware
     async def single_engine_actions(
@@ -750,7 +875,7 @@ def create_ingress_app(
         return response
 
     app.middlewares.append(pin_destinations)
-    if forward_to is not None:
+    if forward_to is not None or native:
 
         @web.middleware
         async def browser_boundary(
@@ -766,7 +891,15 @@ def create_ingress_app(
             return await handler(request)
 
         app.middlewares.append(browser_boundary)
-    if authenticator is not None or forward_to is not None or machine_access is not None:
+    if native:
+        app.middlewares.append(_native_admission)
+        app.router.add_get("/api/principals", _primary)
+        app.router.add_put("/api/principals/{principal_id}/permissions", _primary)
+        app.router.add_get("/api/auth/delegations", _primary)
+        app.router.add_post("/api/auth/delegations", _primary)
+        app.router.add_delete("/api/auth/delegations/{delegation_id}", _primary)
+        app.router.add_post("/api/auth/ws-ticket", _primary)
+    elif authenticator is not None or forward_to is not None or machine_access is not None:
         from dinkster_security.auth import install_auth
 
         install_auth(

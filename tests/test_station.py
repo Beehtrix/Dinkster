@@ -496,6 +496,8 @@ def test_station_preserves_installation_project_authentication(
     auth.write_text(
         'version = 1\n[[tokens]]\ntoken = "engine-reader"\n'
         'principalId = "reader"\n[tokens.grants]\nproject = ["jobs:read"]\n'
+        '[[tokens]]\ntoken = "common-reader"\nprincipalId = "common"\n'
+        '[tokens.grants]\nproject = ["jobs:read"]\n'
     )
     root = tmp_path / "install"
     root.mkdir()
@@ -531,16 +533,47 @@ def test_station_preserves_installation_project_authentication(
 
     async def scenario() -> None:
         management_port = free_port()
+        ingress_port = free_port()
+        ingress_path = tmp_path / "ingress.sqlite3"
+        installs = (install,)
+        if native_authority:
+            other_auth = tmp_path / "secondary-auth.toml"
+            other_auth.write_text(
+                'version = 1\n[[tokens]]\ntoken = "engine-reader"\n'
+                'principalId = "reader"\n[tokens.grants]\nproject = ["jobs:submit"]\n'
+                '[[tokens]]\ntoken = "common-reader"\nprincipalId = "common"\n'
+                '[tokens.grants]\nproject = ["jobs:read"]\n'
+                '[[tokens]]\ntoken = "secondary-reader"\nprincipalId = "secondary"\n'
+                '[tokens.grants]\nproject = ["jobs:read"]\n'
+            )
+            other_root = tmp_path / "secondary"
+            other_root.mkdir()
+            installs += (
+                InstallDef(
+                    name="secondary",
+                    root=other_root,
+                    port=free_port(),
+                    autostart=True,
+                    engine=(*install.engine[:-1], str(other_auth)),
+                ),
+            )
         station = await start_station(
-            (install,),
+            installs,
             port=management_port,
             authenticator=authenticator,
             machine_access=MachineAccessPolicy(),
             native_authority=native_authority,
+            ingress=IngressDef(ingress_port, ("private", "secondary"), "private", ingress_path)
+            if native_authority
+            else None,
         )
         try:
             entry = station.managed["private"]
-            await wait_for(lambda: entry.link.state in {"ready", "failed"})
+            await wait_for(
+                lambda: all(
+                    item.link.state in {"ready", "failed"} for item in station.managed.values()
+                )
+            )
             matching = native_authority or entry_authentication == "matching"
             async with aiohttp.ClientSession() as client:
                 response = await client.get(
@@ -556,6 +589,38 @@ def test_station_preserves_installation_project_authentication(
                     anonymous = await client.get(f"http://127.0.0.1:{install.port}/api/jobs")
                     assert anonymous.status == 401
                 if native_authority:
+                    from dinkster_supervisor.leases import LeaseStore
+
+                    ingress_url = f"http://127.0.0.1:{ingress_port}"
+                    ingress_read = await client.get(
+                        ingress_url + "/api/jobs",
+                        headers={"Authorization": "Bearer common-reader"},
+                    )
+                    assert ingress_read.status == 200, await ingress_read.text()
+                    assert (await ingress_read.json())["jobs"] == []
+                    assert (await client.get(ingress_url + "/api/jobs")).status == 401
+                    incomplete = await client.get(
+                        ingress_url + "/api/jobs",
+                        headers={"Authorization": "Bearer engine-reader"},
+                    )
+                    assert incomplete.status == 403, await incomplete.text()
+                    store = LeaseStore(ingress_path)
+                    await store.record_job("secondary-only", "secondary")
+                    secondary = await client.get(
+                        ingress_url + "/api/jobs/by-ref/secondary-only",
+                        headers={"Authorization": "Bearer secondary-reader"},
+                    )
+                    assert secondary.status == 404, await secondary.text()
+                    ingress_submit = await client.post(
+                        ingress_url + "/api/jobs",
+                        headers={"Authorization": "Bearer engine-reader"},
+                        json={"clientId": "reader", "jobId": "denied"},
+                    )
+                    assert ingress_submit.status == 403, await ingress_submit.text()
+                    assert (
+                        await LeaseStore(ingress_path).lookup_key("default", "reader", "denied")
+                        is None
+                    )
                     denied = await client.post(
                         f"http://127.0.0.1:{install.port}/api/jobs",
                         headers={"Authorization": "Bearer engine-reader"},
