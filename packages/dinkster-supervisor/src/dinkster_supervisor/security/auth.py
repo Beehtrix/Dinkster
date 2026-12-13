@@ -958,27 +958,6 @@ PRINCIPAL_PERMISSIONS_KEY: web.AppKey[PrincipalPermissionStore] = web.AppKey(
 _KNOWN_PRINCIPALS_KEY: web.AppKey[dict[str, Principal]] = web.AppKey("known_principals")
 
 
-def _add_principal_routes(
-    app: web.Application,
-    authenticator: Authenticator | None,
-) -> None:
-    static_authenticator = None
-    if isinstance(authenticator, StaticBearerAuthenticator):
-        static_authenticator = authenticator
-    elif isinstance(authenticator, CompositeAuthenticator):
-        static_authenticator = authenticator.static_authenticator
-    if static_authenticator is not None:
-        app[_KNOWN_PRINCIPALS_KEY].update(
-            (principal.principal_id, principal)
-            for principal in static_authenticator.known_principals()
-        )
-    app.router.add_get("/api/principals", handle_principals)
-    app.router.add_put(
-        "/api/principals/{principal_id}/permissions",
-        handle_principal_permissions,
-    )
-
-
 class VerifiedUserSessions:
     """Recent human JWT authority; restarting intentionally clears freshness."""
 
@@ -1772,6 +1751,50 @@ class NativeRequestAuthority:
 NATIVE_AUTHORITY_KEY: web.AppKey[NativeRequestAuthority] = web.AppKey("native_authority")
 
 
+class _AuthorityState:
+    """Own the shared live stores used by HTTP and native request admission."""
+
+    def __init__(
+        self,
+        authenticator: Authenticator | None,
+        permissions: PrincipalPermissionStore,
+        *,
+        browser: Callable[[], BrowserAuthenticator | None],
+        user_session_freshness_seconds: float,
+        machine_access: MachineAccessPolicy | None,
+        signer: Ed25519PrivateKey | None,
+    ) -> None:
+        known: dict[str, Principal] = {}
+        static_authenticator = None
+        if isinstance(authenticator, StaticBearerAuthenticator):
+            static_authenticator = authenticator
+        elif isinstance(authenticator, CompositeAuthenticator):
+            static_authenticator = authenticator.static_authenticator
+        if static_authenticator is not None:
+            known.update(
+                (principal.principal_id, principal)
+                for principal in static_authenticator.known_principals()
+            )
+        self.stores = _RequestAuthority(
+            permissions=permissions,
+            delegations=DelegationStore(permissions.path),
+            user_sessions=VerifiedUserSessions(user_session_freshness_seconds),
+            tickets=WebSocketTicketStore(),
+            known_principals=known,
+            browser=None,
+            machine_access=machine_access,
+            signer=signer,
+        )
+        self._browser = browser
+        self.native = NativeRequestAuthority(authenticator, self.capture)
+
+    def capture(self) -> _RequestAuthority:
+        return replace(self.stores, browser=self._browser())
+
+    def close(self) -> None:
+        self.stores.delegations.close()
+
+
 @dataclass(frozen=True)
 class _NativeIdentity:
     principal: Principal
@@ -1954,42 +1977,37 @@ def install_auth(
         app[_MACHINE_ACCESS_KEY] = machine_access
     if forward_to is not None:
         app[_FORWARD_SIGNER_KEY] = forward_to
-    app[WS_TICKETS_KEY] = WebSocketTicketStore()
-    store = permission_store or PrincipalPermissionStore()
-    app[PRINCIPAL_PERMISSIONS_KEY] = store
-    app[_KNOWN_PRINCIPALS_KEY] = {}
-    _add_principal_routes(app, authenticator)
-    app[DELEGATIONS_KEY] = DelegationStore(store.path)
-    app[USER_SESSIONS_KEY] = VerifiedUserSessions(user_session_freshness_seconds)
+    authority_state = _AuthorityState(
+        authenticator,
+        permission_store or PrincipalPermissionStore(),
+        browser=lambda: app.get(BROWSER_AUTH_KEY),
+        user_session_freshness_seconds=user_session_freshness_seconds,
+        machine_access=machine_access,
+        signer=forward_to,
+    )
+    app[WS_TICKETS_KEY] = authority_state.stores.tickets
+    app[PRINCIPAL_PERMISSIONS_KEY] = authority_state.stores.permissions
+    app[_KNOWN_PRINCIPALS_KEY] = authority_state.stores.known_principals
+    app[DELEGATIONS_KEY] = authority_state.stores.delegations
+    app[USER_SESSIONS_KEY] = authority_state.stores.user_sessions
+    app[NATIVE_AUTHORITY_KEY] = authority_state.native
 
-    async def close_delegations(app: web.Application) -> None:
-        app[DELEGATIONS_KEY].close()
+    async def close_authority(app: web.Application) -> None:
+        authority_state.close()
 
-    app.on_cleanup.append(close_delegations)
+    app.on_cleanup.append(close_authority)
+    app.router.add_get("/api/principals", handle_principals)
+    app.router.add_put("/api/principals/{principal_id}/permissions", handle_principal_permissions)
     app.router.add_get("/api/auth/delegations", handle_delegations)
     app.router.add_post("/api/auth/delegations", handle_delegations)
     app.router.add_delete("/api/auth/delegations/{delegation_id}", handle_delegations)
     app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
 
-    def capture_authority() -> _RequestAuthority:
-        return _RequestAuthority(
-            permissions=store,
-            delegations=app[DELEGATIONS_KEY],
-            user_sessions=app[USER_SESSIONS_KEY],
-            tickets=app[WS_TICKETS_KEY],
-            known_principals=app[_KNOWN_PRINCIPALS_KEY],
-            browser=app.get(BROWSER_AUTH_KEY),
-            machine_access=machine_access,
-            signer=forward_to,
-        )
-
-    app[NATIVE_AUTHORITY_KEY] = NativeRequestAuthority(authenticator, capture_authority)
-
     async def authenticate_request(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
-        authority = capture_authority()
+        authority = authority_state.capture()
         request[_REQUEST_AUTHORITY_KEY] = authority
         route = request.match_info.route
         resource = route.resource if isinstance(route, ResourceRoute) else None
