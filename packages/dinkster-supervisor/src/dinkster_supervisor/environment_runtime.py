@@ -843,6 +843,7 @@ def control_engine(
     *,
     entry_public_key: str | None = None,
     arguments: dict[str, object] | None = None,
+    generation: int | None = None,
 ) -> dict[str, object]:
     """Control the recorded supervisor in its installation's native host."""
     authority = operation in AUTHORITY_OPERATIONS
@@ -856,6 +857,8 @@ def control_engine(
         raise EnvironmentError("entry binding requires a public key")
     if authority != (arguments is not None):
         raise EnvironmentError("authority arguments require a native authority operation")
+    if generation is not None and (not authority or type(generation) is not int or generation < 1):
+        raise EnvironmentError("native authority requires a valid captured generation")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
@@ -868,9 +871,10 @@ def control_engine(
                 expected_instance,
                 *([entry_public_key] if entry_public_key is not None else []),
                 *([arguments] if authority else []),
+                *([generation] if generation is not None else []),
             ),
         )
-    generation = read_current(root)
+    generation = read_current(root) if generation is None else generation
     record = None if generation is None else _load_record(root, name, generation)
     if record is None:
         raise EnvironmentError("engine has no supervisor record")
@@ -916,6 +920,8 @@ def control_engine(
         or cast("dict[str, object]", status).get("instance") != inspected["instance"]
     ):
         raise EnvironmentError("engine supervisor identity changed")
+    if operation == "bind-entry":
+        return cast("dict[str, object]", status) | {"generation": generation}
     return cast("dict[str, object]", status)
 
 

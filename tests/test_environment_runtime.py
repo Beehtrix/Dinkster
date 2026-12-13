@@ -2008,6 +2008,7 @@ def test_start_status_idempotence_and_stop(
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.forwarding import CALLER_HEADER, ENTRY_PUBLIC_KEY_ENV, sign_caller
     from dinkster_security.principals import Principal
+    from dinkster_supervisor.environment_runtime import control_engine
 
     monkeypatch.setattr(
         "dinkster_supervisor.environment_runtime.secrets.token_urlsafe", lambda _: "-token"
@@ -2084,6 +2085,56 @@ def test_start_status_idempotence_and_stop(
                 assert json.loads(response.read()) == {"generation": str(tmp_path / "builds/1")}
         persisted = json.loads((tmp_path / "runtime/1/main.json").read_bytes())
         assert persisted["pid"] == supervisor_pid and supervisor_pid > 0
+        if private_entry:
+            public_key = base64.b64encode(entry.public_key().public_bytes_raw()).decode("ascii")
+            binding = control_engine(
+                tmp_path, "main", "bind-entry", persisted["instance"], entry_public_key=public_key
+            )
+            generation = binding["generation"]
+            assert type(generation) is int
+            caller = control_engine(
+                tmp_path,
+                "main",
+                "resolve-caller",
+                persisted["instance"],
+                entry_public_key=public_key,
+                generation=generation,
+                arguments={
+                    "method": "GET",
+                    "path": "/supervisor/status",
+                    "requestId": "captured-generation",
+                    "authorization": None,
+                    "cookie": None,
+                    "ticket": None,
+                    "localToMachine": True,
+                    "originAllowed": True,
+                    "agent": False,
+                    "websocket": False,
+                },
+            )
+            assert caller["status"] == 200
+            current = tmp_path / "current"
+            current.write_text("2\n")
+            try:
+                with pytest.raises(EnvironmentError, match="no supervisor record"):
+                    control_engine(tmp_path, "main", "status")
+                for operation, expected in (
+                    ("current-caller", caller),
+                    ("release-caller", {"released": True}),
+                    ("current-caller", {"status": 409, "error": "native-caller-ended"}),
+                ):
+                    answer = control_engine(
+                        tmp_path,
+                        "main",
+                        operation,
+                        persisted["instance"],
+                        entry_public_key=public_key,
+                        generation=generation,
+                        arguments={"handle": caller["handle"]},
+                    )
+                    assert answer == expected
+            finally:
+                current.write_text("1\n")
         with monkeypatch.context() as patch:
 
             def unavailable_tls(*args, **kwargs):
