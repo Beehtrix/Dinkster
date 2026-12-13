@@ -43,6 +43,7 @@ def test_home_installation_errors_require_machine_details(
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.auth import Principal, install_auth
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from yarl import URL
 
     private = tmp_path / "private-home"
     private.mkdir()
@@ -63,6 +64,22 @@ def test_home_installation_errors_require_machine_details(
                 Home(installations=lambda: frozenset({tmp_path})),
                 "name-unavailable",
                 private,
+            ),
+            (
+                "PUT",
+                "/supervisor/installations/name",
+                {"root": str(tmp_path), "name": "Film"},
+                Home(),
+                "installations-unavailable",
+                data,
+            ),
+            (
+                "GET",
+                URL("/supervisor/installations/update").with_query(root=str(tmp_path)).raw_path_qs,
+                {},
+                Home(),
+                "installations-unavailable",
+                data,
             ),
             (
                 "POST",

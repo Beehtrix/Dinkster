@@ -2273,7 +2273,12 @@ async def _installation_fields(
         roots = await request.app[HOME_KEY].installations()
     except ValueError as error:
         raise web.HTTPServiceUnavailable(
-            text=json.dumps({"error": "installations-unavailable", "message": str(error)}),
+            text=json.dumps(
+                {
+                    "error": "installations-unavailable",
+                    "message": installation_error_message(request, error),
+                }
+            ),
             content_type="application/json",
         ) from error
     root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
