@@ -1300,10 +1300,12 @@ def test_retained_setup_job_discovery_does_not_wait_for_planning(
 
         async def blocked_plan(
             self: home_setup.SetupJobs,
-            root: Path,
+            root: Path | None,
             channel: str,
             variant: str | None,
             name: str | None = None,
+            *,
+            plan_id: str | None = None,
         ) -> dict[str, object]:
             entered.set()
             await release.wait()
@@ -2186,20 +2188,25 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
         root = tmp_path / "prospective"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             first = await client.get(
-                "/supervisor/setup", params={"root": str(root), "variant": "first"}
+                "/supervisor/setup",
+                params={"root": str(root), "variant": "first", "name": "Studio"},
             )
             assert first.status == 200
-            assert (await first.json())["plan"]["buildDetails"] == {
+            original = (await first.json())["plan"]
+            assert original["buildDetails"] == {
                 "python": "3.14.10",
                 "pytorch": "2.8.0+cpu",
                 "graphicsLibrary": None,
                 "dinkster": "0.0.19.dev123",
             }
             second = await client.get(
-                "/supervisor/setup", params={"root": str(root), "variant": "second"}
+                "/supervisor/setup", params={"planId": original["id"], "variant": "second"}
             )
             assert second.status == 200
-            assert (await second.json())["plan"]["buildDetails"] == (
+            replanned = (await second.json())["plan"]
+            assert replanned["root"] == str(root)
+            assert replanned["folderName"] == "prospective" and replanned["name"] == "Studio"
+            assert replanned["buildDetails"] == (
                 {
                     "python": "3.13.8",
                     "pytorch": torch,
@@ -2209,6 +2216,12 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
                 if torch
                 else None
             )
+            for params in (
+                {"planId": original["id"], "root": str(tmp_path / "wrong-destination")},
+                {"planId": "not-a-plan"},
+            ):
+                refused = await client.get("/supervisor/setup", params=params)
+                assert refused.status == 400, await refused.text()
         assert not root.exists()
 
     run_scenario(scenario())

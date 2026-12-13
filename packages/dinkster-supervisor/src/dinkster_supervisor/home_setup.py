@@ -368,10 +368,27 @@ class SetupJobs:
         return self._jobs[job_id] if job_id is not None else None
 
     async def plan(
-        self, root: Path, channel: str, variant: str | None, name: str | None = None
+        self,
+        root: Path | None,
+        channel: str,
+        variant: str | None,
+        name: str | None = None,
+        *,
+        plan_id: str | None = None,
     ) -> dict[str, object]:
         from .environment_stores import display_name
 
+        if plan_id is not None:
+            if root is not None:
+                raise ValueError("Supply a destination or a reviewed setup plan, not both.")
+            previous = self._plans.get(plan_id)
+            if previous is None or previous.get("operation", "setup") != "setup":
+                raise SetupRefused("unknown-plan", "Review a new setup plan.")
+            root = Path(cast("str", previous["root"]))
+            if name is None:
+                name = cast("str | None", previous.get("name"))
+        if root is None:
+            root = dinkster_home() / "project"
         if name is not None:
             name = display_name(name)
         resolved = await asyncio.to_thread(resolve_installation_root, root)
@@ -429,6 +446,7 @@ class SetupJobs:
         if name is not None:
             facts["name"] = name
         facts["id"] = plan_id
+        facts["folderName"] = Path(cast("str", facts["root"])).name
         self._plans[plan_id] = facts
         self._pack_identities[plan_id] = pack_identity
         while len(self._plans) > 16:
@@ -1001,17 +1019,18 @@ async def handle_active(request: web.Request) -> web.Response:
 
 async def handle_plan(request: web.Request) -> web.Response:
     try:
-        if set(request.query) - {"root", "channel", "variant", "name"}:
+        if set(request.query) - {"root", "planId", "channel", "variant", "name"}:
             raise ValueError("Unknown setup query field.")
         channel = request.query.get("channel", "nightly")
         if channel not in {"stable", "nightly"}:
             raise ValueError("Choose the stable or nightly channel.")
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan(
-            Path(request.query.get("root", str(dinkster_home() / "project"))),
+            Path(request.query["root"]) if "root" in request.query else None,
             channel,
             request.query.get("variant"),
             request.query.get("name"),
+            plan_id=request.query.get("planId"),
         )
         active = jobs.active_job
         return web.json_response(
