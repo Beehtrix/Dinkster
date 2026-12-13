@@ -7,8 +7,8 @@ dependencies = [
     "aiohttp>=3.10",
     "blake3>=0.4",
     "comfy-angle==0.1.1; sys_platform != 'darwin' or platform_machine == 'arm64'",
-    "comfy-aimdo==0.6.0",
-    "comfy-kitchen==0.2.42",
+    "comfy-aimdo==0.6.2",
+    "comfy-kitchen==0.2.43",
     "cryptography>=44",
     "dinkster-api==0.0.21",
     "dinkster-engine==0.0.21",
@@ -36,7 +36,7 @@ dinkster-pack = "dinkster.manager:main"
 dinkster-isolated = "dinkster.isolated_demo:main"
 
 [project.optional-dependencies]
-inference = ["dinkster-inference==0.1.16.dev6313"]
+inference = ["dinkster-inference==0.1.19.dev6371"]
 default = [
     "dinkster-supervisor",
 ]
