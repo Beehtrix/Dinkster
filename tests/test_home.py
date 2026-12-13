@@ -143,6 +143,60 @@ def test_home_installation_errors_require_machine_details(
     run_scenario(scenario())
 
 
+def test_opening_installation_folder_does_not_grant_path_visibility(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        opened: list[Path] = []
+
+        async def opener(folder: Path) -> None:
+            opened.append(folder)
+
+        signer = Ed25519PrivateKey.generate()
+        app = create_home_app(
+            Home(installations=lambda: frozenset({tmp_path})),
+            frontend=None,
+            open_folder=opener,
+        )
+        install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+        target = "/supervisor/installations/folder"
+        async with TestClient(TestServer(app)) as client:
+            for permissions, expected_status in (
+                ({"see-machine-details"}, 403),
+                ({"manage-storage", "see-machine-details"}, 200),
+                ({"manage-storage"}, 200),
+                ({"manage-storage", "see-machine-details"}, 200),
+            ):
+                before = len(opened)
+                response = await client.post(
+                    target,
+                    json={"root": str(tmp_path)},
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal("person", {}, machine_permissions=frozenset(permissions)),
+                            method="POST",
+                            target=target,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+                assert response.status == expected_status
+                body = await response.json()
+                if expected_status == 403:
+                    assert len(opened) == before
+                else:
+                    assert opened[before:] == [tmp_path]
+                    assert body == (
+                        {"folder": str(tmp_path)} if "see-machine-details" in permissions else {}
+                    )
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("level", ["locked", "this-computer-only", "signed-in-people", "open"])
 def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy

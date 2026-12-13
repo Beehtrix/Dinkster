@@ -2165,6 +2165,8 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
 
 
 async def _handle_installation_folder(request: web.Request) -> web.Response:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
     opener = request.app[OPEN_FOLDER_KEY]
     if opener is None or not _can_open_folder(request):
         return web.json_response(
@@ -2179,7 +2181,11 @@ async def _handle_installation_folder(request: web.Request) -> web.Response:
         await opener(root)
     except OSError as error:
         return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
-    return web.json_response({"folder": str(root)})
+    include_details = (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    )
+    return web.json_response({"folder": str(root)} if include_details else {})
 
 
 async def _handle_installation_history(request: web.Request) -> web.Response:
