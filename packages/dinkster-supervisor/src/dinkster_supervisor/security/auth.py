@@ -1343,6 +1343,13 @@ def required_capability(method: str, path: str) -> str | object | None:
 
 
 @dataclass(frozen=True)
+class _AdmittedCredentials:
+    raw: Principal
+    principal: Principal
+    credential_caller: bool
+
+
+@dataclass(frozen=True)
 class _RequestAuthority:
     """Bind store identities to admission while their live records remain mutable."""
 
@@ -1370,6 +1377,75 @@ class _RequestAuthority:
         if principal is not None:
             self.user_sessions.verified(principal)
         return principal
+
+    async def admit_credentials(
+        self,
+        authenticator: Authenticator | None,
+        *,
+        method: str,
+        path: str,
+        authorization: str,
+        browser_principal: Principal | None,
+        agent: bool,
+        websocket: bool,
+        ticket: str | None,
+    ) -> _AdmittedCredentials | web.Response | None:
+        """Resolve credentials; None leaves the route-specific bearer refusal to its adapter."""
+        scheme, separator, token = authorization.partition(" ")
+        public_health = method in {"GET", "HEAD"} and path == "/api/health"
+        if (
+            self.machine_access is not None
+            and separator
+            and scheme.lower() == "bearer"
+            and token.startswith(MACHINE_KEY_PREFIX)
+            and not public_health
+        ):
+            principal = self.machine_access.authenticate_key(token)
+            if principal is None or (
+                authenticator is not None and required_machine_permission(method, path) is None
+            ):
+                return web.json_response(
+                    {"error": "authentication-required"},
+                    status=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if authenticator is None:
+                # A machine key names the caller; it does not protect or open
+                # projects. Keep the existing anonymous shared-use authority.
+                principal = replace(principal, grants=LOCAL_PRINCIPAL.grants, local=True)
+            return _AdmittedCredentials(principal, principal, True)
+        if browser_principal is not None:
+            if websocket and ticket is not None:
+                ticket_principal = self.tickets.redeem(ticket)
+                if ticket_principal is None or (
+                    ticket_principal.principal_id != browser_principal.principal_id
+                    or ticket_principal.browser_session_id != browser_principal.browser_session_id
+                ):
+                    return web.json_response({"error": "account-session-ended"}, status=401)
+            if authenticator is None and agent:
+                browser_principal = replace(browser_principal, kind="agent")
+            return _AdmittedCredentials(
+                browser_principal, self.permissions.apply(browser_principal), True
+            )
+        if authenticator is None:
+            local = replace(LOCAL_PRINCIPAL, kind="agent") if agent else LOCAL_PRINCIPAL
+            if websocket:
+                local = self.tickets.redeem(ticket or "") or local
+            return _AdmittedCredentials(local, local, local.machine_key_id is not None)
+        if public_health:
+            # Public health crosses private hops without any project authority.
+            anonymous = Principal("anonymous-health", {})
+            return _AdmittedCredentials(anonymous, anonymous, False)
+        principal = await self.authenticate_bearer(authenticator, authorization)
+        # A proxy route can be a catch-all. Tickets only admit the two event routes.
+        is_ws_route = method == "GET" and (
+            path == "/api/events" or re.fullmatch(r"/api/sessions/[^/]+/events", path) is not None
+        )
+        if principal is None and is_ws_route and websocket and ticket is not None:
+            principal = self.tickets.redeem(ticket)
+        if principal is None:
+            return None
+        return _AdmittedCredentials(principal, self.permissions.apply(principal), True)
 
     def current(self, principal: Principal, *, stream: bool = False) -> Principal:
         """Resolve live authority using the stores that admitted this caller."""
@@ -1507,90 +1583,23 @@ def install_auth(
             if forwarded is None and browser is not None and "Authorization" not in request.headers
             else None
         )
-        machine_principal = None
-        scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
-        if (
-            forwarded is None
-            and machine_access is not None
-            and separator
-            and scheme.lower() == "bearer"
-            and token.startswith(MACHINE_KEY_PREFIX)
-            and not (request.method in {"GET", "HEAD"} and request.path == "/api/health")
-        ):
-            machine_principal = machine_access.authenticate_key(token)
-            if machine_principal is None or (
-                authenticator is not None
-                and required_machine_permission(request.method, request.path) is None
-            ):
-                return web.json_response(
-                    {"error": "authentication-required"},
-                    status=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            if authenticator is None:
-                # A machine key names the caller; it does not protect or open
-                # projects. Keep the existing anonymous shared-use authority.
-                machine_principal = replace(
-                    machine_principal, grants=LOCAL_PRINCIPAL.grants, local=True
-                )
         if forwarded is not None:
             request[_RAW_PRINCIPAL_KEY] = forwarded.principal
             request[PRINCIPAL_KEY] = forwarded.principal
-        elif machine_principal is not None:
-            request[_CREDENTIAL_CALLER_KEY] = True
-            request[_RAW_PRINCIPAL_KEY] = machine_principal
-            request[PRINCIPAL_KEY] = machine_principal
-        elif browser_principal is not None:
-            request[_CREDENTIAL_CALLER_KEY] = True
-            if (
-                request.headers.get("Upgrade", "").lower() == "websocket"
-                and "ticket" in request.query
-            ):
-                ticket_principal = authority.tickets.redeem(request.query["ticket"])
-                if ticket_principal is None or (
-                    ticket_principal.principal_id != browser_principal.principal_id
-                    or ticket_principal.browser_session_id != browser_principal.browser_session_id
-                ):
-                    return web.json_response({"error": "account-session-ended"}, status=401)
-            if authenticator is None and request.headers.get("X-Dinkster-Actor-Kind") == "agent":
-                browser_principal = replace(browser_principal, kind="agent")
-            request[_RAW_PRINCIPAL_KEY] = browser_principal
-            request[PRINCIPAL_KEY] = store.apply(browser_principal)
-        elif authenticator is None:
-            local = LOCAL_PRINCIPAL
-            if request.headers.get("X-Dinkster-Actor-Kind") == "agent":
-                local = replace(LOCAL_PRINCIPAL, kind="agent")
-            if request.headers.get("Upgrade", "").lower() == "websocket":
-                local = authority.tickets.redeem(request.query.get("ticket", "")) or local
-            request[_CREDENTIAL_CALLER_KEY] = local.machine_key_id is not None
-            request[PRINCIPAL_KEY] = local
-            request[_RAW_PRINCIPAL_KEY] = local
-        elif request.method in {"GET", "HEAD"} and request.path == "/api/health":
-            # Public health still crosses private hops with a signed identity,
-            # without granting the probe authority over any project.
-            anonymous = Principal("anonymous-health", {})
-            request[PRINCIPAL_KEY] = anonymous
-            request[_RAW_PRINCIPAL_KEY] = anonymous
         else:
-            request[_CREDENTIAL_CALLER_KEY] = True
-            principal = await authority.authenticate_bearer(
-                authenticator, request.headers.get("Authorization", "")
+            admitted = await authority.admit_credentials(
+                authenticator,
+                method=request.method,
+                path=request.path,
+                authorization=request.headers.get("Authorization", ""),
+                browser_principal=browser_principal,
+                agent=request.headers.get("X-Dinkster-Actor-Kind") == "agent",
+                websocket=request.headers.get("Upgrade", "").lower() == "websocket",
+                ticket=request.query.get("ticket"),
             )
-            # The entry's proxy route is a catch-all; recognize only the two
-            # event paths, not arbitrary paths carrying a ticket query.
-            is_ws_route = request.method == "GET" and (
-                request.path == "/api/events"
-                or re.fullmatch(r"/api/sessions/[^/]+/events", request.path) is not None
-            )
-            if (
-                principal is None
-                and is_ws_route
-                and request.headers.get("Upgrade", "").lower() == "websocket"
-            ):
-                ticket = request.query.get("ticket")
-                if ticket is not None:
-                    principal = authority.tickets.redeem(ticket)
-            if principal is None:
+            if isinstance(admitted, web.Response):
+                return admitted
+            if admitted is None:
                 if canonical in federated_asset_paths:
                     return _federated_error(
                         "authentication-required",
@@ -1617,8 +1626,9 @@ def install_auth(
                     status=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            request[_RAW_PRINCIPAL_KEY] = principal
-            request[PRINCIPAL_KEY] = store.apply(principal)
+            request[_RAW_PRINCIPAL_KEY] = admitted.raw
+            request[PRINCIPAL_KEY] = admitted.principal
+            request[_CREDENTIAL_CALLER_KEY] = admitted.credential_caller
 
         raw = request[_RAW_PRINCIPAL_KEY]
         if forwarded is None and raw.browser_session_id is not None and browser_principal is None:
