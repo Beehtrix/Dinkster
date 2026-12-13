@@ -237,6 +237,23 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
         writer.write(data)
         writer.commit()
     value = video_from_source(AssetRef(digest, "source.mkv", len(data), resolver=vault))
+    for source, start, count, kind in (
+        (value, 15, 3, "estimated"),
+        (value, 16, 2, "estimated"),
+        (assemble_video(colors, fps=7), 16, 1, "header"),
+    ):
+        selected = edit_video(source, {"frames": {"start_frame": start, "frame_count": 8}})
+        facts = effective_video_facts(selected)
+        assert (facts["frame_count"], facts["frame_count_kind"], facts["duration"]) == (
+            count,
+            kind,
+            Fraction(count, 7),
+        )
+        result = disassemble_video(selected)
+        assert result["frame_count"] == 17 - start
+        np.testing.assert_array_equal(
+            image_input(result["images"]), colors[start:].astype(np.float32) / 255
+        )
     document = make(width=12, height=8, rate=7, clips=[clip("video", duration=17 / 7)])
     document = mutate(
         document, "bind_source", {"source": "video", "reference": video_reference(value)}
