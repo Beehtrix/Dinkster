@@ -49,6 +49,7 @@ def test_home_installation_errors_require_machine_details(
     private.mkdir()
     (private / "installation-names.json").mkdir()
     (tmp_path / "pack-sandbox.json").mkdir()
+    (tmp_path / "current").mkdir()
     data = tmp_path / "private-data"
     (data / "dinkster" / "stores.json").mkdir(parents=True)
     monkeypatch.setenv("DINKSTER_HOME", str(private))
@@ -59,8 +60,18 @@ def test_home_installation_errors_require_machine_details(
         async def unavailable_opener(folder: Path) -> None:
             folder.read_bytes()
 
+        stopping = Home(installations=lambda: frozenset({tmp_path}))
+        stopping.target = OpenTarget(tmp_path, "main")
         signer = Ed25519PrivateKey.generate()
         for method, target, fields, home, code, hidden in (
+            (
+                "POST",
+                "/supervisor/engine/stop",
+                {},
+                stopping,
+                "stop-failed",
+                tmp_path,
+            ),
             (
                 "POST",
                 "/supervisor/installations/folder",
@@ -140,9 +151,11 @@ def test_home_installation_errors_require_machine_details(
                             )
                         },
                     )
-                    assert response.status == (400 if code == "invalid-request" else 503), (
-                        await response.text()
-                    )
+                    expected_status = {
+                        "invalid-request": 400,
+                        "stop-failed": 500,
+                    }.get(code, 503)
+                    assert response.status == expected_status, await response.text()
                     body = await response.json()
                     assert body["error"] == code
                     if details:

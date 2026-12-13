@@ -2441,7 +2441,11 @@ async def _handle_stop_engine(request: web.Request) -> web.Response:
         return web.json_response({"error": "nothing-open", "message": str(error)}, status=409)
     except Exception as error:  # noqa: BLE001 - the refusal is reported to the caller
         return web.json_response(
-            {"error": "stop-failed", "message": str(error) or type(error).__name__}, status=500
+            {
+                "error": "stop-failed",
+                "message": installation_error_message(request, error) or type(error).__name__,
+            },
+            status=500,
         )
     return await _handle_status(request)
 
