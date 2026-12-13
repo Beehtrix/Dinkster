@@ -32,6 +32,86 @@ PRINCIPAL_ID = f"u_{UUID(int=1)}"
 SCOPE = "project:01900000-0000-7000-8000-000000000001"
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_native_caller_lives_until_response_transmission_ends(disconnect):
+    from dinkster_security.auth import NATIVE_AUTHORITY_KEY, NativeCaller, install_auth
+
+    async def scenario():
+        app = web.Application()
+        writing = asyncio.Event()
+        transmit = asyncio.Event()
+        released = asyncio.Event()
+        admitted: dict[str, object] = {}
+        native: NativeCaller | None = None
+
+        async def call(operation, arguments):
+            result = await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
+            if operation == "resolve-caller":
+                admitted.update(result)
+            if operation == "release-caller":
+                released.set()
+            return result
+
+        async def resolve(request):
+            nonlocal native
+            native = await NativeCaller.resolve(
+                call,
+                {
+                    "method": request.method,
+                    "path": request.path,
+                    "requestId": "response-transmission",
+                    "authorization": "Bearer reader",
+                    "cookie": None,
+                    "ticket": None,
+                    "localToMachine": True,
+                    "originAllowed": True,
+                    "agent": False,
+                    "websocket": False,
+                },
+            )
+            return native
+
+        install_auth(
+            app,
+            StaticBearerAuthenticator(
+                {"reader": Principal("response-reader", {SCOPE: frozenset({"jobs:read"})})}
+            ),
+            native_resolver=resolve,
+        )
+
+        async def body():
+            yield b"caller:"
+            writing.set()
+            await transmit.wait()
+            assert native is not None
+            current = await native.current()
+            yield current.principal_id.encode()
+
+        async def read(request):
+            return web.Response(body=body())
+
+        app.router.add_get("/api/jobs", read)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/api/jobs")
+            try:
+                await writing.wait()
+                current = await call("current-caller", {"handle": admitted["handle"]})
+                assert current["status"] == 200
+                if disconnect:
+                    response.close()
+                transmit.set()
+                if not disconnect:
+                    assert await response.text() == "caller:response-reader"
+                await released.wait()
+                ended = await call("current-caller", {"handle": admitted["handle"]})
+                assert ended["status"] == 409
+            finally:
+                transmit.set()
+                response.close()
+
+    run_scenario(scenario())
+
+
 def _encode_segment(value: dict[str, object]) -> str:
     raw = json.dumps(value, separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()

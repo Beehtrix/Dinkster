@@ -1991,8 +1991,15 @@ def install_auth(
     app[DELEGATIONS_KEY] = authority_state.stores.delegations
     app[USER_SESSIONS_KEY] = authority_state.stores.user_sessions
     app[NATIVE_AUTHORITY_KEY] = authority_state.native
+    native_releases: set[asyncio.Task[None]] = set()
+
+    async def close_native(native: NativeCaller) -> None:
+        with contextlib.suppress(Exception):
+            await native.close()
 
     async def close_authority(app: web.Application) -> None:
+        if native_releases:
+            await asyncio.gather(*tuple(native_releases))
         authority_state.close()
 
     app.on_cleanup.append(close_authority)
@@ -2225,13 +2232,21 @@ def install_auth(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
+        response_task = asyncio.current_task()
+        assert response_task is not None
         try:
             return await authenticate_request(request, handler)
         finally:
             native = request.get(_NATIVE_CALLER_KEY)
             if native is not None:
-                with contextlib.suppress(Exception):
-                    await native.close()
+                # aiohttp's per-request task sends the response after middleware
+                # returns. request.task instead owns the keep-alive connection.
+                def release_native(completed: object) -> None:
+                    task = asyncio.create_task(close_native(native))
+                    native_releases.add(task)
+                    task.add_done_callback(native_releases.discard)
+
+                response_task.add_done_callback(release_native)
 
     @web.middleware
     async def federated_authority_errors(
