@@ -2033,6 +2033,8 @@ def test_project_paths_follow_current_machine_details_permission(
             app = create_app(make_engine, SCHEMAS, machine_access=policy)
             add_project_routes(app, library, engine_version="0.0.17")
         folder = str(tmp_path / "private-film-files")
+        unavailable = tmp_path / "private-unavailable-folder"
+        unavailable.write_text("This is a file, not a directory.")
         async with TestClient(TestServer(app)) as client:
             created = await client.post(
                 "/api/projects", json={"id": "film", "name": "Film", "filesFolder": folder}
@@ -2041,6 +2043,18 @@ def test_project_paths_follow_current_machine_details_permission(
             assert (await created.json())["project"]["filesFolder"] == folder
             for level in ("locked", "open", "locked"):
                 policy.level = level
+                refused = await client.post(
+                    "/api/projects",
+                    json={"id": "unavailable", "filesFolder": str(unavailable)},
+                )
+                assert refused.status == 400, await refused.text()
+                failure = await refused.json()
+                assert failure["code"] == "invalid"
+                if level == "open":
+                    assert str(unavailable) in failure["message"]
+                else:
+                    assert failure["message"] == "Library operation failed."
+                    assert str(unavailable) not in json.dumps(failure)
                 for endpoint in (
                     "/api/projects",
                     "/api/projects/film",

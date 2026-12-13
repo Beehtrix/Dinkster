@@ -30,12 +30,16 @@ LIST_ERROR_STATUS: Mapping[str, int] = {"invalid": 400, "missing": 400}
 """The same for ``GET /api/library``."""
 
 
-def library_error_body(error: LibraryError, *, mutating: bool = False) -> dict[str, object]:
+def library_error_body(
+    error: LibraryError, *, mutating: bool = False, include_details: bool = True
+) -> dict[str, object]:
     detail = (
         "Lost the library connection. Your last change may have saved; "
         "check it before trying again."
         if mutating and error.code in {"disconnected", "timeout"}
         else str(error)
+        if include_details
+        else "Library operation failed."
     )
     return {"error": detail, "code": error.code, "message": detail}
 

@@ -302,12 +302,13 @@ async def project_request(request: web.Request) -> web.Response:
     )
     from dinkster_security.auth import machine_access_enabled, principal_for
 
+    include_details = (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    )
+
     def public_body(body: dict[str, object]) -> dict[str, object]:
-        return project_response(
-            body,
-            include_paths=not machine_access_enabled(request)
-            or "see-machine-details" in principal_for(request).machine_permissions,
-        )
+        return project_response(body, include_paths=include_details)
 
     client = request.app[PROJECTS_KEY]
     identifier = request.match_info.get("project")
@@ -398,7 +399,10 @@ async def project_request(request: web.Request) -> web.Response:
 
         mutating = request.method in {"POST", "PATCH", "DELETE"} and not route.endswith("/opened")
         status = ERROR_STATUS.get(error.code, 503)
-        return web.json_response(library_error_body(error, mutating=mutating), status=status)
+        return web.json_response(
+            library_error_body(error, mutating=mutating, include_details=include_details),
+            status=status,
+        )
 
 
 def add_project_routes(

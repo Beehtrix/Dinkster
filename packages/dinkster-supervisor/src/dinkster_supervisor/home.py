@@ -1240,12 +1240,13 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
     """Answer a library route with no engine ready; None when the path is not one."""
     from dinkster_security.auth import machine_access_enabled, principal_for
 
+    include_details = (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    )
+
     def public_body(body: dict[str, object]) -> dict[str, object]:
-        return project_response(
-            body,
-            include_paths=not machine_access_enabled(request)
-            or "see-machine-details" in principal_for(request).machine_permissions,
-        )
+        return project_response(body, include_paths=include_details)
 
     library = request.app[LIBRARY_KEY]
     parts = request.path.split("/")[1:]
@@ -1326,7 +1327,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
     except LibraryError as error:
         mutating = method in {"POST", "PATCH", "DELETE"} and parts[3:] != ["opened"]
         return web.json_response(
-            library_error_body(error, mutating=mutating),
+            library_error_body(error, mutating=mutating, include_details=include_details),
             status=statuses.get(error.code, 503),
         )
     except _EngineOpening:
