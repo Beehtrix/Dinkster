@@ -29,7 +29,8 @@ import traceback
 
 from aiohttp import web
 from dinkster_schema import core_logger
-from dinkster_server import STATE_KEY, PathRedactor, ServerState
+from dinkster_security.auth import machine_access_enabled
+from dinkster_server import STATE_KEY, PathRedactor, ServerState, principal_for
 
 from .compose import PackSpec, ServingComposer, UnknownPackError
 
@@ -184,7 +185,15 @@ def add_reload_routes(
 ) -> None:
     active_redactor = redactor if redactor is not None else PathRedactor()
 
-    def _clean(text: str) -> str:
+    def _details(request: web.Request) -> bool:
+        return (
+            not machine_access_enabled(request)
+            or "see-machine-details" in principal_for(request).machine_permissions
+        )
+
+    def _clean(request: web.Request, text: str) -> str:
+        if not _details(request):
+            return "Pack operation failed."
         return text if debug_errors else active_redactor.redact_text(text)
 
     async def handle_reload(request: web.Request) -> web.Response:
@@ -194,7 +203,7 @@ def add_reload_routes(
             payload = await apply_reload(state, composer, name)
         except UnknownPackError as exc:
             raise web.HTTPNotFound(
-                text=json.dumps({"error": "unknown-pack", "detail": _clean(str(exc))}),
+                text=json.dumps({"error": "unknown-pack", "detail": _clean(request, str(exc))}),
                 content_type="application/json",
             ) from exc
         except Exception as exc:
@@ -203,9 +212,10 @@ def add_reload_routes(
             body = {
                 "error": "reload-failed",
                 "type": type(exc).__name__,
-                "detail": _clean(str(exc)),
-                "traceback": _clean(traceback.format_exc()),
+                "detail": _clean(request, str(exc)),
             }
+            if _details(request):
+                body["traceback"] = _clean(request, traceback.format_exc())
             raise web.HTTPConflict(
                 text=json.dumps(body),
                 content_type="application/json",
@@ -219,7 +229,7 @@ def add_reload_routes(
             payload = await apply_remove(state, composer, name)
         except UnknownPackError as exc:
             raise web.HTTPNotFound(
-                text=json.dumps({"error": "unknown-pack", "detail": _clean(str(exc))}),
+                text=json.dumps({"error": "unknown-pack", "detail": _clean(request, str(exc))}),
                 content_type="application/json",
             ) from exc
         except Exception as exc:
@@ -230,9 +240,10 @@ def add_reload_routes(
             body = {
                 "error": "remove-failed",
                 "type": type(exc).__name__,
-                "detail": _clean(str(exc)),
-                "traceback": _clean(traceback.format_exc()),
+                "detail": _clean(request, str(exc)),
             }
+            if _details(request):
+                body["traceback"] = _clean(request, traceback.format_exc())
             raise web.HTTPConflict(
                 text=json.dumps(body),
                 content_type="application/json",

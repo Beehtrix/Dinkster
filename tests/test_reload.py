@@ -873,6 +873,136 @@ def test_reload_endpoint_failure_is_409_and_surface_intact(tmp_path: Path) -> No
 # -- removal (the other half of the seam) --------------------------------------
 
 
+@pytest.mark.parametrize("debug_errors", [False, True])
+def test_reload_diagnostics_require_current_machine_details(
+    tmp_path: Path, debug_errors: bool
+) -> None:
+    import json
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        manifest = write_pack(tmp_path, "v1")
+        signer = Ed25519PrivateKey.generate()
+        composer = ServingComposer(worker_env=worker_env(tmp_path))
+        composition = composer.composition
+        app = create_app(
+            composition.make_engine,
+            composition.schemas,
+            packs=composition.packs,
+            node_packs=composition.node_packs,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        add_reload_routes(app, composer, debug_errors=debug_errors)
+        async with TestClient(TestServer(app)) as client:
+            try:
+                delta = await composer.add_pack(manifest)
+                app[STATE_KEY].announce(delta.schemas, delta.packs, delta.node_packs)
+                manifest.unlink()
+                target = "/api/packs/rlpack/reload"
+                for details, legacy in ((True, True), (False, True), (True, True), (False, False)):
+                    permissions = {"manage-software"}
+                    if details:
+                        permissions.add("see-machine-details")
+                    response = await client.post(
+                        target,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal(
+                                    "person",
+                                    {"*": frozenset({"settings:write"})} if legacy else {},
+                                    machine_permissions=frozenset(permissions),
+                                ),
+                                method="POST",
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 409, await response.text()
+                    payload = await response.json()
+                    assert payload["error"] == "reload-failed"
+                    if details:
+                        assert "traceback" in payload
+                        assert payload["detail"] != "Pack operation failed."
+                        if debug_errors:
+                            assert str(tmp_path) in json.dumps(payload)
+                    else:
+                        assert payload["detail"] == "Pack operation failed."
+                        assert "traceback" not in payload
+                        assert str(tmp_path) not in json.dumps(payload)
+                    data = await (
+                        await client.get(
+                            "/api/nodes",
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    Principal("reader", {}),
+                                    method="GET",
+                                    target="/api/nodes",
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                    ).json()
+                    assert data["epoch"] == 2
+                    assert "rl.echo" in data["nodes"]
+                for method, target in (
+                    ("POST", "/api/packs/rlpack/reload"),
+                    ("DELETE", "/api/packs/rlpack"),
+                ):
+                    response = await client.request(
+                        method,
+                        target,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal("legacy", {"*": frozenset({"settings:write"})}),
+                                method=method,
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 403, await response.text()
+                    assert (await response.json())["permission"] == "manage-software"
+                target = "/api/packs/rlpack"
+                for status in (200, 404):
+                    response = await client.delete(
+                        target,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal(
+                                    "person", {}, machine_permissions=frozenset({"manage-software"})
+                                ),
+                                method="DELETE",
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == status, await response.text()
+                    payload = await response.json()
+                    if status == 200:
+                        assert payload["epoch"] == 3
+                        assert set(payload["removedNodes"]) == {"rl.echo", "rl.legacy"}
+                    else:
+                        assert payload["error"] == "unknown-pack"
+                        assert payload["detail"] == "Pack operation failed."
+            finally:
+                await composer.close()
+
+    run_scenario(scenario())
+
+
 def test_remove_pack_retracts_and_allows_readd(tmp_path: Path) -> None:
     """Composer-level removal: every node type retracts, the worker
     stops, the registries rebuild from the survivors - so the SAME pack

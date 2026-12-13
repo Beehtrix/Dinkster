@@ -264,6 +264,8 @@ _MACHINE_ROUTE_PATTERNS = {
     ("DELETE", r"/api/assets/resolver-indexes/[^/]+"): "manage-storage",
     ("GET", r"/api/packs/[^/]+/settings"): "see-machine-details",
     ("PUT", r"/api/packs/[^/]+/settings"): "control-engine",
+    ("POST", r"/api/packs/[^/]+/reload"): "manage-software",
+    ("DELETE", r"/api/packs/[^/]+"): "manage-software",
     ("PUT", r"/api/settings/[^/]+"): "control-engine",
     ("DELETE", r"/api/settings/[^/]+"): "control-engine",
     ("GET", r"/api/models/locations/[^/]+/children"): "see-machine-details",
