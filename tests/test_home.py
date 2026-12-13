@@ -13,7 +13,7 @@ import json
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -4340,7 +4340,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
             await client.start_server()
 
             async def signed(
-                method: str, path: str, fields: dict[str, object], details: bool
+                method: str, path: str, fields: Mapping[str, object], details: bool
             ) -> aiohttp.ClientResponse:
                 permissions = {"manage-software"}
                 if details:
