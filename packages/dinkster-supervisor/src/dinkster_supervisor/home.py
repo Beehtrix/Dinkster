@@ -355,6 +355,7 @@ class ControlEngine(Protocol):
         arguments: dict[str, object] | None = None,
         generation: int | None = None,
         authority_host: str | None = None,
+        shutdown_completion: str | None = None,
     ) -> dict[str, object]: ...
 
 
@@ -1054,14 +1055,20 @@ class Home:
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
         expected_instance: str | None = None,
+        prepare_completion: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         """Stop the open engine and leave its installation open, so restart starts it again."""
         async with self._changing:
             if authorize is not None:
                 await authorize()
-            await self._stop_locked(expected_instance=expected_instance)
+            completion = await prepare_completion() if prepare_completion is not None else None
+            await self._stop_locked(
+                expected_instance=expected_instance, shutdown_completion=completion
+            )
 
-    async def _stop_locked(self, *, expected_instance: str | None = None) -> None:
+    async def _stop_locked(
+        self, *, expected_instance: str | None = None, shutdown_completion: str | None = None
+    ) -> None:
         target = self.target
         if target is None:
             raise LookupError("No installation is open.")
@@ -1072,7 +1079,14 @@ class Home:
         for callback in self._on_change:
             await callback()
         if self._control is not None and instance is not None:
-            await asyncio.to_thread(self._control, target.root, target.engine, "stop", instance)
+            await asyncio.to_thread(
+                self._control,
+                target.root,
+                target.engine,
+                "stop",
+                instance,
+                shutdown_completion=shutdown_completion,
+            )
         else:
             await asyncio.to_thread(self._stop, target)
 
@@ -1081,6 +1095,7 @@ class Home:
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
         expected_instance: str | None = None,
+        prepare_completion: Callable[[], Awaitable[str | None]] | None = None,
     ) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
         """Stop every engine this process opened; return those stopped and those that failed."""
         if authorize is not None:
@@ -1113,6 +1128,8 @@ class Home:
                         failed[target] = str(error) or type(error).__name__
                 if authorize is not None:
                     await authorize()
+            completion = await prepare_completion() if prepare_completion is not None else None
+            authority_target = self.target
             self.selection_epoch += 1
             await self._cancel()
             self._set(state="stopped", base_url="")
@@ -1129,6 +1146,7 @@ class Home:
                             target.engine,
                             "stop",
                             instances[target],
+                            shutdown_completion=completion if target == authority_target else None,
                         )
                     else:
                         await asyncio.to_thread(self._stop, target)
@@ -2676,7 +2694,10 @@ async def _handle_restart(request: web.Request) -> web.Response:
 
 
 async def _handle_stop_engine(request: web.Request) -> web.Response:
-    from dinkster_security.auth import require_current_machine_permission
+    from dinkster_security.auth import (
+        prepare_shutdown_completion,
+        require_current_machine_permission,
+    )
 
     async def authorize() -> None:
         await require_current_machine_permission(request)
@@ -2684,7 +2705,9 @@ async def _handle_stop_engine(request: web.Request) -> web.Response:
 
     try:
         await request.app[HOME_KEY].stop_open(
-            authorize=authorize, expected_instance=request.get(_NATIVE_INSTANCE_KEY)
+            authorize=authorize,
+            expected_instance=request.get(_NATIVE_INSTANCE_KEY),
+            prepare_completion=lambda: prepare_shutdown_completion(request),
         )
     except LookupError as error:
         return web.json_response({"error": "nothing-open", "message": str(error)}, status=409)
@@ -2717,6 +2740,7 @@ async def _handle_engine_log(request: web.Request) -> web.Response:
 async def _handle_shutdown(request: web.Request) -> web.Response:
     from dinkster_security.auth import (
         machine_access_enabled,
+        prepare_shutdown_completion,
         principal_for,
         require_current_machine_permission,
     )
@@ -2726,7 +2750,9 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
         _require_admitted_selection(request)
 
     stopped, failed = await request.app[HOME_KEY].shutdown(
-        authorize=authorize, expected_instance=request.get(_NATIVE_INSTANCE_KEY)
+        authorize=authorize,
+        expected_instance=request.get(_NATIVE_INSTANCE_KEY),
+        prepare_completion=lambda: prepare_shutdown_completion(request),
     )
     details = (
         not machine_access_enabled(request)

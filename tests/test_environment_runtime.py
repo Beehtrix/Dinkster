@@ -2062,6 +2062,18 @@ def test_start_status_idempotence_and_stop(
     make_generation(tmp_path)
     port = free_port()
     retained: tuple[dict[str, object], str, int, str] | None = None
+    admission: dict[str, object] = {
+        "method": "GET",
+        "path": "/supervisor/status",
+        "requestId": "captured-generation",
+        "authorization": None,
+        "cookie": None,
+        "ticket": None,
+        "localToMachine": True,
+        "originAllowed": True,
+        "agent": False,
+        "websocket": False,
+    }
     try:
         row = start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12"))
         assert row == {
@@ -2095,18 +2107,6 @@ def test_start_status_idempotence_and_stop(
             assert type(generation) is int
             authority_host = binding["authorityHost"]
             assert isinstance(authority_host, str)
-            admission: dict[str, object] = {
-                "method": "GET",
-                "path": "/supervisor/status",
-                "requestId": "captured-generation",
-                "authorization": None,
-                "cookie": None,
-                "ticket": None,
-                "localToMachine": True,
-                "originAllowed": True,
-                "agent": False,
-                "websocket": False,
-            }
             caller = control_engine(
                 tmp_path,
                 "main",
@@ -2150,12 +2150,23 @@ def test_start_status_idempotence_and_stop(
                     entry_public_key=public_key,
                     generation=generation,
                     authority_host=authority_host,
-                    arguments=admission,
+                    arguments=admission | {"method": "POST", "path": "/supervisor/shutdown"},
                 ),
                 public_key,
                 generation,
                 authority_host,
             )
+            prepared = control_engine(
+                tmp_path,
+                "main",
+                "security-caller",
+                persisted["instance"],
+                entry_public_key=public_key,
+                generation=generation,
+                authority_host=authority_host,
+                arguments={"handle": retained[0]["handle"], "body": None, "bodyError": False},
+            )
+            assert prepared["status"] == 200
         with monkeypatch.context() as patch:
 
             def unavailable_tls(*args, **kwargs):
@@ -2214,6 +2225,67 @@ def test_start_status_idempotence_and_stop(
                 assert time.monotonic() < deadline, "released authority host did not stop"
                 time.sleep(0.05)
             assert engine_status(tmp_path)[0]["state"] == "ready"
+
+            import asyncio
+
+            from aiohttp import web
+            from dinkster_security.auth import NativeCaller
+            from dinkster_security.machine_access import MachineAccessPolicy
+
+            policy = MachineAccessPolicy.from_settings(
+                Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3"
+            )
+            key_id, key = policy.create_key("shutdown-caller")
+            replacement = control_engine(tmp_path, "main", "status")["instance"]
+            assert isinstance(replacement, str)
+            binding = control_engine(
+                tmp_path, "main", "bind-entry", replacement, entry_public_key=public_key
+            )
+            assert binding["generation"] == generation
+            assert binding["authorityHost"] == authority_host
+
+            async def call(operation: str, arguments: dict[str, object]) -> dict[str, object]:
+                return await asyncio.to_thread(
+                    control_engine,
+                    tmp_path,
+                    "main",
+                    operation,
+                    replacement,
+                    entry_public_key=public_key,
+                    generation=generation,
+                    authority_host=authority_host,
+                    arguments=arguments,
+                )
+
+            async def complete_shutdown() -> None:
+                credentials: dict[str, object] = admission | {
+                    "method": "POST",
+                    "path": "/supervisor/shutdown",
+                    "authorization": f"Bearer {key}",
+                }
+                native = await NativeCaller.resolve(call, credentials)
+                other = await NativeCaller.resolve(call, credentials)
+                try:
+                    completion = await native.prepare_shutdown()
+                    await other.prepare_shutdown()
+                    await asyncio.to_thread(
+                        stop_engine,
+                        tmp_path,
+                        "main",
+                        expected_instance=replacement,
+                        shutdown_completion=completion,
+                    )
+                    assert (await native.current()).principal_id == "shutdown-caller"
+                    with pytest.raises(web.HTTPServiceUnavailable):
+                        await other.current()
+                    policy.revoke_key(key_id)
+                    with pytest.raises(web.HTTPForbidden):
+                        await native.current()
+                finally:
+                    await native.close()
+                    await other.close()
+
+            asyncio.run(complete_shutdown())
         finally:
             stop_engine(tmp_path, "main")
         deadline = time.monotonic() + 10

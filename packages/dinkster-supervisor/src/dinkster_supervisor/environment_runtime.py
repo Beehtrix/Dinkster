@@ -718,10 +718,11 @@ def stop_engine(
     *,
     generation: int | None = None,
     expected_instance: str | None = None,
+    shutdown_completion: str | None = None,
 ) -> None:
     """Stop only the supervisor whose live status proves its recorded identity."""
     if (context := installation_context(root)) is not None:
-        context.call(root, "stop", name, generation, expected_instance)
+        context.call(root, "stop", name, generation, expected_instance, shutdown_completion)
         return
     _validate_name(name)
     root = Path(root)
@@ -757,8 +758,12 @@ def stop_engine(
         "X-Dinkster-Instance": cast("str", inspected["instance"]),
         "X-Dinkster-Shutdown-Token": cast("str", inspected["shutdownToken"]),
     }
+    if shutdown_completion is not None and inspected.get("nativeControl") is not True:
+        raise EnvironmentError("shutdown completion requires native supervisor control")
     try:
-        _lifecycle_request(inspected, "shutdown", headers=headers)
+        _lifecycle_request(
+            inspected, "shutdown", headers=headers, shutdown_completion=shutdown_completion
+        )
     except (HTTPError, URLError, ValueError):
         # GracefulExit may close the listener before an HTTP response reaches us.
         pass
@@ -871,6 +876,7 @@ def control_engine(
     arguments: dict[str, object] | None = None,
     generation: int | None = None,
     authority_host: str | None = None,
+    shutdown_completion: str | None = None,
 ) -> dict[str, object]:
     """Control the recorded supervisor in its installation's native host."""
     authority = operation in AUTHORITY_OPERATIONS
@@ -890,6 +896,8 @@ def control_engine(
         raise EnvironmentError("native authority requires a captured host")
     if not authority and (generation is not None or authority_host is not None):
         raise EnvironmentError("captured authority binding requires an authority operation")
+    if shutdown_completion is not None and operation != "stop":
+        raise EnvironmentError("shutdown completion requires a stop operation")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
@@ -900,10 +908,11 @@ def control_engine(
                 name,
                 operation,
                 expected_instance,
-                *([entry_public_key] if entry_public_key is not None else []),
-                *([arguments] if authority else []),
-                *([generation] if generation is not None else []),
-                *([authority_host] if authority_host is not None else []),
+                entry_public_key,
+                arguments,
+                generation,
+                authority_host,
+                shutdown_completion,
             ),
         )
     if authority:
@@ -928,7 +937,13 @@ def control_engine(
     if expected_instance is not None and record["instance"] != expected_instance:
         raise EnvironmentError("engine supervisor identity changed")
     if operation == "stop":
-        stop_engine(root, name, generation=generation, expected_instance=expected_instance)
+        stop_engine(
+            root,
+            name,
+            generation=generation,
+            expected_instance=expected_instance,
+            shutdown_completion=shutdown_completion,
+        )
         return {"instance": expected_instance, "state": "stopped"}
     inspected = _inspect(record)
     if not _identity_matches(inspected):
@@ -1512,6 +1527,7 @@ def _lifecycle_request(
     *,
     headers: dict[str, str] | None = None,
     entry_public_key: str | None = None,
+    shutdown_completion: str | None = None,
 ) -> object:
     if record.get("nativeControl") is True:
         try:
@@ -1520,6 +1536,9 @@ def _lifecycle_request(
                 cast("str", record["instance"]),
                 operation,
                 entry_public_key=entry_public_key,
+                arguments={"completion": shutdown_completion}
+                if shutdown_completion is not None
+                else None,
             )
         except (EnvironmentError, OSError) as exc:
             raise URLError(str(exc)) from exc

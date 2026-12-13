@@ -1283,6 +1283,7 @@ def main() -> None:
             if configured.get("instance") != args.instance:
                 raise ValueError("authority host identity mismatch")
         stopped = asyncio.Event()
+        shutdown_completion: str | None = None
         if os.name == "posix":
             # Exit through cleanup and the lifecycle receipt, not SystemExit.
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
@@ -1342,12 +1343,23 @@ def main() -> None:
                 return await call_authority(operation, arguments)
             return await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
 
-        async def native_request(operation: str, entry_public_key: str | None) -> dict[str, object]:
-            nonlocal trusted_entry_key
+        async def native_request(
+            operation: str,
+            entry_public_key: str | None,
+            arguments: dict[str, object] | None,
+        ) -> dict[str, object]:
+            nonlocal trusted_entry_key, shutdown_completion
             from dinkster_security.auth import authentication_configuration
             from dinkster_security.forwarding import CALLER_HEADER, sign_caller
             from dinkster_security.principals import Principal
 
+            if arguments is not None and (
+                operation != "shutdown"
+                or set(arguments) != {"completion"}
+                or not isinstance(arguments["completion"], str)
+                or len(arguments["completion"]) != 43
+            ):
+                raise ValueError("invalid shutdown completion")
             if operation == "bind-entry":
                 if entry_public_key is None or len(entry_public_key) != 44:
                     raise ValueError("invalid entry public key")
@@ -1390,6 +1402,9 @@ def main() -> None:
                 await engine.restart()
                 return _status_document(link, args.instance)
             if operation == "shutdown":
+                shutdown_completion = (
+                    cast("str", arguments["completion"]) if arguments is not None else None
+                )
                 stopped.set()
                 return {"state": "stopping"}
             if link.state != "ready":
@@ -1548,7 +1563,12 @@ def main() -> None:
                         for bound in listeners:
                             bound.close()
             if args.process_state is not None:
-                complete_process(args.process_state, args.instance, descendants=family.proven)
+                complete_process(
+                    args.process_state,
+                    args.instance,
+                    descendants=family.proven,
+                    shutdown_completion=shutdown_completion,
+                )
             for failure in failures:
                 if isinstance(failure, BaseException):
                     raise failure

@@ -25,6 +25,7 @@ from dinkster_security.machine_access import MachineAccessPolicy
 
 from .environment_process import (
     complete_process,
+    process_document,
     process_lifetime,
     process_state,
     request_process,
@@ -65,9 +66,11 @@ async def serve(directory: Path, source: Path, instance: str) -> None:
         except EnvironmentError:
             return True
 
-    async def lifecycle(operation: str, public_key: str | None) -> dict[str, object]:
+    async def lifecycle(
+        operation: str, public_key: str | None, arguments: dict[str, object] | None
+    ) -> dict[str, object]:
         nonlocal entry_key
-        if operation != "bind-entry" or app is None or not source_alive():
+        if arguments is not None or operation != "bind-entry" or app is None or not source_alive():
             raise ValueError("authority source unavailable")
         key = _key(public_key)
         if entry_key is not None and entry_key != key:
@@ -151,7 +154,16 @@ async def serve(directory: Path, source: Path, instance: str) -> None:
         if app is None or key not in {supervisor_key, entry_key}:
             raise ValueError("native authority requires its bound entry")
         if operation != "release-caller" and not source_alive():
-            return {"status": 503, "error": "authority-source-ended"}
+            completion = app[NATIVE_AUTHORITY_KEY].shutdown_completion(arguments.get("handle"))
+            receipt = process_document(source)
+            if (
+                operation != "current-caller"
+                or completion is None
+                or receipt.get("state") != "stopped"
+                or receipt.get("descendantsStopped") is not True
+                or receipt.get("shutdownCompletion") != completion
+            ):
+                return {"status": 503, "error": "authority-source-ended"}
         return await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
 
     async def lifetime() -> None:

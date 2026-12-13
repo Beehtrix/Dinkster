@@ -35,8 +35,8 @@ def request_process(
     if not directory.is_dir():
         raise EnvironmentError("supervisor control directory is unavailable")
     prefix = "authority." if operation in AUTHORITY_OPERATIONS else ""
-    if arguments is not None and not prefix:
-        raise EnvironmentError("lifecycle operations do not accept authority arguments")
+    if arguments is not None and not prefix and operation != "shutdown":
+        raise EnvironmentError("only shutdown accepts lifecycle arguments")
     # Restart waits for the child's bounded graceful shutdown before spawning it.
     timeout = 45 if operation == "restart" else 5
     with FileLock(directory / f".{prefix}control.lock", timeout=5 if prefix else 45):
@@ -49,7 +49,7 @@ def request_process(
             "entryPublicKey": entry_public_key,
             "expiresAt": time.time() + timeout,
         }
-        if prefix:
+        if prefix or arguments is not None:
             document["arguments"] = arguments
         with FileLock(directory / f".{prefix}request.lock", timeout=5):
             write_document(
@@ -85,18 +85,11 @@ async def serve_process_requests(
     directory: Path,
     instance: str,
     stopped: asyncio.Event,
-    handle: Callable[[str, str | None], Awaitable[dict[str, object]]],
+    handle: AuthorityHandler,
     *,
     handle_authority: AuthorityHandler | None = None,
 ) -> None:
     """Serve bounded native lifecycle operations without opening a network bypass."""
-
-    async def lifecycle(
-        operation: str, public_key: str | None, arguments: dict[str, object] | None
-    ) -> dict[str, object]:
-        if arguments is not None:
-            raise ValueError("invalid lifecycle arguments")
-        return await handle(operation, public_key)
 
     async with asyncio.TaskGroup() as tasks:
         authority_task: asyncio.Task[None] | None = None
@@ -107,7 +100,7 @@ async def serve_process_requests(
                 )
             )
         try:
-            await _serve_process_channel(directory, instance, stopped, lifecycle)
+            await _serve_process_channel(directory, instance, stopped, handle)
         finally:
             if authority_task is not None:
                 authority_task.cancel()
@@ -216,7 +209,13 @@ def process_state(directory: Path, instance: str, *, pid: int = 0) -> str:
 
 
 def _write(
-    directory: Path, instance: str, state: str, pid: int, *, descendants: bool = False
+    directory: Path,
+    instance: str,
+    state: str,
+    pid: int,
+    *,
+    descendants: bool = False,
+    shutdown_completion: str | None = None,
 ) -> None:
     with FileLock(directory / ".state.lock", timeout=30):
         write_document(
@@ -227,6 +226,7 @@ def _write(
                 "pid": pid,
                 "descendantsStopped": descendants,
                 "updatedAt": time.time(),
+                **({"shutdownCompletion": shutdown_completion} if shutdown_completion else {}),
             },
         )
 
@@ -245,11 +245,24 @@ def process_lifetime(directory: Path, instance: str) -> Generator[bool]:
         yield True
 
 
-def complete_process(directory: Path, instance: str, *, descendants: bool = False) -> None:
+def complete_process(
+    directory: Path,
+    instance: str,
+    *,
+    descendants: bool = False,
+    shutdown_completion: str | None = None,
+) -> None:
     """Called only by the lock-holding supervisor after listener and child cleanup."""
     if process_state(directory, instance) != "running":
         raise EnvironmentError("supervisor lifecycle was not running")
-    _write(directory, instance, "stopped", os.getpid(), descendants=descendants)
+    _write(
+        directory,
+        instance,
+        "stopped",
+        os.getpid(),
+        descendants=descendants,
+        shutdown_completion=shutdown_completion,
+    )
 
 
 def cancel_pending_process(directory: Path, instance: str) -> bool:

@@ -1616,6 +1616,7 @@ class _NativeCaller:
     expires: float
     admission: bytes = b""
     forwarded: ForwardedCaller | None = None
+    shutdown_completion: str | None = None
 
     @property
     def machine_access_enabled(self) -> bool:
@@ -1664,6 +1665,11 @@ class NativeRequestAuthority:
             handle: caller for handle, caller in self._callers.items() if caller.expires > now
         }
         return bool(self._callers)
+
+    def shutdown_completion(self, handle: object) -> str | None:
+        self.has_callers()
+        caller = self._callers.get(handle) if isinstance(handle, str) else None
+        return caller.shutdown_completion if caller is not None else None
 
     async def handle(self, operation: str, arguments: dict[str, object]) -> dict[str, object]:
         self.has_callers()
@@ -1731,6 +1737,10 @@ class NativeRequestAuthority:
         authority = caller.authority
         machine_permissions = caller.machine_access_enabled
         method, path = caller.method, caller.path
+        if method == "POST" and path in {"/supervisor/shutdown", "/supervisor/engine/stop"}:
+            if caller.shutdown_completion is None:
+                caller.shutdown_completion = secrets.token_urlsafe(32)
+            return web.json_response({"completion": caller.shutdown_completion})
         if method in {"GET", "HEAD"} and path == "/api/principals":
             return authority.list_principals(principal, machine_permissions=machine_permissions)
         if method == "PUT" and (match := re.fullmatch(r"/api/principals/(.+)/permissions", path)):
@@ -2161,6 +2171,20 @@ class NativeCaller:
             content_type="application/json",
         )
 
+    async def prepare_shutdown(self) -> str:
+        response = await self.security_response()
+        if response.status != 200:
+            self._identity({"status": response.status, "body": response.text})
+        try:
+            completion = json.loads(response.text or "")["completion"]
+            if not isinstance(completion, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{43}", completion
+            ):
+                raise ValueError("invalid shutdown completion")
+            return completion
+        except (ValueError, KeyError, TypeError) as exc:
+            raise web.HTTPServiceUnavailable(text="invalid shutdown completion") from exc
+
     async def close(self) -> None:
         async with self._lock:
             if not self._closed:
@@ -2169,6 +2193,11 @@ class NativeCaller:
 
 
 _NATIVE_CALLER_KEY: web.RequestKey[NativeCaller] = web.RequestKey("native_caller")
+
+
+async def prepare_shutdown_completion(request: web.Request) -> str | None:
+    native = request.get(_NATIVE_CALLER_KEY)
+    return await native.prepare_shutdown() if native is not None else None
 
 
 def install_auth(
