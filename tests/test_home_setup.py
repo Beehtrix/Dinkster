@@ -633,6 +633,10 @@ environment_move.preparation_progress = progress
                     break
                 await asyncio.sleep(0.05)
             assert home.link.state == "ready", home.link.detail
+            installations = (await (await client.get("/supervisor/installations")).json())[
+                "installations"
+            ]
+            locator = next(row["locator"] for row in installations if row["root"] == str(root))
             protected = {p: p.read_bytes() for p in (root / "builds").rglob("*") if p.is_file()}
             for target, code in (
                 ("", "empty-destination"),
@@ -700,6 +704,7 @@ environment_move.preparation_progress = progress
                 response = await client.post(path, json={"planId": plan["id"]})
                 assert response.status == 202, await response.text()
                 job = await response.json()
+                assert job["locator"] == locator and job["folderName"] == "installation"
                 job_path = "/supervisor/installations/jobs/" + job["id"]
                 progress = home_setup.dinkster_home() / "setup-jobs" / (job["id"] + ".json")
                 requested = False
@@ -713,6 +718,7 @@ environment_move.preparation_progress = progress
                         active = await (await client.get("/supervisor/setup/active")).json()
                         assert active["activeJob"]["id"] == job["id"]
                         assert active["activeJob"]["root"] == str(root)
+                        assert active["activeJob"]["locator"] == locator
                         assert (await client.delete(job_path)).status == 202
                         requested = True
                     if job["state"] not in {"running", "cancelling"}:
@@ -735,6 +741,14 @@ environment_move.preparation_progress = progress
                 else:
                     assert job["installation"]["root"] == str(destination)
                     assert job["root"] == str(root)
+                    installations = (await (await client.get("/supervisor/installations")).json())[
+                        "installations"
+                    ]
+                    moved_locator = next(
+                        row["locator"] for row in installations if row["root"] == str(destination)
+                    )
+                    assert job["installation"]["locator"] == moved_locator
+                    assert job["installation"]["folderName"] == "moved"
                     assert environment_move.moved_to(root) == destination
                     assert read_current(root) == (1 if failure == "source-cleanup-before" else None)
                     with pytest.raises(ValueError, match="moved to"):
@@ -2049,7 +2063,14 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
             expected = "completed" if outcome == "authority-revoked" else outcome
             assert final["state"] == ("failed" if expected == "opening-failed" else expected), final
             assert final["installation"] == (
-                {"root": str(root), "engine": "main"} if expected == "completed" else None
+                {
+                    "root": str(root),
+                    "locator": final["locator"],
+                    "folderName": root.name,
+                    "engine": "main",
+                }
+                if expected == "completed"
+                else None
             )
             if outcome == "opening-failed":
                 assert final["error"] == {
@@ -2406,8 +2427,14 @@ environment.preparation_progress = progress
                         assert job["installation"] is None and root not in known_installations()
                 assert all(path.read_bytes() == content for path, content in journals.items())
             assert job["state"] == "completed", job.get("error")
-            assert job["installation"] == {"root": str(root), "engine": "main"}
             installations = await (await client.get("/supervisor/installations")).json()
+            assert job["installation"] == {
+                "root": str(root),
+                "locator": installations["installations"][0]["locator"],
+                "folderName": root.name,
+                "engine": "main",
+            }
+            assert job["locator"] == job["installation"]["locator"]
             assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
                 (str(root), "Feature branch")
             ]

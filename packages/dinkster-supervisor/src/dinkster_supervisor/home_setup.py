@@ -37,6 +37,7 @@ from .environment_state import (
     shared_library,
     update_selection_identity,
 )
+from .environment_stores import installation_locator
 from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
 
@@ -571,6 +572,8 @@ class SetupJobs:
                 raise SetupRefused(
                     "plan-changed", "The installation selection changed. Review a new plan."
                 )
+            root = Path(cast("str", facts["root"]))
+            locator = await asyncio.to_thread(installation_locator, root)
             await authorize()
             if self._closed:
                 raise SetupRefused("setup-stopping", "The process is shutting down.")
@@ -578,6 +581,8 @@ class SetupJobs:
             job: dict[str, object] = {
                 "id": job_id,
                 "root": facts["root"],
+                "locator": locator,
+                "folderName": root.name,
                 "channel": facts.get("channel"),
                 "variant": facts.get("variant"),
                 "state": "running",
@@ -813,11 +818,17 @@ class SetupJobs:
                     root = Path(cast("str", plan["destination"]))
                 outcome = {
                     "state": "completed",
-                    "installation": {"root": str(root), "engine": "main"},
+                    "installation": None
+                    if operation == "remove"
+                    else {
+                        "root": str(root),
+                        "locator": await asyncio.to_thread(installation_locator, root),
+                        "folderName": root.name,
+                        "engine": "main",
+                    },
                     **({"result": result} if operation in {"check", "cleanup", "remove"} else {}),
                 }
                 if operation == "remove":
-                    outcome["installation"] = None
                     if self._removed is not None:
                         await self._removed(root)
                 if operation == "move" and isinstance(result.get("warning"), dict):
