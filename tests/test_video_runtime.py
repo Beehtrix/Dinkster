@@ -1617,9 +1617,15 @@ def test_opaque_rgba_keeps_explicit_video_format(source_kind: str, codec: str) -
             alpha = frames[-1].to_ndarray(format="rgba")[5:19, 7:31, 3]
             assert np.all((alpha > 0) & (alpha < 255))
     else:
-        with pytest.raises(ValueError, match="cannot preserve opacity"):
-            save_video_stream(source(rgba), output, codec=codec, bit_depth="8")
-        assert output.getvalue() == b""
+        diagnostics = []
+        save_video_stream(
+            source(rgba), output, codec=codec, bit_depth="8", on_diagnostic=diagnostics.append
+        )
+        assert [notice["code"] for notice in diagnostics] == ["transparency_over_black"]
+        with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+            assert container.streams.video[0].codec_context.codec.canonical_name == (
+                "hevc" if codec == "h265" else codec
+            )
 
 
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:
