@@ -813,11 +813,20 @@ class Home:
         """No engine is starting or running for the open installation, if any."""
         return self.link.state != "starting" and (self._task is None or self._task.done())
 
-    async def open(self, root: Path, engine: str) -> None:
+    async def open(
+        self,
+        root: Path,
+        engine: str,
+        *,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         resolved = await asyncio.to_thread(resolve_installation_root, root)
         if not root.is_absolute() or resolved not in await asyncio.to_thread(self._installations):
             raise LookupError("not an installation Dinkster knows")
-        await self._replace(OpenTarget(resolved, engine))
+        async with self._changing:
+            if authorize is not None:
+                await authorize()
+            await self._replace_locked(OpenTarget(resolved, engine))
 
     async def installations(self) -> frozenset[Path]:
         """Every installation Dinkster knows; ValueError when the registry cannot be read."""
@@ -2417,6 +2426,12 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
 
 
 async def _handle_open(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
+    async def authorize() -> None:
+        await require_current_machine_permission(request)
+        _require_admitted_selection(request)
+
     try:
         body = await request.json()
     except ValueError:
@@ -2428,7 +2443,7 @@ async def _handle_open(request: web.Request) -> web.Response:
             {"error": "invalid-request", "message": "root and engine must be strings"}, status=400
         )
     try:
-        await request.app[HOME_KEY].open(Path(root), engine)
+        await request.app[HOME_KEY].open(Path(root), engine, authorize=authorize)
     except LookupError as error:
         return web.json_response(
             {"error": "unknown-installation", "message": str(error)}, status=404

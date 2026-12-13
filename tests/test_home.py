@@ -12,6 +12,7 @@ import gzip
 import json
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -899,6 +900,85 @@ def test_wsl_home_requires_the_guest_instance_at_its_windows_address(
                     assert (
                         await client.post("/api/projects", json={"id": "private"})
                     ).status == 503
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("withdrawal", ["key", "selection"])
+def test_engine_selection_rechecks_authority_after_registry_lookup(
+    tmp_path: Path, withdrawal: str
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        discovered, release = asyncio.Event(), threading.Event()
+        hold_discovery = False
+        roots = (tmp_path / "first", tmp_path / "second")
+
+        def installations() -> frozenset[Path]:
+            nonlocal hold_discovery
+            if hold_discovery:
+                hold_discovery = False
+                loop.call_soon_threadsafe(discovered.set)
+                if not release.wait(timeout=5):
+                    raise AssertionError("Registry lookup was not released")
+            return frozenset(roots)
+
+        engines = {root: TestServer(make_engine(root.name)) for root in roots}
+        for server in engines.values():
+            await server.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engines[target.root].make_url("")).rstrip("/")
+
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        home = Home(installations=installations, start=start, stop=lambda _: None)
+        client = TestClient(TestServer(create_home_app(home, frontend=None, machine_access=policy)))
+        await client.start_server()
+        pending = None
+        try:
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(roots[0])})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            key_id, token = policy.create_key("select-installation")
+            hold_discovery = True
+            pending = asyncio.ensure_future(
+                client.post(
+                    "/supervisor/engine",
+                    json={"root": str(roots[1])},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            )
+            await asyncio.wait_for(discovered.wait(), timeout=5)
+            if withdrawal == "key":
+                policy.revoke_key(key_id)
+            else:
+                assert (
+                    await client.post("/supervisor/engine", json={"root": str(roots[0])})
+                ).status == 200
+                await wait_for(client, lambda status: status["state"] == "ready")
+            release.set()
+            refused = await asyncio.wait_for(pending, timeout=5)
+            assert refused.status == (403 if withdrawal == "key" else 409), await refused.text()
+            assert await (await client.get("/api/nodes")).json() == {"engine": "first"}
+            _, replacement = policy.create_key("select-installation")
+            allowed = await client.post(
+                "/supervisor/engine",
+                json={"root": str(roots[1])},
+                headers={"Authorization": f"Bearer {replacement}"},
+            )
+            assert allowed.status == 200, await allowed.text()
+            await wait_for(client, lambda status: status["state"] == "ready")
+            assert await (await client.get("/api/nodes")).json() == {"engine": "second"}
+        finally:
+            release.set()
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            await client.close()
+            for server in engines.values():
+                await server.close()
 
     run_scenario(scenario())
 
