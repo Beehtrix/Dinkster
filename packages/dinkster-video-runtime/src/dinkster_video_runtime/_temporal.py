@@ -67,7 +67,7 @@ def _decoded_frame_window(
     if rate is None:
         raise ValueError("frame selection requires a recorded frame rate")
     # An explicit FPS retains the timestamp grid, rather than selecting decode ordinals.
-    if seconds(params.get("fps", 0), "fps") > 0:
+    if seconds(params.get("fps", 0), "fps") > 0 or facts["frame_count_kind"] == "header":
         return frame_window(cast(int, facts["frame_count"]), rate, params)
     # Trims and variable timing make duration * average rate an inexact frame count.
     with closing(temporal_timed_frames(prefix)) as frames:

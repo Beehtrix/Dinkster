@@ -243,6 +243,12 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
         np.testing.assert_array_equal(image_input(result["images"]), normalized[indices])
         times = [time for time, _ in iter_video_pixels(selected)]
         assert result["fps"] == float(1 / (times[1] - times[0]))
+        metadata = disassemble_video(selected, images=False)
+        assert (metadata["frame_count"], metadata["fps"], metadata["duration"]) == (
+            len(indices),
+            result["fps"],
+            result["duration"],
+        )
         output = io.BytesIO()
         save_video_stream(selected, output, container="mkv", codec="ffv1")
         with av.open(io.BytesIO(output.getvalue()), mode="r") as opened:
@@ -250,6 +256,25 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
                 [frame.to_ndarray(format="rgb24") for frame in opened.decode(video=0)]
             )
         np.testing.assert_array_equal(saved_pixels, expected[indices])
+    short = edit_video(
+        edit_video(source, {"trim": {"duration": 0.24}}),
+        {"frames": {"start_frame": 2}},
+    )
+    for edit in (
+        {"trim": {"start_time": 0.2}},
+        {"trim": {"start_time": -0.2}},
+        {"frames": {"start_frame": 1}},
+    ):
+        selected = edit_video(short, edit)
+        result = disassemble_video(selected)
+        np.testing.assert_array_equal(image_input(result["images"]), normalized[[3]])
+        assert [time for time, _ in iter_video_pixels(selected)] == [Fraction(0)]
+        metadata = disassemble_video(selected, images=False)
+        assert (metadata["frame_count"], metadata["fps"], metadata["duration"]) == (1, 5, 0.2)
+    with pytest.raises(ValueError, match="video trim contains no frames"):
+        disassemble_video(edit_video(short, {"trim": {"start_time": 0.4}}))
+    with pytest.raises(ValueError, match="exceeds available duration"):
+        disassemble_video(edit_video(short, {"trim": {"duration": 0.5}, "strict_duration": True}))
     nested = edit_video(
         edit_video(source, {"frames": {"pick": {"kind": "every-nth", "nth": 3}}}),
         {"frames": {"start_frame": 1, "frame_count": 2}},

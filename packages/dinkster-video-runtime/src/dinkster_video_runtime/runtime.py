@@ -1041,6 +1041,7 @@ def disassemble_video(
             "probe",
         )
         if not images:
+            facts = temporal_video_facts(value)
             if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
                 raise ValueError("decode-free extraction requires recorded timing and frame count")
             return {
