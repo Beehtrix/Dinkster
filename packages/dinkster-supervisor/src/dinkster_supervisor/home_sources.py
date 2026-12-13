@@ -1,8 +1,10 @@
 """Home source forms: field refusals contain codes and log-only detail.
 
 POST installations/{move,development}/plan accepts the form and returns
-{plan,activeJob}. plan has id, operation, root, refusal; development also has
+{plan,activeJob}. plan has id, operation and refusal; development also has
 refusals keyed by request property path, such as engine.location or packs.0.live.
+Native roots, destinations, folder sources and command arguments are returned
+only with See machine details.
 POST the operation with
 {planId} rechecks it and starts the existing installation job (bare job, 202).
 Refused starts return 409 with refusal/refusals in the same shape as the plan.

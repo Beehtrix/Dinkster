@@ -48,7 +48,7 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
         target = URL("/supervisor/setup").with_query(root=str(root)).raw_path_qs
         async with TestClient(TestServer(app)) as client:
             for details in (True, False, True):
-                permissions = {"manage-software"}
+                permissions = {"manage-software", "manage-storage"}
                 if details:
                     permissions.add("see-machine-details")
                 principal = Principal("person", {}, machine_permissions=frozenset(permissions))
@@ -73,7 +73,7 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
                 else:
                     assert body["message"] == "Installation operation failed."
                     assert str(root) not in json.dumps(body)
-                for operation in ("update", "restore"):
+                for operation in ("update", "restore", "check", "cleanup"):
                     target = (
                         URL(f"/supervisor/installations/{operation}")
                         .with_query(
@@ -97,6 +97,15 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
                             )
                         },
                     )
+                    if operation in {"check", "cleanup"}:
+                        assert response.status == 200, await response.text()
+                        maintenance = (await response.json())["plan"]
+                        if details:
+                            assert maintenance["root"] == str(tmp_path)
+                        else:
+                            assert "root" not in maintenance
+                            assert str(tmp_path) not in json.dumps(maintenance)
+                        continue
                     assert response.status == 503, await response.text()
                     failure = await response.json()
                     assert failure["error"] == f"{operation}-unavailable"
@@ -144,6 +153,31 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
                     else:
                         assert refusal["detail"] == "Installation operation failed."
                         assert str(root) not in json.dumps(plan["refusals"])
+                        assert str(tmp_path) not in json.dumps(payload)
+                endpoint = "/supervisor/installations/move/plan"
+                destination = tmp_path / "destination"
+                response = await client.post(
+                    endpoint,
+                    json={"root": str(tmp_path), "destination": str(destination)},
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            principal,
+                            method="POST",
+                            target=endpoint,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+                assert response.status == 200, await response.text()
+                moved = (await response.json())["plan"]
+                if details:
+                    assert moved["root"] == str(tmp_path)
+                    assert moved["destination"] == str(destination)
+                else:
+                    assert "root" not in moved and "destination" not in moved
+                    assert str(tmp_path) not in json.dumps(moved)
 
     try:
         run_scenario(scenario())

@@ -992,14 +992,20 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
 
     def filtered(value: object, diagnostic: bool = False) -> object:
         if isinstance(value, dict):
+            record = cast("dict[str, object]", value)
             return {
                 key: "Installation operation failed."
                 if diagnostic and key in {"detail", "message"} and isinstance(item, str)
                 else filtered(
                     item, diagnostic or key in {"error", "warning", "refusal", "refusals"}
                 )
-                for key, item in cast("dict[str, object]", value).items()
-                if key != "root" or "locator" not in value and "folderName" not in value
+                for key, item in record.items()
+                if key not in {"arguments", "destination"}
+                and not (key == "location" and record.get("kind") == "folder")
+                and (
+                    key != "root"
+                    or not any(field in record for field in ("locator", "folderName", "operation"))
+                )
             }
         if isinstance(value, list):
             return [filtered(item, diagnostic) for item in cast("list[object]", value)]
