@@ -323,6 +323,7 @@ from dinkster_values import (
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
+    VIDEO_TYPE,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
@@ -1326,7 +1327,7 @@ class ServerState:
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
         self.leases = LeaseBroker(governor) if governor is not None else None
-        self.engine = make_engine(self._on_engine_event)
+        self.engine = make_engine(self.on_engine_event)
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -2162,7 +2163,7 @@ class ServerState:
             _, evicted = self._rendition_cache.popitem(last=False)
             self._rendition_cache_bytes -= len(evicted.data)
 
-    def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
+    def on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
             data = event.detail.get("data")
             if isinstance(data, Mapping) and not self.progress_throttle.admit(
@@ -4338,6 +4339,27 @@ async def handle_value(request: web.Request) -> web.Response:
             )
         if values:
             raw_parameters[name] = values[0]
+
+    def unavailable(error: RenditionUnavailable) -> web.Response:
+        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
+            state.on_engine_event(
+                EngineEvent(
+                    "node_event",
+                    job.run_id,
+                    node_id,
+                    {
+                        "name": "log",
+                        "data": {
+                            "level": "info",
+                            "logOnly": True,
+                            "ts": time.time(),
+                            "message": f"Video preview {output_id}{element_path}: {error}",
+                        },
+                    },
+                )
+            )
+        return _rendition_problem(404, "rendition_unavailable", str(error))
+
     try:
         _mime, normalized_parameters = await registry.resolve_rendition(
             spec,
@@ -4347,7 +4369,7 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     # Immutable responses require the version in the URL; ETag alone cannot
     # rotate a fresh immutable cache entry. Kind/default aliases revalidate.
     etag_value = spec.cache_key(value.fingerprint, normalized_parameters)
@@ -4462,7 +4484,7 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     except (AssetError, InvalidDocument):
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     except UnresolvablePayload:

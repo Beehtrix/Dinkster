@@ -2693,7 +2693,7 @@ def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> No
                 while (await (await client.get("/api/jobs/c1/j1")).json())["state"] != "completed":
                     await asyncio.sleep(0.01)
             for step in range(1, 2001):
-                state._on_engine_event(
+                state.on_engine_event(
                     EngineEvent(
                         "node_event",
                         run_ref,
@@ -3809,6 +3809,7 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
 
 def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """AV discovery and bytes resolve MIME from the same value metadata."""
     import struct
@@ -3877,10 +3878,24 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        import dinkster_video_runtime.renditions as video_renditions
+        from dinkster_server.execution_journal import ExecutionJournal
+        from dinkster_server.journal import JournalStore
+        from dinkster_values import RenditionUnavailable
+
+        reason = "video cannot be represented by the browser preview codec"
+
+        def refuse_preview(_value: object) -> bytes:
+            raise RenditionUnavailable(reason)
+
+        monkeypatch.setattr(video_renditions, "render_preview", refuse_preview)
+        journal = ExecutionJournal(JournalStore(tmp_path / "execution.sqlite"), flush_interval=0.01)
+        client = TestClient(TestServer(create_app(factory, schemas, execution_journal=journal)))
         await client.start_server()
         try:
-            await finish_job(client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"])
+            job = await finish_job(
+                client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"]
+            )
             cases = (
                 ("audio", "wav", "audio/wav", None),
                 ("mp4", "original", "video/mp4", mp4),
@@ -4017,6 +4032,27 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
             assert response.status == 404
             assert response.headers["Content-Type"].startswith("application/problem+json")
             assert data["reason"] == "rendition_unavailable"
+
+            response = await client.get(values_url("av", output_id="mp4") + "&rendition=preview")
+            assert response.status == 404
+            assert (await response.json())["error"] == reason
+            async with asyncio.timeout(5):
+                while True:
+                    response = await client.get(f"/api/runs/{job['jobRef']}/journal?scope=local")
+                    records = (await response.json())["records"]
+                    logs = [record["payload"] for record in records if record["name"] == "log"]
+                    if any(reason in log["data"]["message"] for log in logs):
+                        break
+                    await asyncio.sleep(0.01)
+            refusal = next(log for log in logs if reason in log["data"]["message"])
+            assert refusal["nodeId"] == "av"
+            assert "mp4" in refusal["data"]["message"]
+            assert refusal["data"]["level"] == "info"
+            assert refusal["data"]["logOnly"] is True
+            assert (
+                next(record for record in records if record["payload"] == refusal)["durable"]
+                is True
+            )
         finally:
             await client.close()
 

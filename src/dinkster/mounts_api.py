@@ -768,6 +768,10 @@ class MountService:
         task.add_done_callback(self._tasks.discard)
 
     async def scan_all(self, app: web.Application) -> None:
+        async with self._scan_lock:
+            await asyncio.to_thread(self.table.restore_indexes)
+            self.refresh_resolution_store()
+            self.publish(app, progress_only=True)
         for mount_id in self.table.pending():
             await self.scan(app, mount_id, pending_only=True)
 
