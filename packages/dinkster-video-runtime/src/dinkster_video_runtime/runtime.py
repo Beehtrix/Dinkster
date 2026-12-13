@@ -1640,6 +1640,15 @@ def _repeat_frames(
                     del frame
 
 
+def _encoding_audio_layout(layout: str) -> str:
+    import av
+
+    channels = av.AudioLayout(layout).channels
+    if layout == "2c" or len(channels) == 2 and all(c.name == "NONE" for c in channels):
+        return "stereo"
+    return layout
+
+
 @encoded_diagnostics
 def save_video_stream(
     obj: object,
@@ -1842,6 +1851,11 @@ def save_video_stream(
         crf is None and profile == "auto" and audio_layout == "preserve" and bit_depth == "auto"
     )
     copy_requested = copy_requested and not trim_to_audio and not ping_pong and not loop_count
+    audio_layout_unchanged = all(
+        _encoding_audio_layout(track["layout"]) == track["layout"]
+        for segment in plan
+        for track in cast(list[Any], mapping(segment.value["probe"], "probe")["audio"])
+    )
     audio_aligned = timeline_stream is None and all(
         mapping(track, "audio")["duration"] == probe["duration"]
         and mapping(track, "audio")["start_time"] == probe["start_time"]
@@ -1854,6 +1868,7 @@ def save_video_stream(
         and audio_aligned
         and name == probe["video_codec"]
         and copy_requested
+        and audio_layout_unchanged
     ):
         with open_video_source(video_source(value)) as handle:
             if kind == probe["container"] and not tags:
@@ -1886,7 +1901,7 @@ def save_video_stream(
         and _copy_preflight(plan, video_only=complete_audio is not None)
     )
     copy_video = copy_safe and name == probe["video_codec"] and copy_requested
-    if complete_audio is None and copy_safe and name == probe["video_codec"] and copy_requested:
+    if complete_audio is None and copy_video and audio_layout_unchanged:
         with av.open(
             destination, "w", format=_CONTAINERS.get(kind, kind), options=mux_options
         ) as opened:
@@ -1909,10 +1924,10 @@ def save_video_stream(
             tracks = cast(list[Any], mapping(segment.value["probe"], "probe")["audio"])
         for track in tracks:
             try:
-                layout_name = str(track["layout"])
+                layout_name = _encoding_audio_layout(str(track["layout"]))
                 if layout_name.endswith("c") and layout_name[:-1].isdigit():
                     raise ValueError("channel count does not declare speaker positions")
-                channels = av.AudioLayout(track["layout"]).channels
+                channels = av.AudioLayout(layout_name).channels
                 if len(channels) > 8:
                     raise ValueError("PyAV planar audio conversion exceeds eight channels")
                 if audio_layout != "preserve" and any(c.name == "NONE" for c in channels):
@@ -1923,7 +1938,7 @@ def save_video_stream(
                     "source bytes or apply an explicit canonical AUDIO channel_map matrix"
                 ) from error
     if complete_audio is not None:
-        layout_name = str(effective_audio_facts(complete_audio)["layout"])
+        layout_name = _encoding_audio_layout(str(effective_audio_facts(complete_audio)["layout"]))
         if layout_name.endswith("c") and layout_name[:-1].isdigit():
             raise ValueError("PyAV cannot safely encode this discrete audio layout")
     if uncertain_audio_end:
@@ -2189,6 +2204,7 @@ def save_video_stream(
                 layout = cast(
                     str, mapping(cast(list[object], probe["audio"])[index], "audio")["layout"]
                 )
+            layout = _encoding_audio_layout(layout)
             audio_encoder = (
                 "libopus"
                 if kind == "webm"
@@ -2327,6 +2343,17 @@ def save_video_stream(
                     if isinstance(item, np.ndarray)
                     else cast(Any, item)
                 )
+            frame = cast(Any, frame)
+            if index and _encoding_audio_layout(frame.layout.name) != frame.layout.name:
+                # Declare the pair before resampling so no speaker matrix mixes its samples.
+                sample_rate = frame.sample_rate
+                frame = cast(
+                    Any,
+                    av.AudioFrame.from_ndarray(
+                        frame.to_ndarray(), format=frame.format.name, layout="stereo"
+                    ),
+                )
+                frame.sample_rate = sample_rate
             if index == 0 and not source_components:
                 coverage = _alpha_pixels(frame) if alpha and pixel.is_planar else None
                 frame = frame.reformat(
@@ -2343,7 +2370,6 @@ def save_video_stream(
                     samples = np.zeros((plane.height, plane.line_size // dtype.itemsize), dtype)
                     samples[:, : frame.width] = np.rint(coverage * (2**component.bits - 1))
                     plane.update(samples.tobytes())
-            frame = cast(Any, frame)
             if index or not source_components or ping_pong or loop_count:
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)

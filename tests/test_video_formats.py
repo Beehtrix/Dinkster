@@ -12,7 +12,7 @@ import av
 import numpy as np
 import pytest
 from dinkster_api.v1 import annotate_image, image_input
-from dinkster_values import edit_video, video_from_source
+from dinkster_values import audio_from_source, edit_video, video_from_source
 from dinkster_video_runtime import (
     DITHERS,
     FRAME_FORMATS,
@@ -22,6 +22,7 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
+from dinkster_video_runtime.renditions import render_preview
 from PIL import Image, ImageSequence
 
 METADATA = {
@@ -623,6 +624,70 @@ def test_native_encoded_audio_endpoint_still_trims_video() -> None:
         assert len(list(opened.decode(video=0))) == 1
     with av.open(io.BytesIO(output.getvalue()), "r") as opened:
         assert sum(frame.samples for frame in opened.decode(audio=0)) == 4800
+
+
+@pytest.mark.parametrize("components", [False, True])
+@pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("ffv1", "mkv"), ("preview", "mp4")])
+def test_unnamed_pair_is_written_as_ordered_stereo(
+    components: bool, codec: str, container: str
+) -> None:
+    rate = 8000
+    time = np.arange(3200, dtype=np.float32) / rate
+    expected = np.stack(
+        (0.3 * np.sin(2 * np.pi * 317 * time), 0.15 * np.cos(2 * np.pi * 911 * time))
+    )
+    original = io.BytesIO()
+    with av.open(original, "w", format="matroska") as mux:
+        video = mux.add_stream("ffv1", rate=Fraction(15, 2))
+        video.width, video.height, video.pix_fmt = 64, 64, "bgr0"
+        audio = mux.add_stream("pcm_f32le", rate=rate)
+        audio.layout = "2 channels"
+        for picture in pixels():
+            frame = av.VideoFrame.from_ndarray((picture * 255).astype(np.uint8), format="rgb24")
+            mux.mux(video.encode(frame))
+        mux.mux(video.encode())
+        sound = av.AudioFrame.from_ndarray(
+            expected.T.reshape(1, -1), format="flt", layout="2 channels"
+        )
+        sound.sample_rate = rate
+        mux.mux(audio.encode(sound))
+        mux.mux(audio.encode())
+    source = original.getvalue()
+    value = video_from_source(source)
+    assert cast(Any, value["probe"])["audio"][0]["layout"] == "2 channels"
+    if components:
+        value = assemble_video(pixels(), audio=audio_from_source(source), fps=Fraction(15, 2))
+    output = io.BytesIO()
+    if codec == "preview":
+        output.write(render_preview(value))
+        suffix, mime = ".mp4", "video/mp4"
+    else:
+        suffix, mime = save_video_stream(value, output, codec=codec, container=container)
+    assert (suffix, mime) == (
+        "." + container,
+        "video/mp4" if container == "mp4" else "video/x-matroska",
+    )
+    with av.open(io.BytesIO(output.getvalue()), "r") as decoded:
+        stream = decoded.streams.audio[0]
+        assert stream.layout.name == "stereo"
+        assert stream.codec_context.name == ("aac" if container == "mp4" else "flac")
+        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=rate)
+        actual = np.concatenate(
+            [
+                f.to_ndarray()
+                for frame in decoded.decode(audio=0)
+                for f in resampler.resample(frame)
+            ],
+            axis=1,
+        )[:, : expected.shape[1]]
+    for channel in range(2):
+        own = np.mean((actual[channel] - expected[channel]) ** 2)
+        silence = np.mean(expected[channel] ** 2)
+        swapped = np.mean((actual[channel] - expected[1 - channel]) ** 2)
+        mixed = np.mean((actual[channel] - expected.mean(axis=0)) ** 2)
+        assert own < min(silence, swapped, mixed) / 10
+    assert original.getvalue() == source
+    assert cast(Any, video_from_source(source)["probe"])["audio"][0]["layout"] == "2 channels"
 
 
 @pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("vp9", "webm"), ("ffv1", "mkv")])
