@@ -2263,6 +2263,36 @@ def test_start_status_idempotence_and_stop(
                     "path": "/supervisor/shutdown",
                     "authorization": f"Bearer {key}",
                 }
+                allocated, resume = asyncio.Event(), asyncio.Event()
+                interrupted: dict[str, object] = {}
+
+                async def delayed_call(
+                    operation: str, arguments: dict[str, object]
+                ) -> dict[str, object]:
+                    result = await call(operation, arguments)
+                    if operation == "resolve-caller":
+                        interrupted.update(result)
+                        allocated.set()
+                        await resume.wait()
+                    return result
+
+                pending = asyncio.create_task(NativeCaller.resolve(delayed_call, credentials))
+                try:
+                    await asyncio.wait_for(allocated.wait(), timeout=5)
+                    assert interrupted["status"] == 200
+                    pending.cancel()
+                    resume.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    assert await call("current-caller", {"handle": interrupted["handle"]}) == {
+                        "status": 409,
+                        "error": "native-caller-ended",
+                    }
+                finally:
+                    resume.set()
+                    await asyncio.gather(pending, return_exceptions=True)
+                    if "handle" in interrupted:
+                        await call("release-caller", {"handle": interrupted["handle"]})
                 native = await NativeCaller.resolve(call, credentials)
                 other = await NativeCaller.resolve(call, credentials)
                 try:
