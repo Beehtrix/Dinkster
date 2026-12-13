@@ -56,8 +56,19 @@ def test_home_installation_errors_require_machine_details(
     monkeypatch.setenv("LOCALAPPDATA", str(data))
 
     async def scenario() -> None:
+        async def unavailable_opener(folder: Path) -> None:
+            folder.read_bytes()
+
         signer = Ed25519PrivateKey.generate()
         for method, target, fields, home, code, hidden in (
+            (
+                "POST",
+                "/supervisor/installations/folder",
+                {"root": str(tmp_path)},
+                Home(installations=lambda: frozenset({tmp_path})),
+                "folder-unavailable",
+                tmp_path,
+            ),
             (
                 "PUT",
                 "/supervisor/installations/name",
@@ -107,11 +118,11 @@ def test_home_installation_errors_require_machine_details(
                 data,
             ),
         ):
-            app = create_home_app(home, frontend=None)
+            app = create_home_app(home, frontend=None, open_folder=unavailable_opener)
             install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
             async with TestClient(TestServer(app)) as client:
                 for details in (True, False, True):
-                    permissions = {"manage-software", "control-engine"}
+                    permissions = {"manage-software", "manage-storage", "control-engine"}
                     if details:
                         permissions.add("see-machine-details")
                     response = await client.request(

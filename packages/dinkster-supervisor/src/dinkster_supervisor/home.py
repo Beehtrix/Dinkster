@@ -2180,7 +2180,10 @@ async def _handle_installation_folder(request: web.Request) -> web.Response:
     try:
         await opener(root)
     except OSError as error:
-        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+        return web.json_response(
+            {"error": "folder-unavailable", "message": installation_error_message(request, error)},
+            status=503,
+        )
     include_details = (
         not machine_access_enabled(request)
         or "see-machine-details" in principal_for(request).machine_permissions
