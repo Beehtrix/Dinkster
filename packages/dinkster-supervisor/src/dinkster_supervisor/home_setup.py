@@ -990,17 +990,32 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
     ):
         return value
 
-    def filtered(value: object, diagnostic: bool = False) -> object:
+    def filtered(
+        value: object, diagnostic: bool = False, removal_root: Path | None = None
+    ) -> object:
         if isinstance(value, dict):
             record = cast("dict[str, object]", value)
+            if record.get("operation") == "remove" and isinstance(record.get("root"), str):
+                removal_root = Path(cast("str", record["root"]))
+            if removal_root is not None:
+                path = record.get("path", record.get("root"))
+                if isinstance(path, str):
+                    record = {**record, "folderName": Path(path).name}
+                    if "name" in record and "root" in record:
+                        context = installation_context(removal_root)
+                        peer = context.windows_path(path) if context is not None else Path(path)
+                        record["locator"] = installation_locator(peer)
             return {
                 key: "Installation operation failed."
                 if diagnostic and key in {"detail", "message"} and isinstance(item, str)
                 else filtered(
-                    item, diagnostic or key in {"error", "warning", "refusal", "refusals"}
+                    item,
+                    diagnostic or key in {"error", "warning", "refusal", "refusals"},
+                    removal_root,
                 )
                 for key, item in record.items()
                 if key not in {"arguments", "destination"}
+                and not (removal_root is not None and key in {"path", "root"})
                 and not (key == "location" and record.get("kind") == "folder")
                 and (
                     key != "root"
@@ -1008,10 +1023,12 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
                 )
             }
         if isinstance(value, list):
-            return [filtered(item, diagnostic) for item in cast("list[object]", value)]
+            return [
+                filtered(item, diagnostic, removal_root) for item in cast("list[object]", value)
+            ]
         return value
 
-    return filtered(value)
+    return await asyncio.to_thread(filtered, value)
 
 
 async def handle_active(request: web.Request) -> web.Response:

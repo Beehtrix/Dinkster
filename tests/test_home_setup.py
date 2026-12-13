@@ -214,6 +214,9 @@ def test_home_removal_guards_and_preserves_user_files(
     import shutil
     import sqlite3
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from dinkster_supervisor import environment_removal
     from dinkster_supervisor.environment_stores import installation_name, registry_path, volume
 
@@ -357,6 +360,49 @@ def test_home_removal_guards_and_preserves_user_files(
             plan = (await response.json())["plan"]
             assert {p: p.read_bytes() for p in before} == before
             assert set(root.rglob("*")) == listing
+            if case == "shared-reference":
+                signer = Ed25519PrivateKey.generate()
+                app = create_home_app(Home(default_root=root), frontend=None)
+                install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+                async with TestClient(TestServer(app)) as remote:
+                    for details in (False, True, False):
+                        target = "/supervisor/installations/remove/plan"
+                        permissions = {"manage-software"}
+                        if details:
+                            permissions.add("see-machine-details")
+                        response = await remote.post(
+                            target,
+                            json={"locator": locator},
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    Principal(
+                                        "person", {}, machine_permissions=frozenset(permissions)
+                                    ),
+                                    method="POST",
+                                    target=target,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        assert response.status == 200, await response.text()
+                        public = (await response.json())["plan"]
+                        assert public["sizeBytes"] == plan["sizeBytes"]
+                        if details:
+                            assert public["folder"]["path"] == str(root)
+                            assert (
+                                public["retainedSharedSoftware"] == plan["retainedSharedSoftware"]
+                            )
+                        else:
+                            assert str(tmp_path) not in json.dumps(public)
+                            assert public["folder"]["folderName"] == root.name
+                            peers = [
+                                row["installations"][0] for row in public["retainedSharedSoftware"]
+                            ]
+                            assert {peer["name"] for peer in peers} == {"Other installation"}
+                            assert len({peer["locator"] for peer in peers}) == 1
+                            assert all("root" not in peer for peer in peers)
             if case in {"shared", "shared-reference", "shared-source", "late-peer"}:
                 assert plan["retainedSharedSoftware"][0]["installations"] == [
                     {"root": str(peer), "name": "Other installation"}
@@ -467,6 +513,42 @@ def test_home_removal_guards_and_preserves_user_files(
             if case in {"shared", "shared-reference", "shared-source"}:
                 assert (store / "shared-wheel").read_bytes() == b"shared software"
                 assert (peer / "builds/3/python/module.py").read_bytes() == b"ANSWER = 42\n"
+            if case == "shared-reference":
+                signer = Ed25519PrivateKey.generate()
+                app = create_home_app(home, frontend=None)
+                install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+                async with TestClient(TestServer(app)) as remote:
+                    for details in (False, True, False):
+                        target = f"/supervisor/installations/jobs/{job['id']}"
+                        permissions = {"manage-software"}
+                        if details:
+                            permissions.add("see-machine-details")
+                        response = await remote.delete(
+                            target,
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    Principal(
+                                        "person", {}, machine_permissions=frozenset(permissions)
+                                    ),
+                                    method="DELETE",
+                                    target=target,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        assert response.status == 200, await response.text()
+                        public = await response.json()
+                        assert public["state"] == "completed"
+                        assert public["result"]["status"] == "applied"
+                        if details:
+                            assert public["result"] == result["result"]
+                        else:
+                            assert str(tmp_path) not in json.dumps(public)
+                            assert "workflows" in {
+                                row["folderName"] for row in public["result"]["retainedUserFiles"]
+                            }
 
     try:
         run_scenario(scenario())
