@@ -608,6 +608,11 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     downstream = web.WebSocketResponse(heartbeat=_WS_HEARTBEAT)
     await downstream.prepare(request)
     queue = _FrameQueue(_WS_QUEUE_FRAMES, INGRESS_EVENT_QUEUE_LIMIT_BYTES)
+    target = (
+        request.rel_url.without_query_params("ticket").raw_path_qs
+        if ADMITTED_REQUESTS_KEY in request
+        else request.rel_url.raw_path_qs
+    )
 
     async def reader(name: str, member: IngressMember) -> None:
         delay = 0.1
@@ -623,10 +628,12 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                     .replace("https://", "wss://")
                 )
                 async with request.app[SESSION_KEY].ws_connect(
-                    URL(url + request.rel_url.raw_path_qs, encoded=True),
+                    URL(url + target, encoded=True),
                     headers={
                         header: value
-                        for header, value in (await _request_headers(request, name)).items()
+                        for header, value in (
+                            await _request_headers(request, name, target=target)
+                        ).items()
                         if not header.lower().startswith("sec-websocket-")
                     },
                     max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES,
@@ -721,11 +728,28 @@ async def _session(app: web.Application):  # type: ignore[no-untyped-def]
     await app[SESSION_KEY].close()
 
 
+async def _native_ws_ticket(request: web.Request) -> web.Response:
+    from dinkster_security.auth import handle_ws_ticket
+
+    tickets: dict[str, str] = {}
+    expiry: int | None = None
+    for owner, context in request[ADMITTED_REQUESTS_KEY].items():
+        response = await handle_ws_ticket(context)
+        if response.status != 200:
+            return response
+        body = json.loads(response.text or "")
+        tickets[owner] = body["ticket"]
+        lifetime = int(body["expiresInSeconds"])
+        expiry = lifetime if expiry is None else min(expiry, lifetime)
+    ticket = "ingress." + base64.urlsafe_b64encode(json.dumps(tickets).encode()).decode()
+    return web.json_response({"ticket": ticket, "expiresInSeconds": expiry})
+
+
 async def _native_destinations(request: web.Request) -> list[str] | web.Response:
     handler = request.match_info.handler
     store = request.app[STORE_KEY]
     owner: str | None = None
-    if handler in {_aggregate, _history, _events, _health}:
+    if handler in {_aggregate, _history, _events, _health, _native_ws_ticket}:
         return list(request.app[MEMBERS_KEY])
     if handler is _submit:
         submission = await _submission(request)
@@ -759,6 +783,24 @@ async def _native_admission(
     lifetime = asyncio.current_task()
     assert lifetime is not None
     copies = {owner: request.clone() for owner in request.app[MEMBERS_KEY]}
+    ticket = request.query.get("ticket", "")
+    if request.match_info.handler is _events and ticket.startswith("ingress."):
+        try:
+            value: object = json.loads(base64.urlsafe_b64decode(ticket.removeprefix("ingress.")))
+            if not isinstance(value, dict):
+                raise ValueError("invalid ingress ticket")
+            tickets = cast("dict[str, object]", value)
+            if set(tickets) != set(copies):
+                raise ValueError("ticket destinations changed")
+            for owner in copies:
+                member_ticket = tickets[owner]
+                if not isinstance(member_ticket, str):
+                    raise ValueError("invalid destination ticket")
+                copies[owner] = request.clone(
+                    rel_url=request.rel_url.update_query(ticket=member_ticket)
+                )
+        except (ValueError, TypeError, UnicodeDecodeError, binascii.Error):
+            raise web.HTTPUnauthorized(text="invalid ingress ticket") from None
     selected = await _native_destinations(request)
     if isinstance(selected, web.Response):
         return selected
@@ -898,7 +940,7 @@ def create_ingress_app(
         app.router.add_get("/api/auth/delegations", _primary)
         app.router.add_post("/api/auth/delegations", _primary)
         app.router.add_delete("/api/auth/delegations/{delegation_id}", _primary)
-        app.router.add_post("/api/auth/ws-ticket", _primary)
+        app.router.add_post("/api/auth/ws-ticket", _native_ws_ticket)
     elif authenticator is not None or forward_to is not None or machine_access is not None:
         from dinkster_security.auth import install_auth
 

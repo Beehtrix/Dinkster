@@ -497,6 +497,7 @@ def test_station_preserves_installation_project_authentication(
         'version = 1\n[[tokens]]\ntoken = "engine-reader"\n'
         'principalId = "reader"\n[tokens.grants]\nproject = ["jobs:read"]\n'
         '[[tokens]]\ntoken = "common-reader"\nprincipalId = "common"\n'
+        'kind = "agent"\n'
         '[tokens.grants]\nproject = ["jobs:read"]\n'
     )
     root = tmp_path / "install"
@@ -542,6 +543,7 @@ def test_station_preserves_installation_project_authentication(
                 'version = 1\n[[tokens]]\ntoken = "engine-reader"\n'
                 'principalId = "reader"\n[tokens.grants]\nproject = ["jobs:submit"]\n'
                 '[[tokens]]\ntoken = "common-reader"\nprincipalId = "common"\n'
+                'kind = "agent"\n'
                 '[tokens.grants]\nproject = ["jobs:read"]\n'
                 '[[tokens]]\ntoken = "secondary-reader"\nprincipalId = "secondary"\n'
                 '[tokens.grants]\nproject = ["jobs:read"]\n'
@@ -598,6 +600,43 @@ def test_station_preserves_installation_project_authentication(
                     )
                     assert ingress_read.status == 200, await ingress_read.text()
                     assert (await ingress_read.json())["jobs"] == []
+                    ticket_response = await client.post(
+                        ingress_url + "/api/auth/ws-ticket",
+                        headers={"Authorization": "Bearer common-reader"},
+                    )
+                    assert ticket_response.status == 200, await ticket_response.text()
+                    ticket = (await ticket_response.json())["ticket"]
+                    async with client.ws_connect(
+                        ingress_url + "/api/events", params={"ticket": ticket}
+                    ) as events:
+                        first_event = await events.receive_json(timeout=30)
+                        assert first_event["type"] == "memory_status"
+                        secondary_port = station.managed["secondary"].install.port
+                        revoked = await client.put(
+                            f"http://127.0.0.1:{secondary_port}/api/principals/common/permissions",
+                            headers={"Authorization": "Bearer engine-reader"},
+                            json={"read": False},
+                        )
+                        assert revoked.status == 200, await revoked.text()
+                        async with asyncio.timeout(30):
+                            closed = await events.receive()
+                            while closed.type in {aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY}:
+                                closed = await events.receive()
+                        assert closed.type in {
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        }
+                    revoked_read = await client.get(
+                        ingress_url + "/api/jobs",
+                        headers={"Authorization": "Bearer common-reader"},
+                    )
+                    assert revoked_read.status == 403, await revoked_read.text()
+                    with pytest.raises(aiohttp.WSServerHandshakeError) as reused:
+                        await client.ws_connect(
+                            ingress_url + "/api/events", params={"ticket": ticket}
+                        )
+                    assert reused.value.status == 401
                     assert (await client.get(ingress_url + "/api/jobs")).status == 401
                     incomplete = await client.get(
                         ingress_url + "/api/jobs",
