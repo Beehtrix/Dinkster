@@ -150,14 +150,17 @@ class BrowserAccount:
         return browser_owner_for(request) == self.revision
 
     def owner(self, request: web.Request) -> str | None:
-        if ACCOUNT_COOKIE not in request.cookies:
+        return self.cookie_owner(request.cookies.get(ACCOUNT_COOKIE))
+
+    def cookie_owner(self, token: str | None) -> str | None:
+        """Resolve ownership in this binding's namespace, including pending sign-in."""
+        if token is None:
             return None
         binding = self._read()
-        return binding.revision if self._owns(request, binding) else ""
+        return binding.revision if self._owns(token, binding) else ""
 
     @staticmethod
-    def _owns(request: web.Request, binding: _Binding) -> bool:
-        token = request.cookies.get(ACCOUNT_COOKIE, "")
+    def _owns(token: str, binding: _Binding) -> bool:
         return bool(binding.token_hash) and secrets.compare_digest(
             hashlib.sha256(token.encode()).hexdigest(), binding.token_hash
         )
@@ -218,20 +221,29 @@ class BrowserAccount:
         return True
 
     def authenticate(self, request: web.Request) -> Principal | None:
-        if ACCOUNT_COOKIE not in request.cookies:
+        token = request.cookies.get(ACCOUNT_COOKIE)
+        return self.authenticate_cookie(
+            token, origin_allowed=token is None or same_origin(request), path=request.path
+        )
+
+    def authenticate_cookie(
+        self, token: str | None, *, origin_allowed: bool, path: str
+    ) -> Principal | None:
+        """Resolve a cookie against this binding and its current native session."""
+        if token is None:
             return None
-        if not same_origin(request):
+        if not origin_allowed:
             raise web.HTTPForbidden(
                 text='{"error":"same-origin-required"}', content_type="application/json"
             )
         binding = self._read()
-        owns = self._owns(request, binding)
+        owns = self._owns(token, binding)
         if owns and binding.principal is not None and self.current(binding.principal):
             return binding.principal
         if owns and binding.principal is None:
             return None
         # Account controls clear a stale binding without granting account authority.
-        if request.path in {"/api/account", "/api/account/sign-in", "/api/account/sign-out"}:
+        if path in {"/api/account", "/api/account/sign-in", "/api/account/sign-out"}:
             return None
         raise web.HTTPUnauthorized(
             text='{"error":"account-session-ended"}', content_type="application/json"
