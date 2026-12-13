@@ -995,6 +995,52 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
     ) -> object:
         if isinstance(value, dict):
             record = cast("dict[str, object]", value)
+            if record.get("format") == "dinkster.restore-plan/1":
+                alternatives: list[dict[str, object]] = []
+                for alternative in cast("list[dict[str, object]]", record["alternatives"]):
+                    snapshot = cast("dict[str, object]", alternative["snapshot"])
+                    metadata = cast("dict[str, str]", snapshot["metadata"])
+                    versions: dict[str, str] = {}
+                    for name, array, fields in (
+                        ("base-manifest.json", None, ("python",)),
+                        ("installed-wheels.json", "wheels", ("filename",)),
+                        ("dinkster.lock", "packs", ("pack", "version")),
+                    ):
+                        if name not in metadata:
+                            continue
+                        document = cast("dict[str, object]", json.loads(metadata[name]))
+                        rows = (
+                            [document]
+                            if array is None
+                            else cast("list[dict[str, object]]", document.get(array, []))
+                        )
+                        selected = [
+                            {field: row[field] for field in fields if field in row} for row in rows
+                        ]
+                        versions[name] = json.dumps(
+                            selected[0] if array is None else {array: selected}
+                        )
+                    alternatives.append(
+                        {
+                            "planId": alternative["planId"],
+                            "approval": alternative["approval"],
+                            "snapshot": {
+                                "engine": {
+                                    "version": cast("dict[str, object]", snapshot["engine"])[
+                                        "version"
+                                    ]
+                                },
+                                "metadata": versions,
+                            },
+                        }
+                    )
+                return {
+                    "format": record["format"],
+                    "entry": record["entry"],
+                    "exact": record["exact"],
+                    "folderName": Path(cast("str", record["root"])).name,
+                    "alternatives": alternatives,
+                }
             if record.get("operation") == "remove" and isinstance(record.get("root"), str):
                 removal_root = Path(cast("str", record["root"]))
             if removal_root is not None:
@@ -1028,7 +1074,9 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
             ]
         return value
 
-    return await asyncio.to_thread(filtered, value)
+    result = await asyncio.to_thread(filtered, value)
+    await require_current_forwarding_authority(request, response=True)
+    return result
 
 
 async def handle_active(request: web.Request) -> web.Response:

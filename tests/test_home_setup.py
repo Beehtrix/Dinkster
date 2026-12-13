@@ -1108,6 +1108,56 @@ environment.main()
                 "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
             )
             restore = (await response.json())["plan"]
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from dinkster_security.auth import Principal, install_auth
+            from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+            from yarl import URL
+
+            signer = Ed25519PrivateKey.generate()
+            app = create_home_app(Home(default_root=root), frontend=None)
+            install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+            target = (
+                URL("/supervisor/installations/restore")
+                .with_query(root=str(root), entry="1")
+                .raw_path_qs
+            )
+            async with TestClient(TestServer(app)) as remote:
+                for details in (False, True, False):
+                    permissions = {"manage-software"}
+                    if details:
+                        permissions.add("see-machine-details")
+                    response = await remote.get(
+                        target,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal("person", {}, machine_permissions=frozenset(permissions)),
+                                method="GET",
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 200, await response.text()
+                    public = (await response.json())["plan"]
+                    assert public["exact"] is True
+                    snapshot = public["alternatives"][0]["snapshot"]
+                    assert snapshot["engine"]["version"] == "1.0"
+                    if details:
+                        assert public["root"] == str(root)
+                        assert snapshot == restore["alternatives"][0]["snapshot"]
+                    else:
+                        assert str(tmp_path) not in json.dumps(public)
+                        assert public["folderName"] == root.name
+                        assert "development-sources.json" not in snapshot["metadata"]
+                        assert json.loads(snapshot["metadata"]["base-manifest.json"])["python"]
+                        assert "dinkster_engine-1.0-py3-none-any.whl" in {
+                            row["filename"]
+                            for row in json.loads(snapshot["metadata"]["installed-wheels.json"])[
+                                "wheels"
+                            ]
+                        }
             response = await client.post(
                 "/supervisor/installations/restore",
                 json={"planId": restore["alternatives"][0]["planId"]},
