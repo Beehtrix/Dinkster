@@ -306,14 +306,18 @@ def test_home_removal_guards_and_preserves_user_files(
         value = json.loads((root / "builds/3/build.json").read_text())
         value["files"]["../outside"] = "sha256:" + "0" * 64
         write_document(root / "builds/3/build.json", value)
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    listing = set(root.rglob("*"))
 
     async def scenario() -> None:
         home = Home(default_root=root)
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            response = await client.get("/supervisor/installations")
+            assert response.status == 200, await response.text()
+            rows = (await response.json())["installations"]
+            locator = next(row["locator"] for row in rows if row["root"] == str(root))
+            before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            listing = set(root.rglob("*"))
             response = await client.post(
-                "/supervisor/installations/remove/plan", json={"root": str(root)}
+                "/supervisor/installations/remove/plan", json={"locator": locator}
             )
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]

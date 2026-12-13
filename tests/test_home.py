@@ -1357,7 +1357,8 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             opened = await client.post("/supervisor/engine", json={"root": str(first_root)})
             assert opened.status == 200
             status = await wait_for(client, lambda s: s["state"] == "ready")
-            assert status["open"] == {"root": str(first_root.resolve()), "engine": "main"}
+            assert status["open"]["root"] == str(first_root.resolve())
+            assert status["open"]["engine"] == "main"
             unverified = (await (await client.get("/supervisor/status?project=default")).json())[
                 "execution"
             ]
@@ -1780,7 +1781,8 @@ def test_start_with_nothing_open_opens_the_default_installation_or_says_why(
             )
             assert allowed.status == 200, await allowed.text()
             status = await wait_for(client, lambda s: s["state"] == "ready")
-            assert status["open"] == {"root": str(default.resolve()), "engine": "main"}
+            assert status["open"]["root"] == str(default.resolve())
+            assert status["open"]["engine"] == "main"
             assert status["installations"] == 3
 
             # With the default gone and one installation left, that one opens.
@@ -2312,12 +2314,21 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
         app = create_home_app(home, frontend=None, machine_access=policy)
         app.middlewares.append(observe_body)
         async with engine, TestClient(TestServer(app)) as client:
-            assert (await client.post("/supervisor/engine", json={"root": str(root)})).status == 200
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            locators = {row["root"]: row["locator"] for row in rows}
+            assert len(set(locators.values())) == 2
+            assert all(
+                len(value) == 32 and set(value) <= set("0123456789abcdef")
+                for value in locators.values()
+            )
+            assert (
+                await client.post("/supervisor/engine", json={"locator": locators[str(root)]})
+            ).status == 200
             await wait_for(client, lambda status: status["state"] == "ready")
             for target in (root, other):
                 response = await client.put(
                     "/supervisor/installations/name",
-                    json={"root": str(target), "name": "  Short film  "},
+                    json={"locator": locators[str(target)], "name": "  Short film  "},
                 )
                 assert response.status == 200, await response.text()
                 assert (await response.json())["name"] == "Short film"
@@ -2337,8 +2348,23 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
                 str(root): "Short film",
                 str(other): "Short film",
             }
+            for fields, expected in (
+                ({"locator": "f" * 32}, 404),
+                ({"locator": str(root)}, 400),
+                ({"root": str(root), "locator": locators[str(other)]}, 400),
+            ):
+                response = await client.put(
+                    "/supervisor/installations/name", json={**fields, "name": "Wrong target"}
+                )
+                assert response.status == expected, await response.text()
+            response = await client.get(
+                "/supervisor/installations/sandbox", params={"locator": locators[str(other)]}
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["root"] == str(other)
             status = await (await client.get("/supervisor/status")).json()
             assert status["open"]["name"] == "Short film"
+            assert status["open"]["locator"] == locators[str(root)]
             assert status["state"] == "ready"
             key_id, token = policy.create_key("rename-request")
             pending = asyncio.ensure_future(
@@ -2368,6 +2394,17 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
             assert allowed.status == 200, await allowed.text()
             status = await (await client.get("/supervisor/status")).json()
             assert status["open"]["name"] == "Final film"
+            assert (await client.post("/supervisor/engine/stop")).status == 200
+        fresh = Home(installations=lambda: frozenset((root, other)))
+        async with TestClient(TestServer(create_home_app(fresh, frontend=None))) as client:
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            assert {row["root"]: row["locator"] for row in rows} == locators
+            response = await client.put(
+                "/supervisor/installations/name",
+                json={"locator": locators[str(other)], "name": "After Home restart"},
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["root"] == str(other)
 
     run_scenario(scenario())
 
@@ -2422,6 +2459,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
             return str(engine.make_url("")).rstrip("/")
 
         home = Home(start=start, stop=lambda _: None)
+        locators: dict[str, str] = {}
         async with (
             engine,
             TestClient(TestServer(create_home_app(home, frontend=None))) as client,
@@ -2434,6 +2472,9 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
                 assert next(row for row in rows if row["root"] != str(independent))[
                     "installationId"
                 ] == str(pointer)
+                for row in rows:
+                    identity = row.get("installationId", row["root"])
+                    assert locators.setdefault(identity, row["locator"]) == row["locator"]
                 return {row["root"]: row.get("name") for row in rows}
 
             assert await listed() == {str(active): "Feature branch", str(independent): None}
@@ -2462,10 +2503,16 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
             )
             assert code == 0, registered
             assert await listed() == {str(changed): "Feature branch", str(independent): None}
+            response = await client.get(
+                "/supervisor/installations/sandbox", params={"locator": locators[str(pointer)]}
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["root"] == str(changed)
             status = await (await client.get("/supervisor/status")).json()
             assert status["open"] == {
                 "root": str(active),
                 "engine": "main",
+                "locator": locators[str(pointer)],
                 "installationId": str(pointer),
                 "name": "Feature branch",
             }
@@ -2734,7 +2781,8 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             await asyncio.to_thread(stop_engine, root, "main")
             status = await wait_for(client, lambda s: s["state"] == "stopped")
             assert "detail" not in status, status
-            assert status["open"] == {"root": str(root.resolve()), "engine": "main"}
+            assert status["open"]["root"] == str(root.resolve())
+            assert status["open"]["engine"] == "main"
 
             await home_module.start_managed_engine(OpenTarget(root, "main"), lambda _: None)
             replacement = await asyncio.to_thread(control_engine, root, "main", "status")
@@ -4437,7 +4485,9 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             } == ownership
             assert not list(libraries[0].glob("helper-*.lock"))
             assert helper_holds(libraries[0] / "records-lifetime.lock")
-            changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            locator = next(row["locator"] for row in rows if row["root"] == str(roots[2]))
+            changed = await client.put(choice, json={"locator": locator, "revision": 1})
             assert changed.status == 200
             saved = await changed.json()
             assert saved["project"]["environment"] == {
@@ -4446,6 +4496,7 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 "lastRunAt": None,
             }
             assert saved["root"] == str(roots[2])
+            assert saved["locator"] == locator
             assert (await (await client.get(choice)).json())["root"] == str(roots[2])
             assert (
                 await client.put(choice, json={"root": str(roots[0]), "revision": 1})

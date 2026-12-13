@@ -1085,6 +1085,12 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             if operation == "remove"
             else {"root", "engine", "packs", "editor", "name"}
         )
+        if "locator" in body:
+            from .home import installation_fields
+
+            root, _ = await installation_fields(request, allowed)
+            body = {key: value for key, value in body.items() if key != "locator"}
+            body["root"] = str(root)
         if set(body) - allowed:
             raise ValueError("Unknown form field.")
         jobs = request.app[SETUP_KEY]

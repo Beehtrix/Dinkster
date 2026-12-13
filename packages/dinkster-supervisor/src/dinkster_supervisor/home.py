@@ -46,9 +46,12 @@ so a client can tell whether it is the one it would have served),
 ``"installationFrontend"`` (the installation frontend address, while it
 listens), ``"installationFrontendWarning"`` (why that address is not one below
 the process's own port, or why there is none) and ``"open": {"root",
-"engine", "installationId"?, "name"?}`` while an installation is open.
+"engine", "locator", "installationId"?, "name"?}`` while an installation is open.
 Optional ``installationId`` identifies a registered installation across retained release roots;
-``root`` remains the actual engine root. Top-level ``state`` is the open
+``root`` remains the actual engine root. The opaque ``locator`` identifies the
+installation without disclosing a native path and survives Home restarts.
+Installation requests accept ``locator`` instead of ``root``, never both.
+Top-level ``state`` is the open
 engine's, ``stopped`` when none is open or the open engine was stopped on
 purpose. Restart with nothing open opens the default installation, or refuses
 with a ``message`` saying why.
@@ -255,6 +258,7 @@ __all__ = [
     "OpenTarget",
     "create_home_app",
     "discover_frontend",
+    "installation_fields",
     "main",
 ]
 
@@ -1764,7 +1768,7 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
 async def _handle_status(request: web.Request) -> web.Response:
     from dinkster_security.auth import machine_access_enabled, principal_for
 
-    from .environment_stores import installation_id, installation_name
+    from .environment_stores import installation_id, installation_locator, installation_name
 
     home = request.app[HOME_KEY]
     if (
@@ -1784,6 +1788,7 @@ async def _handle_status(request: web.Request) -> web.Response:
     if home.target is not None:
         opened = home.target.wire()
         with contextlib.suppress(OSError, ValueError):
+            opened["locator"] = await asyncio.to_thread(installation_locator, home.target.root)
             identity = await asyncio.to_thread(installation_id, home.target.root)
             if identity != str(home.target.root):
                 opened["installationId"] = identity
@@ -1956,7 +1961,7 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
 
 
 async def _handle_installations(request: web.Request) -> web.Response:
-    from .environment_stores import installation_id, installation_name
+    from .environment_stores import installation_id, installation_locator, installation_name
 
     try:
         roots = await request.app[HOME_KEY].installations()
@@ -1968,6 +1973,7 @@ async def _handle_installations(request: web.Request) -> web.Response:
             rows.append(
                 {
                     "root": str(root),
+                    "locator": await asyncio.to_thread(installation_locator, root),
                     **({"installationId": identity} if identity != str(root) else {}),
                     "frontend": found.facts(),
                     **({"name": name} if name else {}),
@@ -1985,7 +1991,7 @@ async def _handle_installation_name(request: web.Request) -> web.Response:
 
     from .environment_stores import display_name, installation_name
 
-    root, fields = await _installation_fields(request, {"root", "name"})
+    root, fields = await installation_fields(request, {"root", "name"})
     try:
         name = fields.get("name")
         if not isinstance(name, str) or not display_name(name):
@@ -2004,7 +2010,7 @@ async def _handle_installation_name(request: web.Request) -> web.Response:
 
 
 async def _handle_update_plan(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_update(root)
@@ -2022,7 +2028,7 @@ async def _handle_update_plan(request: web.Request) -> web.Response:
 
 
 async def _handle_maintenance_plan(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
     operation = "cleanup" if request.path.endswith("/cleanup") else "check"
     try:
         jobs = request.app[SETUP_KEY]
@@ -2041,7 +2047,7 @@ async def _handle_maintenance_plan(request: web.Request) -> web.Response:
 
 
 async def _handle_restore_plan(request: web.Request) -> web.Response:
-    root, fields = await _installation_fields(request, {"root", "entry"})
+    root, fields = await installation_fields(request, {"root", "entry"})
     try:
         entry = int(cast("str", fields.get("entry", "")))
         if entry < 1:
@@ -2106,7 +2112,7 @@ def installation_facts(root: Path) -> dict[str, object]:
 
 
 async def _handle_installation_facts(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
 
     try:
         return web.json_response(await asyncio.to_thread(installation_facts, root))
@@ -2123,7 +2129,7 @@ async def _handle_installation_space(request: web.Request) -> web.Response:
         return web.json_response(
             await asyncio.to_thread(destination_space, request.query["destination"])
         )
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
 
     def observe() -> object:
         context = installation_context(root)
@@ -2254,7 +2260,7 @@ def installation_project_usage(
 
 
 async def _handle_installation_usage(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
     try:
         home = request.app[HOME_KEY]
         known = await home.installations()
@@ -2370,24 +2376,15 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
                     break
         revision = None
         if request.method == "PUT":
-            raw: object = await request.json()
-            body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
-            if (
-                set(body) != {"root", "revision"}
-                or not isinstance(body["root"], str)
-                or type(body["revision"]) is not int
-                or body["revision"] < 1
-                or not Path(body["root"]).is_absolute()
-            ):
-                raise ValueError("supply an installation root and positive project revision")
-            root = await asyncio.to_thread(resolve_installation_root, Path(body["root"]))
-            if root not in known:
-                raise LibraryError("missing", "not an installation Dinkster knows")
+            root, body = await installation_fields(request, {"root", "revision"})
+            revision_value = body.get("revision")
+            if type(revision_value) is not int or revision_value < 1:
+                raise ValueError("supply an installation and positive project revision")
             if source is None or await asyncio.to_thread(
                 installation_library, root
             ) != await asyncio.to_thread(installation_library, source):
                 raise ValueError("choose an installation that uses this project's library")
-            revision = body["revision"]
+            revision = revision_value
         else:
             root = source
             if root is None:
@@ -2401,6 +2398,12 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
             revision,
             home.readers,
         )
+        if isinstance(result.get("root"), str):
+            from .environment_stores import installation_locator
+
+            result["locator"] = await asyncio.to_thread(
+                installation_locator, Path(cast("str", result["root"]))
+            )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
         return web.json_response(
@@ -2421,7 +2424,7 @@ async def _handle_installation_folder(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "no-file-manager", "message": "no file manager on this machine"}, status=404
         )
-    root, _ = await _installation_fields(request, {"root"})
+    root, _ = await installation_fields(request, {"root"})
     if not await asyncio.to_thread(root.is_dir):
         return web.json_response(
             {"error": "no-folder", "message": "the installation folder does not exist"}, status=404
@@ -2446,24 +2449,7 @@ async def _handle_installation_history(request: web.Request) -> web.Response:
     from .environment_history import history
     from .environment_state import read_current
 
-    root = Path(request.query.get("root", ""))
-    if (
-        set(request.query) != {"root"}
-        or len(request.query.getall("root")) != 1
-        or not root.is_absolute()
-    ):
-        return web.json_response(
-            {"error": "invalid-request", "message": "provide one absolute root"}, status=400
-        )
-    try:
-        roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
-        return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
-        )
-    root = root.resolve()
-    if root not in roots:
-        return web.json_response({"error": "unknown-installation"}, status=404)
+    root, _ = await installation_fields(request, {"root"})
     try:
         if not await asyncio.to_thread(root.is_dir):
             raise FileNotFoundError("the installation folder is missing")
@@ -2494,7 +2480,7 @@ async def _handle_installation_history(request: web.Request) -> web.Response:
 async def _handle_installation_packs(request: web.Request) -> web.Response:
     from .environment_runtime import installation_pack_metadata
 
-    root, fields = await _installation_fields(request, {"root", "engine"})
+    root, fields = await installation_fields(request, {"root", "engine"})
     engine = fields.get("engine", "main")
     if not isinstance(engine, str):
         return web.json_response({"error": "invalid-request"}, status=400)
@@ -2505,9 +2491,12 @@ async def _handle_installation_packs(request: web.Request) -> web.Response:
     return web.json_response(metadata)
 
 
-async def _installation_fields(
+async def installation_fields(
     request: web.Request, allowed: set[str]
 ) -> tuple[Path, dict[str, object]]:
+    """Resolve one registered installation without treating its locator as authority."""
+    from .environment_stores import installation_locator
+
     if request.method == "GET":
         fields: dict[str, object] = dict(request.query)
         valid = len(request.query) == len(fields)
@@ -2519,11 +2508,19 @@ async def _installation_fields(
         fields = cast("dict[str, object]", body) if isinstance(body, dict) else {}
         valid = isinstance(body, dict) and not request.query
     root_value = fields.get("root")
+    locator = fields.get("locator")
     if (
         not valid
-        or set(fields) - allowed
-        or not isinstance(root_value, str)
-        or not Path(root_value).is_absolute()
+        or set(fields) - (allowed | {"locator"})
+        or ("root" in fields) == ("locator" in fields)
+        or (
+            "root" in fields
+            and (not isinstance(root_value, str) or not Path(root_value).is_absolute())
+        )
+        or (
+            "locator" in fields
+            and (not isinstance(locator, str) or re.fullmatch(r"[0-9a-f]{32}", locator) is None)
+        )
     ):
         raise web.HTTPBadRequest(
             text=json.dumps({"error": "invalid-request", "message": "invalid installation fields"}),
@@ -2531,7 +2528,15 @@ async def _installation_fields(
         )
     try:
         roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
+        if isinstance(root_value, str):
+            root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
+        else:
+            root = None
+            for candidate in roots:
+                if await asyncio.to_thread(installation_locator, candidate) == locator:
+                    root = candidate
+                    break
+    except (OSError, ValueError) as error:
         raise web.HTTPServiceUnavailable(
             text=json.dumps(
                 {
@@ -2541,8 +2546,7 @@ async def _installation_fields(
             ),
             content_type="application/json",
         ) from error
-    root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
-    if root not in roots:
+    if root is None or root not in roots:
         raise web.HTTPNotFound(
             text=json.dumps({"error": "unknown-installation"}), content_type="application/json"
         )
@@ -2557,7 +2561,7 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
     from .environment_state import read_current
 
     allowed = {"root", "sandboxPacks"} if request.method == "PUT" else {"root"}
-    root, fields = await _installation_fields(request, allowed)
+    root, fields = await installation_fields(request, allowed)
     try:
         if request.method == "PUT":
             enabled = fields.get("sandboxPacks")
@@ -2604,7 +2608,7 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
     allowed = {"root", "engine", "pack"}
     if request.method != "GET":
         allowed.add("address")
-    root, fields = await _installation_fields(request, allowed)
+    root, fields = await installation_fields(request, allowed)
     engine, pack = fields.get("engine", "main"), fields.get("pack")
     if not isinstance(engine, str) or not isinstance(pack, str) or not pack:
         return web.json_response({"error": "invalid-request"}, status=400)
@@ -2657,6 +2661,9 @@ async def _handle_open(request: web.Request) -> web.Response:
         body = None
     fields = cast("dict[str, object]", body) if isinstance(body, dict) else {}
     root, engine = fields.get("root"), fields.get("engine", "main")
+    if "locator" in fields:
+        selected, _ = await installation_fields(request, {"root", "engine"})
+        root = str(selected)
     if not isinstance(root, str) or not root or not isinstance(engine, str) or not engine:
         return web.json_response(
             {"error": "invalid-request", "message": "root and engine must be strings"}, status=400
@@ -3133,7 +3140,13 @@ def stop_open_engine(root: Path, engine: str) -> dict[str, object] | None:
     Returns its status afterwards, or None when no process has that engine open.
     """
     running = running_status()
-    if running is None or running[1].get("open") != {"root": str(root), "engine": engine}:
+    if running is None:
+        return None
+    opened = running[1].get("open")
+    if not isinstance(opened, dict):
+        return None
+    fields = cast("dict[str, object]", opened)
+    if fields.get("root") != str(root) or fields.get("engine") != engine:
         return None
     return _request(running[0] + "/supervisor/engine/stop", {}, timeout=300) or {
         "error": "no-answer",

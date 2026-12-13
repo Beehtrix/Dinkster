@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 from .environment_state import (
     EnvironmentError,
@@ -294,6 +295,28 @@ def installation_id(root: Path) -> str:
                 key = pointer
                 break
     return key
+
+
+def installation_locator(root: Path) -> str:
+    """An opaque Home lookup value, stable across retained roots and Home restarts."""
+    key = installation_id(root)
+    path = dinkster_home() / "installation-locators.json"
+
+    def recorded() -> dict[str, object]:
+        return read_document(path) if path.exists() else {}
+
+    entries = recorded()
+    if key not in entries:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with writer_lock(path.parent):
+            entries = recorded()
+            if key not in entries:
+                entries[key] = uuid4().hex
+                write_document(path, entries)
+    value = entries[key]
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise EnvironmentError("invalid installation locator")
+    return value
 
 
 def installation_environment_ids(root: Path) -> frozenset[str]:
