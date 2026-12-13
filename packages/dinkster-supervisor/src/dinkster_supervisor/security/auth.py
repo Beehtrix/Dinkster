@@ -558,7 +558,8 @@ async def forwarding_headers(request: web.Request, *, target: str | None = None)
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     key = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
     if key is not None:
-        await require_current_forwarding_authority(request)
+        principal = await require_current_forwarding_authority(request)
+        assert principal is not None
         forwarded = request.get(_FORWARDED_CALLER_KEY)
         # The public listener validates the browser origin. A private hop is
         # authenticated by this signature, not the browser's cookies or origin.
@@ -569,7 +570,7 @@ async def forwarding_headers(request: web.Request, *, target: str | None = None)
         }
         headers[CALLER_HEADER] = sign_caller(
             key,
-            principal_for(request),
+            principal,
             method=request.method,
             target=request.rel_url.raw_path_qs if target is None else target,
             local_to_machine=request[_LOCAL_CALLER_KEY],
@@ -585,7 +586,7 @@ async def forwarding_headers(request: web.Request, *, target: str | None = None)
 
 async def require_current_forwarding_authority(
     request: web.Request, *, response: bool = False
-) -> None:
+) -> Principal | None:
     """Stop forwarding before releasing data under changed entry permissions."""
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     signer = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
@@ -607,11 +608,12 @@ async def require_current_forwarding_authority(
     ):
         # Only the request recorded as ending this binding may finish its
         # cookie transition. A no-op or unrelated revocation gets no exception.
-        return
+        return current
     if current != request[PRINCIPAL_KEY]:
         if request.transport is not None:
             request.transport.close()
         raise web.HTTPForbidden(text="caller authority changed")
+    return current
 
 
 def machine_access_enabled(request: web.Request) -> bool:
