@@ -789,8 +789,7 @@ WS_TICKETS_KEY: web.AppKey[WebSocketTicketStore] = web.AppKey("ws_tickets")
 
 
 async def handle_ws_ticket(request: web.Request) -> web.Response:
-    ticket = request[_REQUEST_AUTHORITY_KEY].tickets.mint(request[_RAW_PRINCIPAL_KEY])
-    return web.json_response({"ticket": ticket, "expiresInSeconds": WS_TICKET_TTL_SECONDS})
+    return request[_REQUEST_AUTHORITY_KEY].issue_ws_ticket(request[_RAW_PRINCIPAL_KEY])
 
 
 def _object(value: object, where: str) -> dict[str, object]:
@@ -881,27 +880,8 @@ def load_authenticator(path: Path) -> StaticBearerAuthenticator:
 
 
 async def handle_principals(request: web.Request) -> web.Response:
-    authority = request[_REQUEST_AUTHORITY_KEY]
-    store = authority.permissions
-    caller = principal_for(request)
-    if caller.kind != "human":
-        return web.json_response({"error": "human-session-required"}, status=403)
-    principals = authority.known_principals.values()
-    return web.json_response(
-        [
-            {
-                "principalId": principal.principal_id,
-                "kind": principal.kind,
-                "local": principal.local,
-                "categories": store.categories(principal.principal_id),
-                "scopes": sorted(principal.grants),
-                "self": principal.principal_id == caller.principal_id,
-            }
-            for principal in principals
-            if machine_access_enabled(request)
-            or principal.principal_id == caller.principal_id
-            or caller.allows("principals:manage")
-        ]
+    return request[_REQUEST_AUTHORITY_KEY].list_principals(
+        principal_for(request), machine_permissions=machine_access_enabled(request)
     )
 
 
@@ -919,37 +899,13 @@ async def _current_security_writer(request: web.Request) -> Principal:
 
 
 async def handle_principal_permissions(request: web.Request) -> web.Response:
-    principal_id = request.match_info["principal_id"]
-    caller = principal_for(request)
-    if caller.kind != "human" or (
-        not machine_access_enabled(request)
-        and caller.principal_id != principal_id
-        and not caller.allows("principals:manage")
-    ):
-        return web.json_response({"error": "permission-owner-required"}, status=403)
-    principal = request[_REQUEST_AUTHORITY_KEY].known_principals.get(principal_id)
-    if principal is None:
-        return web.json_response({"error": "unknown-principal"}, status=404)
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, web.HTTPBadRequest):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    if not isinstance(body, Mapping):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    body_mapping = cast("Mapping[object, object]", body)
-    changes = {str(category): enabled for category, enabled in body_mapping.items()}
-    unknown = set(changes) - set(PERMISSION_CATEGORIES)
-    if unknown:
-        return web.json_response(
-            {"error": "unknown-permission-category", "categories": sorted(unknown)},
-            status=400,
-        )
-    if not all(type(enabled) is bool for enabled in changes.values()):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    await _current_security_writer(request)
-    store = request[_REQUEST_AUTHORITY_KEY].permissions
-    store.update(principal_id, cast("Mapping[str, bool]", changes))
-    return web.json_response(store.categories(principal_id))
+    return await request[_REQUEST_AUTHORITY_KEY].set_principal_permissions(
+        principal_for(request),
+        request.match_info["principal_id"],
+        machine_permissions=machine_access_enabled(request),
+        read_body=request.json,
+        current_writer=lambda: _current_security_writer(request),
+    )
 
 
 PRINCIPAL_PERMISSIONS_KEY: web.AppKey[PrincipalPermissionStore] = web.AppKey(
@@ -1212,43 +1168,12 @@ DELEGATIONS_KEY: web.AppKey[DelegationStore] = web.AppKey("delegations")
 
 
 async def handle_delegations(request: web.Request) -> web.Response:
-    principal = principal_for(request)
-    if principal.kind != "human" or principal == LOCAL_PRINCIPAL:
-        return web.json_response({"error": "authenticated-human-session-required"}, status=403)
-    store = request[_REQUEST_AUTHORITY_KEY].delegations
-    if request.method == "GET":
-        return web.json_response(store.list(principal.principal_id))
-    if request.method == "DELETE":
-        store.revoke(principal.principal_id, request.match_info["delegation_id"])
-        return web.json_response({"revoked": True})
-    try:
-        body = await request.json()
-    except (ValueError, web.HTTPBadRequest):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    if not isinstance(body, dict):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    principal = await _current_security_writer(request)
-    data = cast("dict[str, object]", body)
-    scope, name = data.get("scope"), data.get("displayName")
-    session_id, lifetime = data.get("sessionId"), data.get("expiresInSeconds")
-    if (
-        not isinstance(scope, str)
-        or scope not in principal.grants
-        or not isinstance(name, str)
-        or not 1 <= len(name.strip()) <= 64
-        or (session_id is not None and (not isinstance(session_id, str) or not session_id))
-        or (lifetime is not None and (type(lifetime) is not int or lifetime < 1))
-    ):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    if lifetime is not None:
-        try:
-            if not math.isfinite(time.time() + lifetime):
-                raise OverflowError
-        except OverflowError:
-            return web.json_response({"error": "invalid-delegation"}, status=400)
-    return web.json_response(
-        store.mint(principal, scope, name.strip(), session_id, lifetime),
-        status=201,
+    return await request[_REQUEST_AUTHORITY_KEY].manage_delegations(
+        principal_for(request),
+        request.method,
+        delegation_id=request.match_info.get("delegation_id"),
+        read_body=request.json,
+        current_writer=lambda: _current_security_writer(request),
     )
 
 
@@ -1391,6 +1316,114 @@ class _RequestAuthority:
     browser: BrowserAuthenticator | None
     machine_access: MachineAccessPolicy | None
     signer: Ed25519PrivateKey | None
+
+    def issue_ws_ticket(self, principal: Principal) -> web.Response:
+        ticket = self.tickets.mint(principal)
+        return web.json_response({"ticket": ticket, "expiresInSeconds": WS_TICKET_TTL_SECONDS})
+
+    def list_principals(self, caller: Principal, *, machine_permissions: bool) -> web.Response:
+        if caller.kind != "human":
+            return web.json_response({"error": "human-session-required"}, status=403)
+        return web.json_response(
+            [
+                {
+                    "principalId": principal.principal_id,
+                    "kind": principal.kind,
+                    "local": principal.local,
+                    "categories": self.permissions.categories(principal.principal_id),
+                    "scopes": sorted(principal.grants),
+                    "self": principal.principal_id == caller.principal_id,
+                }
+                for principal in self.known_principals.values()
+                if machine_permissions
+                or principal.principal_id == caller.principal_id
+                or caller.allows("principals:manage")
+            ]
+        )
+
+    async def set_principal_permissions(
+        self,
+        caller: Principal,
+        principal_id: str,
+        *,
+        machine_permissions: bool,
+        read_body: Callable[[], Awaitable[object]],
+        current_writer: Callable[[], Awaitable[Principal]],
+    ) -> web.Response:
+        if caller.kind != "human" or (
+            not machine_permissions
+            and caller.principal_id != principal_id
+            and not caller.allows("principals:manage")
+        ):
+            return web.json_response({"error": "permission-owner-required"}, status=403)
+        if self.known_principals.get(principal_id) is None:
+            return web.json_response({"error": "unknown-principal"}, status=404)
+        try:
+            body = await read_body()
+        except (json.JSONDecodeError, web.HTTPBadRequest):
+            return web.json_response({"error": "invalid-permissions"}, status=400)
+        if not isinstance(body, Mapping):
+            return web.json_response({"error": "invalid-permissions"}, status=400)
+        body_mapping = cast("Mapping[object, object]", body)
+        changes = {str(category): enabled for category, enabled in body_mapping.items()}
+        unknown = set(changes) - set(PERMISSION_CATEGORIES)
+        if unknown:
+            return web.json_response(
+                {"error": "unknown-permission-category", "categories": sorted(unknown)},
+                status=400,
+            )
+        if not all(type(enabled) is bool for enabled in changes.values()):
+            return web.json_response({"error": "invalid-permissions"}, status=400)
+        await current_writer()
+        self.permissions.update(principal_id, cast("Mapping[str, bool]", changes))
+        return web.json_response(self.permissions.categories(principal_id))
+
+    async def manage_delegations(
+        self,
+        principal: Principal,
+        method: str,
+        *,
+        delegation_id: str | None,
+        read_body: Callable[[], Awaitable[object]],
+        current_writer: Callable[[], Awaitable[Principal]],
+    ) -> web.Response:
+        if principal.kind != "human" or principal == LOCAL_PRINCIPAL:
+            return web.json_response({"error": "authenticated-human-session-required"}, status=403)
+        if method == "GET":
+            return web.json_response(self.delegations.list(principal.principal_id))
+        if method == "DELETE":
+            assert delegation_id is not None
+            self.delegations.revoke(principal.principal_id, delegation_id)
+            return web.json_response({"revoked": True})
+        try:
+            body = await read_body()
+        except (ValueError, web.HTTPBadRequest):
+            return web.json_response({"error": "invalid-delegation"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "invalid-delegation"}, status=400)
+        principal = await current_writer()
+        data = cast("dict[str, object]", body)
+        scope, name = data.get("scope"), data.get("displayName")
+        session_id, lifetime = data.get("sessionId"), data.get("expiresInSeconds")
+        if (
+            not isinstance(scope, str)
+            or scope not in principal.grants
+            or not isinstance(name, str)
+            or not 1 <= len(name.strip()) <= 64
+            or (session_id is not None and (not isinstance(session_id, str) or not session_id))
+            or (lifetime is not None and (type(lifetime) is not int or lifetime < 1))
+        ):
+            return web.json_response({"error": "invalid-delegation"}, status=400)
+        if lifetime is not None:
+            try:
+                if not math.isfinite(time.time() + lifetime):
+                    raise OverflowError
+            except OverflowError:
+                return web.json_response({"error": "invalid-delegation"}, status=400)
+        return web.json_response(
+            self.delegations.mint(principal, scope, name.strip(), session_id, lifetime),
+            status=201,
+        )
 
     async def authenticate_bearer(
         self, authenticator: Authenticator, authorization: str
