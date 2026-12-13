@@ -43,6 +43,7 @@ from dinkster_values import (
 )
 
 from .counts import ListCounts
+from .facts import DeclaredFacts
 from .model import (
     NODE_ID_FORBIDDEN_CHARS,
     PORTS_NODE_ID,
@@ -533,6 +534,7 @@ class _Level:
         default_factory=dict[str, Mapping[str, TypeExpr]]
     )
     counts: ListCounts | None = None
+    facts: DeclaredFacts | None = None
 
 
 def _check_input_value(
@@ -1135,6 +1137,7 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
         level,
         output_types=output_types,
         counts=level.counts or ListCounts(level.graph, level.schemas),
+        facts=level.facts or DeclaredFacts(level.graph, level.schemas),
     )
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
     for reserved in (PORTS_NODE_ID, SEEDS_NODE_ID):
@@ -1503,6 +1506,7 @@ def _validate_region(
         prefix=f"{level.prefix}{node_id}/",
         known_types=level.known_types,
         counts=level.counts,
+        facts=level.facts,
     )
     _validate_level(body_level, diags)
     if not find_cycle(region.body):
@@ -1612,6 +1616,8 @@ def _validate_graph_node(
     # Without an explicit severity, a fix leaves the run eligible as before.
     counts = level.counts
     assert counts is not None
+    facts = level.facts
+    assert facts is not None
     for rule in failed_rules(
         base_schema,
         node.inputs,
@@ -1621,6 +1627,7 @@ def _validate_graph_node(
         literal=literal_value,
         list_count_of=lambda port: counts.input(f"{level.prefix}{node_id}", port),
         linked_list_of=lambda port: counts.linked_list(f"{level.prefix}{node_id}", port),
+        declared_fact_of=lambda port, name: facts.input(f"{level.prefix}{node_id}", port, name),
     ):
         diags.append(
             Diagnostic(

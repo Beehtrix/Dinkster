@@ -2183,6 +2183,9 @@ class _FormulaCheck:
         return scope
 
     def row(self, row: BodyRow, scope: FormulaScope) -> None:
+        if isinstance(row, Output):
+            for name, formula in row.declared_facts.items():
+                _refuse_outside_run(formula, scope, f"output {row.id} declared fact {name}")
         if isinstance(row, Output) and row.mirror is not None:
             compiled = parse_formula(
                 row.mirror.text, replace(scope, mirror_names=self.mirror_names)

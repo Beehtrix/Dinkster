@@ -156,6 +156,7 @@ class FormulaValues:
     facts: Mapping[tuple[str, str], object] = field(default_factory=dict[tuple[str, str], object])
     previous: FormulaValues | None = None
     group_keys: Mapping[str, Sequence[str]] = field(default_factory=dict[str, Sequence[str]])
+    declared: Callable[[str, str], object] | None = None
 
 
 class _Stop(Exception):
@@ -360,6 +361,7 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "linked_list": (1, 1),
     "selected_variant": (1, 1),
     "list_count": (1, 1),
+    "declared": (2, 2),
     "index": (0, 0),
     "key": (0, 0),
     "known": (1, 1),
@@ -550,6 +552,20 @@ class _Checker:
             finally:
                 self.in_previous = False
             return
+        if name == "declared":
+            target = _dotted(node.args[0])
+            fact = node.args[1]
+            if target not in self.scope.inputs:
+                raise _refuse("declared() takes the name of an input")
+            if (
+                not isinstance(fact, ast.Constant)
+                or not isinstance(fact.value, str)
+                or not fact.value
+            ):
+                raise _refuse("declared() needs a nonempty literal fact name")
+            self.count()
+            self.count()
+            return
         if name in _NAME_ARGUMENT_FACTS:
             target = _dotted(node.args[0])
             allowed = (
@@ -591,7 +607,7 @@ class _Checker:
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
                 and argument.func.id
-                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant")
+                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant", "declared")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:
@@ -1253,6 +1269,13 @@ class _Evaluator:
 
     def call(self, node: ast.Call, formula: Formula) -> object:
         name = cast(ast.Name, node.func).id
+        if name == "declared":
+            target = cast(str, _dotted(node.args[0]))
+            key = cast(str, cast(ast.Constant, node.args[1]).value)
+            fact = UNKNOWN if self.values.declared is None else self.values.declared(target, key)
+            if fact is UNKNOWN:
+                raise _Stop(UNKNOWN)
+            return _check(fact)
         if name in _NAME_ARGUMENT_FACTS:
             target = cast(str, _dotted(node.args[0]))
             if name == "linked":

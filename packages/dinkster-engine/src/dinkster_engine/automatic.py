@@ -22,6 +22,7 @@ from typing import cast
 
 from dinkster_graph import Graph, GraphNode, RegionNode
 from dinkster_graph.counts import ListCounts
+from dinkster_graph.facts import DeclaredFacts
 from dinkster_graph.model import TypedLiteral, is_link, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_schema import Input, NodeSchema, NumberWidget, WidgetRepresentations, core_logger
@@ -337,6 +338,7 @@ def _correction_order(
     reads: dict[tuple[str, str], set[tuple[str, str]]] = {}
     numbers: set[tuple[str, str]] = set()
     counts = ListCounts(graph, schemas)
+    facts = DeclaredFacts(graph, schemas)
     for node in _nodes(graph, schemas, targets, ""):
         in_use = {
             record.input_id: record.value for record in automatic if record.node_id == node.path
@@ -352,6 +354,7 @@ def _correction_order(
                 literal=literal_value,
                 list_count_of=lambda port, path=node.path: counts.input(path, port),
                 linked_list_of=lambda port, path=node.path: counts.linked_list(path, port),
+                declared_fact_of=lambda port, key, path=node.path: facts.input(path, port, key),
             )
         ):
             continue

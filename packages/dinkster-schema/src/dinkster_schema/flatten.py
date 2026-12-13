@@ -117,6 +117,7 @@ def site_evaluator(
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
     linked_list_of: Callable[[str], bool | None] | None = None,
+    declared_fact_of: Callable[[str, str], object] | None = None,
     known_only: bool = False,
 ) -> SiteEvaluator:
     """Evaluates a formula in a row's declaration scope, over the stored
@@ -138,6 +139,7 @@ def site_evaluator(
         file_facts=None if known_only else file_facts or {},
         list_count_of=list_count_of,
         linked_list_of=linked_list_of,
+        declared_fact_of=declared_fact_of,
         known_only=known_only,
     )
     flattener.chosen = dict(chosen)
@@ -169,6 +171,7 @@ def flatten_body(
     rules: Sequence[Formula] = (),
     list_count_of: Callable[[str], int | None] | None = None,
     linked_list_of: Callable[[str], bool | None] | None = None,
+    declared_fact_of: Callable[[str, str], object] | None = None,
 ) -> Flattened:
     """Flatten ``body`` against one node's document state.
 
@@ -198,6 +201,7 @@ def flatten_body(
         in_use=in_use or {},
         list_count_of=list_count_of,
         linked_list_of=linked_list_of,
+        declared_fact_of=declared_fact_of,
     )
     flattener.frames.append(_Frame("", tuple(body)))
     flattener.rows(body, "")
@@ -418,6 +422,7 @@ class _Flattener:
         file_facts: Mapping[str, Mapping[str, object]] | None = None,
         list_count_of: Callable[[str], int | None] | None = None,
         linked_list_of: Callable[[str], bool | None] | None = None,
+        declared_fact_of: Callable[[str, str], object] | None = None,
         known_only: bool = False,
     ) -> None:
         self.stored_ids = stored_ids
@@ -435,6 +440,7 @@ class _Flattener:
         self.file_facts = file_facts
         self.list_count_of = list_count_of
         self.linked_list_of = linked_list_of
+        self.declared_fact_of = declared_fact_of
         self.known_only = known_only
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
@@ -983,6 +989,15 @@ class _Flattener:
             else:
                 read(name, value)
 
+        def declared(name: str, fact: str) -> object:
+            if name in unknown or self.declared_fact_of is None:
+                value = UNKNOWN
+            else:
+                value = self.declared_fact_of(where[name], fact)
+            if self.known_only:
+                read_scoped(name, value)
+            return value
+
         result = parse_formula(formula.text, scope).evaluate(
             FormulaValues(
                 values=_LazyValues(values, read_scoped if self.known_only else None),
@@ -1007,6 +1022,7 @@ class _Flattener:
                 ),
                 member_index=None if member is None else member.index,
                 member_key=None if member is None else member.key,
+                declared=declared,
             )
         )
         return UNKNOWN if self.known_only and unresolved else result

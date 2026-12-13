@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 from dinkster_graph import (
+    PORTS_NODE_ID,
     Graph,
     GraphCycleError,
     GraphNode,
@@ -22,6 +23,7 @@ from dinkster_graph import (
 from dinkster_graph.residency import ResidentRoute, ResidentTopology
 from dinkster_schema import (
     ComboWidget,
+    Formula,
     Group,
     IndexedInputChain,
     Input,
@@ -39,6 +41,7 @@ from dinkster_schema import (
     ReplacementNode,
     ReplacementPredicate,
     ReplacementRule,
+    Rule,
     SelectorSpec,
     TypeExpr,
     build_schemas,
@@ -52,6 +55,84 @@ SCHEMAS["test.list_input"] = NodeSchema(
     node_type="test.list_input",
     body=(Input("list", TypeExpr.list_of(TypeExpr.variable("T"))),),
 )
+
+
+@pytest.mark.parametrize("kind", ["video", "picture", None])
+@pytest.mark.parametrize("route", ["direct", "forwarded", "into-region", "out-of-region"])
+def test_picture_only_rule_uses_declared_connected_kind(kind: str | None, route: str) -> None:
+    latent = TypeExpr.concrete("LATENT")
+    schemas = {
+        "producer": NodeSchema(
+            "producer",
+            body=(
+                Output(
+                    "result",
+                    latent,
+                    declared_facts={} if kind is None else {"latent_kind": Formula(repr(kind))},
+                    media_facts={"frames": Formula("9")},
+                ),
+            ),
+        ),
+        "forward": NodeSchema(
+            "forward",
+            body=(
+                Input("value", latent),
+                Output(
+                    "result",
+                    latent,
+                    declared_facts={"latent_kind": Formula('declared(value, "latent_kind")')},
+                ),
+            ),
+        ),
+        "consumer": NodeSchema(
+            "consumer",
+            body=(Input("value", latent), Output("result", latent)),
+            validate=(
+                Rule(
+                    Formula('declared(value, "latent_kind") != "video"'),
+                    "This operation only works on picture latents.",
+                ),
+            ),
+        ),
+    }
+    schemas = {name: schema_from_wire(schema_to_wire(schema)) for name, schema in schemas.items()}
+    nodes: dict[str, GraphNode | RegionNode] = {"producer": GraphNode("producer")}
+    if route == "forwarded":
+        nodes["forward"] = GraphNode("forward", {"value": Link("producer", "result")})
+    nodes["consumer"] = GraphNode(
+        "consumer", {"value": Link("forward" if route == "forwarded" else "producer", "result")}
+    )
+    target = "consumer"
+    consumer_path = "consumer"
+    if route == "into-region":
+        nodes.pop("consumer")
+        nodes["region"] = RegionNode(
+            "repeat",
+            Graph({"consumer": GraphNode("consumer", {"value": Link(PORTS_NODE_ID, "value")})}),
+            ports={"value": latent, "count": TypeExpr.concrete("INT")},
+            inputs={"value": Link("producer", "result"), "count": 1},
+            count_port="count",
+            outputs={"result": RegionOutput(Link("consumer", "result"), mode="last")},
+        )
+        target = "region"
+        consumer_path = "region/consumer"
+    elif route == "out-of-region":
+        nodes.pop("producer")
+        nodes["region"] = RegionNode(
+            "repeat",
+            Graph({"producer": GraphNode("producer")}),
+            ports={"count": TypeExpr.concrete("INT")},
+            inputs={"count": 1},
+            count_port="count",
+            outputs={"result": RegionOutput(Link("producer", "result"), mode="last")},
+        )
+        nodes["consumer"] = GraphNode("consumer", {"value": Link("region", "result")})
+    diagnostics = validate(Graph(nodes), schemas, [target])
+    assert [(d.node_id, d.code, d.message) for d in diagnostics] == (
+        [(consumer_path, "rule-failed", "consumer: This operation only works on picture latents.")]
+        if kind == "video"
+        else []
+    )
 
 
 @pytest.mark.parametrize("mode", ["unmatched", "matched", "fallback", "later-rule"])

@@ -2128,11 +2128,24 @@ class Output:
     """Pre-run media facts over held inputs, never execution values or cache identity."""
     own_row: bool = False
     """Keep this output at its declared position on a row without an input."""
+    declared_facts: Mapping[str, Formula] = field(
+        default_factory=lambda: cast("Mapping[str, Formula]", MappingProxyType({})), hash=False
+    )
+    """Authoritative producer facts read by validation, separate from media estimates."""
 
     def __post_init__(self) -> None:
         from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
 
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
+        if not isinstance(cast("object", self.declared_facts), Mapping):
+            raise ValueError(f"output {self.id}: declared_facts must be a mapping")
+        for name, formula in self.declared_facts.items():
+            check_id(name, f"output {self.id} declared fact")
+            if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
+                raise ValueError(
+                    f"output {self.id}: declared facts need formulas without fallbacks"
+                )
+        object.__setattr__(self, "declared_facts", MappingProxyType(dict(self.declared_facts)))
         if self.type_from_first is not None:
             check_id(self.type_from_first, f"output {self.id} type_from_first")
         check_text_or_formula(self.label, f"output {self.id} label")

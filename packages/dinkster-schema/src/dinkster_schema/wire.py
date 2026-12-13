@@ -1067,6 +1067,10 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["mediaFacts"] = {
             name: _formula_to_wire(formula) for name, formula in out.media_facts.items()
         }
+    if out.declared_facts:
+        out_entry["declaredFacts"] = {
+            name: _formula_to_wire(formula) for name, formula in out.declared_facts.items()
+        }
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1708,6 +1712,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "typeFromFirst",
     "mirror",
     "mediaFacts",
+    "declaredFacts",
     "listCount",
 }
 
@@ -1888,6 +1893,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
             name: cast("body.Formula", _formula_from_wire(formula, f"output.mediaFacts.{name}"))
             for name, formula in _expect_object(
                 entry.get("mediaFacts", {}), "output.mediaFacts"
+            ).items()
+        },
+        declared_facts={
+            name: cast("body.Formula", _formula_from_wire(formula, f"output.declaredFacts.{name}"))
+            for name, formula in _expect_object(
+                entry.get("declaredFacts", {}), "output.declaredFacts"
             ).items()
         },
         list_count=list_count,

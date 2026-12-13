@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "4c6b0f465a8befc2b00798121b76aabf12488ed9bc30a54143b1a6a3461e8687"
+VECTORS_SHA256 = "1679e2fa545765aab821511c077e79bbf90653770c90aa63062e319ad324d1e7"
 
 
 def _decode(data: object) -> object:
@@ -68,6 +68,10 @@ def _same(actual: object, expected: object) -> bool:
 
 def _values(values_data: Mapping[str, object]) -> FormulaValues:
     previous = values_data.get("previous")
+    declared = {
+        (cast(str, name), cast(str, fact)): _decode(value)
+        for name, fact, value in cast(list[list[object]], values_data.get("declared", []))
+    }
     return FormulaValues(
         values={
             name: UNKNOWN if value == "unknown" else _decode(value)
@@ -78,6 +82,7 @@ def _values(values_data: Mapping[str, object]) -> FormulaValues:
         group_sizes=cast(dict[str, int], values_data.get("group_sizes", {})),
         member_index=cast(int | None, values_data.get("member_index")),
         member_key=cast(str | None, values_data.get("member_key")),
+        declared=lambda name, fact: declared.get((name, fact), UNKNOWN),
         facts={
             (cast(str, fact), cast(str, name)): _decode(value)
             for fact, name, value in cast(list[list[object]], values_data.get("facts", []))
