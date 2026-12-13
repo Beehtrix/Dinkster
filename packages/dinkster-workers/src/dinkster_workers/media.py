@@ -7,6 +7,7 @@ import math
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
+from weakref import ReferenceType, ref
 
 from dinkster_memory import ReservationRequest
 from dinkster_schema import NodeSchema, OutputSpec
@@ -55,6 +56,9 @@ def _storage_owner(array: Any) -> tuple[str, tuple[str, int], object, int]:
 
 async def _reserve_source(array: Any, owners: dict[tuple[str, int], object]) -> str:
     residency, key, owner, size = _storage_owner(array)
+    previous = owners.get(key)
+    if isinstance(previous, ReferenceType) and previous() is None:
+        del owners[key]
     if key not in owners:
         await reserve_image_conversion((ReservationRequest(residency, size),))
         owners[key] = owner
@@ -79,7 +83,9 @@ def record_media_expansion(
         residency, key, owner, size = _storage_owner(obj)
         source_residency, _, _, _ = _storage_owner(source)
         if residency == source_residency and size == math.prod(source.shape) * 4:
-            owners[key] = owner
+            # Forwarded aliases remain admitted without keeping unused input
+            # expansions alive during output conversion.
+            owners[key] = ref(owner)
 
 
 async def reserve_media_input(value: Value, owners: dict[tuple[str, int], object]) -> None:

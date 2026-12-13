@@ -783,6 +783,7 @@ class InProcessWorker:
                     raw = await _run_sync(cls.execute, **kwargs)
                     if inspect.isawaitable(raw):
                         raw = await raw
+            kwargs.clear()
             result = await self._wrap_outputs(invocation, schema, raw, media_inputs, storage_owners)
         except Exception as exc:  # noqa: BLE001 - node failures become NodeError
             result = InvocationResult(
