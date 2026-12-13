@@ -57,7 +57,12 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 if TYPE_CHECKING:
-    from dinkster_security.auth import Authenticator, NativeCaller, PrincipalPermissionStore
+    from dinkster_security.auth import (
+        Authenticator,
+        NativeCaller,
+        PrincipalPermissionStore,
+        RequestAuthorizer,
+    )
     from dinkster_security.machine_access import MachineAccessPolicy
 
 from .ingress import IngressMember, create_ingress_app
@@ -218,6 +223,7 @@ def create_station_app(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    install_authorizers: tuple[RequestAuthorizer, ...] = (),
 ) -> web.Application:
     """The management surface. Proxies nothing - install engines answer on
     their own ports through the ordinary supervisor app."""
@@ -258,6 +264,38 @@ def create_station_app(
             machine_access=machine_access,
             native_resolver=resolve_native if native else None,
         )
+        if install_authorizers:
+            from dinkster_security.auth import REQUEST_AUTHORIZER_KEY, REQUEST_LIFETIME_KEY
+
+            default_authorizer = app[REQUEST_AUTHORIZER_KEY]
+
+            @web.middleware
+            async def authenticate_station(
+                request: web.Request,
+                handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+            ) -> web.StreamResponse:
+                if request.match_info.handler not in {_handle_station_status, _handle_installs}:
+                    return await default_authorizer(request, handler)
+                lifetime = asyncio.current_task()
+                assert lifetime is not None
+                # Fleet metadata belongs to every installation it describes.
+                contexts = [request.clone() for _ in install_authorizers]
+                for context in contexts:
+                    context[REQUEST_LIFETIME_KEY] = lifetime
+
+                async def admit(index: int) -> web.StreamResponse:
+                    if index == len(contexts):
+                        return await handler(request)
+
+                    async def admitted(_context: web.Request) -> web.StreamResponse:
+                        return await admit(index + 1)
+
+                    return await install_authorizers[index](contexts[index], admitted)
+
+                return await admit(0)
+
+            app.middlewares[-1] = authenticate_station
+            app[REQUEST_AUTHORIZER_KEY] = authenticate_station
     app.router.add_get(STATUS_PATH, _handle_station_status)
     app.router.add_get("/supervisor/installs", _handle_installs)
     app.router.add_post("/supervisor/installs/{name}/start", _handle_start)
@@ -368,18 +406,6 @@ async def start_station(
         await web.TCPSite(runner, host, bind_port).start()
 
     try:
-        await bind(
-            create_station_app(
-                managed,
-                host=host,
-                allow_hosts=allow_hosts,
-                allow_origins=allow_origins,
-                authenticator=authenticator,
-                principal_permissions=principal_permissions,
-                machine_access=machine_access,
-            ),
-            port,
-        )
         install_apps: dict[str, web.Application] = {}
         for name, entry in managed.items():
             install_apps[name] = create_supervisor_app(
@@ -396,10 +422,28 @@ async def start_station(
                 if isinstance(entry.engine, NativeStationProcess)
                 else None,
             )
+        from dinkster_security.auth import REQUEST_AUTHORIZER_KEY
+
+        await bind(
+            create_station_app(
+                managed,
+                host=host,
+                allow_hosts=allow_hosts,
+                allow_origins=allow_origins,
+                authenticator=authenticator,
+                principal_permissions=principal_permissions,
+                machine_access=machine_access,
+                install_authorizers=tuple(
+                    app[REQUEST_AUTHORIZER_KEY] for app in install_apps.values()
+                )
+                if native_authority
+                else (),
+            ),
+            port,
+        )
+        for name, entry in managed.items():
             await bind(install_apps[name], entry.install.port)
         if ingress is not None:
-            from dinkster_security.auth import REQUEST_AUTHORIZER_KEY
-
             store = LeaseStore(
                 ingress.state_path or DEFAULT_INSTALLS_FILE.with_name("ingress.sqlite3")
             )

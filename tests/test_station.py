@@ -521,6 +521,8 @@ def test_station_preserves_installation_project_authentication(
         '[[tokens]]\ntoken = "common-reader"\nprincipalId = "common"\n'
         'kind = "agent"\n'
         '[tokens.grants]\nproject = ["jobs:read"]\n'
+        '[[tokens]]\ntoken = "primary-reader"\nprincipalId = "primary"\n'
+        '[tokens.grants]\nproject = ["jobs:read"]\n'
     )
     root = tmp_path / "install"
     root.mkdir()
@@ -559,6 +561,7 @@ def test_station_preserves_installation_project_authentication(
         ingress_port = free_port()
         ingress_path = tmp_path / "ingress.sqlite3"
         installs = (install,)
+        other_root = tmp_path / "secondary"
         if native_authority:
             other_auth = tmp_path / "secondary-auth.toml"
             other_auth.write_text(
@@ -570,7 +573,6 @@ def test_station_preserves_installation_project_authentication(
                 '[[tokens]]\ntoken = "secondary-reader"\nprincipalId = "secondary"\n'
                 '[tokens.grants]\nproject = ["jobs:read"]\n'
             )
-            other_root = tmp_path / "secondary"
             other_root.mkdir()
             installs += (
                 InstallDef(
@@ -615,6 +617,32 @@ def test_station_preserves_installation_project_authentication(
                 if native_authority:
                     from dinkster_supervisor.leases import LeaseStore
 
+                    management_url = f"http://127.0.0.1:{management_port}"
+                    for path in ("/supervisor/status", "/supervisor/installs"):
+                        anonymous_metadata = await client.get(management_url + path)
+                        assert anonymous_metadata.status == 401
+                        authorized_metadata = await client.get(
+                            management_url + path,
+                            headers={"Authorization": "Bearer engine-reader"},
+                        )
+                        assert authorized_metadata.status == 200, await authorized_metadata.text()
+                        metadata = await authorized_metadata.json()
+                        if path == "/supervisor/status":
+                            assert metadata["installs"] == 2
+                        else:
+                            assert metadata["installs"]["private"]["root"] == str(root)
+                            assert metadata["installs"]["secondary"]["root"] == str(other_root)
+                        ordinary_metadata = await client.get(
+                            management_url + path,
+                            headers={"Authorization": "Bearer common-reader"},
+                        )
+                        assert ordinary_metadata.status == 403
+                        for token in ("primary-reader", "secondary-reader"):
+                            incomplete_metadata = await client.get(
+                                management_url + path,
+                                headers={"Authorization": f"Bearer {token}"},
+                            )
+                            assert incomplete_metadata.status == 401
                     ingress_url = f"http://127.0.0.1:{ingress_port}"
                     ingress_read = await client.get(
                         ingress_url + "/api/jobs",
