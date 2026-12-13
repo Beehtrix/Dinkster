@@ -719,7 +719,7 @@ def render_image_png(obj: object) -> bytes:
         color_type = 6  # RGBA
     else:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
-    pixels = (np.clip(array, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
+    pixels = np.rint(np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
     height, width = pixels.shape[0], pixels.shape[1]
     if height < 1 or width < 1:
         raise ValueError(f"cannot render shape {array.shape} as PNG")

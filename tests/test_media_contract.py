@@ -280,7 +280,7 @@ def test_invalid_semantics_reject_before_pixel_allocation(monkeypatch, metadata)
 
 @pytest.mark.parametrize("channels", [2, 4])
 def test_png_rendition_unpremultiplies_without_mutating_input(channels) -> None:
-    from dinkster_values import render_image_png
+    from dinkster_values import render_image_png, render_mask_png
     from PIL import Image
 
     array = np.full((2, 1, 2, channels), 0.25, dtype=np.float32)
@@ -292,6 +292,11 @@ def test_png_rendition_unpremultiplies_without_mutating_input(channels) -> None:
     np.testing.assert_array_equal(pixels[0, 0], [128] * channels)
     np.testing.assert_array_equal(pixels[0, 1], [0] * channels)
     assert np.all(array[..., :-1] == 0.25)
+
+    levels = np.array([[-1, 0.49, 0.5, 0.51, 1.5, 2.5, 254.5, 256]], dtype=np.float32)
+    for render in (render_image_png, render_mask_png):
+        with Image.open(io.BytesIO(render(levels / 255))) as image:
+            np.testing.assert_array_equal(np.asarray(image), [[0, 0, 0, 1, 2, 2, 254, 255]])
 
 
 def test_merge_preserves_semantics_and_normalizes_mixed_alpha_modes() -> None:
