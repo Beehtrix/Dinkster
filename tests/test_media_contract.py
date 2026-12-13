@@ -820,7 +820,7 @@ def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
 
         @classmethod
         def execute(cls, image):
-            return cls.outputs(image=image)
+            return cls.outputs(image=image.detach() if torch is not None else image.view())
 
     class Select(Node):
         @classmethod
