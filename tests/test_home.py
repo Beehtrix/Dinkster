@@ -253,11 +253,27 @@ def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) 
     MachineAccessPolicy.from_settings(settings, level=level)
 
     async def scenario() -> None:
+        policy = MachineAccessPolicy.from_settings(settings)
+        body_started, release_body = asyncio.Event(), asyncio.Event()
+
+        @web.middleware
+        async def observe_body(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.headers.get("X-Test-Pause") == "1":
+                asyncio.get_running_loop().call_soon(body_started.set)
+            return await handler(request)
+
+        async def delayed_body() -> AsyncIterator[bytes]:
+            body = json.dumps({"parent": str(tmp_path), "name": "revoked"}).encode()
+            yield body[:1]
+            await release_body.wait()
+            yield body[1:]
+
         app = create_home_app(
             Home(installations=frozenset),
             frontend=None,
-            machine_access=MachineAccessPolicy.from_settings(settings),
+            machine_access=policy,
         )
+        app.middlewares.append(observe_body)
         async with TestClient(TestServer(app)) as client:
             response = await client.post(
                 "/supervisor/folders/create", json={"parent": str(tmp_path), "name": "created"}
@@ -277,6 +293,32 @@ def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) 
                 assert (await listing.json())["folders"] == [
                     {"name": "created", "path": str(tmp_path / "created")}
                 ]
+                key_id, token = policy.create_key("folder-request")
+                pending = asyncio.ensure_future(
+                    client.post(
+                        "/supervisor/folders/create",
+                        data=delayed_body(),
+                        headers={"Authorization": f"Bearer {token}", "X-Test-Pause": "1"},
+                    )
+                )
+                try:
+                    await asyncio.wait_for(body_started.wait(), timeout=5)
+                    policy.revoke_key(key_id)
+                    release_body.set()
+                    refused = await asyncio.wait_for(pending, timeout=5)
+                    assert refused.status == 403, await refused.text()
+                    assert not (tmp_path / "revoked").exists()
+                finally:
+                    release_body.set()
+                    await asyncio.gather(pending, return_exceptions=True)
+                _, replacement = policy.create_key("folder-request")
+                allowed = await client.post(
+                    "/supervisor/folders/create",
+                    json={"parent": str(tmp_path), "name": "replacement"},
+                    headers={"Authorization": f"Bearer {replacement}"},
+                )
+                assert allowed.status == 201, await allowed.text()
+                assert (tmp_path / "replacement").is_dir()
 
     run_scenario(scenario())
 

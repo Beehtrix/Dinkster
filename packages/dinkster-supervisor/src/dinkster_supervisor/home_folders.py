@@ -163,6 +163,8 @@ async def handle_create_folder(request: web.Request) -> web.Response:
         if not isinstance(value, dict):
             raise ValueError("object required")
         body = cast("dict[str, object]", value)
+        if not _can_manage_folders(request):
+            return web.json_response({"error": "cannot-create"}, status=403)
         result = await asyncio.to_thread(_create, body.get("parent"), body.get("name"))
     except (OSError, ValueError, RuntimeError):
         return web.json_response({"error": "cannot-create"}, status=409)
