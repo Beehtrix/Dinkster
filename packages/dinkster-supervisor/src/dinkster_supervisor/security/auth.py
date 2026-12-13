@@ -552,13 +552,13 @@ def browser_owner_for(request: web.Request) -> str | None:
     return browser.owner(request) if browser is not None else None
 
 
-def forwarding_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
+async def forwarding_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
     """Replace private caller headers with this entry's signed resolved authority."""
     headers = {k: v for k, v in request.headers.items() if k.lower() != CALLER_HEADER.lower()}
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     key = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
     if key is not None:
-        require_current_forwarding_authority(request)
+        await require_current_forwarding_authority(request)
         forwarded = request.get(_FORWARDED_CALLER_KEY)
         # The public listener validates the browser origin. A private hop is
         # authenticated by this signature, not the browser's cookies or origin.
@@ -583,7 +583,9 @@ def forwarding_headers(request: web.Request, *, target: str | None = None) -> di
     return headers
 
 
-def require_current_forwarding_authority(request: web.Request, *, response: bool = False) -> None:
+async def require_current_forwarding_authority(
+    request: web.Request, *, response: bool = False
+) -> None:
     """Stop forwarding before releasing data under changed entry permissions."""
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     signer = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
@@ -1951,9 +1953,9 @@ def install_auth(
                 done, _ = await asyncio.wait({pending}, timeout=1)
                 if done:
                     response = await pending
-                    require_current_forwarding_authority(request, response=True)
+                    await require_current_forwarding_authority(request, response=True)
                     return response
-                require_current_forwarding_authority(request, response=True)
+                await require_current_forwarding_authority(request, response=True)
         finally:
             if not pending.done():
                 pending.cancel()

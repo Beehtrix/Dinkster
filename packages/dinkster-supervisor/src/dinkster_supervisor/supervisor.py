@@ -734,7 +734,7 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
     url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
     headers = {
         name: value
-        for name, value in forwarding_headers(request).items()
+        for name, value in (await forwarding_headers(request)).items()
         if name.lower() not in _HOP_BY_HOP
     }
     replayable = request.method in {"GET", "HEAD", "OPTIONS"}
@@ -786,10 +786,10 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
                 if strip_cors and lowered.startswith("access-control-"):
                     continue
                 response.headers.add(name, value)
-            require_current_forwarding_authority(request, response=True)
+            await require_current_forwarding_authority(request, response=True)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
-                require_current_forwarding_authority(request, response=True)
+                await require_current_forwarding_authority(request, response=True)
                 await response.write(chunk)
             await response.write_eof()
             return response
@@ -815,7 +815,7 @@ async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResp
     url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
     headers = {
         name: value
-        for name, value in forwarding_headers(request).items()
+        for name, value in (await forwarding_headers(request)).items()
         if name.lower() not in _HOP_BY_HOP and not name.lower().startswith("sec-websocket-")
     }
     try:
@@ -831,7 +831,7 @@ async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResp
         sink: web.WebSocketResponse | aiohttp.ClientWebSocketResponse,
     ) -> None:
         async for message in source:
-            require_current_forwarding_authority(request)
+            await require_current_forwarding_authority(request)
             if message.type == WSMsgType.TEXT:
                 await sink.send_str(message.data)
             elif message.type == WSMsgType.BINARY:
@@ -843,7 +843,7 @@ async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResp
     sockets.add(server_ws)
     try:
         async with client_ws:
-            require_current_forwarding_authority(request)
+            await require_current_forwarding_authority(request)
             await server_ws.prepare(request)
             up = asyncio.create_task(pump(server_ws, client_ws))
             down = asyncio.create_task(pump(client_ws, server_ws))

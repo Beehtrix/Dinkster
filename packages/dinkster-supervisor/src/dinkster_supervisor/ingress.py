@@ -120,13 +120,13 @@ def _member_or_response(request: web.Request, owner: str) -> IngressMember | web
     return member
 
 
-def _request_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
+async def _request_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
     from dinkster_security.auth import forwarding_headers
 
     hop_by_hop = _hop_by_hop_names(request.headers.items())
     return {
         name: value
-        for name, value in forwarding_headers(request, target=target).items()
+        for name, value in (await forwarding_headers(request, target=target)).items()
         if not _is_hop_by_hop(name, hop_by_hop)
     }
 
@@ -169,7 +169,7 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
         async with request.app[SESSION_KEY].request(
             request.method,
             URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-            headers=_request_headers(request),
+            headers=await _request_headers(request),
             data=request.content if request.body_exists else None,
             allow_redirects=False,
         ) as upstream:
@@ -178,10 +178,10 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
             for name, value in upstream.headers.items():
                 if name.lower() != "content-length" and not _is_hop_by_hop(name, hop_by_hop):
                     response.headers.add(name, value)
-            require_current_forwarding_authority(request)
+            await require_current_forwarding_authority(request)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
-                require_current_forwarding_authority(request)
+                await require_current_forwarding_authority(request)
                 await response.write(chunk)
             await response.write_eof()
             return response
@@ -203,7 +203,7 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
         async with request.app[SESSION_KEY].request(
             request.method,
             URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-            headers=_request_headers(request),
+            headers=await _request_headers(request),
             data=body,
             allow_redirects=False,
         ) as upstream:
@@ -323,7 +323,7 @@ async def _aggregate(request: web.Request) -> web.Response:
             async with asyncio.timeout(_FANOUT_TIMEOUT):
                 async with request.app[SESSION_KEY].get(
                     URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-                    headers=_request_headers(request),
+                    headers=await _request_headers(request),
                     allow_redirects=False,
                 ) as response:
                     if response.status != 200:
@@ -417,7 +417,9 @@ async def _history_member_page(
             params["cursor"] = upstream_cursor
         url = URL(member.link.base_url + "/api/history").with_query(params)
         async with request.app[SESSION_KEY].get(
-            url, headers=_request_headers(request, target=url.raw_path_qs), allow_redirects=False
+            url,
+            headers=await _request_headers(request, target=url.raw_path_qs),
+            allow_redirects=False,
         ) as response:
             if response.status != 200:
                 raise ValueError(f"http-{response.status}")
@@ -573,7 +575,7 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                     URL(url + request.rel_url.raw_path_qs, encoded=True),
                     headers={
                         name: value
-                        for name, value in _request_headers(request).items()
+                        for name, value in (await _request_headers(request)).items()
                         if not name.lower().startswith("sec-websocket-")
                     },
                     max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES,
@@ -613,7 +615,7 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     async def writer() -> None:
         while not downstream.closed:
             binary, data = await queue.get()
-            require_current_forwarding_authority(request)
+            await require_current_forwarding_authority(request)
             if binary:
                 await downstream.send_bytes(cast("bytes", data))
             else:
