@@ -10,7 +10,7 @@ import json
 import os
 import tempfile
 from collections import OrderedDict
-from collections.abc import Generator
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, cast
 
 from filelock import FileLock
 
-from .asset_identity import new_hasher
+from .asset_identity import digest_bytes, new_hasher
 
 PREVIEW_EDGE = 512
 PREVIEW_MEDIA_TYPE = "image/webp"
@@ -172,7 +172,11 @@ def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
 
 
 def file_video_rendition(
-    path: Path, digest: str, cache_root: Path, frame: int | None = None
+    path: Path,
+    digest: str,
+    cache_root: Path,
+    frame: int | None = None,
+    edits: Sequence[Mapping[str, object]] = (),
 ) -> bytes:
     """Retain browser pictures without executing a graph or changing source bytes."""
     from dinkster_values import edit_video
@@ -180,6 +184,8 @@ def file_video_rendition(
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, render_frame, render_preview
 
     key = "preview" if frame is None else f"frame-{frame}"
+    if edits:
+        key += "-" + digest_bytes(json.dumps(edits, sort_keys=True, allow_nan=False).encode())[7:]
     root = cache_root / "v1" / digest[7:9] / digest[7:]
     root.mkdir(parents=True, exist_ok=True)
     target = root / key
@@ -187,6 +193,8 @@ def file_video_rendition(
         if target.exists():
             return target.read_bytes()
         value = video_from_source(source)
+        for edit in edits:
+            value = edit_video(value, edit)
         if frame is None:
             # Playback uses the existing bounded rendition; frame navigation
             # remains independent and can inspect the entire source.

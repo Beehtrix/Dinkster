@@ -1880,8 +1880,10 @@ async def handle_asset_video(request: web.Request) -> web.Response:
     if not is_digest(digest):
         return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
     await require_asset_read(request, digest)
-    if set(request.query) - {"frame", "scope"} or len(request.query.getall("frame", [])) > 1:
-        return _json_error(400, "video accepts one optional frame index")
+    if set(request.query) - {"frame", "edits", "scope"} or any(
+        len(request.query.getall(key, [])) > 1 for key in ("frame", "edits")
+    ):
+        return _json_error(400, "video accepts one frame index or edit list")
     selector = request.query.get("frame")
     try:
         frame = None if selector is None else int(selector)
@@ -1889,6 +1891,24 @@ async def handle_asset_video(request: web.Request) -> web.Response:
             raise ValueError
     except ValueError:
         return _json_error(400, "frame must be a non-negative integer")
+    edits: list[dict[str, object]] = []
+    edit_query = request.query.get("edits")
+    if edit_query is not None:
+        try:
+            if frame is not None or len(edit_query) > 4096:
+                raise ValueError
+            parsed: object = json.loads(edit_query)
+            if not isinstance(parsed, list) or len(cast(list[object], parsed)) > 32:
+                raise ValueError
+            for edit in cast(list[object], parsed):
+                if not isinstance(edit, dict):
+                    raise ValueError
+                item = cast(dict[str, object], edit)
+                if len(item) != 1 or next(iter(item)) not in {"trim", "crop", "frames", "scale"}:
+                    raise ValueError
+                edits.append(item)
+        except (ValueError, TypeError):
+            return _json_error(400, "edits must be a bounded list of trim, crop, frames or scale")
     library = request.app[LIBRARY_KEY]
     path = await asyncio.to_thread(library.locate, digest)
     if path is None:
@@ -1900,13 +1920,22 @@ async def handle_asset_video(request: web.Request) -> web.Response:
         if frame is not None and (not isinstance(count, int) or frame >= count):
             return _json_error(400, "frame is outside the video's source frames")
         data = await asyncio.to_thread(
-            file_video_rendition, path, digest, library.vault.root / "video-renditions", frame
+            file_video_rendition,
+            path,
+            digest,
+            library.vault.root / "video-renditions",
+            frame,
+            edits,
         )
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
     etag = f'"{digest}-video-v1-{selector or "preview"}"'
+    if edits:
+        hasher = new_hasher()
+        hasher.update(json.dumps(edits, sort_keys=True, allow_nan=False).encode())
+        etag = f'"{digest}-video-v1-edited-{hasher.hexdigest()}"'
     headers = {
         "ETag": etag,
         "Cache-Control": "private, max-age=31536000, immutable",

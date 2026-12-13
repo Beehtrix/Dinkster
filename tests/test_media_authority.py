@@ -12,6 +12,7 @@ import wave
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import closing, nullcontext, suppress
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -2405,6 +2406,7 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
         stream.pix_fmt = "yuv420p"
         for color in ((220, 20, 10), (20, 210, 30), (10, 30, 220)):
             pixels = np.full((64, 96, 3), color, dtype=np.uint8)
+            pixels[:, :24] = (30, 30, 30)
             for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")):
                 output.mux(packet)
         for packet in stream.encode():
@@ -2456,6 +2458,52 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                 frames = list(video.decode(video=0))
                 assert len(frames) == 3
                 assert frames[-1].to_ndarray(format="rgb24")[32, 48, 2] > 180
+            edits = [
+                {"crop": {"x": 24, "y": 16, "width": 48, "height": 32}},
+                {"trim": {"start_time": 1 / 6, "duration": 2 / 6}},
+            ]
+            edited = await client.get(
+                f"/api/assets/{digest}/video", params={"edits": json.dumps(edits)}
+            )
+            assert edited.status == 200
+            assert edited.content_type == "video/mp4"
+            assert edited.headers["ETag"] != playback.headers["ETag"]
+            with av.open(BytesIO(await edited.read()), mode="r") as video:
+                frames = list(video.decode(video=0))
+                assert len(frames) == 2
+                assert (frames[0].width, frames[0].height) == (48, 32)
+                for frame, channel in zip(frames, (1, 2), strict=True):
+                    pixel = frame.to_ndarray(format="rgb24")[8, 8]
+                    assert pixel[channel] > 180
+                    assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
+            sampled = await client.get(
+                f"/api/assets/{digest}/video",
+                params={
+                    "edits": json.dumps([{"frames": {"pick": {"kind": "every-nth", "nth": 2}}}])
+                },
+            )
+            assert sampled.status == 200
+            assert sampled.headers["ETag"] not in (edited.headers["ETag"], playback.headers["ETag"])
+            with av.open(BytesIO(await sampled.read()), mode="r") as video:
+                frames = list(video.decode(video=0))
+                assert len(frames) == 2
+                # The MP4 encoder quantizes presentation times to its stream ticks.
+                assert frames[1].time_base is not None
+                assert frames[0].pts == 0
+                assert frames[1].pts == round(Fraction(1, 3) / frames[1].time_base)
+                assert frames[0].to_ndarray(format="rgb24")[32, 48, 0] > 180
+                assert frames[1].to_ndarray(format="rgb24")[32, 48, 2] > 180
+            cached = await client.get(
+                f"/api/assets/{digest}/video",
+                params={"edits": json.dumps(edits)},
+                headers={"If-None-Match": edited.headers["ETag"]},
+            )
+            assert cached.status == 304
+            for invalid_edits in ({}, [{"concat": {}}], [{"crop": {}, "trim": {}}], [None]):
+                invalid = await client.get(
+                    f"/api/assets/{digest}/video", params={"edits": json.dumps(invalid_edits)}
+                )
+                assert invalid.status == 400
             for index in (-1, 3, 2**53):
                 invalid = await client.get(f"/api/assets/{digest}/video?frame={index}")
                 assert invalid.status == 400
