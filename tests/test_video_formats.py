@@ -12,11 +12,12 @@ import av
 import numpy as np
 import pytest
 from dinkster_api.v1 import annotate_image, image_input
-from dinkster_values import edit_video, video_from_source
+from dinkster_values import audio_from_source, edit_video, video_from_source
 from dinkster_video_runtime import (
     DITHERS,
     FRAME_FORMATS,
     assemble_video,
+    concatenate_video,
     disassemble_video,
     read_video_metadata,
     save_video_frames,
@@ -626,15 +627,24 @@ def test_native_encoded_audio_endpoint_still_trims_video() -> None:
 
 
 @pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("vp9", "webm"), ("ffv1", "mkv")])
-def test_discrete_channels_use_preserving_pcm_default(codec: str, container: str) -> None:
+@pytest.mark.parametrize(
+    "channels,source", [(2, "embedded"), (2, "components"), (2, "replacement"), (7, "embedded")]
+)
+def test_unnamed_channels_keep_order_in_output(
+    codec: str, container: str, channels: int, source: str
+) -> None:
     original = io.BytesIO()
-    expected = np.arange(7 * 14400, dtype=np.float32).reshape(14400, 7) / (7 * 14400)
+    times = np.arange(14400, dtype=np.float32) / 48000
+    expected = np.stack(
+        [0.3 * np.sin(2 * np.pi * (317 + index * 211) * times) for index in range(channels)],
+        axis=1,
+    )
     with av.open(original, "w", format="matroska") as opened:
         mux = cast(Any, opened)
         video = mux.add_stream("ffv1", rate=10)
         video.width, video.height, video.pix_fmt = 64, 64, "bgr0"
         audio = mux.add_stream("pcm_f32le", rate=48000)
-        audio.layout = "7 channels"
+        audio.layout = f"{channels} channels"
         for array in pixels():
             frame = av.VideoFrame.from_ndarray(
                 np.rint(array * 255).astype(np.uint8), format="rgb24"
@@ -644,7 +654,7 @@ def test_discrete_channels_use_preserving_pcm_default(codec: str, container: str
         for packet in video.encode():
             mux.mux(packet)
         frame = av.AudioFrame.from_ndarray(
-            expected.reshape(1, -1), format="flt", layout="7 channels"
+            expected.reshape(1, -1), format="flt", layout=f"{channels} channels"
         )
         frame.sample_rate = 48000
         for packet in (*audio.encode(frame), *audio.encode()):
@@ -653,11 +663,38 @@ def test_discrete_channels_use_preserving_pcm_default(codec: str, container: str
         video_from_source(original.getvalue()),
         {"crop": {"x": 0, "y": 0, "width": 64, "height": 64}},
     )
+    if source == "components":
+        value = assemble_video(pixels(), fps=10, audio=audio_from_source(original.getvalue()))
+    elif source == "replacement":
+        value = concatenate_video([value], complete_audio=audio_from_source(original.getvalue()))
     output = io.BytesIO()
     diagnostics: list[Any] = []
-    save_video_stream(
+    suffix, mime = save_video_stream(
         value, output, codec=codec, container=container, crf=0, on_diagnostic=diagnostics.append
     )
+    if channels == 2:
+        assert suffix == f".{container}"
+        assert (
+            mime == {"mp4": "video/mp4", "webm": "video/webm", "mkv": "video/x-matroska"}[container]
+        )
+        expected_codec = {"h264": "aac", "vp9": "opus", "ffv1": "flac"}[codec]
+        with av.open(io.BytesIO(output.getvalue()), "r") as opened:
+            stream = opened.streams.audio[0]
+            assert stream.codec_context.name == expected_codec
+            assert stream.layout.name == "stereo"
+            decoded = list(opened.decode(audio=0))
+            actual = np.concatenate(
+                [
+                    f.to_ndarray().T if f.format.is_planar else f.to_ndarray().reshape(-1, 2)
+                    for f in decoded
+                ]
+            )[: len(times)]
+            if expected_codec == "flac":
+                actual = actual / 32768
+            # Lossy codec transients are allowed; swaps, silence and mixing are not.
+            errors = np.linalg.norm(actual - expected, axis=0)
+            assert np.all(errors < 0.1 * np.linalg.norm(expected, axis=0)), errors
+        return
     assert diagnostics[0]["audioStreams"] == [{"codec": "pcm_f32le", "channelLayout": "7 channels"}]
     with av.open(io.BytesIO(output.getvalue()), "r") as opened:
         stream = opened.streams.audio[0]

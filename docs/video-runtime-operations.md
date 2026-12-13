@@ -15,10 +15,11 @@ Pass a JSON metadata object, not Pillow `PngInfo`. Chunk adapters map `png` to
 per-image publication and quantization path. Do not confuse still-image
 truncation with animation's nearest-integer packing.
 
-When speaker assignment or downmix is intended, supply an explicit canonical
-AUDIO `channel_map` matrix before assembly. Selecting `stereo` does not invent
-a matrix for discrete inputs, and a PCM codec fallback cannot make an unsafe
-PyAV frame boundary safe.
+New files label two unnamed audio channels left and right in their existing
+order, including browser renditions, without changing the source. Other unnamed
+channel counts require an explicit canonical AUDIO `channel_map` matrix for
+speaker assignment or downmix. Selecting `stereo` does not invent a matrix for
+those inputs, and a PCM codec fallback cannot make an unsafe PyAV frame boundary safe.
 
 Direct callers outside worker execution can supply `on_diagnostic`; there is
 no ambient worker collector there. Native node adapters attach the actual
