@@ -4175,8 +4175,12 @@ def test_installations_report_their_wire_version_and_own_frontend(tmp_path: Path
 def test_installation_packs_read_stopped_snapshot_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_registry import LockedPack, Lockfile
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from test_environment_runtime import make_generation
+    from yarl import URL
 
     root = tmp_path / "installed"
     make_generation(root, fake_serve=False)
@@ -4326,11 +4330,100 @@ def test_installation_packs_read_stopped_snapshot_requests(
             assert (await (await client.get(sandbox, params=query)).json())["sandboxPacks"] is True
             persisted = await (await client.get(internet, params=pack_query)).json()
             assert persisted["internetAddresses"] == packs["declared"]["internetAddresses"]
+            await client.close()
+            signer = Ed25519PrivateKey.generate()
+            app = create_home_app(
+                Home(installations=lambda: frozenset({root.resolve()})), frontend=None
+            )
+            install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+            client = TestClient(TestServer(app))
+            await client.start_server()
+
+            async def signed(
+                method: str, path: str, fields: dict[str, object], details: bool
+            ) -> aiohttp.ClientResponse:
+                permissions = {"manage-software"}
+                if details:
+                    permissions.add("see-machine-details")
+                return await client.request(
+                    method,
+                    path,
+                    json=fields,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal("person", {}, machine_permissions=frozenset(permissions)),
+                            method=method,
+                            target=path,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+
+            for details in (True, False, True):
+                for method, path, fields in (
+                    ("PUT", sandbox, {**query, "sandboxPacks": True}),
+                    ("POST", internet, user),
+                    ("DELETE", internet, user),
+                ):
+                    response = await signed(method, path, fields, details)
+                    assert response.status == 200, await response.text()
+                    document = await response.json()
+                    assert document.get("root") == (str(root) if details else None)
+                    if not details:
+                        assert document["folderName"] == root.name
+                        assert str(tmp_path) not in json.dumps(document)
+                    if method == "PUT":
+                        assert document["sandboxPacks"] is True
+                    else:
+                        address = {"address": "https://user.example.test", "source": "user"}
+                        assert (address in document["internetAddresses"]) == (method == "POST")
+
+                lock = root / ".lock"
+                saved_lock = lock.read_bytes()
+                lock.unlink()
+                lock.mkdir()
+                try:
+                    response = await signed("POST", internet, user, details)
+                    assert response.status == 400, await response.text()
+                    failed = await response.json()
+                    assert failed["error"] == "invalid-request"
+                    if details:
+                        assert str(lock) in failed["message"]
+                    else:
+                        assert failed["message"] == "Installation operation failed."
+                        assert str(tmp_path) not in json.dumps(failed)
+                finally:
+                    lock.rmdir()
+                    lock.write_bytes(saved_lock)
+
+                settings = root / "pack-sandbox.json"
+                saved_settings = settings.read_bytes()
+                settings.unlink()
+                settings.mkdir()
+                try:
+                    response = await signed("POST", internet, user, details)
+                    assert response.status == 503, await response.text()
+                    unavailable = await response.json()
+                    assert unavailable["available"] is False and unavailable["packs"] is None
+                    if details:
+                        assert unavailable["root"] == str(root)
+                        assert str(settings) in unavailable["message"]
+                    else:
+                        assert unavailable["message"] == "Installation operation failed."
+                        assert unavailable["folderName"] == root.name
+                        assert str(tmp_path) not in json.dumps(unavailable)
+                finally:
+                    settings.rmdir()
+                    settings.write_bytes(saved_settings)
+
             (generation / "dinkster.lock").unlink()
-            unavailable = await (await client.get(endpoint, params={"root": str(root)})).json()
+            packs_target = URL(endpoint).with_query(query).raw_path_qs
+            unavailable = await (await signed("GET", packs_target, {}, True)).json()
             assert unavailable["available"] is False and unavailable["packs"] is None
             assert unavailable["message"]
-            status = await (await client.get("/supervisor/status")).json()
+            status = await (await signed("GET", "/supervisor/status", {}, True)).json()
             assert status["state"] == "stopped" and "open" not in status
         finally:
             await client.close()

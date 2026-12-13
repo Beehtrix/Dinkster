@@ -995,6 +995,7 @@ async def installation_diagnostics(request: web.Request, value: object) -> objec
     ) -> object:
         if isinstance(value, dict):
             record = cast("dict[str, object]", value)
+            diagnostic = diagnostic or record.get("available") is False
             if record.get("format") == "dinkster.restore-plan/1":
                 alternatives: list[dict[str, object]] = []
                 for alternative in cast("list[dict[str, object]]", record["alternatives"]):

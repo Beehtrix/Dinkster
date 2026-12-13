@@ -2593,7 +2593,10 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
             if type(enabled) is not bool:
                 raise ValueError("sandboxPacks must be a boolean")
             await require_current_machine_permission(request)
-            return web.json_response(await asyncio.to_thread(set_sandbox_switch, root, enabled))
+            result = await asyncio.to_thread(set_sandbox_switch, root, enabled)
+            return web.json_response(
+                await installation_diagnostics(request, {**result, "folderName": root.name})
+            )
         settings = await asyncio.to_thread(read_sandbox_settings, root)
         answer: dict[str, object] = {"root": str(root), "sandboxPacks": settings["sandboxPacks"]}
         if request.path.endswith("/readiness"):
@@ -2640,7 +2643,10 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
     try:
         metadata = await asyncio.to_thread(installation_pack_metadata, root, engine)
         if not metadata["available"]:
-            return web.json_response(metadata, status=503)
+            return web.json_response(
+                await installation_diagnostics(request, {**metadata, "folderName": root.name}),
+                status=503,
+            )
         rows = cast("list[dict[str, object]]", metadata["packs"])
         row = next((row for row in rows if row["pack"] == pack), None)
         if row is None:
@@ -2662,15 +2668,22 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
                 allow=request.method == "POST",
             )
         return web.json_response(
-            {
-                "root": str(root),
-                "engine": engine,
-                "pack": pack,
-                "internetAddresses": row["internetAddresses"],
-            }
+            await installation_diagnostics(
+                request,
+                {
+                    "root": str(root),
+                    "folderName": root.name,
+                    "engine": engine,
+                    "pack": pack,
+                    "internetAddresses": row["internetAddresses"],
+                },
+            )
         )
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+        return web.json_response(
+            {"error": "invalid-request", "message": installation_error_message(request, error)},
+            status=400,
+        )
 
 
 async def _handle_open(request: web.Request) -> web.Response:
