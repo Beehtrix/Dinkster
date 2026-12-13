@@ -55,6 +55,7 @@ ASSET_FACTS: Final = (
     "kind",
     "filename",
     "sizes",
+    "clip_count",
     "frame_sizes",
 )
 
@@ -1262,6 +1263,8 @@ class _Evaluator:
                 return False
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
+                raise _Stop(UNKNOWN)
+            if name == "clip_count" and (type(fact) is not int or fact < 0):
                 raise _Stop(UNKNOWN)
             if name in ("sizes", "frame_sizes"):
                 if not isinstance(fact, (list, tuple)):

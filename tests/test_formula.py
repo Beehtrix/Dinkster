@@ -151,6 +151,20 @@ def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> No
         assert second.evaluate(values) == "768 x 512"
 
 
+def test_clip_counts_distinguish_empty_outputs_without_accepting_invalid_counts() -> None:
+    scope = FormulaScope(names={"latent": "opaque"}, inputs=frozenset({"latent"}))
+    second = parse_formula("max(0, clip_count(latent) - 2)", scope)
+    known = parse_formula("known(clip_count(latent))", scope)
+    for count, remaining in ((0, 0), (1, 0), (5, 3)):
+        values = FormulaValues(facts={("clip_count", "latent"): count})
+        assert second.evaluate(values) == remaining
+        assert known.evaluate(values) is True
+    for count in (UNKNOWN, None, True, -1, 2.5, "5", [5]):
+        values = FormulaValues(facts={("clip_count", "latent"): count})
+        assert second.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+
+
 def test_frame_sizes_keep_guide_cells_out_of_frame_ranges() -> None:
     scope = FormulaScope(names={"latent": "opaque"}, inputs=frozenset({"latent"}))
     count = parse_formula("sum(frame_sizes(latent))", scope)
