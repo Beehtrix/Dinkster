@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 
+from .image_codec import canonical_media_semantics
 from .limits import IMAGE_WORKING_SET_LIMIT_BYTES
 
 if TYPE_CHECKING:
@@ -21,6 +22,8 @@ class ReadableImageSource(Protocol):
 class ImageComponents:
     pixels: np.ndarray
     alpha: np.ndarray | None
+    preserve_precision: bool = True
+    color: Mapping[str, object] | None = None
 
 
 def _rotation_quadrant(frame: Any) -> int:
@@ -103,6 +106,37 @@ def _check_dimensions(
         raise ValueError("decoded image exceeds the image working-set limit")
 
 
+def _png_color(handle: BinaryIO, source_size: int) -> Mapping[str, object] | None:
+    # FFmpeg reports identical unspecified enums for absent and explicit unknown
+    # PNG tags. Inspect cICP before decoding so explicit unknowns stay protected.
+    position = handle.tell()
+    try:
+        if handle.read(8) != b"\x89PNG\r\n\x1a\n":
+            return None
+        while handle.tell() + 12 <= source_size:
+            header = handle.read(8)
+            length = int.from_bytes(header[:4], "big")
+            kind = header[4:]
+            if handle.tell() + length + 4 > source_size:
+                raise ValueError("PNG chunk exceeds the input byte limit")
+            if kind == b"cICP":
+                if length != 4:
+                    raise ValueError("invalid PNG cICP chunk")
+                primaries, transfer, matrix, full_range = handle.read(4)
+                return {
+                    "primaries": primaries,
+                    "transfer": transfer,
+                    "matrix": matrix,
+                    "range": full_range + 1 if full_range in (0, 1) else 0,
+                }
+            if kind in (b"IDAT", b"IEND"):
+                return None
+            handle.seek(length + 4, 1)
+        return None
+    finally:
+        handle.seek(position)
+
+
 def decode_image_components(
     source: ReadableImageSource,
     *,
@@ -155,6 +189,7 @@ def open_image_components(
         handle.seek(position)
         if source_size > max_source_bytes:
             raise ValueError("image asset exceeds the input byte limit")
+        color = _png_color(handle, source_size)
         with av.open(handle, mode="r") as opened:
             container = cast(Any, opened)
             stream = next((s for s in container.streams if s.type == "video"), None)
@@ -167,13 +202,17 @@ def open_image_components(
                 max_working_set_bytes,
             )
             with closing(
-                _iter_components(container, stream, max_dimension, max_working_set_bytes)
+                _iter_components(container, stream, max_dimension, max_working_set_bytes, color)
             ) as frames:
                 yield frames
 
 
 def _iter_components(
-    container: Any, stream: Any, max_dimension: int, max_working_set_bytes: int
+    container: Any,
+    stream: Any,
+    max_dimension: int,
+    max_working_set_bytes: int,
+    source_color: Mapping[str, object] | None,
 ) -> Generator[ImageComponents]:
     import numpy as np
 
@@ -214,6 +253,20 @@ def _iter_components(
         quadrant = _rotation_quadrant(frame)
         if quadrant:
             image = np.rot90(image, k=quadrant, axes=(0, 1)).copy()
-        yield ImageComponents(image[..., :3], image[..., -1:] if alpha else None)
+        color = source_color
+        if color is None and (frame.color_primaries != 2 or frame.color_trc != 2):
+            color = {
+                "primaries": int(frame.color_primaries),
+                "transfer": int(frame.color_trc),
+                "matrix": int(frame.colorspace),
+                "range": int(frame.color_range),
+            }
+        semantics = canonical_media_semantics({"color": color}, image.shape) if color else {}
+        yield ImageComponents(
+            image[..., :3],
+            image[..., -1:] if alpha else None,
+            preserve_precision=not byte_format or semantics.get("preserve_precision") is True,
+            color=color,
+        )
     if not found_frame:
         raise ValueError("image source contains no decodable frame")

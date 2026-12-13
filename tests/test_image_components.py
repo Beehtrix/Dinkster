@@ -9,6 +9,7 @@ import pytest
 from dinkster_api.v1 import ImageComponents, decode_image_components, open_image_components
 from dinkster_assets import AssetRef, digest_file
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 
 class _Resolver:
@@ -62,7 +63,13 @@ def _reference_nonbyte_pixels(path: Path) -> np.ndarray:
         return sink.pull().to_ndarray(format="gbrpf32le")[: frame.height, : frame.width]
 
 
-def test_decode_image_components_preserves_rgb_rgba_and_odd_width(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("primaries", "transfer", "protected"),
+    ((1, 13, False), (2, 2, True), (9, 13, True), (9, 14, True), (9, 16, True), (9, 18, True)),
+)
+def test_decode_image_components_preserves_rgb_rgba_and_odd_width(
+    tmp_path: Path, primaries: int, transfer: int, protected: bool
+) -> None:
     rgb = np.array(
         [[[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[10, 11, 12], [13, 14, 15], [16, 17, 18]]],
         dtype=np.uint8,
@@ -75,11 +82,14 @@ def test_decode_image_components_preserves_rgb_rgba_and_odd_width(tmp_path: Path
         ("rgba.png", rgba, rgba[..., 3:] / 255),
     ):
         path = tmp_path / name
-        Image.fromarray(pixels).save(path)
+        metadata = PngInfo()
+        metadata.add(b"cICP", bytes([primaries, transfer, 0, 1]))
+        Image.fromarray(pixels).save(path, pnginfo=metadata)
 
         decoded = decode_image_components(_asset(path))
 
         assert isinstance(decoded, ImageComponents)
+        assert decoded.preserve_precision is protected
         assert decoded.pixels.dtype == np.float32
         np.testing.assert_array_equal(decoded.pixels, pixels[..., :3].astype(np.float32) / 255)
         if expected_alpha is None:
@@ -96,6 +106,7 @@ def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path)
 
     decoded = decode_image_components(_asset(path))
 
+    assert decoded.preserve_precision is True
     assert decoded.pixels.dtype == np.float32
     np.testing.assert_allclose(
         decoded.pixels,

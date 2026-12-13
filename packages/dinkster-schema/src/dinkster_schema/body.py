@@ -59,6 +59,7 @@ from .model import (
     TypeExpr,
     Widget,
     WidgetRepresentations,
+    validate_input_precision,
 )
 
 ID_PATTERN: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1299,9 +1300,17 @@ class TypeChoice:
     visible: FlagOrFormula = True
     default: str | None = None
     accepts_edits: bool = False
+    preserve_precision: bool = True
+    allow_rounding_when: Mapping[str, tuple[str | int | float | bool | None, ...]] = field(
+        default_factory=dict[str, tuple[str | int | float | bool | None, ...]]
+    )
 
     def __post_init__(self) -> None:
         check_id(self.id, "type choice id")
+        validate_input_precision(self.id, self.preserve_precision, self.allow_rounding_when)
+        object.__setattr__(
+            self, "allow_rounding_when", MappingProxyType(dict(self.allow_rounding_when))
+        )
         if (self.variants is None) == (self.type is None):
             raise ValueError(f"type choice {self.id}: declares exactly one of variants and type")
         if self.required is None:

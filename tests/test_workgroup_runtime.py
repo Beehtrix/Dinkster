@@ -112,7 +112,9 @@ class RecordingReservations:
         self.requests: tuple[ReservationRequest, ...] = ()
 
     @asynccontextmanager
-    async def reserve(self, requests: Sequence[ReservationRequest]) -> AsyncIterator[None]:
+    async def reserve(
+        self, requests: Sequence[ReservationRequest], *, wait: bool = True
+    ) -> AsyncIterator[None]:
         self.requests = tuple(requests)
         self.events.append("reserve-enter")
         try:

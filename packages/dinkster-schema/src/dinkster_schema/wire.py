@@ -931,6 +931,8 @@ def _media_policy_to_wire(spec: Input | Output, wire_version: int) -> dict[str, 
         result["maskPolarity"] = spec.mask_polarity
     if spec.mask_semantic is not None:
         result["maskSemantic"] = spec.mask_semantic
+    if not spec.preserve_precision:
+        result["preservePrecision"] = False
     return result
 
 
@@ -943,7 +945,23 @@ def _media_policy_from_wire(entry: dict[str, Any], wire_version: int) -> dict[st
         "mask_semantic": _expect_str(entry["maskSemantic"], "maskSemantic")
         if "maskSemantic" in entry
         else None,
+        **(
+            {"preserve_precision": _expect_bool(entry["preservePrecision"], "preservePrecision")}
+            if "preservePrecision" in entry
+            else {}
+        ),
     }
+
+
+def _input_precision_to_wire(spec: Input | body.TypeChoice) -> dict[str, object]:
+    entry: dict[str, object] = {}
+    if not spec.preserve_precision:
+        entry["preservePrecision"] = False
+    if spec.allow_rounding_when:
+        entry["allowRoundingWhen"] = {
+            setting: list(values) for setting, values in spec.allow_rounding_when.items()
+        }
+    return entry
 
 
 def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
@@ -953,6 +971,7 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         "required": spec.required,
     }
     entry.update(_media_policy_to_wire(spec, wire_version))
+    entry.update(_input_precision_to_wire(spec))
     if spec.default is not None:
         entry["default"] = spec.default
     if spec.on_absent is not None:
@@ -1522,6 +1541,7 @@ def _signature_row(
         return entry
     if isinstance(row, body.TypeChoice):
         entry = {"kind": "typeChoice", "id": row.id, "required": bool(row.required)}
+        entry.update(_input_precision_to_wire(row))
         if row.variants is not None:
             entry["variants"] = sorted(
                 (
@@ -1661,8 +1681,11 @@ def type_expr_from_wire(wire: dict[str, Any], wire_version: int = SCHEMA_WIRE_VE
     )
 
 
-_MEDIA_POLICY_FIELDS = frozenset({"alphaPolicy", "maskPolarity", "maskSemantic"})
+_MEDIA_POLICY_FIELDS = frozenset(
+    {"alphaPolicy", "maskPolarity", "maskSemantic", "preservePrecision"}
+)
 _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
+    "allowRoundingWhen",
     "id",
     "type",
     "required",
@@ -1784,6 +1807,12 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         list_count_of=None
         if "listCountOf" not in entry
         else _expect_str(entry["listCountOf"], "input.listCountOf"),
+        allow_rounding_when={
+            setting: tuple(_expect_list(values, "input.allowRoundingWhen values"))
+            for setting, values in _expect_object(
+                entry.get("allowRoundingWhen", {}), "input.allowRoundingWhen"
+            ).items()
+        },
         **_media_policy_from_wire(entry, wire_version),
     )
 
@@ -2602,6 +2631,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         return wire
     if isinstance(row, body.TypeChoice):
         wire = _common_to_wire(row, {"kind": "typeChoice", "id": row.id})
+        wire.update(_input_precision_to_wire(row))
         if row.variants is not None:
             wire["variants"] = [
                 {
@@ -2822,6 +2852,8 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "typeVariable",
             "default",
             "acceptsEdits",
+            "preservePrecision",
+            "allowRoundingWhen",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
@@ -2863,6 +2895,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             if "default" not in rest
             else _expect_str(rest["default"], "typeChoice.default"),
             accepts_edits=_expect_bool(rest.get("acceptsEdits", False), "typeChoice.acceptsEdits"),
+            preserve_precision=_expect_bool(
+                rest.get("preservePrecision", True), "typeChoice.preservePrecision"
+            ),
+            allow_rounding_when={
+                setting: tuple(_expect_list(values, "typeChoice.allowRoundingWhen values"))
+                for setting, values in _expect_object(
+                    rest.get("allowRoundingWhen", {}), "typeChoice.allowRoundingWhen"
+                ).items()
+            },
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

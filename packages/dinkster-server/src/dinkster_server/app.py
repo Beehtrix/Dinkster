@@ -672,6 +672,7 @@ def job_to_wire(
         "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
+        "imageStorageFloat16": job.image_storage_float16,
     }
     if job.execution is not None:
         wire["extensionSnapshotDigest"] = job.execution.extension_snapshot_digest
@@ -3564,6 +3565,9 @@ async def handle_submit(request: web.Request) -> web.Response:
     cache_enabled = body.get("cacheEnabled", True)
     if type(cache_enabled) is not bool:
         raise _bad_request("'cacheEnabled' must be a boolean")
+    image_storage_float16 = body.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise _bad_request("'imageStorageFloat16' must be a boolean")
     try:
         submitted_attention = (
             attention_policy_config_from_wire(body["attention"]) if "attention" in body else None
@@ -3719,6 +3723,8 @@ async def handle_submit(request: web.Request) -> web.Response:
         )
     if not cache_enabled:
         fingerprint_payload["cacheEnabled"] = False
+    if image_storage_float16:
+        fingerprint_payload["imageStorageFloat16"] = True
     fingerprint = hashlib.sha256(
         json.dumps(
             fingerprint_payload,
@@ -4090,6 +4096,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 cache_enabled=cache_enabled,
                 automatic=automatic,
                 corrected=corrected,
+                image_storage_float16=image_storage_float16,
             )
         except JobGraphAdmissionError as exc:
             return web.json_response(

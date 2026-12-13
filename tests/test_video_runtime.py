@@ -550,15 +550,26 @@ def test_component_chroma_survives_transport_and_controls_encoded_color_resoluti
 
 
 @pytest.mark.parametrize(
-    ("depth", "color", "crf", "preset"),
-    [(8, "sRGB", None, None), (10, "HDR PQ", 18.5, "slow")],
+    ("depth", "color", "crf", "preset", "compact"),
+    [
+        (8, "sRGB", None, None, False),
+        (10, "HDR PQ", 18.5, "slow", False),
+        (8, "sRGB", None, None, True),
+    ],
 )
-def test_source_component_h264_matches_approved_source_encoding(
-    depth: int, color: str, crf: float | None, preset: str | None
+def test_source_component_h264_matches_nearest_encoding(
+    depth: int, color: str, crf: float | None, preset: str | None, compact: bool
 ) -> None:
     fps = Fraction(30000, 1001)
     images = np.linspace(-0.01, 1.01, 4 * 64 * 64 * 3, dtype=np.float64).reshape(4, 64, 64, 3)
-    value = assemble_video(images, fps=fps, bit_depth=str(depth), color_space=color)
+    if compact:
+        images = (np.arange(4 * 64 * 64 * 3) % 256).reshape(4, 64, 64, 3).astype(np.float32) / 255
+    value = assemble_video(
+        images.astype(np.float16).astype(np.float32) if compact else images,
+        fps=fps,
+        bit_depth=str(depth),
+        color_space=color,
+    )
     expected = _source_style_video(
         images, fps=fps, depth=depth, color=color, crf=crf, preset=preset
     )

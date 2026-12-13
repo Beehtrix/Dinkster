@@ -88,8 +88,11 @@ class ExecutionContext:
     artifact_sink: ArtifactSink | None = None
     started_at_ns: int = 0
     job_ref: str | None = None
+    image_storage_float16: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.image_storage_float16) is not bool:
+            raise ValueError("ExecutionContext.image_storage_float16 must be a boolean")
         if self.extension_snapshot_digest is not None and not is_extension_snapshot_digest(
             self.extension_snapshot_digest
         ):

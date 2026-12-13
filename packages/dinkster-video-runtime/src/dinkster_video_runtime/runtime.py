@@ -1299,12 +1299,14 @@ def disassemble_video(
     if "components" in value:
         pixels = copy_media_semantics(mapping(value["components"], "components")["images"], pixels)
     color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
-    if probe["matrix"] not in (0, 2):
+    if probe["matrix"] != 0:
         color["matrix"] = probe["matrix"]
     if probe["bit_depth"] is not None:
         color["bit_depth"] = probe["bit_depth"]
     return {
-        "images": annotate_image(pixels, color=color),
+        "images": annotate_image(
+            pixels, color=color, preserve_precision=probe["bit_depth"] is None
+        ),
         "audio": _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio")),
         "frame_count": len(arrays),
         "fps": float(rate),
