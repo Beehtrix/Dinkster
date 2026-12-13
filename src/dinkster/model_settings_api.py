@@ -100,9 +100,12 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         live_settings = service.model_settings()
         live_modes = service.model_modes()
         saved_modes = service.model_modes(settings=True)
+        saved_locations: list[dict[str, object]] = []
         for row, location in zip(
             cast("list[dict[str, object]]", document["locations"]), settings.locations, strict=True
         ):
+            row["folderName"] = location.path.name
+            saved_locations.append(dict(row))
             mounts = location.mounts(0)
             row["mounts"] = [mount.id for mount in mounts]
             choices = tuple(mount.id for mount in location.mounts(0, include_absent=True))
@@ -127,7 +130,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             except OSError as exc:
                 row["readError"] = str(exc)
         return {
-            "settings": settings.to_wire(),
+            "settings": {**settings.to_wire(), "locations": saved_locations},
             "locations": document["locations"],
             "revision": settings.revision,
             "project": project,
@@ -261,7 +264,12 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             return error_response(request, exc)
         require_storage(request)
         return web.json_response(
-            {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
+            {
+                "path": str(path),
+                "folderName": path.name,
+                "children": children,
+                "knownKinds": sorted(MODEL_FOLDERS),
+            },
             headers={"Cache-Control": "no-store"},
         )
 
@@ -278,7 +286,34 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 or not isinstance(body["revision"], str)
             ):
                 raise MountsError("expected model settings and revision")
-            settings = replace(ModelSettings.from_wire(body["settings"]), library=service.library)
+            raw = body["settings"]
+            if isinstance(raw, dict) and isinstance(raw.get("locations"), list):
+                locations: list[object] = []
+                retained: ModelSettings | None = None
+                for item in cast("list[object]", raw["locations"]):
+                    if isinstance(item, dict):
+                        row = {
+                            key: value
+                            for key, value in cast("dict[str, object]", item).items()
+                            if key != "folderName"
+                        }
+                        if "path" not in row:
+                            if retained is None:
+                                retained = await run_owned_thread(
+                                    lambda: ModelSettings.load(service.library)
+                                )
+                                if retained.revision != body["revision"]:
+                                    raise ModelSettingsConflict("model settings changed; refresh")
+                            existing = next(
+                                (item for item in retained.locations if item.id == row.get("id")),
+                                None,
+                            )
+                            if existing is not None:
+                                row["path"] = str(existing.path)
+                        item = row
+                    locations.append(item)
+                raw = {**raw, "locations": locations}
+            settings = replace(ModelSettings.from_wire(raw), library=service.library)
             desired = {mount.id: mount for mount in settings.mounts()}
             for mount in settings.mounts(include_absent=True):
                 mount_id = mount.id

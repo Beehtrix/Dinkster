@@ -3135,7 +3135,49 @@ def test_model_settings_use_independent_machine_grants(
                         else:
                             assert ModelSettings.load().revision == before.revision
                     assert ModelSettings.load().read_folders_while_running is storage
+                before = ModelSettings.load()
+                references = before.to_wire()
+                for row in cast("list[dict[str, object]]", references["locations"]):
+                    row.pop("path")
+                    row["folderName"] = "Display label is not a location"
+                    row["visibility"] = "opt-in"
+                path = "/api/models/settings"
+                headers = {
+                    CALLER_HEADER: sign_caller(
+                        signer,
+                        Principal("editor", {}, machine_permissions=frozenset({"manage-storage"})),
+                        method="PUT",
+                        target=path,
+                        local_to_machine=False,
+                        machine_access_enabled=True,
+                    )
+                }
+                response = await client.put(
+                    path,
+                    json={"settings": references, "revision": before.revision},
+                    headers=headers,
+                )
+                assert response.status == 200, await response.text()
+                result = await response.json()
+                assert result["settings"]["locations"][0]["folderName"] == model_root.name
+                assert result["locations"][0]["folderName"] == model_root.name
+                assert ModelSettings.load().locations[0].path == model_root
+                assert ModelSettings.load().locations[0].visibility == "opt-in"
+                response = await client.put(
+                    path,
+                    json={"settings": references, "revision": before.revision},
+                    headers=headers,
+                )
+                assert response.status == 409, await response.text()
                 saved = ModelSettings.load()
+                cast("list[dict[str, object]]", references["locations"])[0]["id"] = "unknown"
+                response = await client.put(
+                    path,
+                    json={"settings": references, "revision": saved.revision},
+                    headers=headers,
+                )
+                assert response.status == 400, await response.text()
+                assert ModelSettings.load().revision == saved.revision
                 settings_file = ModelSettings.path()
                 saved_document = settings_file.read_bytes()
                 settings_file.unlink()
