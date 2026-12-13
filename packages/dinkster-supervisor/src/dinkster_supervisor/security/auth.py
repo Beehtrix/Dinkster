@@ -1355,6 +1355,22 @@ class _RequestAuthority:
     machine_access: MachineAccessPolicy | None
     signer: Ed25519PrivateKey | None
 
+    async def authenticate_bearer(
+        self, authenticator: Authenticator, authorization: str
+    ) -> Principal | None:
+        """Verify a bearer without treating a delegation as fresh human sign-in."""
+        scheme, separator, token = authorization.partition(" ")
+        if not separator or scheme.lower() != "bearer" or not _BEARER_TOKEN.fullmatch(token):
+            return None
+        if token.startswith(_DELEGATION_TOKEN_PREFIX):
+            principal = self.delegations.authenticate(token)
+            if principal is not None:
+                return principal
+        principal = await authenticator.authenticate(token)
+        if principal is not None:
+            self.user_sessions.verified(principal)
+        return principal
+
     def current(self, principal: Principal, *, stream: bool = False) -> Principal:
         """Resolve live authority using the stores that admitted this caller."""
         if principal.machine_key_id is not None and (
@@ -1557,15 +1573,9 @@ def install_auth(
             request[_RAW_PRINCIPAL_KEY] = anonymous
         else:
             request[_CREDENTIAL_CALLER_KEY] = True
-            scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
-            principal = None
-            if separator and scheme.lower() == "bearer" and _BEARER_TOKEN.fullmatch(token):
-                if token.startswith(_DELEGATION_TOKEN_PREFIX):
-                    principal = authority.delegations.authenticate(token)
-                if principal is None:
-                    principal = await authenticator.authenticate(token)
-                    if principal is not None:
-                        authority.user_sessions.verified(principal)
+            principal = await authority.authenticate_bearer(
+                authenticator, request.headers.get("Authorization", "")
+            )
             # The entry's proxy route is a catch-all; recognize only the two
             # event paths, not arbitrary paths carrying a ticket query.
             is_ws_route = request.method == "GET" and (
