@@ -1054,6 +1054,7 @@ class Home:
         self,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        authorize_effect: Callable[[], Awaitable[None]] | None = None,
         expected_instance: str | None = None,
         prepare_completion: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
@@ -1063,11 +1064,17 @@ class Home:
                 await authorize()
             completion = await prepare_completion() if prepare_completion is not None else None
             await self._stop_locked(
-                expected_instance=expected_instance, shutdown_completion=completion
+                expected_instance=expected_instance,
+                shutdown_completion=completion,
+                authorize_effect=authorize_effect,
             )
 
     async def _stop_locked(
-        self, *, expected_instance: str | None = None, shutdown_completion: str | None = None
+        self,
+        *,
+        expected_instance: str | None = None,
+        shutdown_completion: str | None = None,
+        authorize_effect: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         target = self.target
         if target is None:
@@ -1078,6 +1085,8 @@ class Home:
         self._set(state="stopped", base_url="")
         for callback in self._on_change:
             await callback()
+        if authorize_effect is not None:
+            await authorize_effect()
         if self._control is not None and instance is not None:
             await asyncio.to_thread(
                 self._control,
@@ -1094,6 +1103,7 @@ class Home:
         self,
         *,
         authorize: Callable[[], Awaitable[None]] | None = None,
+        authorize_effect: Callable[[], Awaitable[None]] | None = None,
         expected_instance: str | None = None,
         prepare_completion: Callable[[], Awaitable[str | None]] | None = None,
     ) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
@@ -1138,6 +1148,8 @@ class Home:
             for target in self.opened:
                 if target in stopped or target in failed:
                     continue
+                if authorize_effect is not None:
+                    await authorize_effect()
                 try:
                     if self._control is not None:
                         await asyncio.to_thread(
@@ -2706,6 +2718,7 @@ async def _handle_stop_engine(request: web.Request) -> web.Response:
     try:
         await request.app[HOME_KEY].stop_open(
             authorize=authorize,
+            authorize_effect=lambda: require_current_machine_permission(request),
             expected_instance=request.get(_NATIVE_INSTANCE_KEY),
             prepare_completion=lambda: prepare_shutdown_completion(request),
         )
@@ -2751,6 +2764,7 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
 
     stopped, failed = await request.app[HOME_KEY].shutdown(
         authorize=authorize,
+        authorize_effect=lambda: require_current_machine_permission(request),
         expected_instance=request.get(_NATIVE_INSTANCE_KEY),
         prepare_completion=lambda: prepare_shutdown_completion(request),
     )

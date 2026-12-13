@@ -1115,8 +1115,17 @@ def test_engine_selection_rechecks_authority_after_registry_lookup(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("action", ["stop", "restart", "shutdown"])
-def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -> None:
+@pytest.mark.parametrize(
+    "action,paused",
+    [
+        ("stop", "queue"),
+        ("restart", "queue"),
+        ("shutdown", "queue"),
+        ("stop", "effect"),
+        ("shutdown", "effect"),
+    ],
+)
+def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str, paused: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
 
     path = "/supervisor/shutdown" if action == "shutdown" else f"/supervisor/engine/{action}"
@@ -1157,23 +1166,28 @@ def test_queued_engine_control_rechecks_authority(tmp_path: Path, action: str) -
             ).status == 200
             await wait_for(client, lambda status: status["state"] == "ready")
             hold_change = True
-            opening = asyncio.ensure_future(
-                client.post("/supervisor/engine", json={"root": str(tmp_path)})
-            )
-            await asyncio.wait_for(changing.wait(), timeout=5)
+            if paused == "queue":
+                opening = asyncio.ensure_future(
+                    client.post("/supervisor/engine", json={"root": str(tmp_path)})
+                )
+                await asyncio.wait_for(changing.wait(), timeout=5)
             key_id, token = policy.create_key("stop-engine")
             stopping = asyncio.ensure_future(
                 client.post(path, headers={"Authorization": f"Bearer {token}"})
             )
             await asyncio.wait_for(admitted.wait(), timeout=5)
+            if paused == "effect":
+                await asyncio.wait_for(changing.wait(), timeout=5)
             policy.revoke_key(key_id)
             release.set()
-            assert (await asyncio.wait_for(opening, timeout=5)).status == 200
+            if opening is not None:
+                assert (await asyncio.wait_for(opening, timeout=5)).status == 200
             refused = await asyncio.wait_for(stopping, timeout=5)
             assert refused.status == 403, await refused.text()
             assert not stopped and supervisor["restarts"] == 0
-            await wait_for(client, lambda status: status["state"] == "ready")
-            assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
+            if paused == "queue":
+                await wait_for(client, lambda status: status["state"] == "ready")
+                assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
             _, replacement = policy.create_key("stop-engine")
             allowed = await client.post(path, headers={"Authorization": f"Bearer {replacement}"})
             assert allowed.status == 200, await allowed.text()
@@ -1788,7 +1802,12 @@ def test_start_with_nothing_open_opens_the_default_installation_or_says_why(
     run_scenario(scenario())
 
 
-def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("revoke_between_stops", [False, True])
+def test_shutdown_stops_every_engine_it_opened_then_exits(
+    tmp_path: Path, revoke_between_stops: bool
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     async def scenario() -> None:
         first, second = (tmp_path / name for name in ("first", "second"))
         engines = {first.resolve(): TestServer(make_engine("first"))}
@@ -1800,9 +1819,13 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
             return str(engines[target.root].make_url("")).rstrip("/")
 
         stops: list[OpenTarget] = []
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        key_id, token = policy.create_key("shutdown")
 
         def stop(target: OpenTarget) -> None:
             stops.append(target)
+            if revoke_between_stops:
+                policy.revoke_key(key_id)
             if target.root == second.resolve():
                 raise RuntimeError("engine second did not stop")
 
@@ -1811,7 +1834,11 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
             installations=lambda: frozenset(engines), start=start, stop=stop, watch_interval=0.02
         )
         client = TestClient(
-            TestServer(create_home_app(home, frontend=None, exit=lambda: exits.append("exit")))
+            TestServer(
+                create_home_app(
+                    home, frontend=None, exit=lambda: exits.append("exit"), machine_access=policy
+                )
+            )
         )
         await client.start_server()
         try:
@@ -1821,8 +1848,15 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
             assert exits == []
             async with client.ws_connect("/api/events") as ws:
                 assert (await ws.receive()).data == "hello from first"
-                response = await client.post("/supervisor/shutdown")
+                response = await client.post(
+                    "/supervisor/shutdown", headers={"Authorization": f"Bearer {token}"}
+                )
                 assert (await ws.receive()).type in {WSMsgType.CLOSE, WSMsgType.CLOSED}
+            if revoke_between_stops:
+                assert response.status == 403, await response.text()
+                assert [target.root for target in stops] == [first.resolve()]
+                assert exits == []
+                return
             assert response.status == 200
             assert await response.json() == {
                 "status": "partial",

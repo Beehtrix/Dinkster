@@ -7,6 +7,7 @@ import asyncio
 import base64
 import contextlib
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import cast
@@ -214,6 +215,11 @@ def main() -> None:
                 finally:
                     family.stop_children()
             complete_process(args.directory, args.instance, descendants=family.proven)
+    if admitted and sys.platform == "darwin":
+        from .macos_process_family import remove_supervisor
+
+        # Retained callers and child cleanup finish before this job is unloaded.
+        remove_supervisor(args.directory)
 
 
 if __name__ == "__main__":
