@@ -1062,7 +1062,10 @@ class Home:
             await asyncio.to_thread(self._stop, target)
 
     async def shutdown(
-        self, *, authorize: Callable[[], Awaitable[None]] | None = None
+        self,
+        *,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+        expected_instance: str | None = None,
     ) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
         """Stop every engine this process opened; return those stopped and those that failed."""
         if authorize is not None:
@@ -1071,16 +1074,49 @@ class Home:
         async with self._changing:
             if authorize is not None:
                 await authorize()
+            stopped: list[OpenTarget] = []
+            failed: dict[OpenTarget, str] = {}
+            instances: dict[OpenTarget, str] = {}
+            if self._control is not None:
+                for target in self.opened:
+                    try:
+                        if await asyncio.to_thread(self._stopped, target):
+                            stopped.append(target)
+                            continue
+                        status = await asyncio.to_thread(
+                            self._control,
+                            target.root,
+                            target.engine,
+                            "status",
+                            expected_instance if target == self.target else None,
+                        )
+                        instance = status.get("instance")
+                        if not isinstance(instance, str) or not instance:
+                            raise ValueError("engine supervisor identity is unavailable")
+                        instances[target] = instance
+                    except Exception as error:  # noqa: BLE001 - each failure is reported
+                        failed[target] = str(error) or type(error).__name__
+                if authorize is not None:
+                    await authorize()
             self.selection_epoch += 1
             await self._cancel()
             self._set(state="stopped", base_url="")
             for callback in self._on_change:
                 await callback()
-            stopped: list[OpenTarget] = []
-            failed: dict[OpenTarget, str] = {}
             for target in self.opened:
+                if target in stopped or target in failed:
+                    continue
                 try:
-                    await asyncio.to_thread(self._stop, target)
+                    if self._control is not None:
+                        await asyncio.to_thread(
+                            self._control,
+                            target.root,
+                            target.engine,
+                            "stop",
+                            instances[target],
+                        )
+                    else:
+                        await asyncio.to_thread(self._stop, target)
                 except Exception as error:  # noqa: BLE001 - each failure is reported to the caller
                     failed[target] = str(error) or type(error).__name__
                 else:
@@ -2670,7 +2706,9 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
         await require_current_machine_permission(request)
         _require_admitted_selection(request)
 
-    stopped, failed = await request.app[HOME_KEY].shutdown(authorize=authorize)
+    stopped, failed = await request.app[HOME_KEY].shutdown(
+        authorize=authorize, expected_instance=request.get(_NATIVE_INSTANCE_KEY)
+    )
     details = (
         not machine_access_enabled(request)
         or "see-machine-details" in principal_for(request).machine_permissions

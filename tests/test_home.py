@@ -1848,6 +1848,48 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
     run_scenario(scenario())
 
 
+def test_shutdown_leaves_a_replacement_supervisor_running(tmp_path: Path) -> None:
+    from dinkster_supervisor.environment_runtime import (
+        control_engine,
+        engine_status,
+        start_engine,
+        stop_engine,
+    )
+    from test_environment_runtime import free_port, make_generation
+
+    roots = [tmp_path / name for name in ("first", "second")]
+    for root in roots:
+        make_generation(root)
+
+    async def scenario() -> None:
+        home = Home(control=control_engine)
+        home.opened = [OpenTarget(root, "main") for root in roots]
+        home.target = home.opened[0]
+
+        async def replace_second() -> None:
+            await asyncio.to_thread(stop_engine, roots[1], "main")
+            await asyncio.to_thread(start_engine, roots[1], 1, "main", free_port())
+
+        home.on_change(replace_second)
+        try:
+            stopped, failed = await home.shutdown()
+            assert stopped == [home.opened[0]]
+            assert set(failed) == {home.opened[1]}
+            assert "identity changed" in failed[home.opened[1]]
+            assert (await asyncio.to_thread(engine_status, roots[0]))[0]["state"] == "stopped"
+            assert (await asyncio.to_thread(engine_status, roots[1]))[0]["state"] == "ready"
+        finally:
+            await home.close()
+
+    try:
+        for root in roots:
+            start_engine(root, 1, "main", free_port())
+        run_scenario(scenario())
+    finally:
+        for root in roots:
+            stop_engine(root, "main")
+
+
 def helper_holds(lock: Path) -> bool:
     """Whether a running library helper holds native lifetime ownership."""
     from filelock import FileLock, Timeout
