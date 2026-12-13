@@ -66,10 +66,16 @@ if TYPE_CHECKING:
 
 
 def add_model_settings_routes(app: web.Application, service: MountService) -> None:
-    def error_response(error: Exception) -> web.Response:
+    def error_response(request: web.Request, error: Exception) -> web.Response:
         cause = error.__cause__
         status = (409 if cause.code == "stale" else 503) if isinstance(cause, LibraryError) else 400
-        return web.json_response({"error": str(error)}, status=status)
+        message = (
+            "Model settings operation failed."
+            if machine_access_enabled(request)
+            and "see-machine-details" not in principal_for(request).machine_permissions
+            else str(error)
+        )
+        return web.json_response({"error": message}, status=status)
 
     def require_operator(request: web.Request, *, write: bool = False) -> None:
         if (write or not machine_access_enabled(request)) and not principal_for(
@@ -155,7 +161,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         try:
             return await response(project, request)
         except MountsError as exc:
-            return error_response(exc)
+            return error_response(request, exc)
 
     async def handle_inventory(request: web.Request) -> web.Response:
         project = request.query.get("project", "default")
@@ -198,7 +204,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             scan_pending_models()
             return web.json_response(document, headers={"Cache-Control": "no-store"})
         except (MountsError, ValueError) as exc:
-            return error_response(exc)
+            return error_response(request, exc)
 
     async def handle_children(request: web.Request) -> web.Response:
         require_operator(request)
@@ -227,7 +233,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             if not await run_owned_thread(settings.is_current):
                 return web.json_response({"error": "model settings changed; refresh"}, status=409)
         except MountsError as exc:
-            return error_response(exc)
+            return error_response(request, exc)
         require_operator(request)
         await validate_project(request, project)
         current = service.model_settings(settings=True)
@@ -252,7 +258,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             path = location_path(body["path"])
             children = await run_owned_thread(lambda: folder_children(path))
         except ValueError as exc:
-            return error_response(exc)
+            return error_response(request, exc)
         require_storage(request)
         return web.json_response(
             {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
@@ -302,7 +308,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 {"error": "model settings are being edited; retry"}, status=409
             )
         except (MountsError, ValueError) as exc:
-            return error_response(exc)
+            return error_response(request, exc)
         except OSError:
             return web.json_response({"error": "model settings could not be saved"}, status=500)
 
@@ -356,7 +362,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         except ModelSettingsConflict as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except (MountsError, ValueError) as exc:
-            return error_response(exc)
+            return error_response(request, exc)
 
     async def handle_hidden(request: web.Request) -> web.Response:
         if not machine_access_enabled(request):
@@ -439,7 +445,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 headers={"Cache-Control": "no-store"},
             )
         except (AssetError, MountsError, ValueError) as exc:
-            return error_response(exc)
+            return error_response(request, exc)
         except OSError:
             return web.json_response({"error": "model preference could not be saved"}, status=500)
 

@@ -3135,6 +3135,43 @@ def test_model_settings_use_independent_machine_grants(
                         else:
                             assert ModelSettings.load().revision == before.revision
                     assert ModelSettings.load().read_folders_while_running is storage
+                saved = ModelSettings.load()
+                settings_file = ModelSettings.path()
+                saved_document = settings_file.read_bytes()
+                settings_file.unlink()
+                settings_file.mkdir()
+                try:
+                    for details in (True, False, True):
+                        permissions = {"manage-storage"}
+                        if details:
+                            permissions.add("see-machine-details")
+                        path = "/api/models/settings"
+                        response = await client.put(
+                            path,
+                            json={"settings": saved.to_wire(), "revision": saved.revision},
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    Principal(
+                                        "editor", {}, machine_permissions=frozenset(permissions)
+                                    ),
+                                    method="PUT",
+                                    target=path,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        assert response.status == 400, await response.text()
+                        failure = await response.json()
+                        if details:
+                            assert str(settings_file) in failure["error"]
+                        else:
+                            assert str(tmp_path) not in json.dumps(failure)
+                            assert failure["error"] == "Model settings operation failed."
+                finally:
+                    settings_file.rmdir()
+                    settings_file.write_bytes(saved_document)
         finally:
             await service.close()
 
