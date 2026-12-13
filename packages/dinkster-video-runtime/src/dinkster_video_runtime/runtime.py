@@ -62,6 +62,7 @@ from ._temporal import (
     temporal_audio_frames,
     temporal_extract_audio,
     temporal_timed_frames,
+    temporal_video_facts,
     temporal_video_frames,
 )
 from .formats import encoded_diagnostics
@@ -1113,6 +1114,7 @@ def disassemble_video(
             "probe",
         )
         if not images:
+            facts = temporal_video_facts(value)
             if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
                 raise ValueError("decode-free extraction requires recorded timing and frame count")
             return {
@@ -1123,6 +1125,37 @@ def disassemble_video(
                 "bit_depth": probe["bit_depth"],
                 "color_space": probe["color_space"],
             }
+        if (
+            deferred
+            and "complete_audio" not in value
+            and not has_temporal_edits(value, include_frames=False)
+        ):
+            clips = [value]
+            for clip in clips:
+                for edit in cast(list[Mapping[str, object]], clip.get("edits", [])):
+                    clips.extend(cast(list[dict[str, object]], edit.get("concat", [])))
+            if all("source" in clip for clip in clips):
+                from dinkster_values.image_edits import VideoRecipeSource
+
+                facts = temporal_video_facts(value)
+                count = cast(int, facts["frame_count"])
+                color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+                if probe["matrix"] not in (0, 2):
+                    color["matrix"] = probe["matrix"]
+                if probe["bit_depth"] is not None:
+                    color["bit_depth"] = probe["bit_depth"]
+                duration = cast(Fraction, facts["duration"])
+                return {
+                    "images": annotate_image(
+                        EditedImage(VideoRecipeSource(value, count)), color=color
+                    ),
+                    "audio": temporal_extract_audio(value, duration),
+                    "frame_count": count,
+                    "fps": float(cast(Fraction, facts["fps"])),
+                    "duration": float(duration),
+                    "bit_depth": probe["bit_depth"],
+                    "color_space": probe["color_space"],
+                }
         arrays: list[np.ndarray] = []
         size = 0
         measured_end = Fraction(0)
@@ -1139,7 +1172,7 @@ def disassemble_video(
         if not arrays:
             raise ValueError("video selection contains no frames")
         duration = measured_end
-        rate = cast("Fraction | None", facts["fps"])
+        rate = cast("Fraction | None", temporal_video_facts(value)["fps"])
         if rate is None:
             if duration <= 0:
                 raise ValueError("decoded VIDEO has no usable timing information")
@@ -1793,7 +1826,7 @@ def save_video_stream(
     mux_options = {"movflags": "use_metadata_tags"} if kind in ("mp4", "mov") else {}
     plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value)
     _validate_concat(plan, video_only=complete_audio is not None)
-    facts = effective_video_facts(value)
+    facts = temporal_video_facts(value) if temporal_mode else effective_video_facts(value)
     unchanged = (
         not temporal_mode
         and len(plan) == 1

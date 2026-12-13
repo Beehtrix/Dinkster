@@ -160,8 +160,23 @@ def test_deferred_extraction_preserves_frames_beyond_probe_estimate(
     assert cast(int, cast(Mapping[str, object], source["probe"])["frame_count"]) < len(frames)
     for video, expected in (
         (source, frames),
-        (edit_video(source, {"frames": {"start_frame": 1}}), frames[selected_indices]),
+        (edit_video(source, {"frames": {"start_frame": 1}}), frames[1:]),
+        (edit_video(source, {"frames": {"start_frame": 1, "fps": 30}}), frames[selected_indices]),
         (edit_video(source, {"trim": {"start_time": 0.04, "duration": 0.04}}), frames[4:8]),
+        (
+            edit_video(
+                edit_video(source, {"trim": {"duration": 0.04}}),
+                {"frames": {"start_frame": 2}},
+            ),
+            frames[2:4],
+        ),
+        (
+            edit_video(
+                edit_video(source, {"frames": {"start_frame": 1}}),
+                {"frames": {"start_frame": 2}},
+            ),
+            frames[3:],
+        ),
     ):
         parts = disassemble_video(video, deferred=True)
         images = parts["images"]

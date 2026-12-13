@@ -262,6 +262,103 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
                 cast(np.ndarray, image_input(saved["images"])), colors[indices] / 255
             )
 
+    irregular = io.BytesIO()
+    ticks = (0, 40, 190, 230, 510, 600, 940, 1010, 1300, 1340, 1800, 2000)
+    with av.open(irregular, "w", format="matroska") as opened:
+        mux = cast(Any, opened)
+        stream = mux.add_stream("ffv1", rate=5)
+        stream.width, stream.height, stream.pix_fmt = 12, 8, "bgr0"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+        stream.codec_context.thread_count = 1
+        for i, tick in enumerate(ticks):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((8, 12, 3), i * 20, np.uint8), format="rgb24"
+            )
+            frame.pts, frame.time_base = tick, Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                mux.mux(packet)
+        for packet in stream.encode():
+            mux.mux(packet)
+    data = irregular.getvalue()
+    with av.open(io.BytesIO(data), mode="r") as opened:
+        decoded = list(opened.decode(video=0))
+    assert [cast(int, f.pts) * cast(Fraction, f.time_base) for f in decoded] == [
+        Fraction(tick, 1000) for tick in ticks
+    ]
+    expected = np.stack([frame.to_ndarray(format="rgb24") for frame in decoded])
+    normalized = expected.astype(np.float32) / 255
+    source = video_from_source(data)
+    trimmed = edit_video(source, {"trim": {"start_time": 0.19, "duration": 1.16}})
+    for prefix, params, indices in (
+        (source, {"pick": {"kind": "every-nth", "nth": 3}}, [0, 3, 6, 9]),
+        (source, {"pick": {"kind": "evenly-spaced", "count": 4}}, [0, 4, 7, 11]),
+        (source, {"pick": {"kind": "random", "count": 3, "seed": 13}}, [3, 5, 9]),
+        (source, {"fps": 5, "frame_count": 4}, [0, 3, 4, 5]),
+        (trimmed, {"pick": {"kind": "every-nth", "nth": 3}}, [2, 5, 8]),
+        (trimmed, {"start_frame": 2, "frame_count": 4}, [4, 5, 6, 7]),
+        (
+            edit_video(source, {"trim": {"duration": 0.24}}),
+            {"start_frame": 2},
+            [2, 3],
+        ),
+    ):
+        selected = edit_video(prefix, {"frames": params})
+        result = disassemble_video(selected)
+        np.testing.assert_array_equal(image_input(result["images"]), normalized[indices])
+        times = [time for time, _ in iter_video_pixels(selected)]
+        assert result["fps"] == float(1 / (times[1] - times[0]))
+        metadata = disassemble_video(selected, images=False)
+        assert (metadata["frame_count"], metadata["fps"], metadata["duration"]) == (
+            len(indices),
+            result["fps"],
+            result["duration"],
+        )
+        output = io.BytesIO()
+        save_video_stream(selected, output, container="mkv", codec="ffv1")
+        with av.open(io.BytesIO(output.getvalue()), mode="r") as opened:
+            saved_pixels = np.stack(
+                [frame.to_ndarray(format="rgb24") for frame in opened.decode(video=0)]
+            )
+        np.testing.assert_array_equal(saved_pixels, expected[indices])
+    short = edit_video(
+        edit_video(source, {"trim": {"duration": 0.24}}),
+        {"frames": {"start_frame": 2}},
+    )
+    for edit in (
+        {"trim": {"start_time": 0.2}},
+        {"trim": {"start_time": -0.2}},
+        {"frames": {"start_frame": 1}},
+    ):
+        selected = edit_video(short, edit)
+        result = disassemble_video(selected)
+        np.testing.assert_array_equal(image_input(result["images"]), normalized[[3]])
+        assert [time for time, _ in iter_video_pixels(selected)] == [Fraction(0)]
+        metadata = disassemble_video(selected, images=False)
+        assert (metadata["frame_count"], metadata["fps"], metadata["duration"]) == (1, 5, 0.2)
+    with pytest.raises(ValueError, match="video trim contains no frames"):
+        disassemble_video(edit_video(short, {"trim": {"start_time": 0.4}}))
+    with pytest.raises(ValueError, match="exceeds available duration"):
+        disassemble_video(edit_video(short, {"trim": {"duration": 0.5}, "strict_duration": True}))
+    nested = edit_video(
+        edit_video(source, {"frames": {"pick": {"kind": "every-nth", "nth": 3}}}),
+        {"frames": {"start_frame": 1, "frame_count": 2}},
+    )
+    np.testing.assert_array_equal(
+        image_input(disassemble_video(nested)["images"]), normalized[[3, 6]]
+    )
+    tail = edit_video(
+        edit_video(trimmed, {"frames": {"pick": {"kind": "every-nth", "nth": 3}}}),
+        {"trim": {"start_time": -0.6}},
+    )
+    np.testing.assert_array_equal(image_input(disassemble_video(tail)["images"]), normalized[[8]])
+    nested = edit_video(
+        edit_video(source, {"frames": {"pick": {"kind": "evenly-spaced", "count": 4}}}),
+        {"frames": {"pick": {"kind": "every-nth", "nth": 2}}},
+    )
+    result = disassemble_video(nested)
+    np.testing.assert_array_equal(image_input(result["images"]), normalized[[0, 7]])
+    assert result["fps"] == float(Fraction(5, 6))
+
 
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
     from PIL import Image

@@ -60,6 +60,8 @@ def trim_window(
     start_time: object,
     duration: object,
     strict_duration: object = False,
+    *,
+    check_bounds: bool = True,
 ) -> tuple[Fraction, Fraction | None]:
     """Resolve a trim against the current clip, never against discarded frames."""
     start = seconds(start_time, "start_time")
@@ -76,10 +78,10 @@ def trim_window(
     if start < 0:
         start = max(Fraction(0), current_duration + start)
     available = max(Fraction(0), current_duration - start)
-    if strict_duration and length > available:
+    if check_bounds and strict_duration and length > available:
         raise ValueError(f"requested duration {length} exceeds available duration {available}")
     selected = min(length, available) if length else available
-    if selected <= 0:
+    if check_bounds and selected <= 0:
         raise ValueError("video trim contains no frames")
     return start, selected
 
@@ -440,6 +442,7 @@ def effective_video_facts(
                 params.get("start_time", 0),
                 params.get("duration", 0),
                 edit.get("strict_duration", False),
+                check_bounds=exact_duration,
             )
             count = math.ceil(length * rate) if length is not None and rate else None
             count_kind = "estimated" if count is not None else "unknown"
@@ -555,11 +558,18 @@ def effective_video_facts(
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")
-            indices, rate, _, _ = frame_window(cast(int, count), rate, mapping(edit[op], "frames"))
+            params = mapping(edit[op], "frames")
+            if count_kind != "header" and seconds(params.get("fps", 0), "fps") == 0:
+                # Estimated counts cannot reject an ordinal window before the decoder runs.
+                start = integer(params.get("start_frame", 0), "start frame", 0)
+                requested = integer(params.get("frame_count", 0), "frame count", 0)
+                count = max(cast(int, count), start + max(1, requested))
+            indices, rate, _, _ = frame_window(cast(int, count), rate, params)
             count = len(indices)
             length = Fraction(count) / rate
             constant_rate = True
-            exact_duration = True
+            # Ordinal windows over estimates need decoded counts before validating trims.
+            exact_duration = count_kind == "header"
         else:
             clips = edit[op]
             if (
