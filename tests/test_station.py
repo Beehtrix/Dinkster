@@ -113,11 +113,20 @@ def stub_install(tmp_path: Path, name: str, *, autostart: bool = False) -> Insta
     )
 
 
-def test_station_ports_bind_before_any_engine(tmp_path: Path) -> None:
+@pytest.mark.parametrize("native_authority", [False, True])
+def test_station_ports_bind_before_any_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_authority: bool
+) -> None:
     """Every port answers from the first request: the management port
     narrates the fleet, each install port speaks the ordinary supervisor
     surface (honest 503, never a refusal), and the management port
     proxies NOTHING."""
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    if native_authority:
+        MachineAccessPolicy.from_settings(home / "machine-access.sqlite3", level="locked")
 
     async def scenario() -> None:
         a = stub_install(tmp_path, "alpha")
@@ -130,9 +139,22 @@ def test_station_ports_bind_before_any_engine(tmp_path: Path) -> None:
             port=management,
             allow_hosts=("station.example",),
             ingress=ingress,
+            native_authority=native_authority,
         )
         try:
             async with aiohttp.ClientSession() as session:
+                if native_authority:
+                    for port in (management, a.port, b.port, ingress.port):
+                        response = await session.get(f"http://127.0.0.1:{port}/supervisor/status")
+                        assert response.status == 403
+                    for path in ("/supervisor/installs", "/supervisor/installs/alpha/start"):
+                        response = await session.request(
+                            "POST" if path.endswith("/start") else "GET",
+                            f"http://127.0.0.1:{management}{path}",
+                        )
+                        assert response.status == 403
+                    assert all(item.link.state == "stopped" for item in station.managed.values())
+                    return
                 for port in (management, a.port, b.port, ingress.port):
                     url = f"http://127.0.0.1:{port}/supervisor/status"
                     rejected = await session.get(url, headers={"Host": "untrusted.example"})

@@ -308,7 +308,10 @@ async def start_station(
     if native_authority and machine_access is None:
         from dinkster_security.machine_access import MachineAccessPolicy
 
-        machine_access = MachineAccessPolicy()
+        machine_access = MachineAccessPolicy.from_settings(
+            Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+            / "machine-access.sqlite3"
+        )
     taken = {entry.port: entry.name for entry in installs}
     if port in taken:
         raise InstallsError(f"management port {port} collides with [installs.{taken[port]}]")
