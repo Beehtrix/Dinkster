@@ -333,7 +333,9 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                                     or not isinstance(reference["name"], str)
                                     or not reference["name"]
                                     or reference["name"] in {".", ".."}
-                                    or any(char in reference["name"] for char in "/\\:\0")
+                                    or any(char in reference["name"] for char in "/\\\0")
+                                    or os.name == "nt"
+                                    and ":" in reference["name"]
                                 ):
                                     raise MountsError("expected an immediate model child folder")
                                 parent = next(

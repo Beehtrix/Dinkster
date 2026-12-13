@@ -3012,8 +3012,11 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    "child_name", ["portrait-models", "portrait:models"] if os.name != "nt" else ["portrait-models"]
+)
 def test_model_settings_use_independent_machine_grants(
-    tmp_path: Path, shared_model_folders: dict[str, Path]
+    tmp_path: Path, shared_model_folders: dict[str, Path], child_name: str
 ) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
@@ -3178,7 +3181,7 @@ def test_model_settings_use_independent_machine_grants(
                 )
                 assert response.status == 400, await response.text()
                 assert ModelSettings.load().revision == saved.revision
-                child_root = model_root / "portrait-models"
+                child_root = model_root / child_name
                 child_root.mkdir()
                 child_settings = saved.to_wire()
                 child_rows = cast("list[dict[str, object]]", child_settings["locations"])
@@ -3194,7 +3197,10 @@ def test_model_settings_use_independent_machine_grants(
                     {"location": "missing", "name": child_root.name},
                     {"location": saved.locations[0].id, "name": "../outside"},
                     {"location": saved.locations[0].id, "name": ".."},
-                    {"location": saved.locations[0].id, "name": "C:outside"},
+                    {
+                        "location": saved.locations[0].id,
+                        "name": "C:outside" if os.name == "nt" else "/outside",
+                    },
                     {"location": saved.locations[0].id, "name": "nested\\outside"},
                 ):
                     response = await client.put(
@@ -3218,10 +3224,11 @@ def test_model_settings_use_independent_machine_grants(
                 assert response.status == 200, await response.text()
                 result = await response.json()
                 assert result["settings"]["locations"][-1]["relativeTo"] == child["relativeTo"]
-                assert result["locations"][-1]["folderMounts"] == [
-                    "portraits-lora",
-                    "shared-portrait-models",
-                ]
+                assert result["locations"][-1]["folderMounts"] == (
+                    ["portraits-lora", "shared-portrait-models"]
+                    if child_name == "portrait-models"
+                    else ["portraits-lora"]
+                )
                 assert ModelSettings.load().locations[-1].path == child_root
                 response = await client.put(
                     path,
