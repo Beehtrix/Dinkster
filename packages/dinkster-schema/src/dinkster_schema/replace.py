@@ -620,6 +620,8 @@ class ReplacementCase:
     target output addresses to SOURCE output ids. Unmapped primary/helper
     inputs get declared defaults written explicitly by the frontend planner.
     ``discard_inputs`` names source connections deliberately ignored by a case.
+    ``warning_inputs`` names only the discarded inputs explained by ``warning``;
+    omitted coverage leaves every discarded wire's generic notice intact.
     A source output referenced by two entries is an error here (fan-in would
     duplicate links); a source output whose live links no entry consumes is
     the frontend's review-forcing warning, not ours to detect (it needs
@@ -636,6 +638,7 @@ class ReplacementCase:
     slot_variants: tuple[tuple[str, str], ...] = ()
     warning: str = ""
     discard_inputs: tuple[str, ...] = ()
+    warning_inputs: tuple[str, ...] = ()
     joins: tuple[ReplacementJoin, ...] = ()
     indexed_inputs: IndexedInputChain | None = None
 
@@ -665,6 +668,13 @@ class ReplacementCase:
             raise ValueError("replacement discarded inputs must be structural input ids")
         if len(set(self.discard_inputs)) != len(self.discard_inputs):
             raise ValueError("replacement discarded inputs must be unique")
+        if not isinstance(cast(object, self.warning_inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str) or input_id not in self.discard_inputs
+            for input_id in self.warning_inputs
+        ):
+            raise ValueError("replacement warning inputs must name discarded inputs")
+        if len(set(self.warning_inputs)) != len(self.warning_inputs):
+            raise ValueError("replacement warning inputs must be unique")
         if any(
             mapping.kind in ("copy", "link") and mapping.input in self.discard_inputs
             for _, mapping in self.inputs
@@ -777,6 +787,7 @@ class ReplacementCase:
         outputs: Mapping[str, str] | None = None,
         warning: str = "",
         discard_inputs: Sequence[str] = (),
+        warning_inputs: Sequence[str] = (),
         joins: Sequence[ReplacementJoin] = (),
         indexed_inputs: IndexedInputChain | None = None,
     ) -> ReplacementCase:
@@ -793,6 +804,7 @@ class ReplacementCase:
             outputs=tuple((outputs or {}).items()),
             warning=warning,
             discard_inputs=tuple(discard_inputs),
+            warning_inputs=tuple(warning_inputs),
             joins=tuple(joins),
             indexed_inputs=indexed_inputs,
         )
@@ -1052,6 +1064,8 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
         wire["warning"] = case.warning
     if case.discard_inputs:
         wire["discardInputs"] = list(case.discard_inputs)
+    if case.warning_inputs:
+        wire["warningInputs"] = list(case.warning_inputs)
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -1286,6 +1300,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "links",
         "outputs",
         "discardInputs",
+        "warningInputs",
         "joins",
         "indexedInputs",
     }
@@ -1308,6 +1323,9 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     discarded = wire.get("discardInputs", [])
     if not isinstance(discarded, list):
         raise ValueError("replacement case discardInputs must be an array")
+    warning_inputs = wire.get("warningInputs", [])
+    if not isinstance(warning_inputs, list):
+        raise ValueError("replacement case warningInputs must be an array")
     chain = wire.get("indexedInputs")
     indexed = None
     if "indexedInputs" in wire:
@@ -1340,6 +1358,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         indexed_inputs=indexed,
         warning=wire.get("warning", ""),
         discard_inputs=tuple(cast("list[str]", discarded)),
+        warning_inputs=tuple(cast("list[str]", warning_inputs)),
         joins=joins_from_wire(wire.get("joins", [])),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
