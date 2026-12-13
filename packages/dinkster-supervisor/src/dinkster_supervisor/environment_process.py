@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections.abc import Awaitable, Callable, Generator
@@ -23,6 +24,17 @@ AuthorityHandler = Callable[
 ]
 
 
+def _write_message(path: Path, value: dict[str, object], *, authority: bool) -> None:
+    if not authority:
+        write_document(path, value)
+        return
+    # Both readers and writers hold the mailbox lock. Caller handles belong to
+    # the live authority and cannot survive a crash, so these messages need no fsync.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=True)
+
+
 def request_process(
     directory: Path,
     instance: str,
@@ -39,7 +51,10 @@ def request_process(
         raise EnvironmentError("only shutdown accepts lifecycle arguments")
     # Restart waits for the child's bounded graceful shutdown before spawning it.
     timeout = 45 if operation == "restart" else 5
-    with FileLock(directory / f".{prefix}control.lock", timeout=5 if prefix else 45):
+    poll_interval = 0.001 if prefix else 0.05
+    with FileLock(directory / f".{prefix}control.lock").acquire(
+        timeout=5 if prefix else 45, poll_interval=poll_interval
+    ):
         request_id = uuid4().hex
         deadline = time.monotonic() + timeout
         document: dict[str, object] = {
@@ -51,14 +66,19 @@ def request_process(
         }
         if prefix or arguments is not None:
             document["arguments"] = arguments
-        with FileLock(directory / f".{prefix}request.lock", timeout=5):
-            write_document(
+        with FileLock(directory / f".{prefix}request.lock").acquire(
+            timeout=5, poll_interval=poll_interval
+        ):
+            _write_message(
                 directory / f"{prefix}request.json",
                 document,
+                authority=bool(prefix),
             )
         try:
             while time.monotonic() < deadline:
-                with FileLock(directory / f".{prefix}response.lock", timeout=5):
+                with FileLock(directory / f".{prefix}response.lock").acquire(
+                    timeout=5, poll_interval=poll_interval
+                ):
                     path = directory / f"{prefix}response.json"
                     response = read_document(path) if path.is_file() else {}
                 if response.get("id") == request_id:
@@ -70,11 +90,15 @@ def request_process(
                     return cast("dict[str, object]", result)
                 if process_state(directory, instance) in {"stopped", "cancelled"}:
                     raise EnvironmentError("supervisor control process stopped")
-                time.sleep(0.05)
+                time.sleep(poll_interval)
             raise EnvironmentError("supervisor control request timed out")
         finally:
-            with FileLock(directory / f".{prefix}request.lock", timeout=5):
-                with FileLock(directory / f".{prefix}response.lock", timeout=5):
+            with FileLock(directory / f".{prefix}request.lock").acquire(
+                timeout=5, poll_interval=poll_interval
+            ):
+                with FileLock(directory / f".{prefix}response.lock").acquire(
+                    timeout=5, poll_interval=poll_interval
+                ):
                     (directory / f"{prefix}request.json").unlink(missing_ok=True)
                     path = directory / f"{prefix}response.json"
                     if path.is_file() and read_document(path).get("id") == request_id:
@@ -125,6 +149,7 @@ async def _serve_process_channel(
     )
     last_id: object = None
     response: dict[str, object] | None = None
+    active_until = 0.0
     while not stopped.is_set():
         try:
             if response is None:
@@ -168,13 +193,19 @@ async def _serve_process_channel(
                         path = directory / f"{prefix}request.json"
                         current = read_document(path) if path.is_file() else {}
                         if current.get("id") == response["id"]:
-                            write_document(directory / f"{prefix}response.json", response)
+                            _write_message(
+                                directory / f"{prefix}response.json", response, authority=authority
+                            )
                 response = None
+                active_until = time.monotonic() + 0.25
         except (OSError, EnvironmentError):
             # Retry transient lock/I/O failures without replaying the operation.
             pass
         try:
-            await asyncio.wait_for(stopped.wait(), timeout=0.05)
+            # HTTP admission and streaming issue consecutive live-authority checks.
+            # Keep their burst responsive without fast-polling an idle authority.
+            interval = 0.001 if authority and time.monotonic() < active_until else 0.05
+            await asyncio.wait_for(stopped.wait(), timeout=interval)
         except TimeoutError:
             pass
 
