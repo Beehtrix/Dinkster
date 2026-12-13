@@ -194,11 +194,11 @@ _MACHINE_ROUTES = {
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",
     ("POST", "/api/models/providers/huggingface/sign-in"): "manage-access",
-    ("GET", "/api/models/settings"): "see-machine-details",
+    ("GET", "/api/models/settings"): ("manage-storage", "see-machine-details"),
     ("PUT", "/api/models/settings"): "manage-storage",
     ("POST", "/api/models/inspect"): "manage-storage",
-    ("GET", "/api/mounts/locations"): "see-machine-details",
-    ("POST", "/api/mounts/locations"): "see-machine-details",
+    ("GET", "/api/mounts/locations"): ("manage-storage", "see-machine-details"),
+    ("POST", "/api/mounts/locations"): ("manage-storage", "see-machine-details"),
     ("POST", "/api/mounts/resolve-path"): "manage-storage",
     ("POST", "/api/mounts"): "manage-storage",
     ("POST", "/api/mounts/import-file"): "manage-storage",
@@ -281,10 +281,14 @@ _MACHINE_ROUTE_PATTERNS = {
 }
 
 
-def required_machine_permission(method: str, path: str) -> str | None:
-    """Classify machine actions without inferring authority from project settings."""
+def required_machine_permission(
+    method: str, path: str, permissions: frozenset[str] = frozenset()
+) -> str | None:
+    """Select an accepted machine grant, never inferring one from project settings."""
     method = "GET" if method == "HEAD" else method
     permission = _MACHINE_ROUTES.get((method, path))
+    if isinstance(permission, tuple):
+        return next((option for option in permission if option in permissions), permission[0])
     if permission is not None:
         return permission
     return next(

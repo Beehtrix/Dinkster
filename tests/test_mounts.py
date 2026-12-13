@@ -3004,7 +3004,9 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                             files = next(row for row in listing["mounts"] if row["id"] == "files")
                             assert files.get("path") == (str(root) if details else None)
                         else:
-                            assert response.status == (200 if details else 403)
+                            assert response.status == (
+                                200 if details or "manage-storage" in permissions else 403
+                            )
                             if details and method == "GET":
                                 files = next(
                                     row
@@ -3094,6 +3096,113 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
         finally:
             await service.close()
             helper.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("permission", ["manage-storage", "see-machine-details", None])
+def test_storage_reads_separate_names_from_native_paths(
+    tmp_path: Path, shared_model_folders: dict[str, Path], permission: str | None
+) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal
+
+    root = tmp_path / "renders"
+    seed(root, {"first.bin": b"first"})
+    shared_model_folders["shared-lora"].mkdir(parents=True)
+    model_root = shared_model_folders["shared-lora"].parent
+    table = MountTable()
+    table.add(MountDef("renders", root, "readwrite", kind="directory/output"))
+    table.scan("renders")
+    service = MountService(table, shared_models=True)
+    store = LibraryStore(tmp_path / "catalog.sqlite")
+    vault = AssetVault(tmp_path / "vault")
+    asset = table.ref("mounts/renders/first.bin")
+    store.record_asset(
+        "local", asset, original_name=asset.name, kind="asset/file", origin={"kind": "upload"}
+    )
+    with vault.writer(asset.digest) as writer:
+        writer.write(b"first")
+        writer.commit()
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        library = ServerLibrary(vault=vault, store=store, local_resolver=table)
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        add_mount_routes(app, service)
+        principal = Principal(
+            "reader",
+            {"local": frozenset({"assets:read"} if permission else {"settings:read"})},
+            machine_permissions=frozenset({permission} if permission else ()),
+        )
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for method, path, body in (
+                    ("GET", "/api/models/settings", None),
+                    ("GET", "/api/mounts/locations", None),
+                    ("GET", f"/api/mounts/locations?scope=local&digest={asset.digest}", None),
+                    (
+                        "POST",
+                        "/api/mounts/locations",
+                        {"scope": "local", "digests": [asset.digest]},
+                    ),
+                ):
+                    response = await client.request(
+                        method,
+                        path,
+                        json=body,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method=method,
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == (200 if permission else 403), await response.text()
+                    if permission is None:
+                        continue
+                    result = await response.json()
+                    assert response.headers["Cache-Control"] == "no-store"
+                    details = permission == "see-machine-details"
+                    if path == "/api/models/settings":
+                        for rows in (result["settings"]["locations"], result["locations"]):
+                            assert rows[0]["folderName"] == model_root.name
+                            assert rows[0].get("path") == (str(model_root) if details else None)
+                    elif path == "/api/mounts/locations" and method == "GET":
+                        for rows in (result["mounts"], result["activeMounts"]):
+                            folder = next(row for row in rows if row["id"] == "renders")
+                            assert folder["name"] == "renders"
+                            assert folder["kind"] == "directory/output"
+                            assert folder["state"] == "ready"
+                            assert folder.get("path") == (str(root) if details else None)
+                        assert result.get("vault") == (
+                            str(vault.root.resolve()) if details else None
+                        )
+                    else:
+                        locations = result.get(
+                            "locations", result.get("locationsByDigest", {}).get(asset.digest)
+                        )
+                        assert [row["storage"] for row in locations] == ["vault", "mount"]
+                        assert locations[1]["virtualPath"] == asset.virtual_path
+                        assert locations[1].get("path") == (
+                            str(root / "first.bin") if details else None
+                        )
+                    if not details:
+                        encoded = json.dumps(result)
+                        assert '"path":' not in encoded and '"vault":' not in encoded
+                        assert str(tmp_path) not in encoded
+        finally:
+            await service.close()
 
     run_scenario(scenario())
 

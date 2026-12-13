@@ -650,6 +650,9 @@ async def require_current_machine_permission(request: web.Request) -> None:
         return
     native = request.get(_NATIVE_CALLER_KEY)
     principal = await native.current() if native is not None else principal_for(request)
+    permission = required_machine_permission(
+        request.method, request.path, principal.machine_permissions
+    )
     if permission not in principal.machine_permissions:
         raise web.HTTPForbidden(
             text=json.dumps({"error": "machine-permission-required", "permission": permission}),
@@ -1719,7 +1722,9 @@ class NativeRequestAuthority:
                 principal.expires_at is not None and principal.expires_at <= time.time()
             ):
                 raise web.HTTPForbidden(text='{"error":"native-caller-ended"}')
-            permission = required_machine_permission(caller.method, caller.path)
+            permission = required_machine_permission(
+                caller.method, caller.path, principal.machine_permissions
+            )
             if (
                 caller.machine_access_enabled
                 and permission is not None
@@ -2393,7 +2398,9 @@ def install_auth(
             capability = _AUTHENTICATED
         principal = principal_for(request)
         request[PRINCIPAL_KEY] = principal
-        machine_permission = required_machine_permission(request.method, request.path)
+        machine_permission = required_machine_permission(
+            request.method, request.path, principal.machine_permissions
+        )
         if machine_permission is not None and machine_access_enabled(request):
             if machine_permission not in principal.machine_permissions:
                 return web.json_response(

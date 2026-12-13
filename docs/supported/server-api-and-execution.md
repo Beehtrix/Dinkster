@@ -331,8 +331,11 @@
   project choices. An always-on model location cannot be disabled through
   project folder updates. Changing the shared mode updates project selection
   without deleting model files or changing read-only filesystem grants.
-  Operators can read and replace shared locations through `/api/models/settings`
-  using its revision to reject stale edits, and can POST a path to
+  With machine access enabled, Manage storage or See machine details can read
+  `/api/models/settings` and mount locations; only See machine details includes
+  native paths. Ordinary settings read grants do not permit these reads.
+  Manage storage can replace shared locations using their revision to reject
+  stale edits; legacy launches require an operator. Callers can POST a path to
   `/api/models/inspect` before adding it to learn which model sub-folders it
   holds, without reading files. A location can name a complete
   ComfyUI-layout root or one existing category directory. Read-only-only

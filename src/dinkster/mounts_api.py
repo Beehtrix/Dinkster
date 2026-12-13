@@ -152,20 +152,34 @@ def _folder_error(
 
 
 def _mount_response(
-    request: web.Request, body: dict[str, object], *, status: int = 200
+    request: web.Request,
+    body: dict[str, object],
+    *,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
 ) -> web.Response:
     if (
         machine_access_enabled(request)
         and "see-machine-details" not in principal_for(request).machine_permissions
     ):
-        rows = cast("list[dict[str, object]]", body["mounts"]) if "mounts" in body else [body]
-        for row in rows:
-            row.pop("path", None)
-            if "error" in row:
-                row["error"] = "mount unavailable"
-            if "saveError" in row:
-                row["saveError"] = "Cannot save here"
-    return web.json_response(body, status=status)
+
+        def public(value: object) -> object:
+            if isinstance(value, list):
+                return [public(item) for item in cast("list[object]", value)]
+            if isinstance(value, dict):
+                return {
+                    key: "mount unavailable"
+                    if key == "error"
+                    else "Cannot save here"
+                    if key == "saveError"
+                    else public(item)
+                    for key, item in cast("dict[str, object]", value).items()
+                    if key not in {"path", "vault"}
+                }
+            return value
+
+        body = cast("dict[str, object]", public(body))
+    return web.json_response(body, status=status, headers=headers)
 
 
 class MountService:
@@ -1141,7 +1155,7 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         except (AssetError, MountsError):
             return _json_error(400, "invalid project or asset digest")
         body["locations"] = resolved.get(digest, [])
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
+        return _mount_response(request, body, headers={"Cache-Control": "no-store"})
     async with service._folder_size_lock:
         grants = {
             str(row["id"]): service.table.get(str(row["id"]))
@@ -1160,13 +1174,14 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
             mount = current_table.get(mount_id)
             if mount is not None:
                 row["path"] = str(mount.path)
+                row.setdefault("name", mount.path.name)
             row["folderSize"] = (
                 sizes.get(mount_id, {"status": "unavailable"})
                 if row["state"] == "ready" and mount == grants.get(mount_id)
                 else {"status": "unavailable"}
             )
     body.update(mounts=rows, activeMounts=active_rows, **service.pending_changes())
-    return web.json_response(body, headers={"Cache-Control": "no-store"})
+    return _mount_response(request, body, headers={"Cache-Control": "no-store"})
 
 
 async def handle_mount_locations_batch(request: web.Request) -> web.Response:
@@ -1206,7 +1221,9 @@ async def handle_mount_locations_batch(request: web.Request) -> web.Response:
         )
     except (AssetError, MountsError):
         return _json_error(400, "invalid project or asset digest")
-    return web.json_response({"locationsByDigest": resolved}, headers={"Cache-Control": "no-store"})
+    return _mount_response(
+        request, {"locationsByDigest": resolved}, headers={"Cache-Control": "no-store"}
+    )
 
 
 async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
