@@ -1747,7 +1747,10 @@ async def _handle_installation_name(request: web.Request) -> web.Response:
     try:
         saved = await asyncio.to_thread(installation_name, root, name=name)
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "name-unavailable", "message": str(error)}, status=503)
+        return web.json_response(
+            {"error": "name-unavailable", "message": installation_error_message(request, error)},
+            status=503,
+        )
     return web.json_response({"root": str(root), "name": saved})
 
 
@@ -2387,7 +2390,11 @@ async def _handle_open(request: web.Request) -> web.Response:
     except ValueError as error:
         # The store registry could not be read, so no installation can be checked.
         return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
+            {
+                "error": "installations-unavailable",
+                "message": installation_error_message(request, error),
+            },
+            status=503,
         )
     return await _handle_status(request)
 
@@ -2401,7 +2408,11 @@ async def _handle_restart(request: web.Request) -> web.Response:
         )
     except ValueError as error:
         return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
+            {
+                "error": "installations-unavailable",
+                "message": installation_error_message(request, error),
+            },
+            status=503,
         )
     return await _handle_status(request)
 

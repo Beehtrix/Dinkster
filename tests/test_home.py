@@ -37,6 +37,84 @@ def make_frontend(root: Path) -> Path:
     return root
 
 
+def test_home_installation_errors_require_machine_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    private = tmp_path / "private-home"
+    private.mkdir()
+    (private / "installation-names.json").mkdir()
+    data = tmp_path / "private-data"
+    (data / "dinkster" / "stores.json").mkdir(parents=True)
+    monkeypatch.setenv("DINKSTER_HOME", str(private))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    monkeypatch.setenv("LOCALAPPDATA", str(data))
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        for method, target, fields, home, code, hidden in (
+            (
+                "PUT",
+                "/supervisor/installations/name",
+                {"root": str(tmp_path), "name": "Film"},
+                Home(installations=lambda: frozenset({tmp_path})),
+                "name-unavailable",
+                private,
+            ),
+            (
+                "POST",
+                "/supervisor/engine",
+                {"root": str(tmp_path)},
+                Home(),
+                "installations-unavailable",
+                data,
+            ),
+            (
+                "POST",
+                "/supervisor/engine/restart",
+                {},
+                Home(),
+                "installations-unavailable",
+                data,
+            ),
+        ):
+            app = create_home_app(home, frontend=None)
+            install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+            async with TestClient(TestServer(app)) as client:
+                for details in (True, False, True):
+                    permissions = {"manage-software", "control-engine"}
+                    if details:
+                        permissions.add("see-machine-details")
+                    response = await client.request(
+                        method,
+                        target,
+                        json=fields,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal("person", {}, machine_permissions=frozenset(permissions)),
+                                method=method,
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 503, await response.text()
+                    body = await response.json()
+                    assert body["error"] == code
+                    if details:
+                        assert str(hidden) in body["message"]
+                    else:
+                        assert body["message"] == "Installation operation failed."
+                        assert str(tmp_path) not in json.dumps(body)
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("level", ["locked", "this-computer-only", "signed-in-people", "open"])
 def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
