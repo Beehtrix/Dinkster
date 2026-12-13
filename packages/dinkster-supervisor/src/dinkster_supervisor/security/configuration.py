@@ -41,8 +41,8 @@ def add_entry_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--machine-access",
         choices=sorted(ACCESS_LEVELS),
-        default="this-computer-only",
-        help="who may hold machine permissions (default: this-computer-only); "
+        help="save who may hold machine permissions (default: stored level, "
+        "or this-computer-only on first use); "
         "ordinary project use remains separate; open is not recommended",
     )
     parser.add_argument(

@@ -509,11 +509,26 @@ def test_invalid_private_entry_key_refuses_startup(
     ) in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("level", [None, "locked", "signed-in-people", "open"])
+@pytest.mark.parametrize(
+    "level,stored_level",
+    [
+        (None, None),
+        ("locked", None),
+        ("signed-in-people", None),
+        ("open", None),
+        (None, "locked"),
+        ("locked", "open"),
+    ],
+)
 @pytest.mark.parametrize("project_auth", [False, True])
 @pytest.mark.parametrize("launcher", ["direct", "supervised", "managed"])
 def test_machine_access_startup_preserves_project_authentication(
-    tmp_path: Path, published_library: Path, level: str | None, project_auth: bool, launcher: str
+    tmp_path: Path,
+    published_library: Path,
+    level: str | None,
+    stored_level: str | None,
+    project_auth: bool,
+    launcher: str,
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_security.auth import DelegationStore, authenticator_from_configuration
@@ -529,7 +544,10 @@ def test_machine_access_startup_preserves_project_authentication(
 
     supervised = launcher != "direct"
     lifecycle = tmp_path / "process"
-    policy = MachineAccessPolicy(path=Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3")
+    policy = MachineAccessPolicy.from_settings(
+        Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3", level=stored_level
+    )
+    effective_level = level or stored_level or "this-computer-only"
     key_id, key = policy.create_key("machine-person")
     port = free_port()
     options = ["--host", "0.0.0.0", "--no-default-packs", "--allow-settings-changes", "jobs"]
@@ -651,7 +669,7 @@ def test_machine_access_startup_preserves_project_authentication(
             headers = {"Authorization": "Bearer reader"} if project_auth else {}
             if supervised:
                 status = await client.get(base + "/supervisor/status", headers=headers)
-                assert status.status == (403 if level == "locked" else 200)
+                assert status.status == (403 if effective_level == "locked" else 200)
                 native_status = await asyncio.to_thread(
                     request_process, lifecycle, "startup-test", "status"
                 )
@@ -677,7 +695,7 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert await restored.authenticate("unknown") is None
                 else:
                     assert restored is None
-                assert security["machineAccess"] == (level or "this-computer-only")
+                assert security["machineAccess"] == effective_level
                 assert (
                     await client.get(base + "/supervisor/security", headers=headers)
                 ).status in {403, 404}
@@ -746,7 +764,7 @@ def test_machine_access_startup_preserves_project_authentication(
                             base + "/api/jobs", headers={"Authorization": "Bearer agent-reader"}
                         )
                     ).status == 403
-                if level == "locked":
+                if effective_level == "locked":
                     shutdown = await client.post(
                         base + "/supervisor/shutdown",
                         headers=headers
@@ -790,7 +808,7 @@ def test_machine_access_startup_preserves_project_authentication(
             changed = await client.put(
                 base + "/api/settings/jobs", headers=headers, json={"maxRunningJobs": 4}
             )
-            assert details.status == changed.status == (403 if level == "locked" else 200)
+            assert details.status == changed.status == (403 if effective_level == "locked" else 200)
             if changed.status == 200:
                 assert (await changed.json())["value"] == {"maxRunningJobs": 4}
                 saved = await client.get(base + "/api/settings", headers=headers)

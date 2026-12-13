@@ -1852,10 +1852,10 @@ def _serve(
         except ValueError:
             parser.error("invalid private entry public key")
     machine_access = (
-        MachineAccessPolicy(
-            args.machine_access,
-            path=Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+        MachineAccessPolicy.from_settings(
+            Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
             / "machine-access.sqlite3",
+            level=args.machine_access,
         )
         if entry_public_key is None
         else None

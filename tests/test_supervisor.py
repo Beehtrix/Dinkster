@@ -104,7 +104,7 @@ def test_machine_keys_preserve_project_authentication_and_revoke(
 
     async def scenario() -> None:
         path = tmp_path / "machine.db"
-        writer = MachineAccessPolicy("signed-in-people", path=path)
+        writer = MachineAccessPolicy.from_settings(path, level="signed-in-people")
         key_id, token = writer.create_key("person")
         authenticator = (
             StaticBearerAuthenticator(
@@ -115,7 +115,7 @@ def test_machine_keys_preserve_project_authentication_and_revoke(
         )
         app = create_supervisor_app(
             EngineLink(state="stopped"),
-            machine_access=MachineAccessPolicy("signed-in-people", path=path),
+            machine_access=MachineAccessPolicy.from_settings(path),
             authenticator=authenticator,
         )
         headers = {"Authorization": f"Bearer {token}"}

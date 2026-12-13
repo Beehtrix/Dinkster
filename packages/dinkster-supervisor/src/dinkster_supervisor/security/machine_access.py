@@ -52,6 +52,32 @@ class MachineAccessPolicy:
         for (issuer, principal_id), permissions in (grants or {}).items():
             self.set_permissions(issuer, principal_id, permissions)
 
+    @classmethod
+    def from_settings(cls, path: Path, *, level: str | None = None) -> MachineAccessPolicy:
+        """Load the saved startup level, or save an explicit startup choice."""
+        if level is not None and level not in ACCESS_LEVELS:
+            raise ValueError("unknown machine access level")
+        policy = cls(path=path)
+        with closing(sqlite3.connect(path)) as database, database:
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS machine_settings ("
+                "name TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            row = database.execute(
+                "SELECT value FROM machine_settings WHERE name = 'startup_level'"
+            ).fetchone()
+            selected = level if level is not None else row[0] if row is not None else policy.level
+            if selected not in ACCESS_LEVELS:
+                raise ValueError("unknown stored machine access level")
+            if level is not None:
+                database.execute(
+                    "INSERT INTO machine_settings (name, value) VALUES ('startup_level', ?) "
+                    "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+                    (level,),
+                )
+            policy.level = selected
+        return policy
+
     def create_key(self, principal_id: str) -> tuple[str, str]:
         """Return a revocation ID and a secret shown only at creation."""
         if not principal_id:

@@ -249,11 +249,14 @@ def test_opening_folder_does_not_grant_path_visibility(tmp_path: Path, project: 
 def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
 
+    settings = tmp_path / "machine.sqlite3"
+    MachineAccessPolicy.from_settings(settings, level=level)
+
     async def scenario() -> None:
         app = create_home_app(
             Home(installations=frozenset),
             frontend=None,
-            machine_access=MachineAccessPolicy(level),
+            machine_access=MachineAccessPolicy.from_settings(settings),
         )
         async with TestClient(TestServer(app)) as client:
             response = await client.post(

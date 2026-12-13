@@ -21,7 +21,8 @@ Default: `127.0.0.1`. Bind address for the HTTP server.
 
 Non-loopback binds allow ordinary project use without sign-in unless `--auth`
 or identity-token authentication is configured. Machine administration follows
-`--machine-access`, which defaults to this computer only. Configured project
+`--machine-access`, which defaults to the stored level or this computer only
+on first use. Configured project
 authentication remains required even when a caller presents a machine key.
 
 ### --port
@@ -641,16 +642,16 @@ format, capability route matrix, and 401/403 contracts.
 
 ### --machine-access
 
-Default: `this-computer-only`.
+Default: the stored level, or `this-computer-only` when none is stored.
 
-Selects who may hold machine permissions on a standalone engine:
+Saves who may hold machine permissions on a standalone engine:
 
 - `locked`: nobody, including callers on this computer.
 - `this-computer-only`: callers on this computer.
 - `signed-in-people`: this computer and authenticated people with explicit grants.
 - `open`: anyone who can reach the address; not recommended.
 
-Ordinary project use remains separate. Grants and revocable machine-key hashes
+Ordinary project use remains separate. The startup level, grants and revocable machine-key hashes
 are stored in `$DINKSTER_HOME/machine-access.sqlite3` (default home: `~/.dinkster`).
 A private engine pinned to an upstream entry uses that entry's resolved
 permissions instead of applying its own startup level.

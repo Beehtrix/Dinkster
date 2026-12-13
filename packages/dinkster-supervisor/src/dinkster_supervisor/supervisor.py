@@ -1129,7 +1129,7 @@ def main() -> None:
         / "machine-access.sqlite3"
     )
     machine_access = (
-        MachineAccessPolicy(entry_args.machine_access, path=machine_access_path)
+        MachineAccessPolicy.from_settings(machine_access_path, level=entry_args.machine_access)
         if forwarded_by is None
         else None
     )
@@ -1252,7 +1252,9 @@ def main() -> None:
                     "format": "dinkster.entry-security/1",
                     "instance": args.instance,
                     "authentication": authentication_configuration(authenticator),
-                    "machineAccess": entry_args.machine_access,
+                    "machineAccess": machine_access.level
+                    if machine_access is not None
+                    else entry_args.machine_access or "this-computer-only",
                     "machineAccessPath": str(machine_access_path)
                     if machine_access is not None
                     else None,
