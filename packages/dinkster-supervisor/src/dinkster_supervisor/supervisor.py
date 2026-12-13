@@ -730,21 +730,23 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
         finally:
             tasks.discard(request.task)
 
-    session = request.app[SESSION_KEY]
-    url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
-    headers = {
-        name: value
-        for name, value in (await forwarding_headers(request)).items()
-        if name.lower() not in _HOP_BY_HOP
-    }
-    replayable = request.method in {"GET", "HEAD", "OPTIONS"}
-    data = (
-        (await request.read() if replayable else request.content) if request.body_exists else None
-    )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
     response: web.StreamResponse | None = None
     try:
+        session = request.app[SESSION_KEY]
+        url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
+        headers = {
+            name: value
+            for name, value in (await forwarding_headers(request)).items()
+            if name.lower() not in _HOP_BY_HOP
+        }
+        replayable = request.method in {"GET", "HEAD", "OPTIONS"}
+        data = (
+            (await request.read() if replayable else request.content)
+            if request.body_exists
+            else None
+        )
         async with contextlib.AsyncExitStack() as stack:
             try:
                 upstream = await stack.enter_async_context(

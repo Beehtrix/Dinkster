@@ -12,7 +12,7 @@ import gzip
 import json
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -921,6 +921,18 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
         first_root, second_root = tmp_path / "first", tmp_path / "second"
         seen: list[dict[str, str]] = []
         handshake_started, release_handshake = asyncio.Event(), asyncio.Event()
+        body_started, release_body = asyncio.Event(), asyncio.Event()
+
+        @web.middleware
+        async def observe_body(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.query.get("pause_body") == "1":
+                asyncio.get_running_loop().call_soon(body_started.set)
+            return await handler(request)
+
+        async def delayed_body() -> AsyncIterator[bytes]:
+            yield b"first"
+            await release_body.wait()
+            yield b"second"
 
         @web.middleware
         async def pause_handshake(request: web.Request, handler: Any) -> web.StreamResponse:
@@ -948,8 +960,11 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             start=start,
             watch_interval=0.02,
         )
-        client = TestClient(TestServer(create_home_app(home, frontend=frontend)))
+        app = create_home_app(home, frontend=frontend)
+        app.middlewares.append(observe_body)
+        client = TestClient(TestServer(app))
         pending_socket = None
+        pending_http = None
         await client.start_server()
         try:
             unknown = await client.post("/supervisor/engine", json={"root": str(tmp_path / "x")})
@@ -988,12 +1003,23 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             assert (await socket.receive(timeout=5)).data == "hello from first"
             pending_socket = asyncio.ensure_future(client.ws_connect("/api/events?pause=1"))
             await asyncio.wait_for(handshake_started.wait(), timeout=5)
+            pending_http = asyncio.ensure_future(
+                client.get("/api/nodes?pause_body=1", data=delayed_body())
+            )
+            await asyncio.wait_for(body_started.wait(), timeout=5)
 
             await client.post("/supervisor/engine", json={"root": str(second_root)})
             closed = await socket.receive(timeout=5)
             assert closed.type == WSMsgType.CLOSE and closed.data == ENGINE_CHANGED
             status = await wait_for(client, lambda s: s["state"] == "ready")
             assert status["open"]["root"] == str(second_root.resolve())
+            release_body.set()
+            try:
+                resumed_http = await asyncio.wait_for(pending_http, timeout=5)
+            except aiohttp.ClientError:
+                pass
+            else:
+                assert await resumed_http.json() == {"engine": "second"}
             release_handshake.set()
             try:
                 resumed = await asyncio.wait_for(pending_socket, timeout=5)
@@ -1009,6 +1035,9 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             await socket.close()
         finally:
             release_handshake.set()
+            release_body.set()
+            if pending_http is not None:
+                await asyncio.gather(pending_http, return_exceptions=True)
             if pending_socket is not None:
                 await asyncio.gather(pending_socket, return_exceptions=True)
             await client.close()
