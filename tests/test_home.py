@@ -2405,6 +2405,48 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
             )
             assert response.status == 200, await response.text()
             assert (await response.json())["root"] == str(other)
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from dinkster_security.auth import Principal, install_auth
+        from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+        signer = Ed25519PrivateKey.generate()
+        protected = create_home_app(Home(installations=lambda: frozenset({other})), frontend=None)
+        install_auth(protected, forwarded_by=signer.public_key().public_bytes_raw())
+        async with TestClient(TestServer(protected)) as remote:
+            target = "/supervisor/installations/name"
+            for details in (False, True, False):
+                response = await remote.put(
+                    target,
+                    json={"locator": locators[str(other)], "name": "Shared film"},
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal(
+                                "person",
+                                {},
+                                machine_permissions=frozenset(
+                                    {"manage-software", "see-machine-details"}
+                                    if details
+                                    else {"manage-software"}
+                                ),
+                            ),
+                            method="PUT",
+                            target=target,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+                assert response.status == 200, await response.text()
+                renamed = await response.json()
+                assert renamed["name"] == "Shared film"
+                if details:
+                    assert renamed["root"] == str(other)
+                else:
+                    assert str(tmp_path) not in json.dumps(renamed)
+                    assert "root" not in renamed
+                    assert renamed["locator"] == locators[str(other)]
+                    assert renamed["folderName"] == "other"
 
     run_scenario(scenario())
 

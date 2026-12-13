@@ -1989,7 +1989,7 @@ async def _handle_installations(request: web.Request) -> web.Response:
 async def _handle_installation_name(request: web.Request) -> web.Response:
     from dinkster_security.auth import require_current_machine_permission
 
-    from .environment_stores import display_name, installation_name
+    from .environment_stores import display_name, installation_locator, installation_name
 
     root, fields = await installation_fields(request, {"root", "name"})
     try:
@@ -1998,15 +1998,20 @@ async def _handle_installation_name(request: web.Request) -> web.Response:
             raise ValueError("Enter a name.")
     except ValueError as error:
         return web.json_response({"error": "invalid-name", "message": str(error)}, status=400)
-    await require_current_machine_permission(request)
     try:
+        locator = await asyncio.to_thread(installation_locator, root)
+        await require_current_machine_permission(request)
         saved = await asyncio.to_thread(installation_name, root, name=name)
     except (OSError, ValueError) as error:
         return web.json_response(
             {"error": "name-unavailable", "message": installation_error_message(request, error)},
             status=503,
         )
-    return web.json_response({"root": str(root), "name": saved})
+    return web.json_response(
+        await installation_diagnostics(
+            request, {"root": str(root), "locator": locator, "folderName": root.name, "name": saved}
+        )
+    )
 
 
 async def _handle_update_plan(request: web.Request) -> web.Response:
