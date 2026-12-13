@@ -931,15 +931,18 @@ class Home:
         async with self._changing:
             if authorize is not None:
                 await authorize()
-            target = self.target
-            if target is None:
-                raise LookupError("No installation is open.")
-            self.selection_epoch += 1
-            await self._cancel()
-            self._set(state="stopped", base_url="")
-            for callback in self._on_change:
-                await callback()
-            await asyncio.to_thread(self._stop, target)
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
+        target = self.target
+        if target is None:
+            raise LookupError("No installation is open.")
+        self.selection_epoch += 1
+        await self._cancel()
+        self._set(state="stopped", base_url="")
+        for callback in self._on_change:
+            await callback()
+        await asyncio.to_thread(self._stop, target)
 
     async def shutdown(self) -> tuple[list[OpenTarget], dict[OpenTarget, str]]:
         """Stop every engine this process opened; return those stopped and those that failed."""
