@@ -449,12 +449,7 @@ def test_text_formula_fallbacks_round_trip_without_changing_execution_identity()
     prompt = Input("prompt", string, default="", label=hint, widget=StringWidget(placeholder=hint))
     schema = NodeSchema(
         "test.hint",
-        body=(
-            subject,
-            prompt,
-            Note("summary", hint, tooltip="The selected subject shapes the prompt.", role="result"),
-            Button("clear", hint, (Reset("prompt"),)),
-        ),
+        body=(subject, prompt, Note("summary", hint), Button("clear", hint, (Reset("prompt"),))),
         title_suffix=hint,
     )
     wire = schema_to_wire(schema)
