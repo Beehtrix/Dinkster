@@ -1315,6 +1315,33 @@ def test_ffv1_explicit_output_depth_preserves_selected_precision(
     assert cast(dict[str, object], value["probe"])["bit_depth"] == original_depth
 
 
+@pytest.mark.parametrize("codec", ["h265", "av1"])
+@pytest.mark.parametrize("depth", [8, 10])
+def test_explicit_video_depth_writes_selected_420_format(codec: str, depth: int) -> None:
+    pixels = np.random.default_rng(2165).random((2, 64, 96, 3), dtype=np.float32)
+    value = assemble_video(
+        pixels, fps=8, bit_depth="10" if depth == 8 else "8", chroma_subsampling="444"
+    )
+    original_probe = dict(cast(dict[str, object], value["probe"]))
+    output = io.BytesIO()
+    save_video_stream(value, output, codec=codec, bit_depth=str(depth))
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+        stream = container.streams.video[0]
+        assert stream.codec_context.codec.canonical_name == ("hevc" if codec == "h265" else "av1")
+        expected_format = "yuv420p" if depth == 8 else "yuv420p10le"
+        assert stream.codec_context.pix_fmt == expected_format
+        frames = list(container.decode(stream))
+        assert [frame.format.name for frame in frames] == [expected_format, expected_format]
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
+            0,
+            Fraction(1, 8),
+        ]
+    assert value["probe"] == original_probe
+    components = cast(dict[str, object], value["components"])
+    assert components["chroma_subsampling"] == "444"
+    assert components["bit_depth"] == (10 if depth == 8 else 8)
+
+
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:
     pixels = np.random.default_rng(174).integers(0, 256, (3, 32, 64, 3), dtype=np.uint8)
     value = assemble_video(pixels, fps=3)

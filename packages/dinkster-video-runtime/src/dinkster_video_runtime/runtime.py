@@ -1558,8 +1558,8 @@ def save_video_stream(
     from .formats import metadata_tags
 
     value = coerce_video(obj)
-    if bit_depth not in ("auto", "8", "16"):
-        raise ValueError("bit_depth must be auto, 8 or 16")
+    if bit_depth not in ("auto", "8", "10", "16"):
+        raise ValueError("bit_depth must be auto, 8, 10 or 16")
     if source_components and ("components" not in value or value["edits"]):
         raise ValueError("source component encoding requires an unedited component VIDEO")
     if preset is not None and not source_components:
@@ -1642,8 +1642,16 @@ def save_video_stream(
     if name not in (*_ENCODERS, "prores", "ffv1", "gif", "mjpeg", "png", "rawvideo"):
         name = "ffv1"
     if bit_depth != "auto":
-        if name != "ffv1":
-            raise ValueError("explicit bit_depth requires FFV1")
+        if name == "ffv1":
+            if bit_depth not in ("8", "16"):
+                raise ValueError("FFV1 bit_depth must be 8 or 16")
+        elif name in ("hevc", "av1"):
+            if bit_depth not in ("8", "10"):
+                raise ValueError("H.265 and AV1 bit_depth must be 8 or 10")
+            if alpha:
+                raise ValueError("explicit H.265 and AV1 bit_depth cannot preserve opacity")
+        else:
+            raise ValueError("explicit bit_depth requires FFV1, H.265 or AV1")
         depth = int(bit_depth)
     complete_audio = value.get("complete_audio")
     audio_count = (
@@ -1827,6 +1835,8 @@ def save_video_stream(
             ("rgba64le" if alpha else "rgb48le") if depth > 8 else "bgra" if alpha else "bgr0"
         )
     chroma = mapping(value.get("components", {}), "components").get("chroma_subsampling")
+    if bit_depth != "auto" and name in ("hevc", "av1"):
+        chroma = None
     if chroma is None and source_components and name == "prores":
         chroma = "444"
     if chroma is not None and name in (*_ENCODERS, "prores"):
