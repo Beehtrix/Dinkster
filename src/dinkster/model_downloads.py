@@ -60,9 +60,9 @@ def shared_model_mounts(library: LibraryClient | None = None) -> tuple[MountDef,
 
 class ModelDownloadSpaceError(AssetError):
     def __init__(self, folder: Path, required: int, free: int) -> None:
-        super().__init__(
-            f"Not enough room in {folder}: download needs {required:,} bytes, {free:,} bytes free."
-        )
+        detail = f"download needs {required:,} bytes, {free:,} bytes free."
+        self.public_message = f"Not enough room in {folder.name}: {detail}"
+        super().__init__(f"Not enough room in {folder}: {detail}")
 
 
 class ModelDownloads:

@@ -29,9 +29,12 @@ def test_download_through_kind_symlink_uses_destination_disk(
     from tempfile import TemporaryDirectory
 
     from aiohttp.test_utils import TestClient, TestServer
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_assets import MountTable, huggingface
     from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from dinkster_server import create_app
+    from dinkster_server.auth import Principal
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
     from dinkster.model_downloads_api import add_model_download_routes
@@ -101,7 +104,41 @@ def test_download_through_kind_symlink_uses_destination_disk(
         monkeypatch.setattr(huggingface, "open_model_response", respond)
 
         async def scenario() -> None:
-            app = create_app(make_engine, SCHEMAS)
+            signer = Ed25519PrivateKey.generate()
+            grants = frozenset(
+                {
+                    "assets:read",
+                    "assets:write",
+                    "jobs:read",
+                    "jobs:submit",
+                    "jobs:cancel",
+                    "settings:write",
+                }
+            )
+
+            def headers(method: str, path: str, *, details: bool = True) -> dict[str, str]:
+                return {
+                    CALLER_HEADER: sign_caller(
+                        signer,
+                        Principal(
+                            "owner",
+                            {"local": grants},
+                            machine_permissions=frozenset(
+                                {"see-machine-details"} if details else ()
+                            ),
+                        ),
+                        method=method,
+                        target=path,
+                        local_to_machine=False,
+                        machine_access_enabled=True,
+                    )
+                }
+
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                forwarded_by=signer.public_key().public_bytes_raw(),
+            )
             add_model_download_routes(app, downloads)
             from dinkster.model_licenses_api import add_model_license_routes
 
@@ -109,6 +146,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
             async with TestClient(TestServer(app)) as client:
                 response = await client.post(
                     "/api/models/downloads/plan",
+                    headers=headers("POST", "/api/models/downloads/plan"),
                     json={
                         "name": name,
                         "kind": "model/diffusion",
@@ -117,12 +155,13 @@ def test_download_through_kind_symlink_uses_destination_disk(
                         "source": f"https://huggingface.co/studio/models/resolve/main/{name}",
                     },
                 )
-                assert response.status == 200
+                assert response.status == 200, await response.text()
                 plan = await response.json()
                 assert observed_free
                 assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
                 alias = await client.post(
                     "/api/models/downloads/plan",
+                    headers=headers("POST", "/api/models/downloads/plan"),
                     json={
                         "name": name,
                         "kind": "model/vae",
@@ -139,6 +178,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 assert plan["folderName"] == "diffusion_models"
                 response = await client.post(
                     "/api/models/downloads/start",
+                    headers=headers("POST", "/api/models/downloads/start"),
                     json={"planId": plan["planId"], "consent": True},
                 )
                 assert response.status == 202
@@ -148,7 +188,10 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     while job["status"] not in {"completed", "failed"}:
                         await asyncio.sleep(0.01)
                         job = await (
-                            await client.get(f"/api/models/downloads/{job['jobId']}")
+                            await client.get(
+                                f"/api/models/downloads/{job['jobId']}",
+                                headers=headers("GET", f"/api/models/downloads/{job['jobId']}"),
+                            )
                         ).json()
                 assert job["destinationId"] == plan["destinationId"]
                 if oversized:
@@ -162,6 +205,33 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     assert transferred == []
                     assert not list(destination.glob(".dinkster-save-*"))
                     assert not (destination / name).exists()
+                    for details in (True, False, True):
+                        for method, path, body in (
+                            ("GET", "/api/models/downloads?scope=local", None),
+                            ("GET", f"/api/models/downloads/{job['jobId']}?scope=local", None),
+                            ("DELETE", f"/api/models/downloads/{job['jobId']}?scope=local", None),
+                            (
+                                "POST",
+                                "/api/models/downloads/start?scope=local",
+                                {"planId": plan["planId"], "consent": True},
+                            ),
+                        ):
+                            response = await client.request(
+                                method,
+                                path,
+                                json=body,
+                                headers=headers(method, path, details=details),
+                            )
+                            assert response.status == 200, await response.text()
+                            document = await response.json()
+                            visible = document["jobs"][0] if "jobs" in document else document
+                            assert visible["status"] == "failed"
+                            assert visible["error"] == (
+                                job["error"]
+                                if details
+                                else "Not enough room in diffusion_models: "
+                                f"download needs {size:,} bytes, {observed_free[-1]:,} bytes free."
+                            )
                     return
                 assert job["status"] == "completed", job.get("error", job)
                 assert (destination / name).read_bytes() == payload

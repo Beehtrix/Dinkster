@@ -100,14 +100,23 @@ class _Job:
     def publish(self, _ref: AssetRef, _url: str) -> None:
         self.progress("publishing", self.plan.selected.size)
 
-    def wire(self, job_id: str) -> dict[str, object]:
+    def wire(self, job_id: str, request: web.Request) -> dict[str, object]:
         with self.lock:
+            result = dict(self.result)
+            error = result.get("error")
+            if isinstance(error, ModelDownloadSpaceError):
+                result["error"] = (
+                    error.public_message
+                    if machine_access_enabled(request)
+                    and "see-machine-details" not in principal_for(request).machine_permissions
+                    else str(error)
+                )
             return {
                 **self.plan.wire(),
                 "jobId": job_id,
                 "status": self.status,
                 "received": self.received,
-                **self.result,
+                **result,
             }
 
 
@@ -638,7 +647,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         except ModelDownloadSpaceError as exc:
             with job.lock:
                 job.status = "failed"
-                job.result = {"error": str(exc)}
+                job.result = {"error": exc.with_traceback(None)}
         except Exception:
             with job.lock:
                 job.status = "failed"
@@ -703,7 +712,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             return web.json_response({"error": "provider-credentials-changed"}, status=409)
         for job_id, job in jobs.items():
             if job.plan_id == body["planId"]:
-                return web.json_response(job.wire(job_id), status=200)
+                return web.json_response(job.wire(job_id, request), status=200)
         if (
             downloads.target(selected.kind, selected.project, location=selected.location)
             != selected.target
@@ -724,7 +733,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         task.add_done_callback(tasks.discard)
         publish_downloads_changed()
         return web.json_response(
-            job.wire(job_id), status=202, headers={"Cache-Control": "no-store"}
+            job.wire(job_id, request), status=202, headers={"Cache-Control": "no-store"}
         )
 
     async def handle_jobs(request: web.Request) -> web.Response:
@@ -737,7 +746,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 {
                     "instance": instance,
                     "jobs": [
-                        job.wire(key)
+                        job.wire(key, request)
                         for key, job in jobs.items()
                         if (job.plan.owner, job.plan.scope) == (owner, scope)
                     ],
@@ -757,7 +766,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     job.cancel.set()
                     job.status = "cancelling"
             publish_downloads_changed()
-        return web.json_response(job.wire(job_id), headers={"Cache-Control": "no-store"})
+        return web.json_response(job.wire(job_id, request), headers={"Cache-Control": "no-store"})
 
     async def cleanup(_app: web.Application) -> None:
         for job in jobs.values():
