@@ -1337,6 +1337,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
 
 
 HOME_KEY: web.AppKey[Home] = web.AppKey("home")
+_SELECTION_EPOCH_KEY: web.RequestKey[int] = web.RequestKey("home_selection_epoch")
 FRONTENDS_KEY: web.AppKey[Frontends] = web.AppKey("home_frontends")
 INSTALLATION_KEY: web.AppKey[bool] = web.AppKey("home_installation_frontend")
 DEV_SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("home_dev_session")
@@ -1358,8 +1359,16 @@ async def _served(request: web.Request) -> FrontendSource | None:
     return found.source
 
 
+def _require_admitted_selection(request: web.Request) -> None:
+    if request[_SELECTION_EPOCH_KEY] != request.app[HOME_KEY].selection_epoch:
+        raise web.HTTPConflict(
+            text='{"error":"engine-selection-changed"}', content_type="application/json"
+        )
+
+
 async def _route(request: web.Request) -> web.StreamResponse:
     source = await _served(request)
+    _require_admitted_selection(request)
     if source is not None and source.kind == "dev":
         if not is_engine_path(request.path):
             return await proxy_dev(request, request.app[DEV_SESSION_KEY], source.location)
@@ -1383,6 +1392,7 @@ async def _route(request: web.Request) -> web.StreamResponse:
         headers = request.headers.copy()
         del headers["X-Dinkster-Execution"]
         request = request.clone(headers=headers)
+    _require_admitted_selection(request)
     # No suspension after binding validation: the proxy captures this selection's
     # URL and registers for selection-change cancellation before its first await.
     origin = request.headers.get("Origin")
@@ -2558,6 +2568,8 @@ def create_home_app(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
+        # Authentication can suspend while another request changes the installation.
+        request[_SELECTION_EPOCH_KEY] = home.selection_epoch
         origins = request.headers.getall("Origin", [])
         if origins and (
             len(origins) != 1
@@ -2587,6 +2599,16 @@ def create_home_app(
             forward_to=forward_to,
             machine_access=machine_access,
         )
+
+    @web.middleware
+    async def selection_boundary(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        _require_admitted_selection(request)
+        return await handler(request)
+
+    app.middlewares.append(selection_boundary)
 
     async def disconnect_engine_clients() -> None:
         # Clients of the previous engine reconnect to whichever engine is open now.

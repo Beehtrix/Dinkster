@@ -839,6 +839,79 @@ def test_wsl_home_requires_the_guest_instance_at_its_windows_address(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    "method,path", [("GET", "/api/nodes"), ("POST", "/supervisor/engine/stop")]
+)
+def test_authenticating_request_cannot_follow_an_installation_switch(
+    tmp_path: Path, method: str, path: str
+) -> None:
+    from dinkster_security.auth import LOCAL_PRINCIPAL, Principal
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class PausingAuthenticator:
+            async def authenticate(self, token: str) -> Principal | None:
+                if token == "paused":
+                    started.set()
+                    await release.wait()
+                return LOCAL_PRINCIPAL if token in {"owner", "paused"} else None
+
+        roots = (tmp_path / "first", tmp_path / "second")
+        engines = {root: TestServer(make_engine(root.name)) for root in roots}
+        for server in engines.values():
+            await server.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            url = str(engines[target.root].make_url("")).rstrip("/")
+            found(url)
+            return url
+
+        home = Home(installations=lambda: frozenset(roots), start=start, watch_interval=0.02)
+        client = TestClient(
+            TestServer(
+                create_home_app(
+                    home,
+                    frontend=None,
+                    authenticator=PausingAuthenticator(),
+                    machine_access=MachineAccessPolicy(),
+                )
+            ),
+            headers={"Authorization": "Bearer owner"},
+        )
+        pending = None
+        await client.start_server()
+        try:
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(roots[0])})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            assert await (await client.get("/api/nodes")).json() == {"engine": "first"}
+            pending = asyncio.ensure_future(
+                client.request(method, path, headers={"Authorization": "Bearer paused"})
+            )
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(roots[1])})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            release.set()
+            response = await asyncio.wait_for(pending, timeout=5)
+            assert response.status == 409, await response.text()
+            assert await response.json() == {"error": "engine-selection-changed"}
+            assert await (await client.get("/api/nodes")).json() == {"engine": "second"}
+        finally:
+            release.set()
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            await client.close()
+            for server in engines.values():
+                await server.close()
+
+    run_scenario(scenario())
+
+
 def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: Path) -> None:
     async def scenario() -> None:
         frontend = make_frontend(tmp_path / "frontend")
