@@ -2591,6 +2591,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
 
             home_key = entry or Ed25519PrivateKey.generate()
             public_key = base64.b64encode(home_key.public_key().public_bytes_raw()).decode()
+            binding: dict[str, object] = {}
             for _ in range(2):
                 binding = await asyncio.to_thread(
                     control_engine,
@@ -2623,6 +2624,8 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                         "resolve-caller",
                         cast(str, before_restart["instance"]),
                         entry_public_key=public_key,
+                        generation=cast(int, binding["generation"]),
+                        authority_host=cast(str, binding["authorityHost"]),
                         arguments=arguments | {"localToMachine": local},
                     )
                     callers.append(caller)
@@ -2636,6 +2639,8 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                         "release-caller",
                         cast(str, before_restart["instance"]),
                         entry_public_key=public_key,
+                        generation=cast(int, binding["generation"]),
+                        authority_host=cast(str, binding["authorityHost"]),
                         arguments={"handle": caller["handle"]},
                     )
             foreign_key = Ed25519PrivateKey.generate()

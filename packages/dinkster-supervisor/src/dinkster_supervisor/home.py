@@ -354,6 +354,7 @@ class ControlEngine(Protocol):
         entry_public_key: str | None = None,
         arguments: dict[str, object] | None = None,
         generation: int | None = None,
+        authority_host: str | None = None,
     ) -> dict[str, object]: ...
 
 
@@ -877,6 +878,9 @@ class Home:
         generation = binding.get("generation")
         if type(generation) is not int or generation < 1:
             raise web.HTTPServiceUnavailable(text="invalid native authority generation")
+        authority_host = binding.get("authorityHost")
+        if not isinstance(authority_host, str) or authority_host not in {"supervisor", "sibling"}:
+            raise web.HTTPServiceUnavailable(text="invalid native authority host")
         _require_admitted_selection(request)
 
         async def call(operation: str, arguments: dict[str, object]) -> dict[str, object]:
@@ -889,6 +893,7 @@ class Home:
                 entry_public_key=key,
                 arguments=arguments,
                 generation=generation,
+                authority_host=authority_host,
             )
             if operation == "current-caller" and request.method in {"GET", "HEAD"}:
                 _require_admitted_selection(request)

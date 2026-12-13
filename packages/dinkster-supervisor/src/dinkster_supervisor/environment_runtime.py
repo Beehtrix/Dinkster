@@ -870,6 +870,7 @@ def control_engine(
     entry_public_key: str | None = None,
     arguments: dict[str, object] | None = None,
     generation: int | None = None,
+    authority_host: str | None = None,
 ) -> dict[str, object]:
     """Control the recorded supervisor in its installation's native host."""
     authority = operation in AUTHORITY_OPERATIONS
@@ -883,8 +884,12 @@ def control_engine(
         raise EnvironmentError("entry binding requires a public key")
     if authority != (arguments is not None):
         raise EnvironmentError("authority arguments require a native authority operation")
-    if generation is not None and (not authority or type(generation) is not int or generation < 1):
+    if authority and (type(generation) is not int or generation < 1):
         raise EnvironmentError("native authority requires a valid captured generation")
+    if authority and authority_host not in {"supervisor", "sibling"}:
+        raise EnvironmentError("native authority requires a captured host")
+    if not authority and (generation is not None or authority_host is not None):
+        raise EnvironmentError("captured authority binding requires an authority operation")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
@@ -898,9 +903,25 @@ def control_engine(
                 *([entry_public_key] if entry_public_key is not None else []),
                 *([arguments] if authority else []),
                 *([generation] if generation is not None else []),
+                *([authority_host] if authority_host is not None else []),
             ),
         )
-    generation = read_current(root) if generation is None else generation
+    if authority:
+        assert generation is not None and expected_instance is not None
+        directory = _process_directory(_runtime_path(root, name, generation), expected_instance)
+        if authority_host == "sibling":
+            directory = directory / "authority"
+        if process_state(directory, expected_instance) != "running":
+            raise EnvironmentError("captured authority host is not running")
+        # A replacement record must not redirect an admitted request or its release.
+        return request_process(
+            directory,
+            expected_instance,
+            operation,
+            entry_public_key=entry_public_key,
+            arguments=arguments,
+        )
+    generation = read_current(root)
     record = None if generation is None else _load_record(root, name, generation)
     if record is None:
         raise EnvironmentError("engine has no supervisor record")
@@ -909,23 +930,6 @@ def control_engine(
     if operation == "stop":
         stop_engine(root, name, generation=generation, expected_instance=expected_instance)
         return {"instance": expected_instance, "state": "stopped"}
-    if authority:
-        if record.get("nativeControl") is not True:
-            raise EnvironmentError("authority resolution requires native supervisor control")
-        directory = cast("Path", record["_processState"])
-        if record.get("nativeAuthority") is True:
-            directory = directory / "authority"
-        instance = cast("str", record["instance"])
-        if process_state(directory, instance) != "running":
-            raise EnvironmentError("engine supervisor is not running")
-        # The reply validates the instance without waiting behind lifecycle commands.
-        return request_process(
-            directory,
-            instance,
-            operation,
-            entry_public_key=entry_public_key,
-            arguments=arguments,
-        )
     inspected = _inspect(record)
     if not _identity_matches(inspected):
         raise EnvironmentError("engine supervisor identity is not verified")
@@ -949,7 +953,10 @@ def control_engine(
     ):
         raise EnvironmentError("engine supervisor identity changed")
     if operation == "bind-entry":
-        return cast("dict[str, object]", status) | {"generation": generation}
+        return cast("dict[str, object]", status) | {
+            "generation": generation,
+            "authorityHost": "sibling" if record.get("nativeAuthority") is True else "supervisor",
+        }
     return cast("dict[str, object]", status)
 
 

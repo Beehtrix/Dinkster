@@ -268,6 +268,7 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             entry_public_key=cast("str", arguments[3]) if len(arguments) > 3 else None,
             arguments=cast("dict[str, object]", arguments[4]) if len(arguments) > 4 else None,
             generation=cast("int", arguments[5]) if len(arguments) > 5 else None,
+            authority_host=cast("str", arguments[6]) if len(arguments) > 6 else None,
         )
     if operation == "stop":
         runtime.stop_engine(

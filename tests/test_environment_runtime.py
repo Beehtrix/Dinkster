@@ -2061,7 +2061,7 @@ def test_start_status_idempotence_and_stop(
             monkeypatch.setattr("dinkster_supervisor.environment_runtime.subprocess.Popen", launch)
     make_generation(tmp_path)
     port = free_port()
-    retained: tuple[dict[str, object], str, int] | None = None
+    retained: tuple[dict[str, object], str, int, str] | None = None
     try:
         row = start_engine(tmp_path, 1, "main", port, ("0", "GPU-aB12"))
         assert row == {
@@ -2093,6 +2093,8 @@ def test_start_status_idempotence_and_stop(
             )
             generation = binding["generation"]
             assert type(generation) is int
+            authority_host = binding["authorityHost"]
+            assert isinstance(authority_host, str)
             admission: dict[str, object] = {
                 "method": "GET",
                 "path": "/supervisor/status",
@@ -2112,6 +2114,7 @@ def test_start_status_idempotence_and_stop(
                 persisted["instance"],
                 entry_public_key=public_key,
                 generation=generation,
+                authority_host=authority_host,
                 arguments=admission,
             )
             assert caller["status"] == 200
@@ -2132,6 +2135,7 @@ def test_start_status_idempotence_and_stop(
                         persisted["instance"],
                         entry_public_key=public_key,
                         generation=generation,
+                        authority_host=authority_host,
                         arguments={"handle": caller["handle"]},
                     )
                     assert answer == expected
@@ -2145,10 +2149,12 @@ def test_start_status_idempotence_and_stop(
                     persisted["instance"],
                     entry_public_key=public_key,
                     generation=generation,
+                    authority_host=authority_host,
                     arguments=admission,
                 ),
                 public_key,
                 generation,
+                authority_host,
             )
         with monkeypatch.context() as patch:
 
@@ -2171,34 +2177,49 @@ def test_start_status_idempotence_and_stop(
         from dinkster_supervisor.environment_runtime import generation_runtime_reason
 
         assert retained is not None
-        caller, public_key, generation = retained
+        caller, public_key, generation, authority_host = retained
         assert generation_runtime_reason(tmp_path, generation) == (
             "request authority is live or its child cleanup is unproven"
         )
-        # The authority survives source teardown, but an unrelated stop cannot
-        # turn its retained request handle into permission to continue.
-        for operation, expected in (
-            ("current-caller", {"status": 503, "error": "authority-source-ended"}),
-            ("release-caller", {"released": True}),
-        ):
-            assert (
-                control_engine(
-                    tmp_path,
-                    "main",
-                    operation,
-                    persisted["instance"],
-                    entry_public_key=public_key,
-                    generation=generation,
-                    arguments={"handle": caller["handle"]},
-                )
-                == expected
-            )
         authority_directory = next((tmp_path / "runtime/1/main.process").iterdir()) / "authority"
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "dinkster_supervisor.environment_runtime.secrets.token_urlsafe",
+                    lambda _: "replacement-token",
+                )
+                start_engine(tmp_path, 1, "main", port)
+            with pytest.raises(EnvironmentError, match="identity changed"):
+                control_engine(tmp_path, "main", "status", persisted["instance"])
+            # Replacement neither revives the old caller nor redirects its release.
+            for operation, expected in (
+                ("current-caller", {"status": 503, "error": "authority-source-ended"}),
+                ("release-caller", {"released": True}),
+            ):
+                assert (
+                    control_engine(
+                        tmp_path,
+                        "main",
+                        operation,
+                        persisted["instance"],
+                        entry_public_key=public_key,
+                        generation=generation,
+                        authority_host=authority_host,
+                        arguments={"handle": caller["handle"]},
+                    )
+                    == expected
+                )
+            deadline = time.monotonic() + 10
+            while process_state(authority_directory, persisted["instance"]) != "stopped":
+                assert time.monotonic() < deadline, "released authority host did not stop"
+                time.sleep(0.05)
+            assert engine_status(tmp_path)[0]["state"] == "ready"
+        finally:
+            stop_engine(tmp_path, "main")
         deadline = time.monotonic() + 10
-        while process_state(authority_directory, persisted["instance"]) != "stopped":
-            assert time.monotonic() < deadline, "released authority host did not stop"
+        while generation_runtime_reason(tmp_path, generation) is not None:
+            assert time.monotonic() < deadline, "stopped generation remained retained"
             time.sleep(0.05)
-        assert generation_runtime_reason(tmp_path, generation) is None
     if sys.platform == "linux" and not redirecting_launcher and not private_entry:
         (tmp_path / "builds/1/base-manifest.json").write_text(
             json.dumps({"amd": {"minimumDriver": "6.8"}})
