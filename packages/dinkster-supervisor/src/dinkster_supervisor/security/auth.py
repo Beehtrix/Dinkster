@@ -544,6 +544,9 @@ def browser_owner_for(request: web.Request) -> str | None:
     None means no cookie; an empty string means a stale or unknown cookie.
     Neither grants account identity or resource authority.
     """
+    native = request.get(_NATIVE_CALLER_KEY)
+    if native is not None:
+        return native.browser_owner
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     if forwarded is not None:
         return forwarded.browser_owner
@@ -588,6 +591,9 @@ async def require_current_forwarding_authority(
     request: web.Request, *, response: bool = False
 ) -> Principal | None:
     """Stop forwarding before releasing data under changed entry permissions."""
+    native = request.get(_NATIVE_CALLER_KEY)
+    if native is not None:
+        return await native.current(response=response)
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     signer = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
     if signer is None:
@@ -618,6 +624,9 @@ async def require_current_forwarding_authority(
 
 def machine_access_enabled(request: web.Request) -> bool:
     """Whether the entry resolved machine permissions for this request."""
+    native = request.get(_NATIVE_CALLER_KEY)
+    if native is not None:
+        return native.machine_access_enabled
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     return (
@@ -637,11 +646,11 @@ def caller_is_local(request: web.Request) -> bool:
 async def require_current_machine_permission(request: web.Request) -> None:
     """Recheck the route's machine permission immediately before a side effect."""
     permission = required_machine_permission(request.method, request.path)
-    if (
-        permission is not None
-        and machine_access_enabled(request)
-        and permission not in principal_for(request).machine_permissions
-    ):
+    if permission is None or not machine_access_enabled(request):
+        return
+    native = request.get(_NATIVE_CALLER_KEY)
+    principal = await native.current() if native is not None else principal_for(request)
+    if permission not in principal.machine_permissions:
         raise web.HTTPForbidden(
             text=json.dumps({"error": "machine-permission-required", "permission": permission}),
             content_type="application/json",
@@ -650,6 +659,9 @@ async def require_current_machine_permission(request: web.Request) -> None:
 
 def principal_for(request: web.Request) -> Principal:
     """Read current resource and machine authority from the entry's caller."""
+    native = request.get(_NATIVE_CALLER_KEY)
+    if native is not None:
+        return native.principal
     principal = _resource_principal_for(request)
     authority = request.get(_REQUEST_AUTHORITY_KEY)
     policy = (
@@ -1920,6 +1932,9 @@ class NativeCaller:
                 await self._call("release-caller", {"handle": self._handle})
 
 
+_NATIVE_CALLER_KEY: web.RequestKey[NativeCaller] = web.RequestKey("native_caller")
+
+
 def install_auth(
     app: web.Application,
     authenticator: Authenticator | None = None,
@@ -1932,6 +1947,7 @@ def install_auth(
     trusted_entry: Callable[[], bytes | None] | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    native_resolver: Callable[[web.Request], Awaitable[NativeCaller | None]] | None = None,
 ) -> None:
     """Attach one principal per request and enforce route capabilities."""
     if machine_access is not None:
@@ -1969,8 +1985,7 @@ def install_auth(
 
     app[NATIVE_AUTHORITY_KEY] = NativeRequestAuthority(authenticator, capture_authority)
 
-    @web.middleware
-    async def authenticate(
+    async def authenticate_request(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
@@ -2012,13 +2027,22 @@ def install_auth(
                 request[_LOCAL_CALLER_KEY] = False
         # Request clones used by proxies must share this transition identity.
         entry_request_id(request)
+        native = await native_resolver(request) if native_resolver is not None else None
+        if native is not None:
+            request[_NATIVE_CALLER_KEY] = native
+            request[_LOCAL_CALLER_KEY] = native.local_to_machine
         browser = authority.browser
         browser_principal = (
             browser.authenticate(request)
-            if forwarded is None and browser is not None and "Authorization" not in request.headers
+            if native is None
+            and forwarded is None
+            and browser is not None
+            and "Authorization" not in request.headers
             else None
         )
-        if forwarded is not None:
+        if native is not None:
+            request[PRINCIPAL_KEY] = native.principal
+        elif forwarded is not None:
             request[_RAW_PRINCIPAL_KEY] = forwarded.principal
             request[PRINCIPAL_KEY] = forwarded.principal
         else:
@@ -2065,15 +2089,15 @@ def install_auth(
             request[PRINCIPAL_KEY] = admitted.principal
             request[_CREDENTIAL_CALLER_KEY] = admitted.credential_caller
 
-        raw = request[_RAW_PRINCIPAL_KEY]
-        authority.validate_caller(
-            raw,
-            path=request.path,
-            protected=authenticator is not None,
-            forwarded=forwarded is not None,
-            browser_authenticated=browser_principal is not None,
-            agent=request.headers.get("X-Dinkster-Actor-Kind") == "agent",
-        )
+        if native is None:
+            authority.validate_caller(
+                request[_RAW_PRINCIPAL_KEY],
+                path=request.path,
+                protected=authenticator is not None,
+                forwarded=forwarded is not None,
+                browser_authenticated=browser_principal is not None,
+                agent=request.headers.get("X-Dinkster-Actor-Kind") == "agent",
+            )
 
         capability = (route_capabilities or {}).get(
             (request.method, cast(str, canonical))
@@ -2099,6 +2123,7 @@ def install_auth(
         if (
             machine_access is not None
             and forwarded is None
+            and native is None
             and machine_access.level == "locked"
             and (request.method, request.path) in SINGLE_ENGINE_ACTIONS
         ):
@@ -2123,6 +2148,7 @@ def install_auth(
                 or forwarded_by is not None
                 or trusted_entry is not None
                 or machine_access is not None
+                or native is not None
             )
             and not isinstance(request.match_info.route, SystemRoute)
         ):
@@ -2158,7 +2184,7 @@ def install_auth(
                 },
                 status=403,
             )
-        if forward_to is None:
+        if forward_to is None and native is None:
             return await handler(request)
 
         pending = asyncio.ensure_future(handler(request))
@@ -2175,6 +2201,19 @@ def install_auth(
                 pending.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await pending
+
+    @web.middleware
+    async def authenticate(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        try:
+            return await authenticate_request(request, handler)
+        finally:
+            native = request.get(_NATIVE_CALLER_KEY)
+            if native is not None:
+                with contextlib.suppress(Exception):
+                    await native.close()
 
     @web.middleware
     async def federated_authority_errors(

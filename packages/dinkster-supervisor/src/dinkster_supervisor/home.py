@@ -166,7 +166,7 @@ import threading
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
 import aiohttp
@@ -244,7 +244,7 @@ from .supervisor import (
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.auth import Authenticator, NativeCaller, PrincipalPermissionStore
     from dinkster_security.machine_access import MachineAccessPolicy
 
 __all__ = [
@@ -340,6 +340,19 @@ class OpenTarget:
 StartEngine = Callable[[OpenTarget, Callable[[str], None]], Coroutine[object, object, str]]
 StopEngine = Callable[[OpenTarget], None]
 EngineStopped = Callable[[OpenTarget], bool]
+
+
+class ControlEngine(Protocol):
+    def __call__(
+        self,
+        root: Path,
+        name: str,
+        operation: str,
+        expected_instance: str | None = None,
+        *,
+        entry_public_key: str | None = None,
+        arguments: dict[str, object] | None = None,
+    ) -> dict[str, object]: ...
 
 
 def recorded_node_table(target: OpenTarget) -> dict[str, object] | None:
@@ -711,7 +724,7 @@ class Home:
         start: StartEngine = start_managed_engine,
         stop: StopEngine = stop_managed_engine,
         stopped: EngineStopped = managed_engine_stopped,
-        control: Callable[[Path, str, str, str | None], dict[str, object]] | None = None,
+        control: ControlEngine | None = None,
         watch_interval: float = _WATCH_INTERVAL,
         default_root: Path | None = None,
     ) -> None:
@@ -812,6 +825,89 @@ class Home:
     def engine_absent(self) -> bool:
         """No engine is starting or running for the open installation, if any."""
         return self.link.state != "starting" and (self._task is None or self._task.done())
+
+    async def native_caller(
+        self, request: web.Request, signer: Ed25519PrivateKey | None
+    ) -> NativeCaller | None:
+        import base64
+
+        from dinkster_security.auth import NativeCaller, caller_is_local, entry_request_id
+        from dinkster_security.browser_account import ACCOUNT_COOKIE
+
+        target = self.target
+        control = self._control
+        if control is None or signer is None or target is None:
+            return None
+        supervisor = self._supervisor_instance
+        if self.link.state == "stopped":
+            stopped = await asyncio.to_thread(self._stopped, target)
+            _require_admitted_selection(request)
+            if stopped:
+                return None
+            try:
+                status = await asyncio.to_thread(control, target.root, target.engine, "status")
+            except Exception as exc:
+                raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+            supervisor = cast("str | None", status.get("instance"))
+        if not isinstance(supervisor, str) or not supervisor:
+            raise web.HTTPServiceUnavailable(text="native authority unavailable")
+        key = base64.b64encode(signer.public_key().public_bytes_raw()).decode("ascii")
+        _require_admitted_selection(request)
+        try:
+            binding = await asyncio.to_thread(
+                control,
+                target.root,
+                target.engine,
+                "bind-entry",
+                supervisor,
+                entry_public_key=key,
+            )
+        except Exception as exc:
+            # A confirmed stopped record admits a new request through Home.
+            # An unresponsive or replaced supervisor is not a stopped one.
+            stopped = await asyncio.to_thread(self._stopped, target)
+            _require_admitted_selection(request)
+            if stopped:
+                return None
+            raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+        if binding.get("instance") != supervisor or binding.get("trustedEntry") != key:
+            raise web.HTTPServiceUnavailable(text="native authority mismatch")
+        _require_admitted_selection(request)
+
+        async def call(operation: str, arguments: dict[str, object]) -> dict[str, object]:
+            return await asyncio.to_thread(
+                control,
+                target.root,
+                target.engine,
+                operation,
+                supervisor,
+                entry_public_key=key,
+                arguments=arguments,
+            )
+
+        caller = await NativeCaller.resolve(
+            call,
+            {
+                "method": request.method,
+                "path": request.path,
+                "requestId": entry_request_id(request),
+                "authorization": request.headers.get("Authorization"),
+                "cookie": request.cookies.get(ACCOUNT_COOKIE),
+                "ticket": request.query.get("ticket"),
+                "localToMachine": caller_is_local(request),
+                "originAllowed": True,
+                "agent": request.headers.get("X-Dinkster-Actor-Kind") == "agent",
+                "websocket": request.headers.get("Upgrade", "").lower() == "websocket",
+            },
+        )
+        try:
+            _require_admitted_selection(request)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await caller.close()
+            raise
+        request[_NATIVE_TARGET_KEY] = target
+        return caller
 
     async def open(
         self,
@@ -1356,6 +1452,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
 
 HOME_KEY: web.AppKey[Home] = web.AppKey("home")
 _SELECTION_EPOCH_KEY: web.RequestKey[int] = web.RequestKey("home_selection_epoch")
+_NATIVE_TARGET_KEY: web.RequestKey[OpenTarget] = web.RequestKey("home_native_target")
 FRONTENDS_KEY: web.AppKey[Frontends] = web.AppKey("home_frontends")
 INSTALLATION_KEY: web.AppKey[bool] = web.AppKey("home_installation_frontend")
 DEV_SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("home_dev_session")
@@ -2641,6 +2738,9 @@ def create_home_app(
         from dinkster_security.auth import BROWSER_AUTH_KEY, install_auth
         from dinkster_security.browser_account import BrowserAccount
 
+        async def resolve_native(request: web.Request) -> NativeCaller | None:
+            return await home.native_caller(request, forward_to)
+
         if browser_binding_path is not None:
             app[BROWSER_AUTH_KEY] = BrowserAccount(path=browser_binding_path)
         install_auth(
@@ -2649,6 +2749,7 @@ def create_home_app(
             permission_store=principal_permissions,
             forward_to=forward_to,
             machine_access=machine_access,
+            native_resolver=resolve_native,
         )
 
     @web.middleware
@@ -2657,6 +2758,11 @@ def create_home_app(
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
         _require_admitted_selection(request)
+        if _NATIVE_TARGET_KEY in request and (
+            request.path in {"/api/principals", "/api/account"}
+            or request.path.startswith(("/api/auth/", "/api/principals/", "/api/account/"))
+        ):
+            return await _route(request)
         return await handler(request)
 
     app.middlewares.append(selection_boundary)
