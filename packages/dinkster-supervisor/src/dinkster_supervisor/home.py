@@ -1717,6 +1717,8 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
             {"error": "no-folder", "message": "the project's Files folder does not exist"},
             status=404,
         )
+    if not _can_open_folder(request):
+        return web.json_response({"error": "cannot-open"}, status=403)
     await opener(Path(folder))
     include_details = (
         not machine_access_enabled(request)
@@ -2193,6 +2195,8 @@ async def _handle_installation_folder(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "no-folder", "message": "the installation folder does not exist"}, status=404
         )
+    if not _can_open_folder(request):
+        return web.json_response({"error": "cannot-open"}, status=403)
     try:
         await opener(root)
     except OSError as error:
