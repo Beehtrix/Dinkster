@@ -79,15 +79,25 @@ def _convert(frame: Any, image_format: str, time_base: object) -> np.ndarray:
         format=frame.format.name,
         time_base=time_base,
     )
-    pad = graph.add("pad", f"{width}:{height}:0:0")
-    fill = graph.add(
-        "fillborders",
-        f"left=0:right={width - frame.width}:top=0:bottom={height - frame.height}:mode=smear",
-    )
+    previous = source
+    current_width, current_height = frame.width, frame.height
+    # fillborders rejects borders larger than half the padded frame, even in
+    # smear mode. Grow in steps so tiny sources can reach the aligned size.
+    while current_width < width or current_height < height:
+        next_width = min(width, current_width * 2)
+        next_height = min(height, current_height * 2)
+        pad = graph.add("pad", f"{next_width}:{next_height}:0:0")
+        fill = graph.add(
+            "fillborders",
+            f"left=0:right={next_width - current_width}:top=0:"
+            f"bottom={next_height - current_height}:mode=smear",
+        )
+        previous.link_to(pad)
+        pad.link_to(fill)
+        previous = fill
+        current_width, current_height = next_width, next_height
     sink = graph.add("buffersink")
-    source.link_to(pad)
-    pad.link_to(fill)
-    fill.link_to(sink)
+    previous.link_to(sink)
     graph.configure()
     source.push(frame)
     return np.ascontiguousarray(
