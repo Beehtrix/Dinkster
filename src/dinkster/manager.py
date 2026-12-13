@@ -1855,7 +1855,11 @@ def _cmd_catalog_nodes(args: argparse.Namespace) -> None:
             owners[node_type] = (pack, tuple((catalog.body_arms or {}).get(node_type, ())))
     nodes = {
         node_type: {
-            **schema_to_wire(schema, replacement_schemas=schemas),
+            **{
+                key: value
+                for key, value in schema_to_wire(schema, replacement_schemas=schemas).items()
+                if key != "replacements"
+            },
             "pack": owners[node_type][0],
             "executionArms": list(owners[node_type][1]),
             "signature": schema_signature(schema),

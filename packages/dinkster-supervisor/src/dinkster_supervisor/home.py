@@ -152,6 +152,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -361,6 +362,30 @@ def recorded_node_table(target: OpenTarget) -> dict[str, object] | None:
     if current is not None and table.get("snapshot") != str(current):
         table = supersede_from_catalogs(table, target.root / "builds" / str(current))
     return {**table, "provisional": True}
+
+
+def recorded_node_replacements(target: OpenTarget, expected_hash: str) -> str | None:
+    """Canonical replacement rules recorded by ``target`` matching ``expected_hash``."""
+    from .environment_runtime import node_replacements_record
+
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+        return None
+    if (context := installation_context(target.root)) is not None:
+        return cast(
+            "str | None",
+            context.call(target.root, "node-replacements", target.engine, expected_hash),
+        )
+    try:
+        raw_text = node_replacements_record(target.root, target.engine).read_text(encoding="utf-8")
+        parsed: object = json.loads(raw_text)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != expected_hash:
+        return None
+    return canonical
 
 
 def snapshot_catalog_nodes(generation: Path) -> dict[str, object] | None:
@@ -894,6 +919,39 @@ class Home:
             target = OpenTarget(root, "main")
         return await asyncio.to_thread(recorded_node_table, target)
 
+    async def provisional_replacements(
+        self, expected_hash: str, library: Path | None = None
+    ) -> str | None:
+        """Recorded replacement rules matching ``expected_hash`` while the engine cannot answer."""
+        candidates: list[OpenTarget] = []
+        if self.target is not None:
+            candidates.append(self.target)
+        try:
+            known = await asyncio.to_thread(self._installations)
+            if library is not None:
+                known = frozenset(
+                    [
+                        root
+                        for root in known
+                        if await asyncio.to_thread(installation_library, root) == library.resolve()
+                    ]
+                )
+            with contextlib.suppress(LookupError):
+                default_target = OpenTarget(self._default_installation(known), "main")
+                if default_target not in candidates:
+                    candidates.append(default_target)
+            for root in sorted(known):
+                candidate = OpenTarget(root, "main")
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        except ValueError:
+            pass
+        for candidate in candidates:
+            found = await asyncio.to_thread(recorded_node_replacements, candidate, expected_hash)
+            if found is not None:
+                return found
+        return None
+
     async def stop_open(self) -> None:
         """Stop the open engine and leave its installation open, so restart starts it again."""
         async with self._changing:
@@ -1320,6 +1378,14 @@ async def _route(request: web.Request) -> web.StreamResponse:
     if source is None and request.path == "/":
         return web.json_response({"error": "no-frontend", "status": STATUS_PATH}, status=503)
     home = request.app[HOME_KEY]
+    if (
+        (home.engine_absent or home.link.state != "ready")
+        and request.method in {"GET", "HEAD"}
+        and request.path.startswith("/api/nodes/replacements/")
+    ):
+        return await _handle_nodes_replacements(
+            request, request.path.removeprefix("/api/nodes/replacements/")
+        )
     if home.engine_absent and (answer := await _answer_from_library(request)):
         return answer
     if request.method == "POST" and request.path == "/api/mounts/resolve-path":
@@ -2378,6 +2444,20 @@ async def _handle_provisional_nodes(request: web.Request) -> web.Response:
     if table is None:
         return web.json_response({"error": "no-node-table"}, status=404)
     return web.json_response(table)
+
+
+async def _handle_nodes_replacements(request: web.Request, expected_hash: str) -> web.Response:
+    shared = request.app[LIBRARY_KEY]
+    canonical = await request.app[HOME_KEY].provisional_replacements(
+        expected_hash, shared.root if shared is not None else None
+    )
+    if canonical is None:
+        return web.json_response({"error": "unknown-replacements-hash"}, status=404)
+    return web.Response(
+        text=canonical,
+        content_type="application/json",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 async def _handle_unknown(request: web.Request) -> web.Response:

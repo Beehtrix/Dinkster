@@ -1116,6 +1116,11 @@ def node_table_record(root: Path, name: str) -> Path:
     return root / "node-tables" / f"{name}.json"
 
 
+def node_replacements_record(root: Path, name: str) -> Path:
+    """Where an engine records its composed replacement rules for the always-on process."""
+    return root / "node-tables" / f"{name}.replacements.json"
+
+
 def _runtime_path(root: Path, name: str, generation: int) -> Path:
     return root / "runtime" / str(generation) / f"{name}.json"
 
