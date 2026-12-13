@@ -15,33 +15,49 @@ from filelock import FileLock
 
 from .environment_state import EnvironmentError, read_document, write_document, writer_lock
 
+AUTHORITY_OPERATIONS = frozenset({"resolve-caller", "current-caller", "release-caller"})
+AuthorityHandler = Callable[
+    [str, str | None, dict[str, object] | None], Awaitable[dict[str, object]]
+]
+
 
 def request_process(
-    directory: Path, instance: str, operation: str, *, entry_public_key: str | None = None
+    directory: Path,
+    instance: str,
+    operation: str,
+    *,
+    entry_public_key: str | None = None,
+    arguments: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Use the OS-owned process directory, never the public HTTP listener."""
     if not directory.is_dir():
         raise EnvironmentError("supervisor control directory is unavailable")
+    prefix = "authority." if operation in AUTHORITY_OPERATIONS else ""
+    if arguments is not None and not prefix:
+        raise EnvironmentError("lifecycle operations do not accept authority arguments")
     # Restart waits for the child's bounded graceful shutdown before spawning it.
     timeout = 45 if operation == "restart" else 5
-    with FileLock(directory / ".control.lock", timeout=45):
+    with FileLock(directory / f".{prefix}control.lock", timeout=5 if prefix else 45):
         request_id = uuid4().hex
         deadline = time.monotonic() + timeout
-        with FileLock(directory / ".request.lock", timeout=5):
+        document: dict[str, object] = {
+            "id": request_id,
+            "instance": instance,
+            "operation": operation,
+            "entryPublicKey": entry_public_key,
+            "expiresAt": time.time() + timeout,
+        }
+        if prefix:
+            document["arguments"] = arguments
+        with FileLock(directory / f".{prefix}request.lock", timeout=5):
             write_document(
-                directory / "request.json",
-                {
-                    "id": request_id,
-                    "instance": instance,
-                    "operation": operation,
-                    "entryPublicKey": entry_public_key,
-                    "expiresAt": time.time() + timeout,
-                },
+                directory / f"{prefix}request.json",
+                document,
             )
         try:
             while time.monotonic() < deadline:
-                with FileLock(directory / ".response.lock", timeout=5):
-                    path = directory / "response.json"
+                with FileLock(directory / f".{prefix}response.lock", timeout=5):
+                    path = directory / f"{prefix}response.json"
                     response = read_document(path) if path.is_file() else {}
                 if response.get("id") == request_id:
                     if response.get("instance") != instance:
@@ -55,10 +71,10 @@ def request_process(
                 time.sleep(0.05)
             raise EnvironmentError("supervisor control request timed out")
         finally:
-            with FileLock(directory / ".request.lock", timeout=5):
-                with FileLock(directory / ".response.lock", timeout=5):
-                    (directory / "request.json").unlink(missing_ok=True)
-                    path = directory / "response.json"
+            with FileLock(directory / f".{prefix}request.lock", timeout=5):
+                with FileLock(directory / f".{prefix}response.lock", timeout=5):
+                    (directory / f"{prefix}request.json").unlink(missing_ok=True)
+                    path = directory / f"{prefix}response.json"
                     if path.is_file() and read_document(path).get("id") == request_id:
                         path.unlink()
 
@@ -68,16 +84,58 @@ async def serve_process_requests(
     instance: str,
     stopped: asyncio.Event,
     handle: Callable[[str, str | None], Awaitable[dict[str, object]]],
+    *,
+    handle_authority: AuthorityHandler | None = None,
 ) -> None:
     """Serve bounded native lifecycle operations without opening a network bypass."""
+
+    async def lifecycle(
+        operation: str, public_key: str | None, arguments: dict[str, object] | None
+    ) -> dict[str, object]:
+        if arguments is not None:
+            raise ValueError("invalid lifecycle arguments")
+        return await handle(operation, public_key)
+
+    async with asyncio.TaskGroup() as tasks:
+        authority_task: asyncio.Task[None] | None = None
+        if handle_authority is not None:
+            authority_task = tasks.create_task(
+                _serve_process_channel(
+                    directory, instance, stopped, handle_authority, authority=True
+                )
+            )
+        try:
+            await _serve_process_channel(directory, instance, stopped, lifecycle)
+        finally:
+            if authority_task is not None:
+                authority_task.cancel()
+
+
+async def _serve_process_channel(
+    directory: Path,
+    instance: str,
+    stopped: asyncio.Event,
+    handle: AuthorityHandler,
+    *,
+    authority: bool = False,
+) -> None:
+    # Identity-service waits must not hold the lifecycle mailbox or its handler.
+    prefix = "authority." if authority else ""
+    operations = (
+        AUTHORITY_OPERATIONS
+        if authority
+        else frozenset(
+            {"status", "health", "idle", "restart", "shutdown", "security", "bind-entry"}
+        )
+    )
     last_id: object = None
     response: dict[str, object] | None = None
     while not stopped.is_set():
         try:
             if response is None:
-                path = directory / "request.json"
+                path = directory / f"{prefix}request.json"
                 # Never block the public listener behind a suspended native client.
-                with FileLock(directory / ".request.lock", timeout=0):
+                with FileLock(directory / f".{prefix}request.lock", timeout=0):
                     request = read_document(path) if path.is_file() else {}
                 request_id = request.get("id")
                 if request_id and request_id != last_id:
@@ -85,35 +143,37 @@ async def serve_process_requests(
                     expiry = request.get("expiresAt")
                     operation = request.get("operation")
                     public_key = request.get("entryPublicKey")
+                    arguments = request.get("arguments")
                     response = {"id": request_id, "instance": instance}
                     if (
                         request.get("instance") == instance
                         and isinstance(expiry, int | float)
                         and expiry > time.time()
                         and isinstance(operation, str)
-                        and operation
-                        in {
-                            "status",
-                            "health",
-                            "idle",
-                            "restart",
-                            "shutdown",
-                            "security",
-                            "bind-entry",
-                        }
+                        and operation in operations
                         and (public_key is None or isinstance(public_key, str))
+                        and (arguments is None or isinstance(arguments, dict))
                     ):
                         try:
-                            response["result"] = await handle(operation, public_key)
+                            pending = handle(
+                                operation, public_key, cast("dict[str, object] | None", arguments)
+                            )
+                            response["result"] = (
+                                await asyncio.wait_for(
+                                    pending, timeout=min(5, expiry - time.time())
+                                )
+                                if authority
+                                else await pending
+                            )
                         except (OSError, ValueError, EnvironmentError):
                             pass
             if response is not None:
-                with FileLock(directory / ".request.lock", timeout=0):
-                    with FileLock(directory / ".response.lock", timeout=0):
-                        path = directory / "request.json"
+                with FileLock(directory / f".{prefix}request.lock", timeout=0):
+                    with FileLock(directory / f".{prefix}response.lock", timeout=0):
+                        path = directory / f"{prefix}request.json"
                         current = read_document(path) if path.is_file() else {}
                         if current.get("id") == response["id"]:
-                            write_document(directory / "response.json", response)
+                            write_document(directory / f"{prefix}response.json", response)
                 response = None
         except (OSError, EnvironmentError):
             # Retry transient lock/I/O failures without replaying the operation.
