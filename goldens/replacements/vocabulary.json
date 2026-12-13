@@ -350,6 +350,200 @@
           }
         }
       ]
+    },
+    {
+      "schemaVersion": 2,
+      "nodeType": "fixture.indexed-legacy",
+      "version": 1,
+      "displayName": "",
+      "category": "",
+      "description": "",
+      "idempotent": true,
+      "interface": [],
+      "body": [
+        {
+          "kind": "input",
+          "id": "inputcount",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "INT"
+            ]
+          },
+          "required": true,
+          "default": 2
+        },
+        {
+          "kind": "input",
+          "id": "item_1",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": true
+        },
+        {
+          "kind": "input",
+          "id": "item_2",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "item_3",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "item_4",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "extra",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "output",
+          "id": "result",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "schemaVersion": 2,
+      "nodeType": "fixture.indexed-modern",
+      "version": 1,
+      "displayName": "",
+      "category": "",
+      "description": "",
+      "idempotent": true,
+      "interface": [],
+      "body": [
+        {
+          "kind": "group",
+          "id": "items",
+          "value": {
+            "kind": "input",
+            "id": "item",
+            "type": {
+              "kind": "concrete",
+              "types": [
+                "STRING"
+              ]
+            },
+            "required": true
+          },
+          "keys": {
+            "numbered": {
+              "prefix": "item",
+              "start": 0,
+              "pad": 0
+            }
+          },
+          "grows": "link",
+          "minMembers": 1,
+          "maxMembers": 4
+        },
+        {
+          "kind": "output",
+          "id": "output",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          }
+        }
+      ],
+      "replacements": [
+        {
+          "from": "fixture.indexed-legacy",
+          "cases": [
+            {
+              "to": "fixture.indexed-modern",
+              "discardInputs": [
+                "inputcount",
+                "extra"
+              ],
+              "discardInputRanges": [
+                {
+                  "prefix": "item_",
+                  "first": 3,
+                  "last": 4
+                }
+              ],
+              "notices": [
+                {
+                  "when": {
+                    "kind": "indexedInputUnconnected",
+                    "prefix": "item_",
+                    "first": 2,
+                    "countInput": "inputcount",
+                    "max": 4,
+                    "defaultCount": 2
+                  },
+                  "text": "Unwired indexed inputs are skipped."
+                },
+                {
+                  "when": {
+                    "kind": "inputConnected",
+                    "input": "extra"
+                  },
+                  "text": "The extra wire is not kept.",
+                  "inputs": [
+                    "extra"
+                  ]
+                }
+              ],
+              "inputFamilies": {
+                "items": {
+                  "kind": "indexed",
+                  "memberPrefix": "item",
+                  "memberFirst": 0,
+                  "memberInput": "item",
+                  "sourcePrefix": "item_",
+                  "sourceFirst": 1,
+                  "count": 2
+                }
+              },
+              "outputs": {
+                "output": "result"
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

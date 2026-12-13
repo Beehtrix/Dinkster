@@ -47,6 +47,7 @@ PredicateKind = Literal[
     "inputConnected",
     "inputControlled",
     "inputTypeNotIn",
+    "indexedInputUnconnected",
     "outputConnected",
     "valuePresent",
     "valueEquals",
@@ -56,7 +57,7 @@ PredicateKind = Literal[
 ]
 TransformKind = Literal["enumRename", "scale", "field", "prefix"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
-InputFamilyMappingKind = Literal["copy", "members", "spread"]
+InputFamilyMappingKind = Literal["copy", "members", "spread", "indexed"]
 OutputFamilyMappingKind = Literal["copy", "members"]
 
 _INPUT_PREDICATES = frozenset(
@@ -86,8 +87,21 @@ class ReplacementPredicate:
     of: tuple[ReplacementPredicate, ...] = ()
     output: str = ""
     types: tuple[str, ...] = ()
+    prefix: str = ""
+    first: int = 0
+    count_input: str = ""
+    max: int = 0
+    default_count: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind != "indexedInputUnconnected" and (
+            self.prefix
+            or self.first != 0
+            or self.count_input
+            or self.max != 0
+            or self.default_count is not None
+        ):
+            raise ValueError(f"{self.kind} predicate carries no indexed-input fields")
         if self.kind == "inputTypeNotIn":
             if not self.types or not all(
                 isinstance(type_id, str)  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -105,6 +119,29 @@ class ReplacementPredicate:
                 raise ValueError(f"{self.kind} predicate requires an input id")
             if self.of:
                 raise ValueError(f"{self.kind} predicate carries no children")
+        elif self.kind == "indexedInputUnconnected":
+            if self.input or self.of:
+                raise ValueError(
+                    "indexedInputUnconnected predicate carries no input id or children"
+                )
+            if (
+                not isinstance(cast(object, self.prefix), str)
+                or _STRUCTURAL_ID.fullmatch(self.prefix) is None
+            ):
+                raise ValueError("indexedInputUnconnected requires a structural prefix")
+            if not isinstance(cast(object, self.count_input), str) or not self.count_input:
+                raise ValueError("indexedInputUnconnected requires a countInput id")
+            if (
+                type(self.first) is not int
+                or self.first < 1
+                or type(self.max) is not int
+                or self.max < self.first
+                or self.max > 10000
+                or (self.default_count is not None and type(self.default_count) is not int)
+            ):
+                raise ValueError(
+                    "indexedInputUnconnected requires integer bounds 1 <= first <= max <= 10000"
+                )
         elif self.kind == "outputConnected":
             if not self.output:
                 raise ValueError("outputConnected predicate requires an output id")
@@ -170,6 +207,25 @@ class ReplacementPredicate:
     @classmethod
     def any_of(cls, *children: ReplacementPredicate) -> ReplacementPredicate:
         return cls(kind="any", of=children)
+
+    @classmethod
+    def indexed_input_unconnected(
+        cls,
+        *,
+        prefix: str,
+        first: int,
+        count_input: str,
+        max: int,
+        default_count: int | None = None,
+    ) -> ReplacementPredicate:
+        return cls(
+            kind="indexedInputUnconnected",
+            prefix=prefix,
+            first=first,
+            count_input=count_input,
+            max=max,
+            default_count=default_count,
+        )
 
 
 @dataclass(frozen=True)
@@ -348,12 +404,27 @@ class InputFamilyMapping:
     member_ids: Literal["targetPositions"] | None = None
     source_input: str = ""
     member_input: str = ""
+    member_prefix: str = ""
+    member_first: int = 0
+    source_prefix: str = ""
+    source_first: int = 0
+    count: int = 0
 
     def __post_init__(self) -> None:
         if self.member_ids is not None and self.member_ids != "targetPositions":
             raise ValueError("input family member ids must be targetPositions or omitted")
-        if self.kind != "spread" and (self.source_input or self.member_input):
+        if self.kind != "spread" and self.source_input:
             raise ValueError(f"{self.kind} input family mapping carries no spread input")
+        if self.kind not in ("spread", "indexed") and self.member_input:
+            raise ValueError(f"{self.kind} input family mapping carries no member input")
+        if self.kind != "indexed" and (
+            self.member_prefix
+            or self.member_first != 0
+            or self.source_prefix
+            or self.source_first != 0
+            or self.count != 0
+        ):
+            raise ValueError(f"{self.kind} input family mapping carries no indexed fields")
         if self.kind == "spread":
             if (
                 self.source_family
@@ -367,6 +438,45 @@ class InputFamilyMapping:
                 raise ValueError("spread input family mapping requires a source input id")
             if self.member_input and _STRUCTURAL_ID.fullmatch(self.member_input) is None:
                 raise ValueError(f"invalid spread member input id: {self.member_input!r}")
+        elif self.kind == "indexed":
+            if (
+                self.source_family
+                or self.inputs
+                or self.members
+                or self.source_template
+                or self.member_ids is not None
+                or self.source_input
+            ):
+                raise ValueError("indexed input family mapping carries only indexed fields")
+            if not isinstance(cast(object, self.member_prefix), str) or (
+                self.member_prefix and _STRUCTURAL_ID.fullmatch(self.member_prefix) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural memberPrefix")
+            if (
+                not isinstance(cast(object, self.member_input), str)
+                or _STRUCTURAL_ID.fullmatch(self.member_input) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural memberInput")
+            if (
+                not isinstance(cast(object, self.source_prefix), str)
+                or _STRUCTURAL_ID.fullmatch(self.source_prefix) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural sourcePrefix")
+            if (
+                type(self.member_first) is not int
+                or self.member_first < 0
+                or type(self.source_first) is not int
+                or self.source_first < 0
+                or type(self.count) is not int
+                or not 1 <= self.count <= 10000
+            ):
+                raise ValueError(
+                    "indexed input family mapping requires non-negative starts and count 1..10000"
+                )
+            if _STRUCTURAL_ID.fullmatch(f"{self.member_prefix}{self.member_first}") is None:
+                raise ValueError(
+                    "indexed input family mapping member suffix must be a structural id"
+                )
         elif self.kind == "copy":
             if _STRUCTURAL_ID.fullmatch(self.source_family) is None:
                 raise ValueError("copy input family mapping requires a source family id")
@@ -433,6 +543,45 @@ class InputFamilyMapping:
     @classmethod
     def spread(cls, source_input: str, *, member_input: str = "") -> InputFamilyMapping:
         return cls(kind="spread", source_input=source_input, member_input=member_input)
+
+    @classmethod
+    def indexed(
+        cls,
+        *,
+        member_prefix: str,
+        member_first: int,
+        member_input: str,
+        source_prefix: str,
+        source_first: int,
+        count: int,
+    ) -> InputFamilyMapping:
+        return cls(
+            kind="indexed",
+            member_prefix=member_prefix,
+            member_first=member_first,
+            member_input=member_input,
+            source_prefix=source_prefix,
+            source_first=source_first,
+            count=count,
+        )
+
+    def expand_members(self) -> tuple[InputFamilyMember, ...]:
+        if self.kind == "members":
+            return self.members
+        if self.kind != "indexed":
+            raise ValueError(f"{self.kind} input family mapping has no explicit member list")
+        return tuple(
+            InputFamilyMember(
+                suffix=f"{self.member_prefix}{self.member_first + index}",
+                inputs=(
+                    (
+                        self.member_input,
+                        MappingSource.copy(f"{self.source_prefix}{self.source_first + index}"),
+                    ),
+                ),
+            )
+            for index in range(self.count)
+        )
 
 
 @dataclass(frozen=True)
@@ -609,6 +758,56 @@ class IndexedInputChain:
 
 
 @dataclass(frozen=True)
+class ReplacementNotice:
+    """Conditional loss notice attached to a replacement case."""
+
+    when: ReplacementPredicate
+    text: str
+    inputs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(cast(object, self.when), ReplacementPredicate):
+            raise ValueError("replacement notice when must be a ReplacementPredicate")
+        if not isinstance(cast(object, self.text), str) or not self.text:
+            raise ValueError("replacement notice text must be a non-empty string")
+        if not isinstance(cast(object, self.inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str)
+            or any(_STRUCTURAL_ID.fullmatch(part) is None for part in input_id.split("."))
+            for input_id in self.inputs
+        ):
+            raise ValueError("replacement notice inputs must be structural input ids")
+        if len(set(self.inputs)) != len(self.inputs):
+            raise ValueError("replacement notice inputs must be unique")
+
+
+@dataclass(frozen=True)
+class DiscardInputRange:
+    """Inclusive indexed range ``prefix + first`` .. ``prefix + last`` of discarded inputs."""
+
+    prefix: str
+    first: int
+    last: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(cast(object, self.prefix), str)
+            or _STRUCTURAL_ID.fullmatch(self.prefix) is None
+        ):
+            raise ValueError("discard input range requires a structural prefix")
+        if (
+            type(self.first) is not int
+            or self.first < 0
+            or type(self.last) is not int
+            or self.last < self.first
+            or self.last - self.first > 10000
+        ):
+            raise ValueError("discard input range requires integer bounds 0 <= first <= last")
+
+    def expand(self) -> tuple[str, ...]:
+        return tuple(f"{self.prefix}{index}" for index in range(self.first, self.last + 1))
+
+
+@dataclass(frozen=True)
 class ReplacementCase:
     """One guarded migration target. The primary ``to`` node keeps the source
     document id; optional ``nodes`` are helpers addressed as ``localId:port``.
@@ -638,9 +837,20 @@ class ReplacementCase:
     slot_variants: tuple[tuple[str, str], ...] = ()
     warning: str = ""
     discard_inputs: tuple[str, ...] = ()
+    discard_input_ranges: tuple[DiscardInputRange, ...] = ()
     warning_inputs: tuple[str, ...] = ()
+    notices: tuple[ReplacementNotice, ...] = ()
     joins: tuple[ReplacementJoin, ...] = ()
     indexed_inputs: IndexedInputChain | None = None
+
+    @property
+    def all_discard_inputs(self) -> tuple[str, ...]:
+        if not self.discard_input_ranges:
+            return self.discard_inputs
+        expanded: list[str] = list(self.discard_inputs)
+        for item in self.discard_input_ranges:
+            expanded.extend(item.expand())
+        return tuple(expanded)
 
     def __post_init__(self) -> None:
         if not self.to:
@@ -666,18 +876,41 @@ class ReplacementCase:
             for input_id in self.discard_inputs
         ):
             raise ValueError("replacement discarded inputs must be structural input ids")
-        if len(set(self.discard_inputs)) != len(self.discard_inputs):
+        if not isinstance(cast(object, self.discard_input_ranges), tuple) or any(
+            not isinstance(cast(object, item), DiscardInputRange)
+            for item in self.discard_input_ranges
+        ):
+            raise ValueError(
+                "replacement discard_input_ranges must contain DiscardInputRange items"
+            )
+        all_discarded = self.all_discard_inputs
+        if len(set(all_discarded)) != len(all_discarded):
             raise ValueError("replacement discarded inputs must be unique")
+        discarded_set = frozenset(all_discarded)
         if not isinstance(cast(object, self.warning_inputs), tuple) or any(
-            not isinstance(cast(object, input_id), str) or input_id not in self.discard_inputs
+            not isinstance(cast(object, input_id), str) or input_id not in discarded_set
             for input_id in self.warning_inputs
         ):
             raise ValueError("replacement warning inputs must name discarded inputs")
         if len(set(self.warning_inputs)) != len(self.warning_inputs):
             raise ValueError("replacement warning inputs must be unique")
+        if not isinstance(cast(object, self.notices), tuple) or any(
+            not isinstance(cast(object, notice), ReplacementNotice) for notice in self.notices
+        ):
+            raise ValueError("replacement notices must contain ReplacementNotice items")
         if any(
-            mapping.kind in ("copy", "link") and mapping.input in self.discard_inputs
+            input_id not in discarded_set for notice in self.notices for input_id in notice.inputs
+        ):
+            raise ValueError("replacement notice inputs must name discarded inputs")
+        if any(
+            mapping.kind in ("copy", "link") and mapping.input in discarded_set
             for _, mapping in self.inputs
+        ) or any(
+            mapping.kind in ("copy", "link") and mapping.input in discarded_set
+            for _, family_mapping in self.input_families
+            if family_mapping.kind in ("members", "indexed")
+            for member in family_mapping.expand_members()
+            for _, mapping in member.inputs
         ):
             raise ValueError("replacement cannot both map and discard an input connection")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
@@ -787,7 +1020,9 @@ class ReplacementCase:
         outputs: Mapping[str, str] | None = None,
         warning: str = "",
         discard_inputs: Sequence[str] = (),
+        discard_input_ranges: Sequence[DiscardInputRange] = (),
         warning_inputs: Sequence[str] = (),
+        notices: Sequence[ReplacementNotice] = (),
         joins: Sequence[ReplacementJoin] = (),
         indexed_inputs: IndexedInputChain | None = None,
     ) -> ReplacementCase:
@@ -804,7 +1039,9 @@ class ReplacementCase:
             outputs=tuple((outputs or {}).items()),
             warning=warning,
             discard_inputs=tuple(discard_inputs),
+            discard_input_ranges=tuple(discard_input_ranges),
             warning_inputs=tuple(warning_inputs),
+            notices=tuple(notices),
             joins=tuple(joins),
             indexed_inputs=indexed_inputs,
         )
@@ -945,6 +1182,13 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
         wire["types"] = list(predicate.types)
     if predicate.kind == "outputConnected":
         wire["output"] = predicate.output
+    if predicate.kind == "indexedInputUnconnected":
+        wire["prefix"] = predicate.prefix
+        wire["first"] = predicate.first
+        wire["countInput"] = predicate.count_input
+        wire["max"] = predicate.max
+        if predicate.default_count is not None:
+            wire["defaultCount"] = predicate.default_count
     if predicate.kind == "valueEquals":
         wire["value"] = predicate.value
     if predicate.kind == "not":
@@ -1002,6 +1246,16 @@ def input_family_mapping_to_wire(mapping: InputFamilyMapping) -> dict[str, objec
         if mapping.member_input:
             spread["member"] = mapping.member_input
         return spread
+    if mapping.kind == "indexed":
+        return {
+            "kind": "indexed",
+            "memberPrefix": mapping.member_prefix,
+            "memberFirst": mapping.member_first,
+            "memberInput": mapping.member_input,
+            "sourcePrefix": mapping.source_prefix,
+            "sourceFirst": mapping.source_first,
+            "count": mapping.count,
+        }
     return {
         "kind": "members",
         "members": [input_family_member_to_wire(member) for member in mapping.members],
@@ -1064,8 +1318,22 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
         wire["warning"] = case.warning
     if case.discard_inputs:
         wire["discardInputs"] = list(case.discard_inputs)
+    if case.discard_input_ranges:
+        wire["discardInputRanges"] = [
+            {"prefix": item.prefix, "first": item.first, "last": item.last}
+            for item in case.discard_input_ranges
+        ]
     if case.warning_inputs:
         wire["warningInputs"] = list(case.warning_inputs)
+    if case.notices:
+        wire["notices"] = [
+            {
+                "when": predicate_to_wire(notice.when),
+                "text": notice.text,
+                **({"inputs": list(notice.inputs)} if notice.inputs else {}),
+            }
+            for notice in case.notices
+        ]
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -1121,6 +1389,21 @@ def predicate_from_wire(wire: Any) -> ReplacementPredicate:
         return ReplacementPredicate.input_type_not_in(wire["input"], *cast("list[str]", types))
     if kind == "outputConnected":
         return ReplacementPredicate.output_connected(str(wire["output"]))
+    if kind == "indexedInputUnconnected":
+        expected_keys = {"kind", "prefix", "first", "countInput", "max"}
+        if "defaultCount" in wire:
+            expected_keys.add("defaultCount")
+        if set(wire) != expected_keys:
+            raise ValueError("indexedInputUnconnected contains unexpected or missing fields")
+        if not isinstance(wire["prefix"], str) or not isinstance(wire["countInput"], str):
+            raise ValueError("indexedInputUnconnected prefix and countInput must be strings")
+        return ReplacementPredicate.indexed_input_unconnected(
+            prefix=wire["prefix"],
+            first=wire["first"],
+            count_input=wire["countInput"],
+            max=wire["max"],
+            default_count=wire.get("defaultCount"),
+        )
     if kind == "not":
         return ReplacementPredicate(kind="not", of=(predicate_from_wire(wire["of"]),))
     if kind in ("all", "any"):
@@ -1235,6 +1518,31 @@ def input_family_mapping_from_wire(wire: Any) -> InputFamilyMapping:
             kind="members",
             members=tuple(input_family_member_from_wire(member) for member in wire["members"]),
         )
+    if kind == "indexed":
+        if set(wire) != {
+            "kind",
+            "memberPrefix",
+            "memberFirst",
+            "memberInput",
+            "sourcePrefix",
+            "sourceFirst",
+            "count",
+        }:
+            raise ValueError("indexed input family mapping contains unexpected or missing fields")
+        if (
+            not isinstance(wire["memberPrefix"], str)
+            or not isinstance(wire["memberInput"], str)
+            or not isinstance(wire["sourcePrefix"], str)
+        ):
+            raise ValueError("indexed input family mapping string fields must be strings")
+        return InputFamilyMapping.indexed(
+            member_prefix=wire["memberPrefix"],
+            member_first=wire["memberFirst"],
+            member_input=wire["memberInput"],
+            source_prefix=wire["sourcePrefix"],
+            source_first=wire["sourceFirst"],
+            count=wire["count"],
+        )
     raise ValueError(f"unknown input family mapping kind: {kind!r}")
 
 
@@ -1300,7 +1608,9 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "links",
         "outputs",
         "discardInputs",
+        "discardInputRanges",
         "warningInputs",
+        "notices",
         "joins",
         "indexedInputs",
     }
@@ -1323,9 +1633,46 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     discarded = wire.get("discardInputs", [])
     if not isinstance(discarded, list):
         raise ValueError("replacement case discardInputs must be an array")
+    discard_ranges_wire = wire.get("discardInputRanges", [])
+    if not isinstance(discard_ranges_wire, list):
+        raise ValueError("replacement case discardInputRanges must be an array")
+    discard_ranges: list[DiscardInputRange] = []
+    for raw_range in cast("list[object]", discard_ranges_wire):
+        if not isinstance(raw_range, Mapping):
+            raise ValueError("discardInputRanges items must be objects")
+        range_data = cast("Mapping[str, Any]", raw_range)
+        if set(range_data) != {"prefix", "first", "last"}:
+            raise ValueError("discardInputRanges item must carry prefix, first and last only")
+        discard_ranges.append(
+            DiscardInputRange(
+                prefix=range_data["prefix"],
+                first=range_data["first"],
+                last=range_data["last"],
+            )
+        )
     warning_inputs = wire.get("warningInputs", [])
     if not isinstance(warning_inputs, list):
         raise ValueError("replacement case warningInputs must be an array")
+    notices_wire = wire.get("notices", [])
+    if not isinstance(notices_wire, list):
+        raise ValueError("replacement case notices must be an array")
+    notices: list[ReplacementNotice] = []
+    for raw_notice in cast("list[object]", notices_wire):
+        if not isinstance(raw_notice, Mapping):
+            raise ValueError("replacement case notices items must be objects")
+        notice_data = cast("Mapping[str, Any]", raw_notice)
+        if not {"when", "text"} <= set(notice_data) <= {"when", "text", "inputs"}:
+            raise ValueError("replacement notice must carry when, text and optional inputs only")
+        notice_inputs = notice_data.get("inputs", [])
+        if not isinstance(notice_inputs, list):
+            raise ValueError("replacement notice inputs must be an array")
+        notices.append(
+            ReplacementNotice(
+                when=predicate_from_wire(notice_data["when"]),
+                text=notice_data["text"],
+                inputs=tuple(cast("list[str]", notice_inputs)),
+            )
+        )
     chain = wire.get("indexedInputs")
     indexed = None
     if "indexedInputs" in wire:
@@ -1358,7 +1705,9 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         indexed_inputs=indexed,
         warning=wire.get("warning", ""),
         discard_inputs=tuple(cast("list[str]", discarded)),
+        discard_input_ranges=tuple(discard_ranges),
         warning_inputs=tuple(cast("list[str]", warning_inputs)),
+        notices=tuple(notices),
         joins=joins_from_wire(wire.get("joins", [])),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
@@ -1469,6 +1818,11 @@ def problem_to_wire(problem: ReplacementProblem) -> dict[str, object]:
 def _predicate_refs(predicate: ReplacementPredicate, direction: str) -> tuple[str, ...]:
     if direction == "input" and predicate.kind in _INPUT_PREDICATES:
         return (predicate.input,)
+    if direction == "input" and predicate.kind == "indexedInputUnconnected":
+        return (
+            predicate.count_input,
+            *(f"{predicate.prefix}{k}" for k in range(predicate.first, predicate.max + 1)),
+        )
     if direction == "output" and predicate.kind == "outputConnected":
         return (predicate.output,)
     refs: list[str] = []
@@ -1747,8 +2101,8 @@ def validate_replacement_references(
                         connection_consumers.setdefault(mapping.input, []).append(target)
                 family_connection_consumers: dict[tuple[str, str], list[str]] = {}
                 for target_family, family_mapping in case.input_families:
-                    if family_mapping.kind == "members":
-                        for member in family_mapping.members:
+                    if family_mapping.kind in ("members", "indexed"):
+                        for member in family_mapping.expand_members():
                             for target, mapping in member.inputs:
                                 if mapping.kind in ("copy", "link"):
                                     connection_consumers.setdefault(mapping.input, []).append(
@@ -1787,18 +2141,20 @@ def validate_replacement_references(
                     src_outputs = frozenset(spec.id for spec in source.outputs)
                     src_in_fams = frozenset(_input_families(source))
                     src_out_fams = frozenset(_output_families(source))
-                    refs: list[str] = list(case.discard_inputs)
+                    refs: list[str] = list(case.all_discard_inputs)
                     if case.when is not None:
                         refs.extend(_predicate_refs(case.when, "input"))
+                    for notice in case.notices:
+                        refs.extend(_predicate_refs(notice.when, "input"))
                     for _, mapping in case.inputs:
                         if mapping.kind != "constant":
                             refs.append(mapping.input)
                     for _, family_mapping in case.input_families:
                         if family_mapping.kind == "spread":
                             refs.append(family_mapping.source_input)
-                        if family_mapping.kind != "members":
+                        if family_mapping.kind not in ("members", "indexed"):
                             continue
-                        for member in family_mapping.members:
+                        for member in family_mapping.expand_members():
                             for _, mapping in member.inputs:
                                 if mapping.kind != "constant":
                                     refs.append(mapping.input)
@@ -1863,6 +2219,8 @@ def validate_replacement_references(
                     output_refs = [source_output for _, source_output in case.outputs]
                     if case.when is not None:
                         output_refs.extend(_predicate_refs(case.when, "output"))
+                    for notice in case.notices:
+                        output_refs.extend(_predicate_refs(notice.when, "output"))
                     for source_output in output_refs:
                         if _is_non_family_output_path(source.body, source_output):
                             continue
@@ -1973,8 +2331,10 @@ def validate_replacement_references(
                         )
                         if family is None:
                             continue
-                        if family_mapping.kind == "members":
-                            suffixes = tuple(member.suffix for member in family_mapping.members)
+                        if family_mapping.kind in ("members", "indexed"):
+                            suffixes = tuple(
+                                member.suffix for member in family_mapping.expand_members()
+                            )
                         else:
                             source_family = source_families.get(family_mapping.source_family)
                             member_count = (
@@ -2170,7 +2530,9 @@ def validate_replacement_references(
                         mappings = (
                             (family_mapping.inputs,)
                             if family_mapping.kind == "copy"
-                            else tuple(member.inputs for member in family_mapping.members)
+                            else ()
+                            if family_mapping.kind == "spread"
+                            else tuple(member.inputs for member in family_mapping.expand_members())
                         )
                         for inputs in mappings:
                             for target_input, _ in inputs:
@@ -2259,8 +2621,11 @@ def validate_replacement_references(
                                         f"{family_schema_type} cannot admit "
                                         "every copied source-family suffix",
                                     )
-                        if family_mapping.kind == "members" and family.member_names is not None:
-                            for member in family_mapping.members:
+                        if (
+                            family_mapping.kind in ("members", "indexed")
+                            and family.member_names is not None
+                        ):
+                            for member in family_mapping.expand_members():
                                 if member.suffix not in family.member_names:
                                     add(
                                         member.suffix,
@@ -2269,8 +2634,8 @@ def validate_replacement_references(
                                         f"'{member.suffix}' is not an admitted member name of "
                                         f"family '{target_family}' in {family_schema_type}",
                                     )
-                        if family_mapping.kind == "members":
-                            member_count = len(family_mapping.members)
+                        if family_mapping.kind in ("members", "indexed"):
+                            member_count = len(family_mapping.expand_members())
                             if member_count < family.min_members or (
                                 family.max_members is not None and member_count > family.max_members
                             ):
