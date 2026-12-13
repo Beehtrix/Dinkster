@@ -419,6 +419,7 @@ class EngineProcess:
         process_family: ProcessFamily | None = None,
         bound_endpoint: bool = False,
         entry_signer: Ed25519PrivateKey | None = None,
+        entry_authenticator: Authenticator | None = None,
         browser_binding_path: Path | None = None,
     ) -> None:
         self.command = list(command)
@@ -433,6 +434,7 @@ class EngineProcess:
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
         self.entry_signer = entry_signer
+        self.entry_authenticator = entry_authenticator
         self.browser_binding_path = browser_binding_path
         self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
@@ -473,14 +475,20 @@ class EngineProcess:
             "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
         }
         if self.entry_signer is not None:
+            from dinkster_security.auth import authentication_fingerprint
             from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
-            from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
+            from dinkster_security.forwarding import ENTRY_AUTHENTICATION_ENV, ENTRY_PUBLIC_KEY_ENV
 
-            # Older engines must reject startup, not silently ignore the pin.
-            command.append("--require-entry-authentication")
+            # Older engines must reject startup, not silently ignore the authority check.
+            command.extend(
+                ["--require-entry-authentication", "--require-entry-authentication-match"]
+            )
             environment[ENTRY_PUBLIC_KEY_ENV] = base64.b64encode(
                 self.entry_signer.public_key().public_bytes_raw()
             ).decode("ascii")
+            environment[ENTRY_AUTHENTICATION_ENV] = authentication_fingerprint(
+                self.entry_authenticator
+            )
             if self.browser_binding_path is not None:
                 environment[BROWSER_BINDING_PATH_ENV] = str(self.browser_binding_path.resolve())
         self._process = await asyncio.create_subprocess_exec(
@@ -1186,6 +1194,7 @@ def main() -> None:
         process_family=family,
         bound_endpoint=args.engine_bound_endpoint,
         entry_signer=entry_signer,
+        entry_authenticator=authenticator,
     )
 
     async def serve() -> None:

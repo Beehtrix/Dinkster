@@ -1020,6 +1020,9 @@ def main(argv: list[str] | None = None) -> None:
         "--require-entry-authentication", action="store_true", help=argparse.SUPPRESS
     )
     parser.add_argument(
+        "--require-entry-authentication-match", action="store_true", help=argparse.SUPPRESS
+    )
+    parser.add_argument(
         "--bound-endpoint",
         type=Path,
         help="write the bound-endpoint/1 announcement after acquiring the listener",
@@ -1834,14 +1837,20 @@ def _serve(
     ):
         os.environ.pop(name, None)
     authenticator = configured_authenticator(args, parser)
+    from dinkster_security.auth import authentication_fingerprint
     from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
-    from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
+    from dinkster_security.forwarding import ENTRY_AUTHENTICATION_ENV, ENTRY_PUBLIC_KEY_ENV
 
     entry_public_key = None
     encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
+    entry_authentication = os.environ.pop(ENTRY_AUTHENTICATION_ENV, None)
     browser_binding_path = os.environ.pop(BROWSER_BINDING_PATH_ENV, None)
-    if args.require_entry_authentication and encoded_entry_key is None:
+    if (
+        args.require_entry_authentication or args.require_entry_authentication_match
+    ) and encoded_entry_key is None:
         parser.error("private entry authentication requires a public key")
+    if args.require_entry_authentication_match and entry_authentication is None:
+        parser.error("private entry authentication requires a configuration fingerprint")
     if browser_binding_path is not None and encoded_entry_key is None:
         parser.error("a shared browser binding requires a private entry public key")
     if encoded_entry_key is not None:
@@ -1851,6 +1860,12 @@ def _serve(
                 raise ValueError("invalid public key length")
         except ValueError:
             parser.error("invalid private entry public key")
+        if authenticator is not None and entry_authentication != authentication_fingerprint(
+            authenticator
+        ):
+            parser.error(
+                "private entry authentication does not match loaded project authentication"
+            )
     machine_access = (
         MachineAccessPolicy.from_settings(
             Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()

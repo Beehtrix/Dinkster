@@ -42,6 +42,7 @@ from .forwarding import (
     verify_caller,
 )
 from .machine_access import MACHINE_KEY_PREFIX, MachineAccessPolicy, required_machine_permission
+from .signatures import canonical
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -310,6 +311,11 @@ def authentication_configuration(authenticator: Authenticator | None) -> dict[st
     ):
         return authenticator.native_configuration()
     raise AuthError("unsupported authentication handoff")
+
+
+def authentication_fingerprint(authenticator: Authenticator | None) -> str:
+    """Compare loaded authentication across a private launch without sharing credentials."""
+    return hashlib.sha256(canonical(authentication_configuration(authenticator))).hexdigest()
 
 
 def authenticator_from_configuration(configuration: dict[str, object]) -> Authenticator | None:

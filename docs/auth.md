@@ -6,7 +6,8 @@ receive an implicit `local` principal with the `local` scope and ordinary
 project capabilities. Standalone `dinkster-serve` uses the stored machine-access
 level, or restricts machine permissions to this computer on first use;
 `--machine-access` saves another startup level. A machine key does not bypass
-configured project authentication.
+configured project authentication. A private engine with project authentication
+refuses startup when the entry's loaded authentication differs.
 
 ## Native browser accounts
 

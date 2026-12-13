@@ -398,6 +398,88 @@ def test_station_authentication_covers_management_install_and_ingress_ports(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("entry_authentication", ["missing", "broader", "matching"])
+def test_station_preserves_installation_project_authentication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_authentication: str
+) -> None:
+    from dinkster_security.auth import Principal, StaticBearerAuthenticator, load_authenticator
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "model-settings.json").write_text('{"locations": []}')
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app-data"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    auth = tmp_path / "auth.toml"
+    auth.write_text(
+        'version = 1\n[[tokens]]\ntoken = "engine-reader"\n'
+        'principalId = "reader"\n[tokens.grants]\nproject = ["jobs:read"]\n'
+    )
+    root = tmp_path / "install"
+    root.mkdir()
+    install = InstallDef(
+        name="private",
+        root=root,
+        port=free_port(),
+        autostart=True,
+        engine=(
+            sys.executable,
+            "-m",
+            "dinkster.serve",
+            "--no-default-packs",
+            "--library-root",
+            "",
+            "--auth",
+            str(auth),
+        ),
+    )
+    authenticator = (
+        None
+        if entry_authentication == "missing"
+        else load_authenticator(auth)
+        if entry_authentication == "matching"
+        else StaticBearerAuthenticator(
+            {
+                "engine-reader": Principal(
+                    "reader", {"project": frozenset({"jobs:read", "jobs:submit"})}
+                )
+            }
+        )
+    )
+
+    async def scenario() -> None:
+        station = await start_station(
+            (install,),
+            port=free_port(),
+            authenticator=authenticator,
+            machine_access=MachineAccessPolicy(),
+        )
+        try:
+            entry = station.managed["private"]
+            await wait_for(lambda: entry.link.state in {"ready", "failed"})
+            matching = entry_authentication == "matching"
+            async with aiohttp.ClientSession() as client:
+                response = await client.get(
+                    f"http://127.0.0.1:{install.port}/api/jobs",
+                    headers={}
+                    if authenticator is None
+                    else {"Authorization": "Bearer engine-reader"},
+                )
+                assert response.status == (200 if matching else 503), await response.text()
+                assert entry.link.state == ("ready" if matching else "failed")
+                if matching:
+                    assert (await response.json())["jobs"] == []
+                    anonymous = await client.get(f"http://127.0.0.1:{install.port}/api/jobs")
+                    assert anonymous.status == 401
+        finally:
+            await station.close()
+
+    run_scenario(scenario())
+
+
 def test_station_two_real_engines_share_one_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

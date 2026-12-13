@@ -1131,6 +1131,7 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
             link,
             probe_interval=0.05,
             entry_signer=signer,
+            entry_authenticator=load_authenticator(auth) if signer is not None else None,
         )
         async with aiohttp.ClientSession(headers=headers, middlewares=(forward,)) as client:
 

@@ -15,6 +15,7 @@ from .signatures import sign_envelope, verify_envelope
 
 CALLER_HEADER = "X-Dinkster-Caller"
 ENTRY_PUBLIC_KEY_ENV = "DINKSTER_ENTRY_PUBLIC_KEY"
+ENTRY_AUTHENTICATION_ENV = "DINKSTER_ENTRY_AUTHENTICATION_SHA256"
 _CONTEXT_LIFETIME = 30
 _FORMAT = "dinkster.forwarded-caller/1"
 

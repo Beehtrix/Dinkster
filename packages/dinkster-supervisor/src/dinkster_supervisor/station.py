@@ -310,6 +310,7 @@ async def start_station(
             startup_timeout=startup_timeout,
             bound_endpoint=True,
             entry_signer=entry_signer,
+            entry_authenticator=authenticator,
         )
         managed[install.name] = ManagedInstall(install, link, engine, asyncio.Lock())
 
