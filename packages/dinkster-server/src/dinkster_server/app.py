@@ -3537,6 +3537,9 @@ async def _with_source_document(
 async def handle_submit(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
     body = await _json_body(request)
+    partner_plan_only = body.get("partnerPlanOnly", False)
+    if type(partner_plan_only) is not bool:
+        raise _bad_request("'partnerPlanOnly' must be a boolean")
     principal = principal_for(request)
     scope = resolve_scope(
         principal,
@@ -3650,6 +3653,8 @@ async def handle_submit(request: web.Request) -> web.Response:
     if isinstance(parsed, str):
         raise _bad_request(parsed)
     consented, hinted_sources = parsed
+    if partner_plan_only and consented:
+        raise _bad_request("A partner plan cannot acquire assets")
 
     async def preflight_assets(
         referenced: Mapping[str, str], graph: Graph
@@ -3734,7 +3739,7 @@ async def handle_submit(request: web.Request) -> web.Response:
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
-        if existing is not None and existing.state not in TERMINAL_STATES:
+        if not partner_plan_only and existing is not None and existing.state not in TERMINAL_STATES:
             if (
                 existing.principal_id != principal.principal_id
                 or existing.fingerprint != fingerprint
@@ -3905,6 +3910,13 @@ async def handle_submit(request: web.Request) -> web.Response:
         else:
             preflight_graph = execution_graph
         assert execution.schemas is not None
+        if partner_plan_only:
+            from .partner_runs import partner_call_plan
+
+            return web.json_response(
+                partner_call_plan(preflight_graph, targets, execution.schemas),
+                headers={"Cache-Control": "no-store"},
+            )
         try:
             secret_problems = await request.app[SECRETS_KEY].admission_preflight(
                 principal,

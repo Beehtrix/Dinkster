@@ -4969,6 +4969,451 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
 # -- progressive schema announcement -------------------------------------------
 
 
+def test_partner_plan_reads_fixed_selectors_and_loop_bounds_without_queuing() -> None:
+    from dinkster_graph import AbsentInput
+    from dinkster_schema import ComboWidget, OutputKnownValue
+
+    combo = TypeExpr.concrete("COMBO")
+    integer = TypeExpr.concrete("INT")
+    model = Input("model", combo, default="first", widget=ComboWidget(options=("first", "second")))
+    fixed = NodeSchema(
+        "test.fixed_model",
+        body=(model, Output("value", combo, known_value=OutputKnownValue("model"))),
+    )
+    paid = NodeSchema(
+        "dinkster.remote.nanobanana.image", version=2, body=(model, Output("image", STRING))
+    )
+    schemas = {
+        schema.node_type: schema
+        for schema in (
+            fixed,
+            replace(fixed, node_type="test.computed_model", body=(model, Output("value", combo))),
+            NodeSchema("test.computed_models", body=(Output("values", TypeExpr.list_of(combo)),)),
+            NodeSchema(
+                "test.three_models", body=(Output("values", TypeExpr.list_of(combo), list_count=3),)
+            ),
+            NodeSchema("test.continue", body=(Output("value", TypeExpr.concrete("BOOLEAN")),)),
+            NodeSchema(
+                "test.fixed_count",
+                body=(
+                    Input("count", integer, widget=NumberWidget(max=3)),
+                    Output("value", integer, known_value=OutputKnownValue("count")),
+                ),
+            ),
+            NodeSchema(
+                "test.seed_count",
+                body=(
+                    Input("count", integer, seed=True, widget=NumberWidget(min=0, max=3, step=1)),
+                    Output("value", integer, known_value=OutputKnownValue("count")),
+                ),
+            ),
+            NodeSchema(
+                "dinkster.remote.seedance.video",
+                body=(model, Input("image", STRING, required=False), Output("video", STRING)),
+            ),
+            paid,
+            *SCHEMAS.values(),
+        )
+    }
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(NODES), registry),
+            cache=MemoryLRUCache(1 << 20),
+            on_event=on_event,
+        )
+
+    def mapped(
+        values: object, *, maximum: int | None = None, linked_model: bool = True
+    ) -> RegionNode:
+        return RegionNode(
+            "map",
+            Graph(
+                {
+                    "paid": GraphNode(
+                        paid.node_type,
+                        {"model": Link("$region", "model") if linked_model else "first"},
+                    )
+                }
+            ),
+            ports={"model": combo},
+            inputs={"model": values},
+            element_ports=("model",),
+            outputs={"images": RegionOutput(Link("paid", "image"))},
+            max_iterations=maximum,
+        )
+
+    known = Graph(
+        {
+            "fixed": GraphNode(fixed.node_type, {"model": "second"}),
+            "alias": GraphNode(fixed.node_type, {"model": Link("fixed", "value")}),
+            "paid": GraphNode(paid.node_type, {"model": Link("alias", "value")}),
+            "computed": GraphNode("test.computed_model", {"model": "first"}),
+            "unused": GraphNode(paid.node_type, {"model": Link("computed", "value")}),
+        }
+    )
+    unknown = Graph(
+        {
+            "computed": GraphNode("test.computed_model", {"model": "second"}),
+            "paid": GraphNode(paid.node_type, {"model": Link("computed", "value")}),
+        }
+    )
+    nested = RegionNode(
+        "while",
+        Graph({"inner": mapped(["second", "first"]), "continue": GraphNode("test.continue")}),
+        ports={"state": integer},
+        inputs={"state": 0},
+        state_ports=("state",),
+        outputs={
+            "state": RegionOutput(Link("$region", "state"), "state"),
+            "images": RegionOutput(Link("inner", "images")),
+        },
+        max_iterations=3,
+        continue_source=Link("continue", "value"),
+    )
+    cross = replace(
+        mapped(["second", "first"]),
+        ports={"model": combo, "other": combo},
+        inputs={"model": ["second", "first"], "other": Link("models", "values")},
+        element_ports=("model", "other"),
+        binding="cross",
+    )
+    broadcast = replace(
+        cross, binding="broadcast", inputs={"model": ["second", "first"], "other": ["first"] * 3}
+    )
+    repeat = RegionNode(
+        "repeat",
+        mapped([], linked_model=False).body,
+        ports={"count": integer},
+        inputs={"count": 10**12},
+        count_port="count",
+        outputs={"images": RegionOutput(Link("paid", "image"))},
+    )
+    selected = replace(
+        repeat,
+        inputs={"count": 2},
+        body=Graph(
+            {
+                "paid": GraphNode(paid.node_type, {"model": "second"}),
+                "unused": GraphNode(paid.node_type, {"model": "first"}),
+            }
+        ),
+        outputs={
+            "images": RegionOutput(Link("paid", "image"), "last"),
+            "unused": RegionOutput(Link("unused", "image")),
+        },
+    )
+    seeded = replace(
+        repeat,
+        inputs={"count": 2},
+        body=Graph(
+            {
+                "seed": GraphNode("test.seed_count", {"count": 1}),
+                "inner": replace(repeat, inputs={"count": Link("seed", "value")}),
+            }
+        ),
+        outputs={"images": RegionOutput(Link("inner", "images"))},
+    )
+    changing_state = replace(
+        nested,
+        body=Graph(
+            {
+                "paid": GraphNode(paid.node_type, {"model": Link("$region", "a")}),
+                "computed": GraphNode("test.computed_model", {"model": "second"}),
+                "continue": GraphNode("test.continue"),
+            }
+        ),
+        ports={"a": combo, "b": combo},
+        inputs={"a": "first", "b": "first"},
+        state_ports=("a", "b"),
+        outputs={
+            "a": RegionOutput(Link("$region", "b"), "state"),
+            "b": RegionOutput(Link("computed", "value"), "state"),
+            "images": RegionOutput(Link("paid", "image")),
+        },
+    )
+
+    async def scenario() -> None:
+        authenticator = StubAuthenticator(
+            Principal("runner", {"local": frozenset({"jobs:submit", "jobs:read"})})
+        )
+        client = TestClient(
+            TestServer(create_app(factory, schemas, authenticator=authenticator)),
+            headers={"Authorization": "Bearer accepted"},
+        )
+        await client.start_server()
+        try:
+            cases = [
+                (known, ["paid"], {"paid": ("second", 1)}, []),
+                (Graph({"paid": GraphNode(paid.node_type)}), ["paid"], {"paid": ("first", 1)}, []),
+                (unknown, ["paid"], {}, [("paid", "partner-executed-selector", "model")]),
+                (
+                    Graph({"paid": GraphNode(paid.node_type, {"model": AbsentInput()})}),
+                    ["paid"],
+                    {},
+                    [("paid", "partner-executed-selector", "model")],
+                ),
+                (
+                    Graph(
+                        {
+                            "paid": GraphNode(
+                                paid.node_type,
+                                {"model": "second"},
+                                automatic_inputs=frozenset({"model"}),
+                            )
+                        }
+                    ),
+                    ["paid"],
+                    {},
+                    [("paid", "partner-executed-selector", "model")],
+                ),
+                (
+                    Graph({"map": mapped(["second", "first"])}),
+                    ["map"],
+                    {"map[0]/paid": ("second", 1), "map[1]/paid": ("first", 1)},
+                    [],
+                ),
+                (Graph({"map": mapped([])}), ["map"], {}, []),
+                (
+                    Graph({"map": mapped(["second", "first"], maximum=1)}),
+                    ["map"],
+                    {},
+                    [("map", "partner-invalid-bindings", "")],
+                ),
+                (
+                    Graph({"models": GraphNode("test.three_models"), "map": cross}),
+                    ["map"],
+                    {
+                        f"map[{index}]/paid": ("second" if index < 3 else "first", 1)
+                        for index in range(6)
+                    },
+                    [],
+                ),
+                (
+                    Graph({"map": broadcast}),
+                    ["map"],
+                    {
+                        f"map[{index}]/paid": ("second" if index == 0 else "first", 1)
+                        for index in range(3)
+                    },
+                    [],
+                ),
+                (
+                    Graph(
+                        {
+                            "models": GraphNode("test.three_models"),
+                            "map": replace(cross, binding="zip"),
+                        }
+                    ),
+                    ["map"],
+                    {},
+                    [("map", "partner-invalid-bindings", "")],
+                ),
+                (
+                    Graph({"map": replace(broadcast, inputs={"model": [], "other": ["first"]})}),
+                    ["map"],
+                    {},
+                    [("map", "partner-invalid-bindings", "")],
+                ),
+                (Graph({"repeat": repeat}), ["repeat"], {"repeat[*]/paid": ("first", 10**12)}, []),
+                (
+                    Graph({"outer": seeded}),
+                    ["outer"],
+                    {"outer[*]/inner[*]/paid": ("first", None)},
+                    [("outer/inner", "partner-unbounded-count", "")],
+                ),
+                (
+                    Graph(
+                        {
+                            "outer": replace(
+                                seeded,
+                                body=Graph(
+                                    {
+                                        **seeded.body.nodes,
+                                        "seed": replace(
+                                            seeded.body.nodes["seed"], fixed_seed_inputs=("count",)
+                                        ),
+                                    }
+                                ),
+                            )
+                        }
+                    ),
+                    ["outer"],
+                    {"outer[*]/inner[*]/paid": ("first", 2)},
+                    [],
+                ),
+                (
+                    Graph(
+                        {
+                            "count": GraphNode("test.fixed_count", {"count": 7}),
+                            "repeat": replace(repeat, inputs={"count": Link("count", "value")}),
+                        }
+                    ),
+                    ["repeat"],
+                    {"repeat[*]/paid": ("first", 3)},
+                    [],
+                ),
+                (
+                    Graph(
+                        {
+                            "repeat": replace(
+                                repeat,
+                                inputs={"count": 3},
+                                body=Graph(
+                                    {**repeat.body.nodes, "until": GraphNode("test.continue")}
+                                ),
+                                until_source=Link("until", "value"),
+                            )
+                        }
+                    ),
+                    ["repeat"],
+                    {"repeat[*]/paid": ("first", 3)},
+                    [],
+                ),
+                (
+                    Graph(
+                        {
+                            "repeat": selected,
+                            "consume": GraphNode(
+                                "test.splitter", {"text": Link("repeat", "images")}
+                            ),
+                        }
+                    ),
+                    ["consume"],
+                    {"repeat[*]/paid": ("second", 2)},
+                    [],
+                ),
+                (
+                    Graph(
+                        {
+                            "models": GraphNode("test.computed_models"),
+                            "map": mapped(Link("models", "values"), linked_model=False),
+                        }
+                    ),
+                    ["map"],
+                    {"map[*]/paid": ("first", None)},
+                    [("map", "partner-unbounded-count", "")],
+                ),
+                (
+                    Graph(
+                        {
+                            "models": GraphNode("test.computed_models"),
+                            "map": mapped(Link("models", "values"), maximum=4, linked_model=False),
+                        }
+                    ),
+                    ["map"],
+                    {"map[*]/paid": ("first", 4)},
+                    [],
+                ),
+                (
+                    Graph({"outer": nested}),
+                    ["outer"],
+                    {
+                        "outer[*]/inner[0]/paid": ("second", 3),
+                        "outer[*]/inner[1]/paid": ("first", 3),
+                    },
+                    [],
+                ),
+                (
+                    Graph({"outer": changing_state}),
+                    ["outer"],
+                    {},
+                    [("outer/paid", "partner-executed-selector", "model")],
+                ),
+                (
+                    Graph(
+                        {
+                            "outer": replace(
+                                changing_state,
+                                outputs={
+                                    **changing_state.outputs,
+                                    "b": RegionOutput(Link("$region", "b"), "state"),
+                                },
+                            )
+                        }
+                    ),
+                    ["outer"],
+                    {"outer[*]/paid": ("first", 3)},
+                    [],
+                ),
+            ]
+            for graph, targets, expected, expected_problems in cases:
+                response = await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "c1",
+                        "jobId": "plan",
+                        "graph": graph_to_wire(graph),
+                        "targets": targets,
+                        "partnerPlanOnly": True,
+                    },
+                )
+                assert response.status == 200, await response.text()
+                assert response.headers["Cache-Control"] == "no-store"
+                plan = await response.json()
+                assert {
+                    call["path"]: (call["inputs"]["model"], call["maxInvocations"])
+                    for call in plan["calls"]
+                } == expected, plan
+                assert [
+                    (problem["nodeId"], problem["code"], problem["inputId"])
+                    for problem in plan["problems"]
+                ] == expected_problems, plan
+                assert client.app[STATE_KEY].queue.get("c1", "plan") is None
+
+            frame = Graph(
+                {
+                    "image": GraphNode("test.echo", {"text": "frame"}),
+                    "video": GraphNode(
+                        "dinkster.remote.seedance.video",
+                        {"model": "second", "image": Link("image", "out")},
+                    ),
+                }
+            )
+            body = {
+                "clientId": "c1",
+                "jobId": "plan",
+                "graph": graph_to_wire(frame),
+                "targets": ["video"],
+                "partnerPlanOnly": True,
+            }
+            response = await client.post("/api/jobs", json=body)
+            assert response.status == 200, await response.text()
+            plan = await response.json()
+            assert plan["calls"][0]["providedInputs"] == {"image": True}
+            assert plan["problems"] == []
+            for changes in ({"partnerPlanOnly": "true"}, {"acquireAssets": ["blake3:" + "a" * 64]}):
+                response = await client.post("/api/jobs", json={**body, **changes})
+                assert response.status == 400, await response.text()
+            authenticator.principal = Principal("reader", {"local": frozenset({"jobs:read"})})
+            response = await client.post("/api/jobs", json=body)
+            assert response.status == 403
+            assert client.app[STATE_KEY].queue.get("c1", "plan") is None
+            authenticator.principal = Principal(
+                "runner", {"local": frozenset({"jobs:submit", "jobs:read"})}
+            )
+            response = await client.post(
+                "/api/jobs",
+                json={
+                    **body,
+                    "jobId": "ordinary",
+                    "graph": graph_to_wire(echo_graph("unchanged")),
+                    "targets": ["s"],
+                    "partnerPlanOnly": False,
+                },
+            )
+            assert response.status == 202, await response.text()
+            assert (await poll_job(client, "ordinary"))["state"] == "completed"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 async def poll_job(client: TestClient, job_id: str) -> dict[str, object]:
     async with asyncio.timeout(5):
         while True:
