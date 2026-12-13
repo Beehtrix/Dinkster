@@ -988,6 +988,8 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["disabled"] = _formula_to_wire(spec.disabled)
     if spec.disabled_reason:
         entry["disabledReason"] = _formula_to_wire(spec.disabled_reason)
+    if spec.value_note:
+        entry["valueNote"] = _formula_to_wire(spec.value_note)
     if spec.on_edit:
         entry["onEdit"] = _steps_to_wire(spec.on_edit, wire_version)
     if isinstance(spec.automatic, body.Upstream):
@@ -1317,6 +1319,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("readOnly", None)
         entry.pop("disabled", None)
         entry.pop("disabledReason", None)
+        entry.pop("valueNote", None)
         entry.pop("automaticFallbackSafe", None)
         # A lookup's name and arguments, or the setting found upstream, join no
         # signature; the value given does, as a stored value.
@@ -1685,6 +1688,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "readOnly",
     "disabled",
     "disabledReason",
+    "valueNote",
     "onEdit",
     "automatic",
     "automaticFallbackSafe",
@@ -1769,6 +1773,7 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         disabled_reason=_text_or_formula_from_wire(
             entry.get("disabledReason", ""), "input.disabledReason"
         ),
+        value_note=_text_or_formula_from_wire(entry.get("valueNote", ""), "input.valueNote"),
         after_run=None
         if "afterRun" not in entry
         else cast("AfterRunMode", _expect_str(entry["afterRun"], "input.afterRun")),

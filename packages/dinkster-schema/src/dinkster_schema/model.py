@@ -1723,6 +1723,9 @@ class Input:
     automatic_fallback_safe: bool = False
     """The runtime default safely handles facts only available during execution."""
 
+    value_note: TextOrFormula = ""
+    """Presentation-only explanation of the known incoming value in the field's facts box."""
+
     def __post_init__(self) -> None:
         if type(self.secret) is not bool:
             raise ValueError(f"input {self.id}: secret must be a bool")
@@ -1773,6 +1776,7 @@ class Input:
         check_flag_or_formula(self.read_only, f"input {self.id} read_only")
         check_flag_or_formula(self.disabled, f"input {self.id} disabled")
         check_text_or_formula(self.disabled_reason, f"input {self.id} disabled_reason")
+        check_text_or_formula(self.value_note, f"input {self.id} value_note")
         check_automatic(self)
         if type(self.automatic_fallback_safe) is not bool or (
             self.automatic_fallback_safe and not isinstance(self.automatic, Formula)

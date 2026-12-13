@@ -1965,6 +1965,7 @@ def _own_fields(
                     "placeholder",
                     "member_label",
                     "disabled_reason",
+                    "value_note",
                     "message",
                 },
             )

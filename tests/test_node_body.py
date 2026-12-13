@@ -446,7 +446,14 @@ def test_text_formula_fallbacks_round_trip_without_changing_execution_identity()
     string = TypeExpr.concrete("STRING")
     hint = Formula("'Describe the ' + subject", fallback="Describe the picture")
     subject = Input("subject", string, default="cat")
-    prompt = Input("prompt", string, default="", label=hint, widget=StringWidget(placeholder=hint))
+    prompt = Input(
+        "prompt",
+        string,
+        default="",
+        label=hint,
+        widget=StringWidget(placeholder=hint),
+        value_note=hint,
+    )
     schema = NodeSchema(
         "test.hint",
         body=(subject, prompt, Note("summary", hint), Button("clear", hint, (Reset("prompt"),))),
@@ -456,6 +463,7 @@ def test_text_formula_fallbacks_round_trip_without_changing_execution_identity()
     expected = {"formula": "'Describe the ' + subject", "fallback": "Describe the picture"}
     rows = cast("list[dict[str, Any]]", wire["body"])
     assert rows[1]["widget"]["placeholder"] == expected
+    assert rows[1]["valueNote"] == expected
     assert (
         rows[1]["label"] == rows[2]["text"] == rows[3]["label"] == wire["titleSuffix"] == expected
     )
