@@ -1444,7 +1444,7 @@ def main() -> None:
 
         try:
             if args.activation_journal is not None:
-                from .environment_state import EnvironmentError, Journal, write_document
+                from .environment_state import EnvironmentError, Journal
 
                 journal = Journal.read(args.activation_journal)
                 if (
@@ -1491,15 +1491,18 @@ def main() -> None:
                         for row in journal.bindings
                     ),
                 ).write(args.activation_journal)
-                # Recovery can find the owned listener even if its launcher exits now.
-                write_document(
-                    args.process_state / "listener.json",
-                    {"instance": args.instance, "port": port},
-                )
             elif public_listener is not None and public_listener != PublicListener():
                 listeners = bind_listeners(args.port)
             if not listeners:
                 listeners = bind_listeners(args.port)
+            if args.process_state is not None:
+                from .environment_state import write_document
+
+                # Native launchers discover the held port, including a port-zero launch.
+                write_document(
+                    args.process_state / "listener.json",
+                    {"instance": args.instance, "port": listeners[0].getsockname()[1]},
+                )
             engine.frontend_listener_origins = listener_origins(
                 public_listener.addresses if public_listener else (args.host,),
                 listeners[0].getsockname()[1],

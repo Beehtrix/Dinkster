@@ -628,7 +628,7 @@ def test_machine_access_startup_preserves_project_authentication(
             "--host",
             "0.0.0.0",
             "--port",
-            str(port),
+            "0",
             "--engine-bound-endpoint",
             "--",
             *command,
@@ -637,7 +637,17 @@ def test_machine_access_startup_preserves_project_authentication(
     error: BaseException | None = None
 
     async def scenario() -> None:
-        base = f"http://127.0.0.1:{port}"
+        bound_port = port
+        if supervised:
+            async with asyncio.timeout(60):
+                while not (lifecycle / "listener.json").exists():
+                    assert process.poll() is None, "supervisor died before publishing its listener"
+                    await asyncio.sleep(0.05)
+            binding = json.loads((lifecycle / "listener.json").read_text())
+            assert binding["instance"] == "startup-test"
+            bound_port = binding["port"]
+            assert isinstance(bound_port, int) and 0 < bound_port <= 65535
+        base = f"http://127.0.0.1:{bound_port}"
         async with aiohttp.ClientSession() as client:
             async with asyncio.timeout(60):
                 while True:
