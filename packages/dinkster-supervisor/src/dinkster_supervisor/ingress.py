@@ -663,6 +663,7 @@ def create_ingress_app(
     principal_permissions: PrincipalPermissionStore | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    user_session_freshness_seconds: float = 600,
 ) -> web.Application:
     if not members or primary not in members:
         raise ValueError("ingress members must be non-empty and contain the primary")
@@ -711,6 +712,7 @@ def create_ingress_app(
             permission_store=principal_permissions,
             forward_to=forward_to,
             machine_access=machine_access,
+            user_session_freshness_seconds=user_session_freshness_seconds,
         )
     app.router.add_get("/supervisor/status", _status)
     app.router.add_route(
