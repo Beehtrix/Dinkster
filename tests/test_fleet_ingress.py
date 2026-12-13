@@ -453,6 +453,99 @@ def test_exact_primary_and_local_route_matrix(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("boundary", ["admission", "response", "stream"])
+@pytest.mark.parametrize("replacement", ["url", "instance"])
+def test_ingress_does_not_follow_a_replaced_member(
+    tmp_path: Path, boundary: str, replacement: str
+) -> None:
+    from dinkster_security.auth import LOCAL_PRINCIPAL, Principal, StaticBearerAuthenticator
+
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        received: list[str] = []
+
+        class HeldAuthenticator(StaticBearerAuthenticator):
+            async def authenticate(self, token: str) -> Principal | None:
+                if boundary == "admission":
+                    entered.set()
+                    await release.wait()
+                return await super().authenticate(token)
+
+        def engine(name: str) -> web.Application:
+            app = web.Application()
+
+            async def nodes(request: web.Request) -> web.StreamResponse:
+                received.append(name)
+                if boundary == "stream":
+                    response = web.StreamResponse()
+                    await response.prepare(request)
+                    await response.write(b"first")
+                    entered.set()
+                    await release.wait()
+                    await response.write(b"tail")
+                    return response
+                if boundary == "response":
+                    entered.set()
+                    await release.wait()
+                return web.json_response({"engine": name})
+
+            app.router.add_get("/api/nodes", nodes)
+            return app
+
+        servers = [TestServer(engine(name)) for name in ("original", "replacement")]
+        for server in servers:
+            await server.start_server()
+        link = EngineLink(state="ready", base_url=str(servers[0].make_url("")), instance="original")
+        store = LeaseStore(tmp_path / "fleet.sqlite3")
+        await store.initialize()
+        client = TestClient(
+            TestServer(
+                create_ingress_app(
+                    {"member": IngressMember("member", link)},
+                    "member",
+                    store,
+                    authenticator=HeldAuthenticator({"reader": LOCAL_PRINCIPAL}),
+                )
+            )
+        )
+        await client.start_server()
+        try:
+            pending = asyncio.create_task(
+                client.get("/api/nodes", headers={"Authorization": "Bearer reader"})
+            )
+            async with asyncio.timeout(10):
+                await entered.wait()
+                if boundary == "stream":
+                    streaming = await pending
+                    assert streaming.status == 200
+                    assert await streaming.content.readexactly(5) == b"first"
+                if replacement == "url":
+                    link.base_url = str(servers[1].make_url(""))
+                else:
+                    link.instance = "replacement"
+                release.set()
+                response = await pending
+                if boundary == "stream":
+                    with pytest.raises(aiohttp.ClientPayloadError):
+                        await response.read()
+                else:
+                    assert response.status == 409, await response.text()
+            assert received == ([] if boundary == "admission" else ["original"])
+            fresh = await client.get("/api/nodes", headers={"Authorization": "Bearer reader"})
+            assert fresh.status == 200
+            if boundary == "stream":
+                assert await fresh.read() == b"firsttail"
+            else:
+                assert (await fresh.json())["engine"] == (
+                    "replacement" if replacement == "url" else "original"
+                )
+        finally:
+            release.set()
+            await _close(client, servers)
+
+    run_scenario(scenario())
+
+
 def test_malformed_accepted_wire_and_removed_owner_fail_closed(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = web.Application()
@@ -573,6 +666,9 @@ def test_ws_verbatim_filter_serialized_bounded_merge_and_member_reconnect(tmp_pa
                 await ws.send_str('{"jobRef":"member-job","kind":"state"}')
                 header = b'{"jobRef":"binary-job"}'
                 await ws.send_bytes(len(header).to_bytes(4, "big") + header + b"payload")
+            else:
+                async for _ in ws:
+                    pass
             await ws.close()
             return ws
 
@@ -604,6 +700,11 @@ def test_ws_verbatim_filter_serialized_bounded_merge_and_member_reconnect(tmp_pa
             assert '{"kind":"broadcast"}' not in received
             assert {f"burst-{index}" for index in range(96)} <= set(received)
             assert not ws.closed
+            client.server.app[ingress_module.MEMBERS_KEY]["alpha"].link.instance = "replacement"
+            async with asyncio.timeout(10):
+                closed = await ws.receive()
+            assert closed.type == WSMsgType.CLOSE
+            assert closed.data == WSCloseCode.POLICY_VIOLATION
             await ws.close()
         finally:
             await _close(client, servers)

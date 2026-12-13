@@ -43,6 +43,10 @@ MEMBERS_KEY: web.AppKey[Mapping[str, IngressMember]] = web.AppKey("ingress_membe
 PRIMARY_KEY: web.AppKey[str] = web.AppKey("ingress_primary")
 STORE_KEY: web.AppKey[LeaseStore] = web.AppKey("ingress_store")
 SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("ingress_session")
+DESTINATIONS_KEY: web.RequestKey[dict[str, tuple[str, str | None]]] = web.RequestKey(
+    "ingress_destinations"
+)
+USED_DESTINATIONS_KEY: web.RequestKey[set[str]] = web.RequestKey("ingress_used_destinations")
 
 _HOP_BY_HOP = frozenset(
     {
@@ -120,15 +124,30 @@ def _member_or_response(request: web.Request, owner: str) -> IngressMember | web
     return member
 
 
-async def _request_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
+def _destination(request: web.Request, owner: str) -> str:
+    captured = request[DESTINATIONS_KEY][owner]
+    link = request.app[MEMBERS_KEY][owner].link
+    if (link.base_url, link.instance) != captured:
+        raise web.HTTPConflict(text="ingress destination changed during request")
+    request[USED_DESTINATIONS_KEY].add(owner)
+    return captured[0]
+
+
+def _check_destinations(request: web.Request) -> None:
+    for owner in request[USED_DESTINATIONS_KEY]:
+        _destination(request, owner)
+
+
+async def _request_headers(
+    request: web.Request, owner: str, *, target: str | None = None
+) -> dict[str, str]:
     from dinkster_security.auth import forwarding_headers
 
+    _destination(request, owner)
     hop_by_hop = _hop_by_hop_names(request.headers.items())
-    return {
-        name: value
-        for name, value in (await forwarding_headers(request, target=target)).items()
-        if not _is_hop_by_hop(name, hop_by_hop)
-    }
+    headers = await forwarding_headers(request, target=target)
+    _destination(request, owner)
+    return {name: value for name, value in headers.items() if not _is_hop_by_hop(name, hop_by_hop)}
 
 
 def _hop_by_hop_names(headers: Iterable[tuple[str, str]]) -> frozenset[str]:
@@ -168,8 +187,8 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
     try:
         async with request.app[SESSION_KEY].request(
             request.method,
-            URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-            headers=await _request_headers(request),
+            URL(_destination(request, owner) + request.rel_url.raw_path_qs, encoded=True),
+            headers=await _request_headers(request, owner),
             data=request.content if request.body_exists else None,
             allow_redirects=False,
         ) as upstream:
@@ -179,18 +198,22 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
                 if name.lower() != "content-length" and not _is_hop_by_hop(name, hop_by_hop):
                     response.headers.add(name, value)
             await require_current_forwarding_authority(request)
+            _check_destinations(request)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
                 await require_current_forwarding_authority(request)
+                _check_destinations(request)
                 await response.write(chunk)
             await response.write_eof()
             return response
-    except (TimeoutError, aiohttp.ClientError, ConnectionResetError):
+    except (TimeoutError, aiohttp.ClientError, ConnectionResetError, web.HTTPConflict) as exc:
         if response is not None and response.prepared:
             response.force_close()
             if request.transport is not None:
                 request.transport.close()
             return response
+        if isinstance(exc, web.HTTPConflict):
+            raise
         return _not_ready(member)
 
 
@@ -202,8 +225,8 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
     try:
         async with request.app[SESSION_KEY].request(
             request.method,
-            URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-            headers=await _request_headers(request),
+            URL(_destination(request, owner) + request.rel_url.raw_path_qs, encoded=True),
+            headers=await _request_headers(request, owner),
             data=body,
             allow_redirects=False,
         ) as upstream:
@@ -322,8 +345,8 @@ async def _aggregate(request: web.Request) -> web.Response:
         try:
             async with asyncio.timeout(_FANOUT_TIMEOUT):
                 async with request.app[SESSION_KEY].get(
-                    URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
-                    headers=await _request_headers(request),
+                    URL(_destination(request, owner) + request.rel_url.raw_path_qs, encoded=True),
+                    headers=await _request_headers(request, owner),
                     allow_redirects=False,
                 ) as response:
                     if response.status != 200:
@@ -415,10 +438,10 @@ async def _history_member_page(
             params.pop("cursor", None)
         else:
             params["cursor"] = upstream_cursor
-        url = URL(member.link.base_url + "/api/history").with_query(params)
+        url = URL(_destination(request, member.owner_id) + "/api/history").with_query(params)
         async with request.app[SESSION_KEY].get(
             url,
-            headers=await _request_headers(request, target=url.raw_path_qs),
+            headers=await _request_headers(request, member.owner_id, target=url.raw_path_qs),
             allow_redirects=False,
         ) as response:
             if response.status != 200:
@@ -570,13 +593,17 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                 delay = min(delay * 2, _RECONNECT_MAX)
                 continue
             try:
-                url = member.link.base_url.replace("http://", "ws://").replace("https://", "wss://")
+                url = (
+                    _destination(request, name)
+                    .replace("http://", "ws://")
+                    .replace("https://", "wss://")
+                )
                 async with request.app[SESSION_KEY].ws_connect(
                     URL(url + request.rel_url.raw_path_qs, encoded=True),
                     headers={
-                        name: value
-                        for name, value in (await _request_headers(request)).items()
-                        if not name.lower().startswith("sec-websocket-")
+                        header: value
+                        for header, value in (await _request_headers(request, name)).items()
+                        if not header.lower().startswith("sec-websocket-")
                     },
                     max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES,
                 ) as upstream:
@@ -607,6 +634,9 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                         return
                 if time.monotonic() - connected_at >= _RECONNECT_STABLE_AFTER:
                     delay = _RECONNECT_INITIAL
+            except web.HTTPConflict:
+                await downstream.close(code=WSCloseCode.POLICY_VIOLATION)
+                return
             except (TimeoutError, aiohttp.ClientError):
                 pass
             await asyncio.sleep(_reconnect_delay(delay))
@@ -616,16 +646,31 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
         while not downstream.closed:
             binary, data = await queue.get()
             await require_current_forwarding_authority(request)
+            try:
+                _check_destinations(request)
+            except web.HTTPConflict:
+                await downstream.close(code=WSCloseCode.POLICY_VIOLATION)
+                return
             if binary:
                 await downstream.send_bytes(cast("bytes", data))
             else:
                 await downstream.send_str(cast("str", data))
+
+    async def watch_destinations() -> None:
+        while not downstream.closed:
+            try:
+                _check_destinations(request)
+            except web.HTTPConflict:
+                await downstream.close(code=WSCloseCode.POLICY_VIOLATION)
+                return
+            await asyncio.sleep(1)
 
     tasks = [
         asyncio.create_task(reader(name, member))
         for name, member in request.app[MEMBERS_KEY].items()
     ]
     tasks.append(asyncio.create_task(writer()))
+    tasks.append(asyncio.create_task(watch_destinations()))
     try:
         async for _ in downstream:
             pass
@@ -688,6 +733,23 @@ def create_ingress_app(
     app.cleanup_ctx.append(_session)
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
+
+    @web.middleware
+    async def pin_destinations(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        request[DESTINATIONS_KEY] = {
+            owner: (member.link.base_url, member.link.instance)
+            for owner, member in app[MEMBERS_KEY].items()
+        }
+        request[USED_DESTINATIONS_KEY] = set()
+        response = await handler(request)
+        if not response.prepared:
+            _check_destinations(request)
+        return response
+
+    app.middlewares.append(pin_destinations)
     if forward_to is not None:
 
         @web.middleware
