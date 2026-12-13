@@ -61,6 +61,7 @@ from ._temporal import (
     temporal_audio_frames,
     temporal_extract_audio,
     temporal_timed_frames,
+    temporal_video_facts,
     temporal_video_frames,
 )
 from .formats import encoded_diagnostics
@@ -1063,7 +1064,7 @@ def disassemble_video(
         if not arrays:
             raise ValueError("video selection contains no frames")
         duration = measured_end
-        rate = cast("Fraction | None", facts["fps"])
+        rate = cast("Fraction | None", temporal_video_facts(value)["fps"])
         if rate is None:
             if duration <= 0:
                 raise ValueError("decoded VIDEO has no usable timing information")
@@ -1717,7 +1718,7 @@ def save_video_stream(
     mux_options = {"movflags": "use_metadata_tags"} if kind in ("mp4", "mov") else {}
     plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value)
     _validate_concat(plan, video_only=complete_audio is not None)
-    facts = effective_video_facts(value)
+    facts = temporal_video_facts(value) if temporal_mode else effective_video_facts(value)
     unchanged = (
         not temporal_mode
         and len(plan) == 1

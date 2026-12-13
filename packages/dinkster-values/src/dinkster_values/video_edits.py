@@ -555,7 +555,13 @@ def effective_video_facts(
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")
-            indices, rate, _, _ = frame_window(cast(int, count), rate, mapping(edit[op], "frames"))
+            params = mapping(edit[op], "frames")
+            if count_kind != "header" and seconds(params.get("fps", 0), "fps") == 0:
+                # Estimated counts cannot reject an ordinal window before the decoder runs.
+                start = integer(params.get("start_frame", 0), "start frame", 0)
+                requested = integer(params.get("frame_count", 0), "frame count", 0)
+                count = max(cast(int, count), start + max(1, requested))
+            indices, rate, _, _ = frame_window(cast(int, count), rate, params)
             count = len(indices)
             length = Fraction(count) / rate
             constant_rate = True
