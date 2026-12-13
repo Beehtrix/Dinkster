@@ -35,6 +35,7 @@ from dinkster_values.image_edits import (
     EditedMask,
     EditedMedia,
     VideoFileSource,
+    VideoRecipeSource,
 )
 from dinkster_values.limits import MEDIA_ARRAY_ASSET_LIMIT_BYTES, MEDIA_INLINE_LIMIT
 
@@ -135,9 +136,11 @@ def bind_media_value(
 
     active_resolver = resolver_from_env() if resolver is None else resolver
     source = obj.source
-    new_source: VideoFileSource | ArrayPixelSource = source
+    new_source: VideoFileSource | ArrayPixelSource | VideoRecipeSource = source
 
-    if isinstance(source, VideoFileSource):
+    if isinstance(source, VideoRecipeSource):
+        new_source = source.bind(lambda wire: AssetRef.from_wire(wire, active_resolver))
+    elif isinstance(source, VideoFileSource):
         if source.is_asset_backed:
             new_source = source.bind(lambda wire: AssetRef.from_wire(wire, active_resolver))
     else:

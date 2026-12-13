@@ -154,6 +154,107 @@ def color_space_label(transfer: int) -> str:
     return {1: "sRGB", 13: "sRGB", 18: "HDR", 16: "HDR PQ"}.get(transfer, "unknown")
 
 
+def _constant_bmff_clock(data: MediaBuffer, track_id: int, probe: dict[str, object]) -> bool:
+    """Prove a uniform presentation clock from sample tables, without reading packets."""
+    for kind, movie_start, movie_end in bmff_boxes(data, 0, len(data)):
+        if kind != b"moov":
+            continue
+        for kind, start, end in bmff_boxes(data, movie_start, movie_end):
+            if kind != b"trak":
+                continue
+            track = {k: (s, e) for k, s, e in bmff_boxes(data, start, end)}
+            if b"tkhd" not in track or b"mdia" not in track:
+                continue
+            header, header_end = track[b"tkhd"]
+            if header_end - header < 84 or data[header] not in (0, 1):
+                return False
+            if data[header] == 1 and header_end - header < 96:
+                return False
+            if (
+                struct.unpack_from(">I", data, header + (20 if data[header] == 1 else 12))[0]
+                != track_id
+            ):
+                continue
+            boxes = track
+            for child in (b"mdia", b"minf", b"stbl"):
+                if child not in boxes:
+                    return False
+                boxes = {k: (s, e) for k, s, e in bmff_boxes(data, *boxes[child])}
+            if b"stts" not in boxes:
+                return False
+            start, end = boxes[b"stts"]
+            if end - start != 16 or struct.unpack_from(">I", data, start + 4)[0] != 1:
+                return False
+            count, delta = struct.unpack_from(">II", data, start + 8)
+            tick = cast(Fraction, probe["time_base"])
+            rate = cast(Fraction, probe["fps"])
+            if not count or not delta or count != probe["frame_count"] or delta * tick * rate != 1:
+                return False
+            spans: list[tuple[int, int]] = [(0, count * delta)]
+            if b"ctts" in boxes:
+                start, end = boxes[b"ctts"]
+                if end - start < 8 or data[start] not in (0, 1):
+                    return False
+                entries = struct.unpack_from(">I", data, start + 4)[0]
+                if end - start != 8 + entries * 8:
+                    return False
+                spans = []
+                cursor = 0
+                for entry in range(entries):
+                    length, offset = struct.unpack_from(
+                        ">Ii" if data[start] == 1 else ">II", data, start + 8 + entry * 8
+                    )
+                    spans.append((cursor + offset, cursor + offset + length * delta))
+                    cursor += length * delta
+                if cursor != count * delta:
+                    return False
+                spans.sort()
+            first = spans[0][0]
+            cursor = first
+            for start, end in spans:
+                if start != cursor or (end - start) % delta:
+                    return False
+                cursor = end
+            media_start = 0
+            if b"edts" in track:
+                edits = {k: (s, e) for k, s, e in bmff_boxes(data, *track[b"edts"])}
+                if b"elst" not in edits:
+                    return False
+                start, end = edits[b"elst"]
+                if end - start < 20:
+                    return False
+                version = data[start]
+                if version not in (0, 1) or end - start != (28 if version else 20):
+                    return False
+                if struct.unpack_from(">I", data, start + 4)[0] != 1:
+                    return False
+                _, media_start, speed, fraction = struct.unpack_from(
+                    ">Qqhh" if version else ">Iihh", data, start + 8
+                )
+                if media_start < 0 or (speed, fraction) != (1, 0):
+                    return False
+            return (first - media_start) * tick == probe[
+                "start_time"
+            ] and count * delta * tick == probe["duration"]
+    return False
+
+
+def video_has_constant_frame_clock(
+    source: bytes | VideoSource | Path | BinaryIO, probe: dict[str, object]
+) -> bool:
+    """Recognize exact MP4/MOV clocks; other sources still need timestamp counting."""
+    import av
+
+    if probe["container"] not in ("mp4", "mov") or not probe["fps"] or not probe["time_base"]:
+        return False
+    with open_video_source(source) as handle, av.open(handle) as container:
+        track_id = container.streams.video[0].id
+        if isinstance(handle, io.BytesIO):
+            return _constant_bmff_clock(handle.getvalue(), track_id, probe)
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _constant_bmff_clock(data, track_id, probe)
+
+
 def probe_video(
     source: bytes | VideoSource | Path | BinaryIO, *, exact_frames: bool = False
 ) -> dict[str, object]:
