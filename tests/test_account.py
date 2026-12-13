@@ -46,6 +46,7 @@ from dinkster_server.auth import (
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
 from dinkster_supervisor.home import Home, create_home_app
+from dinkster_supervisor.station_process import NativeStationProcess
 from dinkster_supervisor.supervisor import EngineLink, EngineProcess, create_supervisor_app
 
 from dinkster.account import (
@@ -1279,8 +1280,9 @@ def test_browser_account_native_flow_cancel_profile_and_local_logout(
 
 
 @pytest.mark.parametrize("replace_account", [False, True])
+@pytest.mark.parametrize("native_authority", [False, True])
 def test_browser_account_sign_in_and_logout_cross_engine_process(
-    identity, tmp_path, monkeypatch, replace_account
+    identity, tmp_path, monkeypatch, replace_account, native_authority
 ):
     home = tmp_path / "home"
     home.mkdir()
@@ -1300,31 +1302,43 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
         signer = Ed25519PrivateKey.generate()
         binding_path = tmp_path / "browser.sqlite"
         link = EngineLink()
-        engine = EngineProcess(
-            [
-                sys.executable,
-                "-m",
-                "dinkster.serve",
-                "--no-default-packs",
-                "--install-root",
-                "",
-                "--library-root",
-                "",
-                "--account-root",
-                str(tmp_path / "account"),
-                "--account-identity-base",
-                identity["base"],
-                "--remote-catalog-base",
-                identity["base"],
-                "--remote-gateway-base",
-                identity["base"],
-            ],
-            link,
-            bound_endpoint=True,
-            entry_signer=signer,
-            browser_binding_path=binding_path,
+        command = [
+            sys.executable,
+            "-m",
+            "dinkster.serve",
+            "--no-default-packs",
+            "--install-root",
+            "",
+            "--library-root",
+            "",
+            "--account-root",
+            str(tmp_path / "account"),
+            "--account-identity-base",
+            identity["base"],
+            "--remote-catalog-base",
+            identity["base"],
+            "--remote-gateway-base",
+            identity["base"],
+        ]
+        engine = (
+            NativeStationProcess(command, link, signer)
+            if native_authority
+            else EngineProcess(
+                command,
+                link,
+                bound_endpoint=True,
+                entry_signer=signer,
+                browser_binding_path=binding_path,
+            )
         )
-        entry = create_supervisor_app(link, forward_to=signer, browser_binding_path=binding_path)
+        entry = create_supervisor_app(
+            link,
+            forward_to=signer,
+            browser_binding_path=None if native_authority else binding_path,
+            native_resolver=engine.resolve_native
+            if isinstance(engine, NativeStationProcess)
+            else None,
+        )
         try:
             await engine.start()
             async with asyncio.timeout(30):
@@ -1332,6 +1346,20 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                     await asyncio.sleep(0.05)
             assert link.state == "ready", link.detail
             async with TestClient(TestServer(entry)) as client, ClientSession() as other:
+                for method, path in (
+                    ("DELETE", "/api/account/sign-in"),
+                    ("POST", "/api/account/sign-out"),
+                ):
+                    pending = await client.post("/api/account/sign-in", json={})
+                    assert pending.status == 202, await pending.text()
+                    unowned_cancel = await other.request(method, client.make_url(path), json={})
+                    assert unowned_cancel.status == 403, await unowned_cancel.text()
+                    cancelled = await client.request(method, path, json={})
+                    assert cancelled.status == 200, await cancelled.text()
+                    assert (await cancelled.json())["signedIn"] is False
+                    idle = await client.get("/api/account")
+                    assert idle.status == 200, await idle.text()
+                    assert (await idle.json())["signIn"]["state"] == "idle"
                 started = await client.post("/api/account/sign-in", json={})
                 assert started.status == 202, await started.text()
                 fields = parse_qs(urlsplit((await started.json())["authorizationUrl"]).query)
@@ -1353,15 +1381,16 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                         response = await client.get("/api/account")
                         assert response.status == 200, await response.text()
                         document = await response.json()
-                        if document["signIn"]["state"] != "pending":
+                        if document["signedIn"] or document["signIn"]["state"] == "failed":
                             break
                         await asyncio.sleep(0.01)
-                assert document["signedIn"] is True
+                assert document["signedIn"] is True, document["signIn"]
                 assert document["profile"]["displayName"] == "Test Person"
                 cookie = client.session.cookie_jar.filter_cookies(client.make_url("/"))[
                     "dinkster_account"
                 ].value
-                assert cookie.encode() not in binding_path.read_bytes()
+                if not native_authority:
+                    assert cookie.encode() not in binding_path.read_bytes()
                 unbound = await other.get(client.make_url("/api/account"))
                 assert (await unbound.json())["signedIn"] is False
                 direct = await other.get(link.base_url + "/api/account")
@@ -1380,6 +1409,8 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                     for thread in threads:
                         await asyncio.to_thread(thread.join, 5)
                     engine.command.extend(["--account-root", str(replacement.install_root)])
+                    if native_authority:
+                        await engine.close()
                 await engine.restart()
                 async with asyncio.timeout(30):
                     while link.state not in {"ready", "failed"}:
@@ -1404,6 +1435,8 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
                 assert stale.status == 401
         finally:
             await engine.close()
+            if isinstance(engine, NativeStationProcess):
+                await engine.cleanup()
 
     run_scenario(scenario())
 
