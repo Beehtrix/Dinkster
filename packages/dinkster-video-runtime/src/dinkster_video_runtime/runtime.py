@@ -1125,6 +1125,37 @@ def disassemble_video(
                 "bit_depth": probe["bit_depth"],
                 "color_space": probe["color_space"],
             }
+        if (
+            deferred
+            and "complete_audio" not in value
+            and not has_temporal_edits(value, include_frames=False)
+        ):
+            clips = [value]
+            for clip in clips:
+                for edit in cast(list[Mapping[str, object]], clip["edits"]):
+                    clips.extend(cast(list[dict[str, object]], edit.get("concat", [])))
+            if all("source" in clip for clip in clips):
+                from dinkster_values.image_edits import VideoRecipeSource
+
+                facts = temporal_video_facts(value)
+                count = cast(int, facts["frame_count"])
+                color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+                if probe["matrix"] not in (0, 2):
+                    color["matrix"] = probe["matrix"]
+                if probe["bit_depth"] is not None:
+                    color["bit_depth"] = probe["bit_depth"]
+                duration = cast(Fraction, facts["duration"])
+                return {
+                    "images": annotate_image(
+                        EditedImage(VideoRecipeSource(value, count)), color=color
+                    ),
+                    "audio": temporal_extract_audio(value, duration),
+                    "frame_count": count,
+                    "fps": float(cast(Fraction, facts["fps"])),
+                    "duration": float(duration),
+                    "bit_depth": probe["bit_depth"],
+                    "color_space": probe["color_space"],
+                }
         arrays: list[np.ndarray] = []
         size = 0
         measured_end = Fraction(0)
