@@ -2014,6 +2014,65 @@ def test_upload_declared_digest_and_limits(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("home_only", [False, True])
+def test_project_paths_follow_current_machine_details_permission(
+    tmp_path: Path, home_only: bool
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_server.projects import add_project_routes
+    from dinkster_supervisor.home import Home, create_home_app
+
+    async def scenario() -> None:
+        policy = MachineAccessPolicy("open")
+        library = tmp_path / "library"
+        if home_only:
+            app = create_home_app(
+                Home(installations=frozenset), frontend=None, library=library, machine_access=policy
+            )
+        else:
+            app = create_app(make_engine, SCHEMAS, machine_access=policy)
+            add_project_routes(app, library, engine_version="0.0.17")
+        folder = str(tmp_path / "private-film-files")
+        async with TestClient(TestServer(app)) as client:
+            created = await client.post(
+                "/api/projects", json={"id": "film", "name": "Film", "filesFolder": folder}
+            )
+            assert created.status == 200, await created.text()
+            assert (await created.json())["project"]["filesFolder"] == folder
+            for level in ("locked", "open", "locked"):
+                policy.level = level
+                for endpoint in (
+                    "/api/projects",
+                    "/api/projects/film",
+                    "/api/projects/film/removal",
+                ):
+                    response = await client.get(endpoint)
+                    assert response.status == 200, await response.text()
+                    body = await response.json()
+                    project = (
+                        next(item for item in body["items"] if item["id"] == "film")
+                        if endpoint == "/api/projects"
+                        else body["project"]
+                    )
+                    assert project["name"] == "Film"
+                    assert project.get("filesFolder") == (folder if level == "open" else None)
+                    if endpoint.endswith("/removal"):
+                        assert body["folders"]
+                        assert all(row["name"] for row in body["folders"])
+                        assert all(("path" in row) == (level == "open") for row in body["folders"])
+                    if level == "locked":
+                        assert folder not in json.dumps(body)
+                opened = await client.post("/api/projects/film/opened")
+                assert opened.status == 200
+                if level == "locked":
+                    assert folder not in await opened.text()
+            policy.level = "open"
+            restored = await client.get("/api/projects/film")
+            assert (await restored.json())["project"]["filesFolder"] == folder
+
+    run_scenario(scenario())
+
+
 def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit_selection(
     tmp_path: Path,
 ) -> None:

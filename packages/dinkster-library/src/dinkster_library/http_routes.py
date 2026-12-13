@@ -21,6 +21,7 @@ __all__ = [
     "library_list_call",
     "outputs_call",
     "project_call",
+    "project_response",
 ]
 
 ERROR_STATUS: Mapping[str, int] = {"stale": 409, "missing": 404, "invalid": 400, "retired": 410}
@@ -37,6 +38,37 @@ def library_error_body(error: LibraryError, *, mutating: bool = False) -> dict[s
         else str(error)
     )
     return {"error": detail, "code": error.code, "message": detail}
+
+
+def project_response(body: dict[str, object], *, include_paths: bool) -> dict[str, object]:
+    """Keep native folder locations out of public project responses when unauthorized."""
+    if include_paths:
+        return body
+    result = dict(body)
+    project = result.get("project")
+    if isinstance(project, dict):
+        result["project"] = {
+            key: value
+            for key, value in cast("dict[str, object]", project).items()
+            if key not in {"filesFolder", "folder"}
+        }
+    items = result.get("items")
+    if isinstance(items, list):
+        result["items"] = [
+            {key: value for key, value in item.items() if key not in {"filesFolder", "folder"}}
+            for item in cast("list[dict[str, object]]", items)
+        ]
+    folders = result.get("folders")
+    if isinstance(folders, list):
+        result["folders"] = [
+            {
+                key: "Folder operation failed" if key == "error" else value
+                for key, value in folder.items()
+                if key != "path"
+            }
+            for folder in cast("list[dict[str, object]]", folders)
+        ]
+    return result
 
 
 def project_call(

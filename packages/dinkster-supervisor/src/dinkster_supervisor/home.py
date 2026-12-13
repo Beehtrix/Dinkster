@@ -182,6 +182,7 @@ from dinkster_library.http_routes import (
     library_list_call,
     outputs_call,
     project_call,
+    project_response,
 )
 from dinkster_library.previews import (
     PREVIEW_EDGE,
@@ -1237,6 +1238,15 @@ async def _served_bytes(
 
 async def _answer_from_library(request: web.Request) -> web.Response | None:
     """Answer a library route with no engine ready; None when the path is not one."""
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    def public_body(body: dict[str, object]) -> dict[str, object]:
+        return project_response(
+            body,
+            include_paths=not machine_access_enabled(request)
+            or "see-machine-details" in principal_for(request).machine_permissions,
+        )
+
     library = request.app[LIBRARY_KEY]
     parts = request.path.split("/")[1:]
     if library is None or parts[:2] not in (
@@ -1277,13 +1287,16 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
             ):
                 return None
             if parts[3] == "opened":
-                return web.json_response(await library.call("projects.opened", id=identifier))
+                return web.json_response(
+                    public_body(await library.call("projects.opened", id=identifier))
+                )
             if parts[3] == "usage":
                 return web.json_response(await library.call("projects.usage", id=identifier))
             if parts[3] == "removal":
                 result = await library.call("projects.removal", id=identifier)
                 return web.json_response(
-                    {**result, "runs": 0, "sessions": 0}, headers={"Cache-Control": "no-store"}
+                    public_body({**result, "runs": 0, "sessions": 0}),
+                    headers={"Cache-Control": "no-store"},
                 )
             if parts[3] == "needs":
                 return web.json_response(
@@ -1307,7 +1320,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
         operation, arguments = project_call(
             method, identifier, request.query, cast("dict[str, object]", body)
         )
-        return web.json_response(await library.call(operation, **arguments))
+        return web.json_response(public_body(await library.call(operation, **arguments)))
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:

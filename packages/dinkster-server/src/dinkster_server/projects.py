@@ -298,7 +298,16 @@ async def project_request(request: web.Request) -> web.Response:
         ERROR_STATUS,
         outputs_call,
         project_call,
+        project_response,
     )
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    def public_body(body: dict[str, object]) -> dict[str, object]:
+        return project_response(
+            body,
+            include_paths=not machine_access_enabled(request)
+            or "see-machine-details" in principal_for(request).machine_permissions,
+        )
 
     client = request.app[PROJECTS_KEY]
     identifier = request.match_info.get("project")
@@ -313,7 +322,9 @@ async def project_request(request: web.Request) -> web.Response:
             )
         if route.endswith("/opened"):
             assert identifier is not None
-            return web.json_response(await client.call("projects.opened", id=identifier))
+            return web.json_response(
+                public_body(await client.call("projects.opened", id=identifier))
+            )
         if route.endswith("/usage"):
             assert identifier is not None
             return web.json_response(await client.call("projects.usage", id=identifier))
@@ -328,7 +339,7 @@ async def project_request(request: web.Request) -> web.Response:
             )
             sessions = request.app.get(PROJECT_SESSIONS_KEY)
             result["sessions"] = sessions.count(identifier) if sessions is not None else 0
-            return web.json_response(result, headers={"Cache-Control": "no-store"})
+            return web.json_response(public_body(result), headers={"Cache-Control": "no-store"})
         if route.endswith("/outputs"):
             assert identifier is not None
             result = await client.call("assets.list", **outputs_call(identifier, request.query))
@@ -375,11 +386,11 @@ async def project_request(request: web.Request) -> web.Response:
                 sessions = request.app.get(PROJECT_SESSIONS_KEY)
                 if sessions is not None:
                     await sessions.close(identifier)
-                return web.json_response(await client.call(operation, **arguments))
+                return web.json_response(public_body(await client.call(operation, **arguments)))
             finally:
                 deleting.discard(identifier)
         result = await client.call(operation, **arguments)
-        return web.json_response(result)
+        return web.json_response(public_body(result))
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:
