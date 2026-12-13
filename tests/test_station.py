@@ -474,8 +474,12 @@ def test_station_authentication_covers_management_install_and_ingress_ports(
 
 
 @pytest.mark.parametrize("entry_authentication", ["missing", "broader", "matching"])
+@pytest.mark.parametrize("native_authority", [False, True])
 def test_station_preserves_installation_project_authentication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_authentication: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_authentication: str,
+    native_authority: bool,
 ) -> None:
     from dinkster_security.auth import Principal, StaticBearerAuthenticator, load_authenticator
     from dinkster_security.machine_access import MachineAccessPolicy
@@ -526,21 +530,23 @@ def test_station_preserves_installation_project_authentication(
     )
 
     async def scenario() -> None:
+        management_port = free_port()
         station = await start_station(
             (install,),
-            port=free_port(),
+            port=management_port,
             authenticator=authenticator,
             machine_access=MachineAccessPolicy(),
+            native_authority=native_authority,
         )
         try:
             entry = station.managed["private"]
             await wait_for(lambda: entry.link.state in {"ready", "failed"})
-            matching = entry_authentication == "matching"
+            matching = native_authority or entry_authentication == "matching"
             async with aiohttp.ClientSession() as client:
                 response = await client.get(
                     f"http://127.0.0.1:{install.port}/api/jobs",
                     headers={}
-                    if authenticator is None
+                    if authenticator is None and not native_authority
                     else {"Authorization": "Bearer engine-reader"},
                 )
                 assert response.status == (200 if matching else 503), await response.text()
@@ -549,6 +555,19 @@ def test_station_preserves_installation_project_authentication(
                     assert (await response.json())["jobs"] == []
                     anonymous = await client.get(f"http://127.0.0.1:{install.port}/api/jobs")
                     assert anonymous.status == 401
+                if native_authority:
+                    denied = await client.post(
+                        f"http://127.0.0.1:{install.port}/api/jobs",
+                        headers={"Authorization": "Bearer engine-reader"},
+                        json={},
+                    )
+                    assert denied.status == 403, await denied.text()
+                    stopped = await client.post(
+                        f"http://127.0.0.1:{management_port}/supervisor/installs/private/stop",
+                        headers={"Authorization": "Bearer engine-reader"},
+                    )
+                    assert stopped.status == 200, await stopped.text()
+                    assert (await stopped.json())["state"] == "stopped"
         finally:
             await station.close()
 

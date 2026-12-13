@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 if TYPE_CHECKING:
-    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.auth import Authenticator, NativeCaller, PrincipalPermissionStore
     from dinkster_security.machine_access import MachineAccessPolicy
 
 from .ingress import IngressMember, create_ingress_app
@@ -69,6 +69,7 @@ from .installs import (
     load_station_config,
 )
 from .leases import LeaseStore
+from .station_process import NativeStationProcess
 from .supervisor import (
     PROTOCOL_VERSION,
     STATUS_PATH,
@@ -104,7 +105,7 @@ class ManagedInstall:
 
     install: InstallDef
     link: EngineLink
-    engine: EngineProcess
+    engine: EngineProcess | NativeStationProcess
     lock: asyncio.Lock
 
     def wire(self) -> dict[str, object]:
@@ -165,7 +166,10 @@ async def _handle_start(request: web.Request) -> web.Response:
 
 
 async def _handle_stop(request: web.Request) -> web.Response:
-    from dinkster_security.auth import require_current_machine_permission
+    from dinkster_security.auth import (
+        prepare_shutdown_completion,
+        require_current_machine_permission,
+    )
 
     entry = _managed_or_none(request)
     if entry is None:
@@ -173,7 +177,13 @@ async def _handle_stop(request: web.Request) -> web.Response:
     async with entry.lock:
         if entry.link.state == "stopped":
             return web.json_response({"error": "not-running", "state": "stopped"}, status=409)
-        await entry.engine.close(authorize=lambda: require_current_machine_permission(request))
+        if isinstance(entry.engine, NativeStationProcess):
+            await entry.engine.close(
+                authorize=lambda: require_current_machine_permission(request),
+                prepare_completion=lambda: prepare_shutdown_completion(request),
+            )
+        else:
+            await entry.engine.close(authorize=lambda: require_current_machine_permission(request))
     return web.json_response({"ok": True, "state": entry.link.state})
 
 
@@ -231,14 +241,22 @@ def create_station_app(
 
         app.middlewares.append(browser_boundary)
     install_cors(app, frozenset(allow_origins))
-    if authenticator is not None or machine_access is not None:
+    native = any(isinstance(entry.engine, NativeStationProcess) for entry in managed.values())
+    if authenticator is not None or machine_access is not None or native:
         from dinkster_security.auth import install_auth
+
+        async def resolve_native(request: web.Request) -> NativeCaller | None:
+            entry = managed.get(request.match_info.get("name", ""))
+            if entry is not None and isinstance(entry.engine, NativeStationProcess):
+                return await entry.engine.resolve_native(request)
+            return None
 
         install_auth(
             app,
             authenticator,
             permission_store=principal_permissions,
             machine_access=machine_access,
+            native_resolver=resolve_native if native else None,
         )
     app.router.add_get(STATUS_PATH, _handle_station_status)
     app.router.add_get("/supervisor/installs", _handle_installs)
@@ -262,6 +280,9 @@ class Station:
             await entry.engine.close()
         for runner in self.runners:
             await runner.cleanup()
+        for entry in self.managed.values():
+            if isinstance(entry.engine, NativeStationProcess):
+                await entry.engine.cleanup()
 
 
 async def start_station(
@@ -277,12 +298,19 @@ async def start_station(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    native_authority: bool = False,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
     stopped install's port 503s honestly. An autostart engine that fails
     leaves its link "failed" and the station serving - a broken install
     is a queryable fact, never a dead station."""
+    if native_authority and ingress is not None:
+        raise InstallsError("native installation authority is not available for ingress")
+    if native_authority and machine_access is None:
+        from dinkster_security.machine_access import MachineAccessPolicy
+
+        machine_access = MachineAccessPolicy()
     taken = {entry.port: entry.name for entry in installs}
     if port in taken:
         raise InstallsError(f"management port {port} collides with [installs.{taken[port]}]")
@@ -301,7 +329,7 @@ async def start_station(
     ):
         raise InstallsError("ingress members and primary must name configured installs")
     entry_signer = None
-    if authenticator is not None or machine_access is not None:
+    if authenticator is not None or machine_access is not None or native_authority:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from dinkster_security.auth import PrincipalPermissionStore
 
@@ -310,14 +338,24 @@ async def start_station(
     managed: dict[str, ManagedInstall] = {}
     for install in installs:
         link = EngineLink(state="stopped")
-        engine = EngineProcess(
-            engine_command(install, default_engine),
-            link,
-            startup_timeout=startup_timeout,
-            bound_endpoint=True,
-            entry_signer=entry_signer,
-            entry_authenticator=authenticator,
-        )
+        engine: EngineProcess | NativeStationProcess
+        if native_authority:
+            assert entry_signer is not None
+            engine = NativeStationProcess(
+                engine_command(install, default_engine),
+                link,
+                entry_signer,
+                startup_timeout=startup_timeout,
+            )
+        else:
+            engine = EngineProcess(
+                engine_command(install, default_engine),
+                link,
+                startup_timeout=startup_timeout,
+                bound_endpoint=True,
+                entry_signer=entry_signer,
+                entry_authenticator=authenticator,
+            )
         managed[install.name] = ManagedInstall(install, link, engine, asyncio.Lock())
 
     runners: list[web.AppRunner] = []
@@ -353,6 +391,9 @@ async def start_station(
                     principal_permissions=principal_permissions,
                     forward_to=entry_signer,
                     machine_access=machine_access,
+                    native_resolver=entry.engine.resolve_native
+                    if isinstance(entry.engine, NativeStationProcess)
+                    else None,
                 ),
                 entry.install.port,
             )
@@ -385,6 +426,9 @@ async def start_station(
             await entry.engine.close()
         for runner in runners:
             await runner.cleanup()
+        for entry in managed.values():
+            if isinstance(entry.engine, NativeStationProcess):
+                await entry.engine.cleanup()
         raise
     return Station(managed=managed, runners=runners)
 

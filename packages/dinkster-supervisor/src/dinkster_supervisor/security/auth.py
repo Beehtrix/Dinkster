@@ -1737,7 +1737,10 @@ class NativeRequestAuthority:
         authority = caller.authority
         machine_permissions = caller.machine_access_enabled
         method, path = caller.method, caller.path
-        if method == "POST" and path in {"/supervisor/shutdown", "/supervisor/engine/stop"}:
+        if method == "POST" and (
+            path in {"/supervisor/shutdown", "/supervisor/engine/stop"}
+            or re.fullmatch(r"/supervisor/installs/[^/]+/stop", path)
+        ):
             if caller.shutdown_completion is None:
                 caller.shutdown_completion = secrets.token_urlsafe(32)
             return web.json_response({"completion": caller.shutdown_completion})
