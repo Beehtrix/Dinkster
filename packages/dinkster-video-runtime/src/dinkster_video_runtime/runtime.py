@@ -726,12 +726,14 @@ def disassemble_video(obj: object) -> dict[str, object]:
     if "components" in value:
         images = copy_media_semantics(mapping(value["components"], "components")["images"], images)
     color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
-    if probe["matrix"] not in (0, 2):
+    if probe["matrix"] != 0:
         color["matrix"] = probe["matrix"]
     if probe["bit_depth"] is not None:
         color["bit_depth"] = probe["bit_depth"]
     return {
-        "images": annotate_image(images, color=color),
+        "images": annotate_image(
+            images, color=color, preserve_precision=probe["bit_depth"] is None
+        ),
         "audio": _extract_audio(plan, measured_end, value.get("complete_audio")),
         "frame_count": len(arrays),
         "fps": float(rate),
@@ -1007,6 +1009,7 @@ def save_video_stream(
     trim_to_audio: bool = False,
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
     source_components: bool = False,
+    round_8bit: bool = False,
     preset: str | None = None,
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
@@ -1496,7 +1499,8 @@ def save_video_stream(
                     pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
                     frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
                 else:
-                    pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                    scaled = np.clip(samples * 255, 0, 255)
+                    pixels = (np.rint(scaled) if round_8bit else scaled).astype(np.uint8)
                     frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
                 frame = frame.reformat(
                     format=pixel_format, dst_colorspace=cast(int, destination_matrix)

@@ -120,8 +120,12 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
     if "color" in metadata:
         color = image_color(metadata["color"])
         metadata["color"] = color
-        if cast(int, color.get("bit_depth", 8)) > 10 or any(
-            color[key] != expected for key, expected in _DEFAULT_COLOR.items()
+        if not (
+            1 <= cast(int, color.get("bit_depth", 8)) <= 8
+            and color["primaries"] == 1
+            and color["transfer"] in (1, 13)
+            and color["range"] == 2
+            and color.get("matrix", 0) in (0, 1)
         ):
             metadata["preserve_precision"] = True
         if color == _DEFAULT_COLOR:

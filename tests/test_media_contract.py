@@ -864,6 +864,15 @@ def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
     if torch is not None:
         values = {name: torch.from_numpy(value) for name, value in values.items()}
         values["gradient"] = torch.tensor([[[[0.125, 0.5012345, 0.75]]]], requires_grad=True)
+    colors = {
+        "sdr_video": {"primaries": 1, "transfer": 1, "matrix": 1, "range": 2, "bit_depth": 8},
+        "srgb_video": {"primaries": 1, "transfer": 13, "matrix": 1, "range": 2, "bit_depth": 8},
+        "high_bit_video": {"primaries": 1, "transfer": 13, "range": 2, "bit_depth": 10},
+        "hdr_video": {"primaries": 9, "transfer": 16, "matrix": 9, "range": 2, "bit_depth": 8},
+        "unknown_video": {"primaries": 1, "transfer": 13, "matrix": 2, "range": 2},
+    }
+    for name, color in colors.items():
+        values[name] = annotate_image(values["ordinary"], color=color)
 
     class Source(Node):
         @classmethod
@@ -935,15 +944,17 @@ def test_storage_preserves_exceptional_pixels_and_small_coverage(tensor):
         assert result.error is None, result.error
         assert result.outputs is not None
         for name, value in result.outputs.items():
-            compact = name in ("ordinary", "normal_mask")
+            compact = name in ("ordinary", "normal_mask", "sdr_video", "srgb_video")
             assert value.meta.get("storage_dtype") == ("fp16" if compact else "fp32")
             assert value.meta.get("preserve_precision") is not compact
             actual = cast("Any", value.resolve())
+            if name in colors:
+                assert media_semantics(actual)["color"] == colors[name]
             expected = values[name]
             if torch is not None:
                 actual = actual.detach().numpy()
                 expected = expected.detach().numpy()
-            if name == "ordinary":
+            if name in ("ordinary", "sdr_video", "srgb_video"):
                 expected = [[[[0.125, 0.50146484375, 0.75]]]]
             np.testing.assert_array_equal(actual, expected)
         assert governor.reserved("ram") == 0
