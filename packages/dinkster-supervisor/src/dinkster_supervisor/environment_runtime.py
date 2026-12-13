@@ -686,10 +686,16 @@ def _startup_failure(
     )
 
 
-def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None:
+def stop_engine(
+    root: Path,
+    name: str,
+    *,
+    generation: int | None = None,
+    expected_instance: str | None = None,
+) -> None:
     """Stop only the supervisor whose live status proves its recorded identity."""
     if (context := installation_context(root)) is not None:
-        context.call(root, "stop", name, generation)
+        context.call(root, "stop", name, generation, expected_instance)
         return
     _validate_name(name)
     root = Path(root)
@@ -699,6 +705,8 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
     record = _load_record(root, name, selected)
     if record is None:
         return
+    if expected_instance is not None and record["instance"] != expected_instance:
+        raise EnvironmentError("engine supervisor identity changed; refusing to stop it")
     lifecycle = cast("Path", record["_processState"])
     deadline = time.monotonic() + _STOP_TIMEOUT
     while True:
@@ -838,10 +846,10 @@ def control_engine(
 ) -> dict[str, object]:
     """Control the recorded supervisor in its installation's native host."""
     authority = operation in AUTHORITY_OPERATIONS
-    if operation not in {"status", "restart", "security", "bind-entry"} and not authority:
+    if operation not in {"status", "restart", "stop", "security", "bind-entry"} and not authority:
         raise EnvironmentError("unsupported engine control operation")
-    if operation == "restart" and expected_instance is None:
-        raise EnvironmentError("engine restart requires a verified supervisor identity")
+    if operation in {"restart", "stop"} and expected_instance is None:
+        raise EnvironmentError(f"engine {operation} requires a verified supervisor identity")
     if (operation in {"security", "bind-entry"} or authority) and expected_instance is None:
         raise EnvironmentError("security handoff requires a verified supervisor identity")
     if (operation == "bind-entry" or authority) != (entry_public_key is not None):
@@ -868,6 +876,9 @@ def control_engine(
         raise EnvironmentError("engine has no supervisor record")
     if expected_instance is not None and record["instance"] != expected_instance:
         raise EnvironmentError("engine supervisor identity changed")
+    if operation == "stop":
+        stop_engine(root, name, generation=generation, expected_instance=expected_instance)
+        return {"instance": expected_instance, "state": "stopped"}
     if authority:
         if record.get("nativeControl") is not True:
             raise EnvironmentError("authority resolution requires native supervisor control")

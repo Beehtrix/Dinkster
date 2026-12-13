@@ -270,7 +270,10 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         )
     if operation == "stop":
         runtime.stop_engine(
-            root, cast("str", arguments[0]), generation=cast("int | None", arguments[1])
+            root,
+            cast("str", arguments[0]),
+            generation=cast("int | None", arguments[1]),
+            expected_instance=cast("str | None", arguments[2]) if len(arguments) > 2 else None,
         )
         return None
     if operation == "log":

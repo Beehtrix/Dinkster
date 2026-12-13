@@ -2643,6 +2643,11 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                     assert (
                         await direct.get(str(rows[0]["url"]) + "/supervisor/status")
                     ).status == 403
+            else:
+                assert (await client.post("/supervisor/engine/stop")).status == 200
+                assert (await asyncio.to_thread(engine_status, root))[0]["state"] == "stopped"
+                assert (await client.post("/supervisor/engine/restart")).status == 200
+                await wait_for(client, lambda s: s["state"] == "ready")
 
             # A deliberate stop of the open engine reads as stopped, not as a failure.
             await asyncio.to_thread(stop_engine, root, "main")
@@ -2653,7 +2658,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             await home_module.start_managed_engine(OpenTarget(root, "main"), lambda _: None)
             replacement = await asyncio.to_thread(control_engine, root, "main", "status")
             assert replacement["instance"] != after_restart["instance"]
-            for operation in ("restart", "security", "bind-entry"):
+            for operation in ("restart", "stop", "security", "bind-entry"):
                 with pytest.raises(EnvironmentError, match="identity changed"):
                     await asyncio.to_thread(
                         control_engine,

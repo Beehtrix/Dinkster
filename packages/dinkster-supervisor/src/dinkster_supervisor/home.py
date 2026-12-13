@@ -911,6 +911,7 @@ class Home:
                 await caller.close()
             raise
         request[_NATIVE_TARGET_KEY] = target
+        request[_NATIVE_INSTANCE_KEY] = supervisor
         return caller
 
     async def open(
@@ -1033,23 +1034,32 @@ class Home:
             target = OpenTarget(root, "main")
         return await asyncio.to_thread(recorded_node_table, target)
 
-    async def stop_open(self, *, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
+    async def stop_open(
+        self,
+        *,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+        expected_instance: str | None = None,
+    ) -> None:
         """Stop the open engine and leave its installation open, so restart starts it again."""
         async with self._changing:
             if authorize is not None:
                 await authorize()
-            await self._stop_locked()
+            await self._stop_locked(expected_instance=expected_instance)
 
-    async def _stop_locked(self) -> None:
+    async def _stop_locked(self, *, expected_instance: str | None = None) -> None:
         target = self.target
         if target is None:
             raise LookupError("No installation is open.")
+        instance = expected_instance or self._supervisor_instance
         self.selection_epoch += 1
         await self._cancel()
         self._set(state="stopped", base_url="")
         for callback in self._on_change:
             await callback()
-        await asyncio.to_thread(self._stop, target)
+        if self._control is not None and instance is not None:
+            await asyncio.to_thread(self._control, target.root, target.engine, "stop", instance)
+        else:
+            await asyncio.to_thread(self._stop, target)
 
     async def shutdown(
         self, *, authorize: Callable[[], Awaitable[None]] | None = None
@@ -1463,6 +1473,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
 HOME_KEY: web.AppKey[Home] = web.AppKey("home")
 _SELECTION_EPOCH_KEY: web.RequestKey[int] = web.RequestKey("home_selection_epoch")
 _NATIVE_TARGET_KEY: web.RequestKey[OpenTarget] = web.RequestKey("home_native_target")
+_NATIVE_INSTANCE_KEY: web.RequestKey[str] = web.RequestKey("home_native_instance")
 FRONTENDS_KEY: web.AppKey[Frontends] = web.AppKey("home_frontends")
 INSTALLATION_KEY: web.AppKey[bool] = web.AppKey("home_installation_frontend")
 DEV_SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("home_dev_session")
@@ -2617,7 +2628,9 @@ async def _handle_stop_engine(request: web.Request) -> web.Response:
         _require_admitted_selection(request)
 
     try:
-        await request.app[HOME_KEY].stop_open(authorize=authorize)
+        await request.app[HOME_KEY].stop_open(
+            authorize=authorize, expected_instance=request.get(_NATIVE_INSTANCE_KEY)
+        )
     except LookupError as error:
         return web.json_response({"error": "nothing-open", "message": str(error)}, status=409)
     except web.HTTPException:

@@ -2342,6 +2342,8 @@ def test_start_engine_uses_generation_built_from_a_virtual_environment(tmp_path:
 
 
 def test_stop_refuses_wrong_instance(tmp_path: Path) -> None:
+    from dinkster_supervisor.environment_runtime import control_engine
+
     make_generation(tmp_path)
     port = free_port()
     start_engine(tmp_path, 1, "main", port)
@@ -2349,10 +2351,18 @@ def test_stop_refuses_wrong_instance(tmp_path: Path) -> None:
     original = json.loads(record_path.read_text())
     record = dict(original)
     record["instance"] = "not-the-supervisor"
-    record_path.write_text(json.dumps(record))
     try:
         with pytest.raises(EnvironmentError, match="refusing to stop"):
+            stop_engine(tmp_path, "main", generation=1, expected_instance="old-instance")
+        with pytest.raises(EnvironmentError, match="identity changed"):
+            control_engine(tmp_path, "main", "stop", "old-instance")
+        assert engine_status(tmp_path)[0]["state"] == "ready"
+        record_path.write_text(json.dumps(record))
+        with pytest.raises(EnvironmentError, match="refusing to stop"):
             stop_engine(tmp_path, "main")
+        record_path.write_text(json.dumps(original))
+        control_engine(tmp_path, "main", "stop", original["instance"])
+        assert engine_status(tmp_path)[0]["state"] == "stopped"
     finally:
         record_path.write_text(json.dumps(original))
         stop_engine(tmp_path, "main")
