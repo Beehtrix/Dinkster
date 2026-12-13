@@ -3006,6 +3006,56 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                             assert response.status == (200 if details else 403)
                             if details and method == "GET":
                                 assert (await response.json())["mounts"][0]["path"] == str(root)
+                    if "manage-storage" in permissions:
+                        mount_id = f"added-{len(table.descriptors())}"
+                        path = "/api/mounts"
+                        headers = {
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="POST",
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        }
+                        missing = tmp_path / "private-missing-folder"
+                        response = await client.post(
+                            path, json={"id": mount_id, "path": str(missing)}, headers=headers
+                        )
+                        assert response.status == 400
+                        assert (str(missing) in await response.text()) is details
+                        response = await client.post(
+                            path, json={"id": mount_id, "path": str(root)}, headers=headers
+                        )
+                        assert response.status == 201, await response.text()
+                        added = await response.json()
+                        assert added["id"] == mount_id
+                        assert added.get("path") == (str(root) if details else None)
+                        assert table.get(mount_id) == MountDef(mount_id, root)
+                        for mode in ("read", "readwrite"):
+                            path = f"/api/mounts/{mount_id}/access"
+                            response = await client.put(
+                                path,
+                                json={"mode": mode, "revision": service.mount_revision()},
+                                headers={
+                                    CALLER_HEADER: sign_caller(
+                                        signer,
+                                        principal,
+                                        method="PUT",
+                                        target=path,
+                                        local_to_machine=False,
+                                        machine_access_enabled=True,
+                                    )
+                                },
+                            )
+                            assert response.status == 200, await response.text()
+                            result = await response.json()
+                            assert all(
+                                row.get("path") == (str(root) if details else None)
+                                for row in result["mounts"]
+                            )
+                            assert table.get(mount_id) == MountDef(mount_id, root, mode=mode)
         finally:
             await service.close()
 
