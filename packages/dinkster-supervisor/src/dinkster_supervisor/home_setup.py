@@ -924,6 +924,17 @@ class SetupJobs:
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)
 
 
+def _error_message(request: web.Request, error: Exception) -> str:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        return "Installation operation failed."
+    return str(error)
+
+
 async def handle_active(request: web.Request) -> web.Response:
     jobs = request.app[SETUP_KEY]
     active = jobs.active_job
@@ -955,7 +966,11 @@ async def handle_plan(request: web.Request) -> web.Response:
         )
     except (OSError, ValueError) as exc:
         return web.json_response(
-            {"error": getattr(exc, "code", "invalid-setup"), "message": str(exc)}, status=400
+            {
+                "error": getattr(exc, "code", "invalid-setup"),
+                "message": _error_message(request, exc),
+            },
+            status=400,
         )
 
 
@@ -992,9 +1007,13 @@ async def handle_start(request: web.Request) -> web.Response:
                 },
                 status=409,
             )
-        return web.json_response({"error": exc.code, "message": str(exc)}, status=409)
+        return web.json_response(
+            {"error": exc.code, "message": _error_message(request, exc)}, status=409
+        )
     except (OSError, ValueError) as exc:
-        return web.json_response({"error": "invalid-setup", "message": str(exc)}, status=400)
+        return web.json_response(
+            {"error": "invalid-setup", "message": _error_message(request, exc)}, status=400
+        )
 
 
 async def handle_sources_plan(request: web.Request) -> web.Response:
@@ -1029,7 +1048,11 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
         )
     except (OSError, ValueError) as error:
         return web.json_response(
-            {"error": getattr(error, "code", "invalid-form"), "detail": str(error)}, status=400
+            {
+                "error": getattr(error, "code", "invalid-form"),
+                "detail": _error_message(request, error),
+            },
+            status=400,
         )
 
 
@@ -1052,4 +1075,6 @@ async def handle_job(request: web.Request) -> web.Response:
             status=404,
         )
     except (OSError, ValueError) as exc:
-        return web.json_response({"error": "setup-unavailable", "message": str(exc)}, status=503)
+        return web.json_response(
+            {"error": "setup-unavailable", "message": _error_message(request, exc)}, status=503
+        )

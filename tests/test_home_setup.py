@@ -23,6 +23,63 @@ from tests.async_scenarios import run_scenario
 from tests.fixtures.environments.build import KEYS, build, wheel
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX directory read permissions")
+def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None:
+    import os
+
+    from aiohttp import web
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from yarl import URL
+
+    if os.geteuid() == 0:
+        pytest.skip("Root bypasses directory read permissions")
+    root = tmp_path / "private-installation"
+    root.mkdir()
+    root.chmod(0)
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        app = web.Application()
+        app[home_setup.SETUP_KEY] = Home(installations=frozenset).setup
+        install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+        app.router.add_get("/supervisor/setup", home_setup.handle_plan)
+        target = URL("/supervisor/setup").with_query(root=str(root)).raw_path_qs
+        async with TestClient(TestServer(app)) as client:
+            for details in (True, False, True):
+                permissions = {"manage-software"}
+                if details:
+                    permissions.add("see-machine-details")
+                principal = Principal("person", {}, machine_permissions=frozenset(permissions))
+                response = await client.get(
+                    target,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            principal,
+                            method="GET",
+                            target=target,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+                assert response.status == 400, await response.text()
+                body = await response.json()
+                assert body["error"] == "invalid-setup"
+                if details:
+                    assert str(root) in body["message"]
+                else:
+                    assert body["message"] == "Installation operation failed."
+                    assert str(root) not in json.dumps(body)
+
+    try:
+        run_scenario(scenario())
+    finally:
+        root.chmod(0o700)
+
+
 @pytest.mark.parametrize(
     "case",
     [
