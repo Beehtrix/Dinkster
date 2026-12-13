@@ -202,7 +202,6 @@ def create_station_app(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     machine_access: MachineAccessPolicy | None = None,
-    user_session_freshness_seconds: float = 600,
 ) -> web.Application:
     """The management surface. Proxies nothing - install engines answer on
     their own ports through the ordinary supervisor app."""
@@ -234,7 +233,6 @@ def create_station_app(
             authenticator,
             permission_store=principal_permissions,
             machine_access=machine_access,
-            user_session_freshness_seconds=user_session_freshness_seconds,
         )
     app.router.add_get(STATUS_PATH, _handle_station_status)
     app.router.add_get("/supervisor/installs", _handle_installs)
@@ -273,7 +271,6 @@ async def start_station(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     machine_access: MachineAccessPolicy | None = None,
-    user_session_freshness_seconds: float = 600,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
@@ -334,7 +331,6 @@ async def start_station(
                 authenticator=authenticator,
                 principal_permissions=principal_permissions,
                 machine_access=machine_access,
-                user_session_freshness_seconds=user_session_freshness_seconds,
             ),
             port,
         )
@@ -350,7 +346,6 @@ async def start_station(
                     principal_permissions=principal_permissions,
                     forward_to=entry_signer,
                     machine_access=machine_access,
-                    user_session_freshness_seconds=user_session_freshness_seconds,
                 ),
                 entry.install.port,
             )
@@ -372,7 +367,6 @@ async def start_station(
                     principal_permissions=principal_permissions,
                     forward_to=entry_signer,
                     machine_access=machine_access,
-                    user_session_freshness_seconds=user_session_freshness_seconds,
                 ),
                 ingress.port,
             )
@@ -397,9 +391,6 @@ async def _run_forever(
     allow_origins: tuple[str, ...],
     startup_timeout: float,
     ingress: IngressDef | None,
-    authenticator: Authenticator | None,
-    machine_access: MachineAccessPolicy,
-    user_session_freshness_seconds: float,
 ) -> None:
     station = await start_station(
         installs,
@@ -409,9 +400,6 @@ async def _run_forever(
         allow_origins=allow_origins,
         startup_timeout=startup_timeout,
         ingress=ingress,
-        authenticator=authenticator,
-        machine_access=machine_access,
-        user_session_freshness_seconds=user_session_freshness_seconds,
     )
     names = ", ".join(sorted(station.managed)) or "none configured"
     print(f"dinkster station on http://{host}:{port} (installs: {names})")
@@ -422,11 +410,6 @@ async def _run_forever(
 
 
 def main() -> None:
-    from dinkster_security.configuration import add_entry_arguments, configured_authenticator
-    from dinkster_security.machine_access import MachineAccessPolicy
-
-    from .environment_state import dinkster_home
-
     parser = argparse.ArgumentParser(
         description="Run the Dinkster station: one management port, one "
         "supervised engine port per configured install"
@@ -461,12 +444,7 @@ def main() -> None:
         metavar="SECONDS",
         help="how long each engine may take to become healthy (default: 600)",
     )
-    add_entry_arguments(parser)
     args = parser.parse_args()
-    authenticator = configured_authenticator(args, parser)
-    machine_access = MachineAccessPolicy(
-        args.machine_access, path=dinkster_home() / "machine-access.sqlite3"
-    )
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     config = Path(args.installs) if args.installs else DEFAULT_INSTALLS_FILE
     try:
@@ -484,9 +462,6 @@ def main() -> None:
                 allow_origins=tuple(args.allow_origin),
                 startup_timeout=args.startup_timeout,
                 ingress=station_config.ingress,
-                authenticator=authenticator,
-                machine_access=machine_access,
-                user_session_freshness_seconds=args.user_session_freshness_seconds,
             )
         )
 
