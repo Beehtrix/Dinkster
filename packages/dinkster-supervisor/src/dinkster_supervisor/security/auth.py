@@ -891,6 +891,19 @@ async def handle_principals(request: web.Request) -> web.Response:
     )
 
 
+async def _current_security_writer(request: web.Request) -> Principal:
+    await require_current_machine_permission(request)
+    principal = principal_for(request)
+    if principal.authorization_error is not None or (
+        principal.expires_at is not None and principal.expires_at <= time.time()
+    ):
+        raise web.HTTPForbidden(
+            text=json.dumps({"error": authorization_reason(principal)}),
+            content_type="application/json",
+        )
+    return principal
+
+
 async def handle_principal_permissions(request: web.Request) -> web.Response:
     principal_id = request.match_info["principal_id"]
     caller = principal_for(request)
@@ -919,6 +932,7 @@ async def handle_principal_permissions(request: web.Request) -> web.Response:
         )
     if not all(type(enabled) is bool for enabled in changes.values()):
         return web.json_response({"error": "invalid-permissions"}, status=400)
+    await _current_security_writer(request)
     store = request[_REQUEST_AUTHORITY_KEY].permissions
     store.update(principal_id, cast("Mapping[str, bool]", changes))
     return web.json_response(store.categories(principal_id))
@@ -1220,6 +1234,7 @@ async def handle_delegations(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid-delegation"}, status=400)
     if not isinstance(body, dict):
         return web.json_response({"error": "invalid-delegation"}, status=400)
+    principal = await _current_security_writer(request)
     data = cast("dict[str, object]", body)
     scope, name = data.get("scope"), data.get("displayName")
     session_id, lifetime = data.get("sessionId"), data.get("expiresInSeconds")

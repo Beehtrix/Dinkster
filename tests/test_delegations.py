@@ -1,6 +1,8 @@
 import asyncio
+import json
 import sqlite3
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -34,6 +36,100 @@ from test_token_authenticator import (
 )
 
 from tests.async_scenarios import run_scenario
+
+
+@pytest.mark.parametrize("delegation", [False, True])
+@pytest.mark.parametrize("expiry", [False, True])
+def test_security_write_rechecks_authority_after_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delegation: bool, expiry: bool
+) -> None:
+    import dinkster_security.auth as auth_module
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        now = time.time()
+        monkeypatch.setattr(
+            auth_module, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+        )
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        key_id, token = policy.create_key("owner")
+        body_started, release = asyncio.Event(), asyncio.Event()
+        app = web.Application()
+        if expiry:
+            token = "short-lived"
+            install_auth(
+                app,
+                StaticBearerAuthenticator(
+                    {
+                        token: Principal("owner", {"local": CAPABILITIES}, expires_at=now + 60),
+                        "replacement": Principal(
+                            "owner", {"local": CAPABILITIES}, expires_at=now + 120
+                        ),
+                    }
+                ),
+            )
+        else:
+            install_auth(app, machine_access=policy)
+
+        @web.middleware
+        async def observe(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if request.method in {"POST", "PUT"}:
+                asyncio.get_running_loop().call_soon(body_started.set)
+            return await handler(request)
+
+        app.middlewares.append(observe)
+        method = "POST" if delegation else "PUT"
+        path = "/api/auth/delegations" if delegation else "/api/principals/owner/permissions"
+        payload = {"scope": "local", "displayName": "Agent"} if delegation else {"edit": False}
+
+        async def delayed_body() -> AsyncIterator[bytes]:
+            data = json.dumps(payload).encode()
+            yield data[:1]
+            await release.wait()
+            yield data[1:]
+
+        async with TestClient(TestServer(app)) as client:
+            pending = asyncio.ensure_future(
+                client.request(
+                    method, path, data=delayed_body(), headers={"Authorization": f"Bearer {token}"}
+                )
+            )
+            try:
+                await asyncio.wait_for(body_started.wait(), timeout=5)
+                if expiry:
+                    now += 60
+                else:
+                    policy.revoke_key(key_id)
+                release.set()
+                refused = await asyncio.wait_for(pending, timeout=5)
+                assert refused.status == 403
+                replacement = "replacement"
+                if not expiry:
+                    _, replacement = policy.create_key("owner")
+                headers = {"Authorization": f"Bearer {replacement}"}
+                if delegation:
+                    assert await (await client.get(path, headers=headers)).json() == []
+                else:
+                    principals = await (await client.get("/api/principals", headers=headers)).json()
+                    assert next(p for p in principals if p["principalId"] == "owner")["categories"][
+                        "edit"
+                    ]
+                allowed = await client.request(method, path, json=payload, headers=headers)
+                assert allowed.status == (201 if delegation else 200)
+                result = await allowed.json()
+                if delegation:
+                    records = await (await client.get(path, headers=headers)).json()
+                    assert [record["id"] for record in records] == [result["id"]]
+                else:
+                    assert result["edit"] is False
+            finally:
+                release.set()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize("jwt_auth", [False, True])
