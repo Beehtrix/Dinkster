@@ -1258,6 +1258,9 @@ class InputSpec:
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
     preserve_precision: bool = True
+    allow_rounding_when: Mapping[str, tuple[JsonScalar, ...]] = field(
+        default_factory=dict[str, tuple["JsonScalar", ...]]
+    )
     adjacent_to: str | None = None
     socketless: bool = False
     """Presentation-only label for this input; empty means "derive from the
@@ -1281,6 +1284,10 @@ class InputSpec:
     ``accepts_list`` admits a whole list of the declared input type as well as
     one value. The node consumes the unchanged envelope; this never requests
     repeated execution or scalar wrapping.
+
+    ``allow_rounding_when`` relaxes ``preserve_precision`` only when every
+    named sibling setting is a known scalar matching one of its listed values
+    before upstream execution. Linked or unresolved settings keep precision.
 
     ``on_absent`` is what happens when this input's *linked* value arrives absent
     (DESIGN 3.15). Applied by the engine before invocation - node code never
@@ -1317,6 +1324,23 @@ class InputSpec:
             raise ValueError(f"input {self.id}: accepts_list must be a bool")
         if type(self.preserve_precision) is not bool:
             raise ValueError(f"input {self.id}: preserve_precision must be a bool")
+        if not isinstance(cast("object", self.allow_rounding_when), Mapping):
+            raise ValueError(f"input {self.id}: allow_rounding_when must be a mapping")
+        if self.allow_rounding_when and not self.preserve_precision:
+            raise ValueError(f"input {self.id}: conditional rounding requires preserve_precision")
+        for setting, values in self.allow_rounding_when.items():
+            if not isinstance(cast("object", setting), str) or not setting or setting == self.id:
+                raise ValueError(f"input {self.id}: rounding condition must name a sibling setting")
+            if not isinstance(cast("object", values), tuple) or not values:
+                raise ValueError(f"input {self.id}: rounding values must be a non-empty tuple")
+            for value in values:
+                if value is not None and type(value) not in (str, int, float, bool):
+                    raise ValueError(f"input {self.id}: rounding values must be JSON scalars")
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ValueError(f"input {self.id}: rounding values must be finite")
+        object.__setattr__(
+            self, "allow_rounding_when", MappingProxyType(dict(self.allow_rounding_when))
+        )
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)

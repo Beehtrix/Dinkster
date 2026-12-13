@@ -792,6 +792,10 @@ def _input_entry_to_wire(spec: InputSpec, wire_version: int) -> dict[str, object
         "required": spec.required,
     }
     entry.update(_media_policy_to_wire(spec, wire_version))
+    if spec.allow_rounding_when:
+        entry["allowRoundingWhen"] = {
+            setting: list(values) for setting, values in spec.allow_rounding_when.items()
+        }
     if spec.default is not None:
         entry["default"] = spec.default
     if spec.on_absent is not None:
@@ -1407,6 +1411,12 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> InputSpe
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
         accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
+        allow_rounding_when={
+            setting: tuple(_expect_list(values, "input.allowRoundingWhen values"))
+            for setting, values in _expect_object(
+                entry.get("allowRoundingWhen", {}), "input.allowRoundingWhen"
+            ).items()
+        },
         **_media_policy_from_wire(entry, wire_version),
     )
 

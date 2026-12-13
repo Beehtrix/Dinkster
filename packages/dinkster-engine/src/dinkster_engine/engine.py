@@ -3442,6 +3442,23 @@ class Engine:
                 raise GraphValidationError(diagnostics)
             await self._validate_admission(graph, effective)
             needed = reachable_from(graph, targets)
+
+            def needs_full_precision(node_id: str, spec: InputSpec) -> bool:
+                if not spec.preserve_precision:
+                    return False
+                if not spec.allow_rounding_when:
+                    return True
+                for setting, allowed in spec.allow_rounding_when.items():
+                    declared = effective[node_id].input(setting)
+                    if declared is None or declared.lazy:
+                        return True
+                    value = graph.nodes[node_id].inputs.get(setting, declared.default)
+                    if not any(
+                        type(value) is type(option) and value == option for option in allowed
+                    ):
+                        return True
+                return False
+
             if any(
                 isinstance(graph.nodes[node_id], RegionNode) or effective[node_id].may_expand_graph
                 for node_id in needed
@@ -3455,7 +3472,7 @@ class Engine:
                     for node_id in needed
                     for spec in effective[node_id].inputs
                     if (
-                        spec.preserve_precision
+                        needs_full_precision(node_id, spec)
                         or any(item.lazy for item in effective[node_id].inputs)
                     )
                     and isinstance(link := graph.nodes[node_id].inputs.get(spec.id), Link)

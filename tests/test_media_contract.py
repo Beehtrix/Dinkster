@@ -23,6 +23,8 @@ from dinkster_schema import (
 )
 from dinkster_server.events import engine_event_to_wire
 from dinkster_values import (
+    CORE_INT,
+    CORE_STRING,
     TypeRegistry,
     annotate_image,
     annotate_mask,
@@ -453,7 +455,44 @@ class SemanticPass(Node):
         return cls.outputs(image=np.asarray(image).copy(), mask=np.asarray(mask).copy())
 
 
-SEMANTIC_NODES = (SemanticSource, SemanticPass, AlphaDrop)
+class ConditionalPrecisionPass(Node):
+    @classmethod
+    def define_schema(cls):
+        return NodeSchema(
+            node_type="test.conditional-precision",
+            inputs=(
+                InputSpec("image", IMAGE, allow_rounding_when={"depth": (8,), "mode": ("sdr",)}),
+                InputSpec("depth", TypeExpr.concrete(CORE_INT), default=8),
+                InputSpec("mode", TypeExpr.concrete(CORE_STRING), default="sdr"),
+            ),
+            outputs=(OutputSpec("image", IMAGE, preserve_precision=False),),
+        )
+
+    @classmethod
+    def execute(cls, image, depth=8, mode="sdr"):
+        return cls.outputs(image=image)
+
+
+class PrecisionModeSource(Node):
+    @classmethod
+    def define_schema(cls):
+        return NodeSchema(
+            node_type="test.precision-mode",
+            outputs=(OutputSpec("mode", TypeExpr.concrete(CORE_STRING)),),
+        )
+
+    @classmethod
+    def execute(cls):
+        return cls.outputs(mode="sdr")
+
+
+SEMANTIC_NODES = (
+    SemanticSource,
+    SemanticPass,
+    AlphaDrop,
+    ConditionalPrecisionPass,
+    PrecisionModeSource,
+)
 
 
 @pytest.mark.parametrize(
@@ -603,6 +642,10 @@ def test_precision_protection_survives_alpha_creation_and_mixed_media(protected_
 
 
 def register_semantic_types(registry: TypeRegistry) -> None:
+    from dinkster_values import register_core_types
+
+    if CORE_INT not in registry:
+        register_core_types(registry)
     for type_id, meta in (("IMAGE", image_array_meta), ("MASK", mask_array_meta)):
         registry.register(
             type_id,
@@ -723,6 +766,34 @@ def test_media_contract_through_ordinary_worker_boundaries(tmp_path, isolated):
                     standalone.outputs["source"]["ordinary"].resolve(),
                     result.outputs["source"]["ordinary"].resolve(),
                 )
+            for settings, rounded in (
+                ({}, True),
+                ({"depth": 8, "mode": "sdr"}, True),
+                ({"depth": 10, "mode": "sdr"}, False),
+                ({"depth": 8, "mode": "hdr"}, False),
+                ({"mode": Link("mode-source", "mode")}, False),
+            ):
+                conditional = Graph(
+                    nodes={
+                        "source": GraphNode("test.semantic-source"),
+                        "mode-source": GraphNode("test.precision-mode"),
+                        "consumer": GraphNode(
+                            "test.conditional-precision",
+                            {
+                                "image": Link("source", "ordinary"),
+                                **settings,
+                            },
+                        ),
+                    }
+                )
+                checked = await engine.run(conditional, ["consumer"], image_storage_float16=True)
+                pixels = checked.outputs["consumer"]["image"]
+                assert pixels.meta.get("storage_dtype") == ("fp16" if rounded else "fp32")
+                expected = np.asarray(SemanticSource.execute()["ordinary"])
+                if rounded:
+                    expected = expected.astype(np.float16)
+                np.testing.assert_array_equal(pixels.resolve(), expected)
+
             invocation = Invocation(
                 "compact",
                 "source",
