@@ -167,10 +167,31 @@ def test_home_installation_errors_require_machine_details(
     run_scenario(scenario())
 
 
-def test_opening_installation_folder_does_not_grant_path_visibility(tmp_path: Path) -> None:
+@pytest.mark.parametrize("project", [False, True])
+def test_opening_folder_does_not_grant_path_visibility(tmp_path: Path, project: bool) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_library import LibraryClient
     from dinkster_security.auth import Principal, install_auth
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    library = tmp_path / "library" if project else None
+    if library is not None:
+        with LibraryClient(library) as helper:
+            helper.call("projects.register", id="film")
+            helper.call(
+                "folders.grants.patch",
+                revision=0,
+                patch={
+                    "mounts": {
+                        "output": {
+                            "path": str(tmp_path),
+                            "mode": "readwrite",
+                            "priority": 0,
+                            "kind": "image/output",
+                        }
+                    }
+                },
+            )
 
     async def scenario() -> None:
         opened: list[Path] = []
@@ -183,9 +204,12 @@ def test_opening_installation_folder_does_not_grant_path_visibility(tmp_path: Pa
             Home(installations=lambda: frozenset({tmp_path})),
             frontend=None,
             open_folder=opener,
+            library=library,
         )
         install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
-        target = "/supervisor/installations/folder"
+        target = (
+            "/supervisor/projects/film/folder" if project else "/supervisor/installations/folder"
+        )
         async with TestClient(TestServer(app)) as client:
             for permissions, expected_status in (
                 ({"see-machine-details"}, 403),

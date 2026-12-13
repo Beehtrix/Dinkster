@@ -1646,6 +1646,8 @@ def _can_open_folder(request: web.Request) -> bool:
 
 async def _handle_open_folder(request: web.Request) -> web.Response:
     """Show a project's Files folder, read from its record, never from the request."""
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
     opener = request.app[OPEN_FOLDER_KEY]
     if opener is None or not _can_open_folder(request):
         return web.json_response(
@@ -1706,7 +1708,11 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
             status=404,
         )
     await opener(Path(folder))
-    return web.json_response({"folder": folder})
+    include_details = (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    )
+    return web.json_response({"folder": folder} if include_details else {})
 
 
 async def _handle_installations(request: web.Request) -> web.Response:
