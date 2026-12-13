@@ -32,7 +32,8 @@ Surface (present only when create_app got a ServerLibrary):
                                          304, forever cache lifetime (the
                                          icon/blueprint contract)
 - GET    /api/assets/{digest}/preview    shared media thumbnail image, edge 512
-- GET    /api/assets/{digest}/video      browser playback, or PNG with ?frame=N
+- GET    /api/assets/{digest}/video      browser playback, or PNG with ?frame=N/Ns;
+                                         both accept edits; PNG returns frame index/time
 - GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video
                                          and X-Dinkster-Source-Size (WxH) for both,
                                          JSON peaks/duration for audio;
@@ -1874,7 +1875,8 @@ async def handle_asset_metadata(request: web.Request) -> web.Response:
 async def handle_asset_video(request: web.Request) -> web.Response:
     """Browser playback and indexed pictures of a chosen video, without a run."""
     from dinkster_library.previews import ContentMismatch, file_video_rendition
-    from dinkster_values.registry import RenditionUnavailable
+    from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
+    from dinkster_video_runtime.renditions import normalize_frame
 
     digest = request.match_info["digest"]
     if not is_digest(digest):
@@ -1883,19 +1885,17 @@ async def handle_asset_video(request: web.Request) -> web.Response:
     if set(request.query) - {"frame", "edits", "scope"} or any(
         len(request.query.getall(key, [])) > 1 for key in ("frame", "edits")
     ):
-        return _json_error(400, "video accepts one frame index or edit list")
+        return _json_error(400, "video accepts one frame selector and one edit list")
     selector = request.query.get("frame")
     try:
-        frame = None if selector is None else int(selector)
-        if frame is not None and (str(frame) != selector or not 0 <= frame <= 2**53 - 1):
-            raise ValueError
-    except ValueError:
-        return _json_error(400, "frame must be a non-negative integer")
+        frame = None if selector is None else normalize_frame({"frame": selector}, {})["frame"]
+    except InvalidRenditionRequest as error:
+        return _json_error(400, str(error))
     edits: list[dict[str, object]] = []
     edit_query = request.query.get("edits")
     if edit_query is not None:
         try:
-            if frame is not None or len(edit_query) > 4096:
+            if len(edit_query) > 4096:
                 raise ValueError
             parsed: object = json.loads(edit_query)
             if not isinstance(parsed, list) or len(cast(list[object], parsed)) > 32:
@@ -1917,9 +1917,14 @@ async def handle_asset_video(request: web.Request) -> web.Response:
         metadata = await asyncio.to_thread(library.metadata, digest)
         facts = metadata.get("facts") if metadata is not None else None
         count = cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
-        if frame is not None and (not isinstance(count, int) or frame >= count):
+        if (
+            frame is not None
+            and not frame.endswith("s")
+            and not edits
+            and (not isinstance(count, int) or int(frame) >= count)
+        ):
             return _json_error(400, "frame is outside the video's source frames")
-        data = await asyncio.to_thread(
+        rendition = await asyncio.to_thread(
             file_video_rendition,
             path,
             digest,
@@ -1931,21 +1936,22 @@ async def handle_asset_video(request: web.Request) -> web.Response:
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
-    etag = f'"{digest}-video-v1-{selector or "preview"}"'
+    etag = f'"{digest}-video-v2-{frame or "preview"}"'
     if edits:
         hasher = new_hasher()
         hasher.update(json.dumps(edits, sort_keys=True, allow_nan=False).encode())
-        etag = f'"{digest}-video-v1-edited-{hasher.hexdigest()}"'
+        etag = f'"{digest}-video-v2-{frame or "preview"}-edited-{hasher.hexdigest()}"'
     headers = {
         "ETag": etag,
         "Cache-Control": "private, max-age=31536000, immutable",
         "Vary": "Authorization",
     }
+    if rendition.frame_index is not None:
+        headers["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
+        headers["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
-    return web.Response(
-        body=data, content_type="video/mp4" if frame is None else "image/png", headers=headers
-    )
+    return web.Response(body=rendition.data, content_type=rendition.mime, headers=headers)
 
 
 async def handle_model_output_profile(request: web.Request) -> web.Response:

@@ -16,11 +16,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import Any, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from filelock import FileLock
 
 from .asset_identity import digest_bytes, new_hasher
+
+if TYPE_CHECKING:
+    from dinkster_values.registry import Rendition
 
 PREVIEW_EDGE = 512
 PREVIEW_MEDIA_TYPE = "image/webp"
@@ -175,23 +178,30 @@ def file_video_rendition(
     path: Path,
     digest: str,
     cache_root: Path,
-    frame: int | None = None,
+    frame: str | None = None,
     edits: Sequence[Mapping[str, object]] = (),
-) -> bytes:
+) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
     from dinkster_values import edit_video
+    from dinkster_values.registry import Rendition
     from dinkster_values.video_codec import video_from_source
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, render_frame, render_preview
 
     key = "preview" if frame is None else f"frame-{frame}"
     if edits:
         key += "-" + digest_bytes(json.dumps(edits, sort_keys=True, allow_nan=False).encode())[7:]
-    root = cache_root / "v1" / digest[7:9] / digest[7:]
+    root = cache_root / "v2" / digest[7:9] / digest[7:]
     root.mkdir(parents=True, exist_ok=True)
     target = root / key
+    timing_path = root / f"{key}.json"
     with FileLock(root / f"{key}.lock"), _verified_snapshot(path, digest) as source:
-        if target.exists():
-            return target.read_bytes()
+        if target.exists() and (frame is None or timing_path.exists()):
+            if frame is None:
+                return Rendition("preview", "video/mp4", target.read_bytes())
+            timing = json.loads(timing_path.read_bytes())
+            return Rendition(
+                "frame", "image/png", target.read_bytes(), timing["index"], timing["time"]
+            )
         value = video_from_source(source)
         for edit in edits:
             value = edit_video(value, edit)
@@ -199,18 +209,24 @@ def file_video_rendition(
             # Playback uses the existing bounded rendition; frame navigation
             # remains independent and can inspect the entire source.
             value = edit_video(value, {"trim": {"duration": PREVIEW_SECONDS}})
-            data = render_preview(value)
+            result = Rendition("preview", "video/mp4", render_preview(value))
         else:
-            data = render_frame(value, {"frame": str(frame)}).data
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as pending:
-            temporary = Path(pending.name)
-            try:
-                pending.write(data)
-                pending.close()
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return data
+            result = render_frame(value, {"frame": frame})
+        files = {target: result.data}
+        if frame is not None:
+            files[timing_path] = json.dumps(
+                {"index": result.frame_index, "time": result.frame_time}, allow_nan=False
+            ).encode()
+        for destination, data in files.items():
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as pending:
+                temporary = Path(pending.name)
+                try:
+                    pending.write(data)
+                    pending.close()
+                    os.replace(temporary, destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        return result
 
 
 def file_thumbnail(path: Path, digest: str, size: int = 256) -> Thumbnail:

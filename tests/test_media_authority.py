@@ -2513,6 +2513,66 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
     run_scenario(scenario())
 
 
+def test_chosen_video_frame_timing_survives_edits_and_cached_reads(tmp_path: Path) -> None:
+    import av
+    import numpy as np
+
+    source = BytesIO()
+    ticks = (0, 80, 310, 360, 920)
+    colors = ((230, 20, 40), (20, 210, 60), (30, 50, 240), (220, 190, 10), (160, 30, 180))
+    with av.open(source, mode="w", format="matroska") as output:
+        stream = cast(av.VideoStream, output.add_stream("ffv1", rate=25))
+        stream.width, stream.height, stream.pix_fmt = 96, 64, "bgr0"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+        for tick, color in zip(ticks, colors, strict=True):
+            frame = av.VideoFrame.from_ndarray(np.full((64, 96, 3), color, np.uint8), "rgb24")
+            frame.pts, frame.time_base = tick, Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    async def scenario() -> None:
+        client, _library = await _media_client(tmp_path)
+        try:
+            uploaded = await client.post(
+                _media_path("local", "media/video", "irregular.mkv"),
+                data=source.getvalue(),
+                headers=_media_headers("video/x-matroska"),
+            )
+            assert uploaded.status == 201, await uploaded.text()
+            digest = (await uploaded.json())["asset"]["digest"]
+            url = f"/api/assets/{digest}/video"
+            edits = [{"trim": {"start_time": 0.08, "duration": 0.5}}]
+            for selector, operations, index, timestamp, color in (
+                ("2", [], 2, 0.31, colors[2]),
+                ("0.079s", [], 0, 0.0, colors[0]),
+                ("0.08s", [], 1, 0.08, colors[1]),
+                ("1", edits, 1, 0.23, colors[2]),
+                ("0.279s", edits, 1, 0.23, colors[2]),
+                ("0.28s", edits, 2, 0.28, colors[3]),
+            ):
+                params = {"frame": selector, "edits": json.dumps(operations)}
+                for _ in range(2):
+                    response = await client.get(url, params=params)
+                    assert response.status == 200, (
+                        await response.text() if response.status != 200 else ""
+                    )
+                    assert response.headers["X-Dinkster-Frame-Index"] == str(index)
+                    assert float(response.headers["X-Dinkster-Frame-Time"]) == timestamp
+                    with Image.open(BytesIO(await response.read())) as image:
+                        assert image.getpixel((48, 32)) == color
+                    cached = await client.get(
+                        url, params=params, headers={"If-None-Match": response.headers["ETag"]}
+                    )
+                    assert cached.status == 304
+                    assert float(cached.headers["X-Dinkster-Frame-Time"]) == timestamp
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_audio_m4a_upload_rejects_descriptor_free_track(tmp_path: Path) -> None:
     async def scenario() -> None:
         client, library = await _media_client(tmp_path)
