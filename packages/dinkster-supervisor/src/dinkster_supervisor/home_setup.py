@@ -458,7 +458,13 @@ class SetupJobs:
             del self._pack_identities[oldest]
         return facts
 
-    async def start(self, plan_id: str, *, operation: str = "setup") -> dict[str, object]:
+    async def start(
+        self,
+        plan_id: str,
+        *,
+        operation: str = "setup",
+        authorize: Callable[[], Awaitable[None]],
+    ) -> dict[str, object]:
         async with self._lock:
             if self._closed:
                 raise SetupRefused("setup-stopping", "The process is shutting down.")
@@ -565,6 +571,9 @@ class SetupJobs:
                 raise SetupRefused(
                     "plan-changed", "The installation selection changed. Review a new plan."
                 )
+            await authorize()
+            if self._closed:
+                raise SetupRefused("setup-stopping", "The process is shutting down.")
             job_id = uuid4().hex
             job: dict[str, object] = {
                 "id": job_id,
@@ -1010,6 +1019,11 @@ async def handle_plan(request: web.Request) -> web.Response:
 
 
 async def handle_start(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
+    async def authorize() -> None:
+        await require_current_machine_permission(request)
+
     try:
         raw: object = await request.json()
         if not isinstance(raw, dict):
@@ -1026,7 +1040,9 @@ async def handle_start(request: web.Request) -> web.Response:
             "/supervisor/installations/cleanup": "cleanup",
             "/supervisor/installations/remove": "remove",
         }.get(request.path, "setup")
-        job = await request.app[SETUP_KEY].start(body["planId"], operation=operation)
+        job = await request.app[SETUP_KEY].start(
+            body["planId"], operation=operation, authorize=authorize
+        )
         return web.json_response(installation_diagnostics(request, job), status=202)
     except KeyError:
         return web.json_response(

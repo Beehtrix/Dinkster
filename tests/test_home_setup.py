@@ -1841,11 +1841,13 @@ observed.preparation_progress = progress
 
 
 @pytest.mark.parametrize(
-    "outcome", ["completed", "cancelled", "opening-failed", "metadata-changed"]
+    "outcome", ["completed", "cancelled", "opening-failed", "metadata-changed", "authority-revoked"]
 )
 def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancelled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     root = tmp_path / "installation"
     cancel = outcome == "cancelled"
 
@@ -1870,6 +1872,8 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
 
     async def scenario() -> None:
         started, finish, cleanup = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        planning, release_plan = asyncio.Event(), asyncio.Event()
+        hold_plan = False
         opened: list[Path] = []
         metadata_identity = "a" * 64
 
@@ -1880,6 +1884,9 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
 
         async def command(root: Path, *arguments: str) -> dict[str, object]:
             if "--plan" in arguments:
+                if hold_plan:
+                    planning.set()
+                    await release_plan.wait()
                 return {
                     "runtimeDownloadBytes": 4096,
                     "status": "planned",
@@ -1903,7 +1910,13 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
         monkeypatch.setattr(home_setup, "environment_command", command)
         home = Home(installations=frozenset)
         home.setup = home_setup.SetupJobs(completed)
-        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        app = create_home_app(
+            home,
+            frontend=None,
+            machine_access=policy if outcome == "authority-revoked" else None,
+        )
+        async with TestClient(TestServer(app)) as client:
             plan = await (await client.get("/supervisor/setup", params={"root": str(root)})).json()
             assert plan["plan"]["downloadBytes"] is None
             assert plan["plan"]["runtimeDownloadBytes"] == 4096
@@ -1921,9 +1934,42 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 assert (await response.json())["error"] == "plan-changed"
                 assert not started.is_set() and not opened and not root.exists()
                 return
+            headers: dict[str, str] = {}
+            if outcome == "authority-revoked":
+                key_id, token = policy.create_key("setup-request")
+                hold_plan = True
+                pending = asyncio.ensure_future(
+                    client.post(
+                        "/supervisor/setup",
+                        json={"planId": plan["plan"]["id"]},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                )
+                try:
+                    await asyncio.wait_for(planning.wait(), timeout=5)
+                    policy.revoke_key(key_id)
+                    release_plan.set()
+                    refused = await asyncio.wait_for(pending, timeout=5)
+                    if refused.status != 403:
+                        finish.set()
+                    assert refused.status == 403, await refused.text()
+                    assert await (await client.get("/supervisor/setup/active")).json() == {
+                        "activeJob": None
+                    }
+                    assert not started.is_set() and not opened and not root.exists()
+                finally:
+                    release_plan.set()
+                    await asyncio.gather(pending, return_exceptions=True)
+                hold_plan = False
+                _, replacement = policy.create_key("setup-request")
+                headers = {"Authorization": f"Bearer {replacement}"}
             responses = await asyncio.gather(
-                client.post("/supervisor/setup", json={"planId": plan["plan"]["id"]}),
-                client.post("/supervisor/setup", json={"planId": plan["plan"]["id"]}),
+                client.post(
+                    "/supervisor/setup", json={"planId": plan["plan"]["id"]}, headers=headers
+                ),
+                client.post(
+                    "/supervisor/setup", json={"planId": plan["plan"]["id"]}, headers=headers
+                ),
             )
             assert sorted(response.status for response in responses) == [202, 409]
             response = next(response for response in responses if response.status == 202)
@@ -1996,16 +2042,17 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 if final["state"] in {"completed", "cancelled", "failed"}:
                     break
                 await asyncio.sleep(0.01)
-            assert final["state"] == ("failed" if outcome == "opening-failed" else outcome), final
+            expected = "completed" if outcome == "authority-revoked" else outcome
+            assert final["state"] == ("failed" if expected == "opening-failed" else expected), final
             assert final["installation"] == (
-                {"root": str(root), "engine": "main"} if outcome == "completed" else None
+                {"root": str(root), "engine": "main"} if expected == "completed" else None
             )
             if outcome == "opening-failed":
                 assert final["error"] == {
                     "code": "setup-failed",
                     "message": "installation registration is unavailable",
                 }
-            assert opened == ([root] if outcome == "completed" else [])
+            assert opened == ([root] if expected == "completed" else [])
             assert await (await client.get("/supervisor/setup/active")).json() == {
                 "activeJob": final
             }

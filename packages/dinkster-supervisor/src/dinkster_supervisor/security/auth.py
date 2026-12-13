@@ -632,6 +632,20 @@ def caller_is_local(request: web.Request) -> bool:
     return request[_LOCAL_CALLER_KEY]
 
 
+async def require_current_machine_permission(request: web.Request) -> None:
+    """Recheck the route's machine permission immediately before a side effect."""
+    permission = required_machine_permission(request.method, request.path)
+    if (
+        permission is not None
+        and machine_access_enabled(request)
+        and permission not in principal_for(request).machine_permissions
+    ):
+        raise web.HTTPForbidden(
+            text=json.dumps({"error": "machine-permission-required", "permission": permission}),
+            content_type="application/json",
+        )
+
+
 def principal_for(request: web.Request) -> Principal:
     """Read current resource and machine authority from the entry's caller."""
     principal = _resource_principal_for(request)
