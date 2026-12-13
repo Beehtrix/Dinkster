@@ -1009,7 +1009,6 @@ def save_video_stream(
     trim_to_audio: bool = False,
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
     source_components: bool = False,
-    round_8bit: bool = False,
     preset: str | None = None,
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
@@ -1496,11 +1495,13 @@ def save_video_stream(
                 if not np.issubdtype(samples.dtype, np.floating):
                     samples = cast(np.ndarray, image_input(samples))
                 if depth > 8:
-                    pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                    pixels = np.rint(np.clip(samples.astype(np.float32) * 65535, 0, 65535)).astype(
+                        "<u2"
+                    )
                     frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
                 else:
                     scaled = np.clip(samples * 255, 0, 255)
-                    pixels = (np.rint(scaled) if round_8bit else scaled).astype(np.uint8)
+                    pixels = np.rint(scaled).astype(np.uint8)
                     frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
                 frame = frame.reformat(
                     format=pixel_format, dst_colorspace=cast(int, destination_matrix)

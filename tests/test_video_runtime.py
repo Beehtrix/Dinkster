@@ -110,10 +110,12 @@ def _source_style_video(
         ) = color_values
         for samples in images:
             if depth > 8:
-                pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                pixels = np.rint(np.clip(samples.astype(np.float32) * 65535, 0, 65535)).astype(
+                    "<u2"
+                )
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
             else:
-                pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                pixels = np.rint(np.clip(samples * 255, 0, 255)).astype(np.uint8)
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame = frame.reformat(format=pix_fmt, dst_colorspace=color_values[2])
             (
@@ -137,7 +139,7 @@ def _source_style_video(
         (8, "sRGB", None, None, True),
     ],
 )
-def test_source_component_h264_matches_approved_source_encoding(
+def test_source_component_h264_matches_nearest_encoding(
     depth: int, color: str, crf: float | None, preset: str | None, compact: bool
 ) -> None:
     fps = Fraction(30000, 1001)
@@ -161,7 +163,6 @@ def test_source_component_h264_matches_approved_source_encoding(
         crf=crf,
         preset=preset,
         source_components=True,
-        round_8bit=compact,
     )
     assert cast(dict[str, object], value["probe"])["fps"] == fps
     with av.open(io.BytesIO(actual.getvalue()), mode="r") as container:
