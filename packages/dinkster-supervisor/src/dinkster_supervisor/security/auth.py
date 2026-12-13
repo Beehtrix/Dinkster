@@ -23,7 +23,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -535,14 +535,16 @@ def browser_owner_for(request: web.Request) -> str | None:
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     if forwarded is not None:
         return forwarded.browser_owner
-    browser = request.app.get(BROWSER_AUTH_KEY)
+    authority = request.get(_REQUEST_AUTHORITY_KEY)
+    browser = authority.browser if authority is not None else request.app.get(BROWSER_AUTH_KEY)
     return browser.owner(request) if browser is not None else None
 
 
 def forwarding_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
     """Replace private caller headers with this entry's signed resolved authority."""
     headers = {k: v for k, v in request.headers.items() if k.lower() != CALLER_HEADER.lower()}
-    key = request.app.get(_FORWARD_SIGNER_KEY)
+    authority = request.get(_REQUEST_AUTHORITY_KEY)
+    key = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
     if key is not None:
         require_current_forwarding_authority(request)
         forwarded = request.get(_FORWARDED_CALLER_KEY)
@@ -571,10 +573,12 @@ def forwarding_headers(request: web.Request, *, target: str | None = None) -> di
 
 def require_current_forwarding_authority(request: web.Request, *, response: bool = False) -> None:
     """Stop forwarding before releasing data under changed entry permissions."""
-    if _FORWARD_SIGNER_KEY not in request.app:
+    authority = request.get(_REQUEST_AUTHORITY_KEY)
+    signer = authority.signer if authority is not None else request.app.get(_FORWARD_SIGNER_KEY)
+    if signer is None:
         return
     current = principal_for(request)
-    browser = request.app.get(BROWSER_AUTH_KEY)
+    browser = authority.browser if authority is not None else request.app.get(BROWSER_AUTH_KEY)
     if (
         response
         and current.authorization_error == "account-session-ended"
@@ -599,9 +603,12 @@ def require_current_forwarding_authority(request: web.Request, *, response: bool
 def machine_access_enabled(request: web.Request) -> bool:
     """Whether the entry resolved machine permissions for this request."""
     forwarded = request.get(_FORWARDED_CALLER_KEY)
+    authority = request.get(_REQUEST_AUTHORITY_KEY)
     return (
         forwarded.machine_access_enabled
         if forwarded is not None
+        else authority.machine_access is not None
+        if authority is not None
         else _MACHINE_ACCESS_KEY in request.app
     )
 
@@ -614,7 +621,10 @@ def caller_is_local(request: web.Request) -> bool:
 def principal_for(request: web.Request) -> Principal:
     """Read current resource and machine authority from the entry's caller."""
     principal = _resource_principal_for(request)
-    policy = request.app.get(_MACHINE_ACCESS_KEY)
+    authority = request.get(_REQUEST_AUTHORITY_KEY)
+    policy = (
+        authority.machine_access if authority is not None else request.app.get(_MACHINE_ACCESS_KEY)
+    )
     if policy is None or _FORWARDED_CALLER_KEY in request:
         return principal
     permissions: frozenset[str] = (
@@ -646,25 +656,24 @@ def _resource_principal_for(request: web.Request) -> Principal:
     if _RAW_PRINCIPAL_KEY not in request:
         return principal
     principal = request[_RAW_PRINCIPAL_KEY]
+    authority = request[_REQUEST_AUTHORITY_KEY]
     if principal.machine_key_id is not None:
-        policy = request.app.get(_MACHINE_ACCESS_KEY)
+        policy = authority.machine_access
         if policy is None or not policy.key_is_current(principal):
             return replace(principal, grants={}, authorization_error="machine-key-revoked")
     if principal.browser_session_id is not None:
-        browser = request.app.get(BROWSER_AUTH_KEY)
+        browser = authority.browser
         if browser is None or not browser.current(principal):
             return replace(principal, grants={}, authorization_error="account-session-ended")
     if principal.expires_at is not None and principal.expires_at <= time.time():
         return replace(principal, grants={})
     try:
         if principal.delegation_id is not None:
-            authorization_error = request.app[DELEGATIONS_KEY].authorization_error(
-                principal.delegation_id
-            )
+            authorization_error = authority.delegations.authorization_error(principal.delegation_id)
             if authorization_error is not None:
                 return replace(principal, grants={}, authorization_error=authorization_error)
         if principal.delegation_id is not None and not principal.local:
-            user = request.app[USER_SESSIONS_KEY].current(principal.principal_id)
+            user = authority.user_sessions.current(principal.principal_id)
             if user is None:
                 return replace(principal, grants={}, authorization_error="user-session-required")
             principal = replace(
@@ -674,7 +683,7 @@ def _resource_principal_for(request: web.Request) -> Principal:
                     for scope in principal.grants
                 },
             )
-        return request.app[PRINCIPAL_PERMISSIONS_KEY].apply(principal)
+        return authority.permissions.apply(principal)
     except web.HTTPServiceUnavailable:
         if request.headers.get("Upgrade", "").lower() != "websocket":
             raise
@@ -767,7 +776,7 @@ WS_TICKETS_KEY: web.AppKey[WebSocketTicketStore] = web.AppKey("ws_tickets")
 
 
 async def handle_ws_ticket(request: web.Request) -> web.Response:
-    ticket = request.app[WS_TICKETS_KEY].mint(request[_RAW_PRINCIPAL_KEY])
+    ticket = request[_REQUEST_AUTHORITY_KEY].tickets.mint(request[_RAW_PRINCIPAL_KEY])
     return web.json_response({"ticket": ticket, "expiresInSeconds": WS_TICKET_TTL_SECONDS})
 
 
@@ -859,11 +868,12 @@ def load_authenticator(path: Path) -> StaticBearerAuthenticator:
 
 
 async def handle_principals(request: web.Request) -> web.Response:
-    store = request.app[PRINCIPAL_PERMISSIONS_KEY]
+    authority = request[_REQUEST_AUTHORITY_KEY]
+    store = authority.permissions
     caller = principal_for(request)
     if caller.kind != "human":
         return web.json_response({"error": "human-session-required"}, status=403)
-    principals = request.app[_KNOWN_PRINCIPALS_KEY].values()
+    principals = authority.known_principals.values()
     return web.json_response(
         [
             {
@@ -891,7 +901,7 @@ async def handle_principal_permissions(request: web.Request) -> web.Response:
         and not caller.allows("principals:manage")
     ):
         return web.json_response({"error": "permission-owner-required"}, status=403)
-    principal = request.app[_KNOWN_PRINCIPALS_KEY].get(principal_id)
+    principal = request[_REQUEST_AUTHORITY_KEY].known_principals.get(principal_id)
     if principal is None:
         return web.json_response({"error": "unknown-principal"}, status=404)
     try:
@@ -910,7 +920,7 @@ async def handle_principal_permissions(request: web.Request) -> web.Response:
         )
     if not all(type(enabled) is bool for enabled in changes.values()):
         return web.json_response({"error": "invalid-permissions"}, status=400)
-    store = request.app[PRINCIPAL_PERMISSIONS_KEY]
+    store = request[_REQUEST_AUTHORITY_KEY].permissions
     store.update(principal_id, cast("Mapping[str, bool]", changes))
     return web.json_response(store.categories(principal_id))
 
@@ -1199,7 +1209,7 @@ async def handle_delegations(request: web.Request) -> web.Response:
     principal = principal_for(request)
     if principal.kind != "human" or principal == LOCAL_PRINCIPAL:
         return web.json_response({"error": "authenticated-human-session-required"}, status=403)
-    store = request.app[DELEGATIONS_KEY]
+    store = request[_REQUEST_AUTHORITY_KEY].delegations
     if request.method == "GET":
         return web.json_response(store.list(principal.principal_id))
     if request.method == "DELETE":
@@ -1355,6 +1365,23 @@ def required_capability(method: str, path: str) -> str | object | None:
     return None
 
 
+@dataclass(frozen=True)
+class _RequestAuthority:
+    """Bind store identities to admission while their live records remain mutable."""
+
+    permissions: PrincipalPermissionStore
+    delegations: DelegationStore
+    user_sessions: VerifiedUserSessions
+    tickets: WebSocketTicketStore
+    known_principals: dict[str, Principal]
+    browser: BrowserAuthenticator | None
+    machine_access: MachineAccessPolicy | None
+    signer: Ed25519PrivateKey | None
+
+
+_REQUEST_AUTHORITY_KEY: web.RequestKey[_RequestAuthority] = web.RequestKey("request_authority")
+
+
 def install_auth(
     app: web.Application,
     authenticator: Authenticator | None = None,
@@ -1395,6 +1422,17 @@ def install_auth(
         request: web.Request,
         handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
     ) -> web.StreamResponse:
+        authority = _RequestAuthority(
+            permissions=store,
+            delegations=app[DELEGATIONS_KEY],
+            user_sessions=app[USER_SESSIONS_KEY],
+            tickets=app[WS_TICKETS_KEY],
+            known_principals=app[_KNOWN_PRINCIPALS_KEY],
+            browser=app.get(BROWSER_AUTH_KEY),
+            machine_access=machine_access,
+            signer=forward_to,
+        )
+        request[_REQUEST_AUTHORITY_KEY] = authority
         route = request.match_info.route
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
@@ -1431,7 +1469,7 @@ def install_auth(
                 request[_LOCAL_CALLER_KEY] = False
         # Request clones used by proxies must share this transition identity.
         entry_request_id(request)
-        browser = request.app.get(BROWSER_AUTH_KEY)
+        browser = authority.browser
         browser_principal = (
             browser.authenticate(request)
             if forwarded is None and browser is not None and "Authorization" not in request.headers
@@ -1476,7 +1514,7 @@ def install_auth(
                 request.headers.get("Upgrade", "").lower() == "websocket"
                 and "ticket" in request.query
             ):
-                ticket_principal = request.app[WS_TICKETS_KEY].redeem(request.query["ticket"])
+                ticket_principal = authority.tickets.redeem(request.query["ticket"])
                 if ticket_principal is None or (
                     ticket_principal.principal_id != browser_principal.principal_id
                     or ticket_principal.browser_session_id != browser_principal.browser_session_id
@@ -1491,7 +1529,7 @@ def install_auth(
             if request.headers.get("X-Dinkster-Actor-Kind") == "agent":
                 local = replace(LOCAL_PRINCIPAL, kind="agent")
             if request.headers.get("Upgrade", "").lower() == "websocket":
-                local = request.app[WS_TICKETS_KEY].redeem(request.query.get("ticket", "")) or local
+                local = authority.tickets.redeem(request.query.get("ticket", "")) or local
             request[_CREDENTIAL_CALLER_KEY] = local.machine_key_id is not None
             request[PRINCIPAL_KEY] = local
             request[_RAW_PRINCIPAL_KEY] = local
@@ -1507,11 +1545,11 @@ def install_auth(
             principal = None
             if separator and scheme.lower() == "bearer" and _BEARER_TOKEN.fullmatch(token):
                 if token.startswith(_DELEGATION_TOKEN_PREFIX):
-                    principal = request.app[DELEGATIONS_KEY].authenticate(token)
+                    principal = authority.delegations.authenticate(token)
                 if principal is None:
                     principal = await authenticator.authenticate(token)
                     if principal is not None:
-                        request.app[USER_SESSIONS_KEY].verified(principal)
+                        authority.user_sessions.verified(principal)
             # The entry's proxy route is a catch-all; recognize only the two
             # event paths, not arbitrary paths carrying a ticket query.
             is_ws_route = request.method == "GET" and (
@@ -1525,7 +1563,7 @@ def install_auth(
             ):
                 ticket = request.query.get("ticket")
                 if ticket is not None:
-                    principal = request.app[WS_TICKETS_KEY].redeem(ticket)
+                    principal = authority.tickets.redeem(ticket)
             if principal is None:
                 if canonical in federated_asset_paths:
                     return _federated_error(
@@ -1567,7 +1605,7 @@ def install_auth(
         ):
             return web.json_response({"error": "agent-delegation-required"}, status=403)
         if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
-            known = request.app[_KNOWN_PRINCIPALS_KEY]
+            known = authority.known_principals
             if len(known) >= 4096 and raw.principal_id not in known:
                 known.pop(next(iter(known)))
             known[raw.principal_id] = raw
