@@ -2326,7 +2326,10 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
             answer.update(report)
         return web.json_response(answer)
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+        return web.json_response(
+            {"error": "invalid-request", "message": installation_error_message(request, error)},
+            status=400,
+        )
 
 
 async def _handle_pack_internet(request: web.Request) -> web.Response:

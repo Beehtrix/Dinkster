@@ -48,6 +48,7 @@ def test_home_installation_errors_require_machine_details(
     private = tmp_path / "private-home"
     private.mkdir()
     (private / "installation-names.json").mkdir()
+    (tmp_path / "pack-sandbox.json").mkdir()
     data = tmp_path / "private-data"
     (data / "dinkster" / "stores.json").mkdir(parents=True)
     monkeypatch.setenv("DINKSTER_HOME", str(private))
@@ -64,6 +65,14 @@ def test_home_installation_errors_require_machine_details(
                 Home(installations=lambda: frozenset({tmp_path})),
                 "name-unavailable",
                 private,
+            ),
+            (
+                "PUT",
+                "/supervisor/installations/sandbox",
+                {"root": str(tmp_path), "sandboxPacks": True},
+                Home(installations=lambda: frozenset({tmp_path})),
+                "invalid-request",
+                tmp_path,
             ),
             (
                 "PUT",
@@ -120,7 +129,9 @@ def test_home_installation_errors_require_machine_details(
                             )
                         },
                     )
-                    assert response.status == 503, await response.text()
+                    assert response.status == (400 if code == "invalid-request" else 503), (
+                        await response.text()
+                    )
                     body = await response.json()
                     assert body["error"] == code
                     if details:
