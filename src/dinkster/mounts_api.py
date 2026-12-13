@@ -86,6 +86,7 @@ from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
 from dinkster_assets.model import AssetRef, model_ref_is_hidden
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library.http_routes import project_response
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_security.auth import machine_access_enabled
@@ -1842,7 +1843,14 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
             service.refresh_grants()
             service.refresh_resolution_store()
             service.publish(request.app)
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return web.json_response(
+            project_response(
+                result,
+                include_paths=not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions,
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
     except LibraryError as error:
         return _folder_error(
             request,

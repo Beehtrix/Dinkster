@@ -2923,7 +2923,9 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
     table.scan("files")
 
     async def scenario() -> None:
-        service = MountService(table, allow_changes=True)
+        helper = LibraryClient(tmp_path / "library")
+        MountConfiguration.load(helper).save((MountDef("files", root),))
+        service = MountService(table, library=helper, allow_changes=True)
         signer = Ed25519PrivateKey.generate()
         app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
         add_mount_routes(app, service)
@@ -2999,14 +3001,40 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                             assert listing["mountChangesAllowed"] == (
                                 "manage-storage" in permissions
                             )
-                            assert listing["mounts"][0].get("path") == (
-                                str(root) if details else None
-                            )
+                            files = next(row for row in listing["mounts"] if row["id"] == "files")
+                            assert files.get("path") == (str(root) if details else None)
                         else:
                             assert response.status == (200 if details else 403)
                             if details and method == "GET":
-                                assert (await response.json())["mounts"][0]["path"] == str(root)
+                                files = next(
+                                    row
+                                    for row in (await response.json())["mounts"]
+                                    if row["id"] == "files"
+                                )
+                                assert files["path"] == str(root)
                     if "manage-storage" in permissions:
+                        for path in ("/api/mounts/removal", "/api/mounts/files/removal"):
+                            response = await client.get(
+                                path,
+                                headers={
+                                    CALLER_HEADER: sign_caller(
+                                        signer,
+                                        principal,
+                                        method="GET",
+                                        target=path,
+                                        local_to_machine=False,
+                                        machine_access_enabled=True,
+                                    )
+                                },
+                            )
+                            assert response.status == 200, await response.text()
+                            preview = await response.json()
+                            folder = next(row for row in preview["folders"] if row["id"] == "files")
+                            assert folder["name"] == "files"
+                            assert folder.get("path") == (str(root) if details else None)
+                            if not details:
+                                assert all("path" not in row for row in preview["folders"])
+                                assert str(root) not in await response.text()
                         mount_id = f"added-{len(table.descriptors())}"
                         path = "/api/mounts"
                         headers = {
@@ -3025,14 +3053,16 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                         )
                         assert response.status == 400
                         assert (str(missing) in await response.text()) is details
+                        added_root = tmp_path / mount_id
+                        seed(added_root, {"b.txt": b"added content"})
                         response = await client.post(
-                            path, json={"id": mount_id, "path": str(root)}, headers=headers
+                            path, json={"id": mount_id, "path": str(added_root)}, headers=headers
                         )
                         assert response.status == 201, await response.text()
                         added = await response.json()
                         assert added["id"] == mount_id
-                        assert added.get("path") == (str(root) if details else None)
-                        assert table.get(mount_id) == MountDef(mount_id, root)
+                        assert added.get("path") == (str(added_root) if details else None)
+                        assert table.get(mount_id) == MountDef(mount_id, added_root)
                         for mode in ("read", "readwrite"):
                             path = f"/api/mounts/{mount_id}/access"
                             response = await client.put(
@@ -3052,12 +3082,18 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                             assert response.status == 200, await response.text()
                             result = await response.json()
                             assert all(
-                                row.get("path") == (str(root) if details else None)
+                                row.get("path")
+                                == (
+                                    str(root if row["id"] == "files" else tmp_path / row["id"])
+                                    if details
+                                    else None
+                                )
                                 for row in result["mounts"]
                             )
-                            assert table.get(mount_id) == MountDef(mount_id, root, mode=mode)
+                            assert table.get(mount_id) == MountDef(mount_id, added_root, mode=mode)
         finally:
             await service.close()
+            helper.close()
 
     run_scenario(scenario())
 
