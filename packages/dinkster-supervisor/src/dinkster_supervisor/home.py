@@ -840,47 +840,54 @@ class Home:
             return len(await self.installations())
         return None
 
-    async def restart(self) -> None:
+    async def restart(self, *, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
         """Restart the open engine under its own supervisor, or open it again without one.
 
         With nothing open, open the default installation: the one ``dinkster``
         opens when the registry lists it, else the only one listed.
         """
-        self.selection_epoch += 1
-        if self.target is None:
-            known = await asyncio.to_thread(self._installations)
-            await self._replace(OpenTarget(self._default_installation(known), "main"))
-            return
-        if installation_context(self.target.root) is not None or await asyncio.to_thread(
-            (self.target.root / "pack-sandbox.json").exists
-        ):
-            target = self.target
-            await self.stop_open()
-            await self._replace(target)
-            return
-        if self._task is not None and not self._task.done() and self.link.state != "starting":
-            if self._control is not None:
-                task = self._task
-                await asyncio.to_thread(
-                    self._control,
-                    self.target.root,
-                    self.target.engine,
-                    "restart",
-                    self._supervisor_instance,
-                )
-                if self._task is task:
-                    self._set(state="starting")
+        async with self._changing:
+            if self.target is None:
+                known = await asyncio.to_thread(self._installations)
+                target = OpenTarget(self._default_installation(known), "main")
+                if authorize is not None:
+                    await authorize()
+                await self._replace_locked(target)
                 return
-            timeout = aiohttp.ClientTimeout(total=10)
-            with contextlib.suppress(aiohttp.ClientError, TimeoutError):
-                async with (
-                    aiohttp.ClientSession(timeout=timeout) as session,
-                    session.post(self.link.base_url + "/supervisor/engine/restart") as response,
-                ):
-                    if response.status == 200:
+            target = self.target
+            replace_process = installation_context(
+                target.root
+            ) is not None or await asyncio.to_thread((target.root / "pack-sandbox.json").exists)
+            if authorize is not None:
+                await authorize()
+            self.selection_epoch += 1
+            if replace_process:
+                await self._stop_locked()
+                await self._replace_locked(target)
+                return
+            if self._task is not None and not self._task.done() and self.link.state != "starting":
+                if self._control is not None:
+                    task = self._task
+                    await asyncio.to_thread(
+                        self._control,
+                        target.root,
+                        target.engine,
+                        "restart",
+                        self._supervisor_instance,
+                    )
+                    if self._task is task:
                         self._set(state="starting")
-                        return
-        await self._replace(self.target)
+                    return
+                timeout = aiohttp.ClientTimeout(total=10)
+                with contextlib.suppress(aiohttp.ClientError, TimeoutError):
+                    async with (
+                        aiohttp.ClientSession(timeout=timeout) as session,
+                        session.post(self.link.base_url + "/supervisor/engine/restart") as response,
+                    ):
+                        if response.status == 200:
+                            self._set(state="starting")
+                            return
+            await self._replace_locked(target)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
         if self.default_root in known:
@@ -976,10 +983,6 @@ class Home:
                 await self._task
             self._task = None
         self._supervisor_instance = None
-
-    async def _replace(self, target: OpenTarget) -> None:
-        async with self._changing:
-            await self._replace_locked(target)
 
     async def _replace_locked(self, target: OpenTarget) -> None:
         job = self.setup.active_job
@@ -2466,8 +2469,14 @@ async def _handle_open(request: web.Request) -> web.Response:
 
 
 async def _handle_restart(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
+    async def authorize() -> None:
+        await require_current_machine_permission(request)
+        _require_admitted_selection(request)
+
     try:
-        await request.app[HOME_KEY].restart()
+        await request.app[HOME_KEY].restart(authorize=authorize)
     except LookupError as error:
         return web.json_response(
             {"error": "restart-unavailable", "message": str(error)}, status=409
