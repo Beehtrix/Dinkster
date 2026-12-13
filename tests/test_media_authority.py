@@ -18,7 +18,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import cast
 
 import pytest
-from aiohttp import web
+from aiohttp import StreamReader, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dinkster_assets import (
     AssetError,
@@ -47,7 +47,6 @@ from dinkster_server.library import (
 )
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
-from multidict import MultiDict, MultiDictProxy
 from PIL import Image
 
 from tests.async_scenarios import run_scenario
@@ -933,20 +932,6 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
         async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
             yield _png()
 
-    class Request:
-        def __init__(self, library: ServerLibrary) -> None:
-            self.app = {LIBRARY_KEY: library}
-            self.content_length = len(_png())
-            self.content = Content()
-            self.query = MultiDictProxy(
-                MultiDict({"scope": "local", "kind": "media/image", "name": "cancel.png"})
-            )
-            self.headers = {"Content-Type": "image/png"}
-
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
-            assert key is PRINCIPAL_KEY
-            return LOCAL_PRINCIPAL
-
     async def scenario() -> None:
         library = ServerLibrary(
             vault=AssetVault(tmp_path / "vault"),
@@ -962,7 +947,8 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
             real_spool(temporary, hasher, chunk)
 
         monkeypatch.setattr(library_module, "_spool_media_upload_chunk", blocked_spool)
-        task = asyncio.create_task(handle_media_upload(cast(web.Request, Request(library))))
+        request = _media_upload_request(library, Content(), len(_png()))
+        task = asyncio.create_task(handle_media_upload(request))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             task.cancel()
@@ -1106,6 +1092,25 @@ def test_byte_upload_disconnect_before_publication_leaves_no_asset(
 
 def _media_path(scope: str, kind: str, name: str) -> str:
     return f"/api/assets/media?scope={scope}&kind={kind}&name={name}"
+
+
+def _media_upload_request(
+    library: ServerLibrary, content: object, content_length: int | None
+) -> web.Request:
+    app = web.Application()
+    app[LIBRARY_KEY] = library
+    headers = {"Content-Type": "image/png"}
+    if content_length is not None:
+        headers["Content-Length"] = str(content_length)
+    request = make_mocked_request(
+        "POST",
+        _media_path("local", "media/image", "x.png"),
+        headers=headers,
+        app=app,
+        payload=cast(StreamReader, content),
+    )
+    request[PRINCIPAL_KEY] = LOCAL_PRINCIPAL
+    return request
 
 
 def _media_headers(media_type: str, token: str | None = None) -> dict[str, str]:
@@ -2649,20 +2654,6 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             raise AssertionError("the body must not be read past the length precheck")
             yield b""  # pragma: no cover - makes this an async generator
 
-    class OversizedRequest:
-        def __init__(self, library: ServerLibrary) -> None:
-            self.app = {LIBRARY_KEY: library}
-            self.content_length = 256 * 1024 * 1024 + 1
-            self.content = UnreadBody()
-            self.query = MultiDictProxy(
-                MultiDict({"scope": "local", "kind": "media/image", "name": "big.png"})
-            )
-            self.headers = {"Content-Type": "image/png"}
-
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
-            assert key is PRINCIPAL_KEY
-            return LOCAL_PRINCIPAL
-
     async def scenario() -> None:
         library = ServerLibrary(
             vault=AssetVault(tmp_path / "vault"),
@@ -2670,7 +2661,9 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             upload_limits={},
         )
         try:
-            response = await handle_media_upload(cast(web.Request, OversizedRequest(library)))
+            response = await handle_media_upload(
+                _media_upload_request(library, UnreadBody(), 256 * 1024 * 1024 + 1)
+            )
             assert response.status == 413
             assert library.vault.digests() == []
         finally:
@@ -2690,25 +2683,6 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             yield _png()[:10]
             raise web.RequestPayloadError("malformed body at /private/host/path")
 
-    class BrokenRequest:
-        def __init__(
-            self,
-            library: ServerLibrary,
-            content: object,
-            content_length: int | None,
-        ) -> None:
-            self.app = {LIBRARY_KEY: library}
-            self.content_length = content_length
-            self.content = content
-            self.query = MultiDictProxy(
-                MultiDict({"scope": "local", "kind": "media/image", "name": "x.png"})
-            )
-            self.headers = {"Content-Type": "image/png"}
-
-        def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
-            assert key is PRINCIPAL_KEY
-            return LOCAL_PRINCIPAL
-
     class FixedContent:
         def __init__(self, data: bytes) -> None:
             self.data = data
@@ -2721,7 +2695,7 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             vault=AssetVault(tmp_path / "vault"),
             store=LibraryStore(tmp_path / "library.sqlite"),
         )
-        request = cast(web.Request, BrokenRequest(library, BrokenContent(), 1))
+        request = _media_upload_request(library, BrokenContent(), 1)
         interrupted = await handle_media_upload(request)
         assert interrupted.status == 400
         assert isinstance(interrupted.body, bytes)
@@ -2729,7 +2703,7 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
         assert library.vault.digests() == []
 
         malformed = await handle_media_upload(
-            cast(web.Request, BrokenRequest(library, MalformedContent(), None))
+            _media_upload_request(library, MalformedContent(), None)
         )
         assert malformed.status == 400
         assert malformed.body == interrupted.body
@@ -2742,10 +2716,7 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             media_upload_limits=_uniform_media_limits(len(_png()) - 1),
             upload_limits={},
         )
-        misleading = cast(
-            web.Request,
-            BrokenRequest(limited, FixedContent(_png()), 1),
-        )
+        misleading = _media_upload_request(limited, FixedContent(_png()), 1)
         too_large = await handle_media_upload(misleading)
         assert too_large.status == 413
         assert limited.vault.digests() == []
