@@ -2547,6 +2547,10 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         wire = {"kind": "note", "id": row.id, "text": _formula_to_wire(row.text)}
         if row.unknown:
             wire["unknown"] = row.unknown
+        if row.tooltip:
+            wire["tooltip"] = row.tooltip
+        if row.role is not None:
+            wire["role"] = row.role
         return _common_to_wire(row, wire)
     if isinstance(row, body.Editor):
         widget = _widget_to_wire(row.widget, wire_version)
@@ -2700,12 +2704,16 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             **cast("Any", _common_from_wire(rest, "section")),
         )
     if kind == "note":
-        _reject_unknown_fields(rest, frozenset({"id", "text", "unknown", "visible"}), "note")
+        _reject_unknown_fields(
+            rest, frozenset({"id", "text", "unknown", "visible", "tooltip", "role"}), "note"
+        )
         common = _common_from_wire(rest, "note")
         return body.Note(
             _expect_str(rest.get("id"), "note.id"),
             cast("Any", _formula_from_wire(rest.get("text"), "note.text")),
             _expect_str(rest.get("unknown", ""), "note.unknown"),
+            tooltip=_expect_str(rest.get("tooltip", ""), "note.tooltip"),
+            role=cast("Any", rest.get("role")),
             **cast("Any", {key: common[key] for key in ("visible",) if key in common}),
         )
     if kind == "editor":
