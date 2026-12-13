@@ -941,7 +941,12 @@ class Home:
             return len(await self.installations())
         return None
 
-    async def restart(self, *, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
+    async def restart(
+        self,
+        *,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+        expected_instance: str | None = None,
+    ) -> None:
         """Restart the open engine under its own supervisor, or open it again without one.
 
         With nothing open, open the default installation: the one ``dinkster``
@@ -963,7 +968,7 @@ class Home:
                 await authorize()
             self.selection_epoch += 1
             if replace_process:
-                await self._stop_locked()
+                await self._stop_locked(expected_instance=expected_instance)
                 await self._replace_locked(target)
                 return
             if self._task is not None and not self._task.done() and self.link.state != "starting":
@@ -974,7 +979,7 @@ class Home:
                         target.root,
                         target.engine,
                         "restart",
-                        self._supervisor_instance,
+                        expected_instance or self._supervisor_instance,
                     )
                     if self._task is task:
                         self._set(state="starting")
@@ -988,7 +993,7 @@ class Home:
                         if response.status == 200:
                             self._set(state="starting")
                             return
-            await self._replace_locked(target)
+            await self._replace_locked(target, expected_instance=expected_instance)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
         if self.default_root in known:
@@ -1136,7 +1141,9 @@ class Home:
             self._task = None
         self._supervisor_instance = None
 
-    async def _replace_locked(self, target: OpenTarget) -> None:
+    async def _replace_locked(
+        self, target: OpenTarget, *, expected_instance: str | None = None
+    ) -> None:
         job = self.setup.active_job
         if (
             job is not None
@@ -1147,13 +1154,14 @@ class Home:
             raise ValueError("The installation is being removed.")
         self.selection_epoch += 1
         await self._cancel()
+        self._supervisor_instance = expected_instance
         self.target = target
         if target not in self.opened:
             self.opened.append(target)
         self._set(state="starting", base_url="")
         for callback in self._on_change:
             await callback()
-        self._task = asyncio.create_task(self._run(target))
+        self._task = asyncio.create_task(self._run(target, expected_instance))
 
     def _set(
         self,
@@ -1171,9 +1179,8 @@ class Home:
         if state != "ready":
             self.link.progress = None
 
-    async def _run(self, target: OpenTarget) -> None:
+    async def _run(self, target: OpenTarget, expected_instance: str | None = None) -> None:
         timeout = aiohttp.ClientTimeout(total=5)
-        expected_instance: str | None = None
         async with aiohttp.ClientSession(timeout=timeout) as session:
 
             async def engine_status(*, check_endpoint: bool = False) -> dict[str, object] | None:
@@ -2640,7 +2647,9 @@ async def _handle_restart(request: web.Request) -> web.Response:
         _require_admitted_selection(request)
 
     try:
-        await request.app[HOME_KEY].restart(authorize=authorize)
+        await request.app[HOME_KEY].restart(
+            authorize=authorize, expected_instance=request.get(_NATIVE_INSTANCE_KEY)
+        )
     except LookupError as error:
         return web.json_response(
             {"error": "restart-unavailable", "message": str(error)}, status=409
