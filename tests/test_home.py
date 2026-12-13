@@ -2058,6 +2058,43 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                     entry_public_key=public_key,
                 )
                 assert binding["trustedEntry"] == public_key
+            if not assigned:
+                arguments: dict[str, object] = {
+                    "method": "GET",
+                    "path": "/api/settings",
+                    "requestId": "home-native-admission",
+                    "authorization": None,
+                    "cookie": None,
+                    "ticket": None,
+                    "localToMachine": False,
+                    "originAllowed": True,
+                    "agent": False,
+                    "websocket": False,
+                }
+                callers: list[dict[str, object]] = []
+                for local in (False, True):
+                    caller = await asyncio.to_thread(
+                        control_engine,
+                        root,
+                        "main",
+                        "resolve-caller",
+                        cast(str, before_restart["instance"]),
+                        entry_public_key=public_key,
+                        arguments=arguments | {"localToMachine": local},
+                    )
+                    callers.append(caller)
+                    permissions = cast(dict, caller["principal"])["machine_permissions"]
+                    assert ("manage-storage" in permissions) is local
+                for caller in callers:
+                    await asyncio.to_thread(
+                        control_engine,
+                        root,
+                        "main",
+                        "release-caller",
+                        cast(str, before_restart["instance"]),
+                        entry_public_key=public_key,
+                        arguments={"handle": caller["handle"]},
+                    )
             foreign_key = Ed25519PrivateKey.generate()
             for rejected in (
                 "invalid",

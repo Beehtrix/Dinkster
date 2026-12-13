@@ -30,6 +30,7 @@ from urllib.request import (
 
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
 from .environment_process import (
+    AUTHORITY_OPERATIONS,
     cancel_pending_process,
     prepare_process,
     process_document,
@@ -833,16 +834,20 @@ def control_engine(
     expected_instance: str | None = None,
     *,
     entry_public_key: str | None = None,
+    arguments: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Read or restart the recorded supervisor through its native lifecycle channel."""
-    if operation not in {"status", "restart", "security", "bind-entry"}:
+    """Control the recorded supervisor in its installation's native host."""
+    authority = operation in AUTHORITY_OPERATIONS
+    if operation not in {"status", "restart", "security", "bind-entry"} and not authority:
         raise EnvironmentError("unsupported engine control operation")
     if operation == "restart" and expected_instance is None:
         raise EnvironmentError("engine restart requires a verified supervisor identity")
-    if operation in {"security", "bind-entry"} and expected_instance is None:
+    if (operation in {"security", "bind-entry"} or authority) and expected_instance is None:
         raise EnvironmentError("security handoff requires a verified supervisor identity")
-    if (operation == "bind-entry") != (entry_public_key is not None):
+    if (operation == "bind-entry" or authority) != (entry_public_key is not None):
         raise EnvironmentError("entry binding requires a public key")
+    if authority != (arguments is not None):
+        raise EnvironmentError("authority arguments require a native authority operation")
     _validate_name(name)
     if (context := installation_context(root)) is not None:
         return cast(
@@ -854,6 +859,7 @@ def control_engine(
                 operation,
                 expected_instance,
                 *([entry_public_key] if entry_public_key is not None else []),
+                *([arguments] if authority else []),
             ),
         )
     generation = read_current(root)
@@ -862,6 +868,21 @@ def control_engine(
         raise EnvironmentError("engine has no supervisor record")
     if expected_instance is not None and record["instance"] != expected_instance:
         raise EnvironmentError("engine supervisor identity changed")
+    if authority:
+        if record.get("nativeControl") is not True:
+            raise EnvironmentError("authority resolution requires native supervisor control")
+        directory = cast("Path", record["_processState"])
+        instance = cast("str", record["instance"])
+        if process_state(directory, instance) != "running":
+            raise EnvironmentError("engine supervisor is not running")
+        # The reply validates the instance without waiting behind lifecycle commands.
+        return request_process(
+            directory,
+            instance,
+            operation,
+            entry_public_key=entry_public_key,
+            arguments=arguments,
+        )
     inspected = _inspect(record)
     if not _identity_matches(inspected):
         raise EnvironmentError("engine supervisor identity is not verified")
