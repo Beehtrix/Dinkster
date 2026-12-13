@@ -980,7 +980,7 @@ class Note:
         if not isinstance(cast("object", self.text), (str, Formula, Lookup)):
             raise ValueError(f"note {self.id}: text is text, a Formula or a Lookup")
         check_flag_or_formula(self.visible, f"note {self.id} visible")
-        if not isinstance(self.tooltip, str):
+        if not isinstance(cast("object", self.tooltip), str):
             raise ValueError(f"note {self.id}: tooltip must be text")
         if self.role not in (None, "result"):
             raise ValueError(f"note {self.id}: role must be result or None")
