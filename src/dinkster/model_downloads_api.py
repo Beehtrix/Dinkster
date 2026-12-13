@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import secrets
 import threading
 import time
@@ -49,6 +51,7 @@ class _Plan:
     digest: str | None
     destination_space: dict[str, object]
     location: str | None
+    destination_id: str
     expires: float = field(default_factory=lambda: time.monotonic() + 900)
 
     def wire(self) -> dict[str, object]:
@@ -67,6 +70,8 @@ class _Plan:
             "size": selected.size,
             "license": selected.license,
             "destination": str(self.target.path / Path(selected.file).name),
+            "destinationId": self.destination_id,
+            "folderName": self.target.path.name,
             "mount": self.target.id,
         }
 
@@ -113,6 +118,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
     jobs: dict[str, _Job] = {}
     tasks: set[asyncio.Task[None]] = set()
     instance = secrets.token_urlsafe(16)
+    destination_key = secrets.token_bytes(32)
     credential_updates = asyncio.Lock()
     credential_generation = 0
 
@@ -351,6 +357,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             asset.digest if asset is not None else None,
             filesystem_space(root),
             location,
+            hmac.digest(destination_key, os.fsencode(root), "sha256").hex(),
         )
 
     def plannable(name: str) -> bool:

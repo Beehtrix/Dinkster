@@ -50,6 +50,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
         models = tmp_path / "models"
         models.mkdir()
         symlink_or_skip(models / "diffusion_models", destination, target_is_directory=True)
+        symlink_or_skip(models / "vae", destination, target_is_directory=True)
         (tmp_path / "model-settings.json").write_text(
             json.dumps(
                 {
@@ -120,18 +121,36 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 plan = await response.json()
                 assert observed_free
                 assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
+                alias = await client.post(
+                    "/api/models/downloads/plan",
+                    json={
+                        "name": name,
+                        "kind": "model/vae",
+                        "project": "work",
+                        "scope": "local",
+                        "source": f"https://huggingface.co/studio/models/resolve/main/{name}",
+                    },
+                )
+                assert alias.status == 200
+                alias_plan = await alias.json()
+                assert alias_plan["mount"] != plan["mount"]
+                assert alias_plan["destinationId"] == plan["destinationId"]
+                assert alias_plan["folderName"] == "vae"
+                assert plan["folderName"] == "diffusion_models"
                 response = await client.post(
                     "/api/models/downloads/start",
                     json={"planId": plan["planId"], "consent": True},
                 )
                 assert response.status == 202
                 job = await response.json()
+                assert job["destinationId"] == plan["destinationId"]
                 async with asyncio.timeout(10):
                     while job["status"] not in {"completed", "failed"}:
                         await asyncio.sleep(0.01)
                         job = await (
                             await client.get(f"/api/models/downloads/{job['jobId']}")
                         ).json()
+                assert job["destinationId"] == plan["destinationId"]
                 if oversized:
                     assert job["status"] == "failed"
                     assert job["received"] == 0
@@ -698,6 +717,8 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
             assert isinstance(space["filesystem"], str) and space["filesystem"]
             assert str(tmp_path) not in space["filesystem"]
+            destination_id = plan.pop("destinationId")
+            assert plan.pop("folderName") == "diffusion_models"
             assert destination_folder.is_dir()
             assert plan == {
                 "project": "work",
@@ -901,6 +922,10 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                 assert selected["sha256"] == "e" * 64
                 assert selected["size"] == 137
                 assert selected["destinationSpace"]["filesystem"] == space["filesystem"]
+                assert (selected["destinationId"] == destination_id) == (kind == "model/diffusion")
+                assert selected["folderName"] == (
+                    "vae" if kind == "model/vae" else "diffusion_models"
+                )
                 assert selected["destination"] == str(
                     tmp_path
                     / "models"
@@ -2576,6 +2601,12 @@ def test_model_settings_preserve_fixed_project_authority_until_applied(
         location["kind"] = "model/checkpoint"
     else:
         location["visibility"] = "always-on"
+    expected_settings = {
+        **settings,
+        "locations": [
+            {**row, "folderName": Path(row["path"]).name} for row in settings["locations"]
+        ],
+    }
 
     async def scenario() -> None:
         client = await make_client(service)
@@ -2588,7 +2619,7 @@ def test_model_settings_preserve_fixed_project_authority_until_applied(
             )
             assert response.status == 200
             saved = await response.json()
-            assert saved["settings"] == settings
+            assert saved["settings"] == expected_settings
             assert saved["restartRequired"] is sandboxed
             assert saved["changesNeedRestart"] is sandboxed
             if change != "remove":
@@ -2968,7 +2999,9 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                     release.set()
                 response = await pending
                 assert response.status == 200, await response.text()
-                assert (await response.json())["settings"]["locations"] == settings["locations"]
+                assert (await response.json())["settings"]["locations"] == [
+                    {**settings["locations"][0], "folderName": "models"}
+                ]
             release.clear()
             response = await client.get("/api/models/settings")
             assert response.status == 200, await response.text()
@@ -3009,6 +3042,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             inspected = await response.json()
             assert inspected == {
                 "path": str(root),
+                "folderName": "models",
                 "children": observed["children"],
                 "knownKinds": observed["knownKinds"],
             }
@@ -3100,14 +3134,18 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 json={"settings": state["settings"], "revision": state["revision"]},
             )
             assert response.status == 409
-            assert (await (await client.get("/api/models/settings")).json())["settings"] == assigned
+            assert (await (await client.get("/api/models/settings")).json())["settings"] == (
+                assigned_state["settings"]
+            )
             response = await client.put(
                 "/api/models/settings",
                 json={"settings": state["settings"], "revision": assigned_state["revision"]},
             )
             assert response.status == 200, await response.text()
             state = await response.json()
-            assert state["settings"]["locations"] == settings["locations"]
+            assert state["settings"]["locations"] == [
+                {**settings["locations"][0], "folderName": "models"}
+            ]
             assert original_file.read_bytes() == b"existing model remains in place"
             assert [row["id"] for row in state["locations"]] == ["studio"]
             path = f"/api/models/locations/studio/children?revision={state['revision']}"
@@ -3229,7 +3267,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 assert contents.read() == b"existing model remains in place"
             for index in range(4097):
                 (root / f"file-{index}").unlink()
-            assert ModelSettings.load(helper).to_wire() == state["settings"]
+            assert ModelSettings.load(helper).to_wire() == settings
             restarting = MountService(
                 service.table,
                 tmp_path / "restart-mounts.toml",
@@ -3456,7 +3494,11 @@ def test_model_management_shares_locations_without_deleting_files(
             )
             assert response.status == 200
             added = await response.json()
-            assert added["settings"] == settings
+            expected_settings = {
+                **settings,
+                "locations": [{**settings["locations"][0], "folderName": "checkpoints"}],
+            }
+            assert added["settings"] == expected_settings
             assert added["locations"][0]["mounts"] == ["existing-checkpoint"]
             assert added["locations"][0]["enabled"] is False
             assert added["locations"][0]["active"] is (not sandboxed)
@@ -3466,7 +3508,7 @@ def test_model_management_shares_locations_without_deleting_files(
                 response = await client.get("/api/models/settings?project=work")
                 assert response.status == 200
                 state = await response.json()
-                assert state["settings"] == settings
+                assert state["settings"] == expected_settings
                 assert state["locations"][0]["enabled"] is False
             if not sandboxed:
                 first.table.scan("existing-checkpoint")
