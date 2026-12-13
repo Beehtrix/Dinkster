@@ -1732,6 +1732,12 @@ class NativeRequestAuthority:
             browser_authenticated=browser_principal is not None,
             agent=bool(arguments["agent"]),
         )
+        if (
+            authority.machine_access is not None
+            and authority.machine_access.level == "locked"
+            and (method, path) in SINGLE_ENGINE_ACTIONS
+        ):
+            return {"status": 403, "error": "single-engine-action-required"}
         caller = _NativeCaller(
             authority=authority,
             raw=raw,
@@ -2092,6 +2098,7 @@ def install_auth(
             capability = _AUTHENTICATED
         if (
             machine_access is not None
+            and forwarded is None
             and machine_access.level == "locked"
             and (request.method, request.path) in SINGLE_ENGINE_ACTIONS
         ):

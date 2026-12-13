@@ -2437,9 +2437,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
             assert security["forwardedBy"] == (
                 base64.b64encode(entry.public_key().public_bytes_raw()).decode() if entry else None
             )
-            if private_entry:
-                assert security["machineAccessPath"] is None
-            else:
+            if not private_entry:
                 from dinkster_security.machine_access import MachineAccessPolicy
 
                 policy = MachineAccessPolicy(path=Path(cast(str, security["machineAccessPath"])))
@@ -2470,7 +2468,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                     entry_public_key=public_key,
                 )
                 assert binding["trustedEntry"] == public_key
-            if not assigned:
+            if not assigned or private_entry:
                 arguments: dict[str, object] = {
                     "method": "GET",
                     "path": "/api/settings",

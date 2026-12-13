@@ -3653,6 +3653,7 @@ def test_lease_ttl_expiry_frees_reservation_over_http() -> None:
 @pytest.mark.parametrize("kind", ["human", "agent"])
 @pytest.mark.parametrize("level", ["locked", "this-computer-only"])
 def test_memory_shed_and_cache_trim(kind: str, level: str) -> None:
+    from dinkster_security.auth import NATIVE_AUTHORITY_KEY
     from dinkster_security.machine_access import MachineAccessPolicy
 
     async def scenario() -> None:
@@ -3693,6 +3694,23 @@ def test_memory_shed_and_cache_trim(kind: str, level: str) -> None:
                     assert response.status == 403
                     assert (await response.json())["error"] == "single-engine-action-required"
                     assert (cache.holding, pool.holding) == (40, 30)
+                    admission = await app[NATIVE_AUTHORITY_KEY].handle(
+                        "resolve-caller",
+                        {
+                            "method": "POST",
+                            "path": path,
+                            "requestId": "locked-native-action",
+                            "authorization": "Bearer runner",
+                            "cookie": None,
+                            "ticket": None,
+                            "localToMachine": True,
+                            "originAllowed": True,
+                            "agent": kind == "agent",
+                            "websocket": False,
+                        },
+                    )
+                    assert admission.get("status") == 403
+                    assert admission.get("error") == "single-engine-action-required"
 
             if level == "locked":
                 return

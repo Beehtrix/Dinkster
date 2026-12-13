@@ -1154,10 +1154,8 @@ def main() -> None:
         Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser().resolve()
         / "machine-access.sqlite3"
     )
-    machine_access = (
-        MachineAccessPolicy.from_settings(machine_access_path, level=entry_args.machine_access)
-        if forwarded_by is None
-        else None
+    machine_access = MachineAccessPolicy.from_settings(
+        machine_access_path, level=entry_args.machine_access
     )
     entry_signer = Ed25519PrivateKey.generate()
 
@@ -1295,12 +1293,8 @@ def main() -> None:
                     "format": "dinkster.entry-security/1",
                     "instance": args.instance,
                     "authentication": authentication_configuration(authenticator),
-                    "machineAccess": machine_access.level
-                    if machine_access is not None
-                    else entry_args.machine_access or "this-computer-only",
-                    "machineAccessPath": str(machine_access_path)
-                    if machine_access is not None
-                    else None,
+                    "machineAccess": machine_access.level,
+                    "machineAccessPath": str(machine_access_path),
                     "forwardedBy": base64.b64encode(forwarded_by).decode("ascii")
                     if forwarded_by is not None
                     else None,
