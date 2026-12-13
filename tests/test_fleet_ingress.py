@@ -700,7 +700,9 @@ def test_ws_verbatim_filter_serialized_bounded_merge_and_member_reconnect(tmp_pa
             assert '{"kind":"broadcast"}' not in received
             assert {f"burst-{index}" for index in range(96)} <= set(received)
             assert not ws.closed
-            client.server.app[ingress_module.MEMBERS_KEY]["alpha"].link.instance = "replacement"
+            cast(TestServer, client.server).app[ingress_module.MEMBERS_KEY][
+                "alpha"
+            ].link.instance = "replacement"
             async with asyncio.timeout(10):
                 closed = await ws.receive()
             assert closed.type == WSMsgType.CLOSE
