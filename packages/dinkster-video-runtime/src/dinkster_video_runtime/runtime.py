@@ -1132,7 +1132,7 @@ def disassemble_video(
         ):
             clips = [value]
             for clip in clips:
-                for edit in cast(list[Mapping[str, object]], clip["edits"]):
+                for edit in cast(list[Mapping[str, object]], clip.get("edits", [])):
                     clips.extend(cast(list[dict[str, object]], edit.get("concat", [])))
             if all("source" in clip for clip in clips):
                 from dinkster_values.image_edits import VideoRecipeSource
