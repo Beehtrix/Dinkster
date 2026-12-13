@@ -1575,6 +1575,7 @@ class _NativeCaller:
     credential: bool
     websocket: bool
     cookie: str | None
+    browser_owner: str | None
     request_id: str
     method: str
     path: str
@@ -1637,14 +1638,27 @@ class NativeRequestAuthority:
 
     def _document(self, handle: str, caller: _NativeCaller) -> dict[str, object]:
         principal = caller.current()
+        browser = caller.authority.browser
+        owner = browser.cookie_owner(caller.cookie) if browser is not None else None
+        if owner != caller.browser_owner and principal.authorization_error is None:
+            principal = replace(
+                principal,
+                grants={},
+                machine_permissions=frozenset(),
+                authorization_error="account-session-ended",
+            )
         record = {field.name: getattr(principal, field.name) for field in fields(Principal)}
         record["grants"] = {scope: sorted(grants) for scope, grants in principal.grants.items()}
         record["machine_permissions"] = sorted(principal.machine_permissions)
-        browser = caller.authority.browser
         transitioned = (
             principal.authorization_error == "account-session-ended"
             and browser is not None
-            and browser.transitioned(caller.raw, caller.request_id)
+            and browser.transitioned(
+                replace(caller.raw, browser_session_id=caller.browser_owner)
+                if caller.browser_owner
+                else caller.raw,
+                caller.request_id,
+            )
             and (caller.method, caller.path)
             in {
                 ("POST", "/api/account/sign-in"),
@@ -1658,7 +1672,7 @@ class NativeRequestAuthority:
             "principal": record,
             "localToMachine": caller.local,
             "machineAccessEnabled": caller.authority.machine_access is not None,
-            "browserOwner": browser.cookie_owner(caller.cookie) if browser is not None else None,
+            "browserOwner": owner,
             "transitioned": transitioned,
         }
 
@@ -1690,6 +1704,7 @@ class NativeRequestAuthority:
             if browser is not None and authorization is None
             else None
         )
+        browser_owner = browser.cookie_owner(cookie) if browser is not None else None
         admitted = await authority.admit_credentials(
             self._authenticator,
             method=method,
@@ -1724,6 +1739,7 @@ class NativeRequestAuthority:
             credential=admitted.credential_caller,
             websocket=bool(arguments["websocket"]),
             cookie=cookie,
+            browser_owner=browser_owner,
             request_id=str(arguments["requestId"]),
             method=method,
             path=path,
@@ -1736,6 +1752,166 @@ class NativeRequestAuthority:
 
 
 NATIVE_AUTHORITY_KEY: web.AppKey[NativeRequestAuthority] = web.AppKey("native_authority")
+
+
+@dataclass(frozen=True)
+class _NativeIdentity:
+    principal: Principal
+    local_to_machine: bool
+    machine_access_enabled: bool
+    browser_owner: str | None
+    transitioned: bool
+
+
+class NativeCaller:
+    """One native request handle, with live checks against immutable admission."""
+
+    def __init__(
+        self,
+        call: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]],
+        handle: str,
+        admitted: _NativeIdentity,
+        method: str,
+        path: str,
+    ) -> None:
+        self._call = call
+        self._handle = handle
+        self._admitted = admitted
+        self._method = method
+        self._path = path
+        self._lock = asyncio.Lock()
+        self._invalid = False
+        self._closed = False
+
+    @classmethod
+    async def resolve(
+        cls,
+        call: Callable[[str, dict[str, object]], Awaitable[dict[str, object]]],
+        arguments: dict[str, object],
+    ) -> NativeCaller:
+        # A cancelled to_thread caller can still allocate a native handle.
+        # Keep its result so cleanup releases that handle rather than leaking it.
+        arguments = dict(arguments)
+        pending = asyncio.ensure_future(call("resolve-caller", arguments))
+        document: dict[str, object] = {}
+        try:
+            document = await asyncio.shield(pending)
+            admitted = cls._identity(document)
+            if admitted.principal.authorization_error is not None or (
+                admitted.principal.expires_at is not None
+                and admitted.principal.expires_at <= time.time()
+            ):
+                raise web.HTTPForbidden(text="native caller ended")
+            handle = document.get("handle")
+            if not isinstance(handle, str) or not handle:
+                raise web.HTTPServiceUnavailable(text="invalid native caller")
+            return cls(call, handle, admitted, str(arguments["method"]), str(arguments["path"]))
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                document = await pending
+                handle = document.get("handle")
+                if isinstance(handle, str) and handle:
+                    await call("release-caller", {"handle": handle})
+            if isinstance(exc, Exception) and not isinstance(exc, web.HTTPException):
+                raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+            raise
+
+    @staticmethod
+    def _identity(document: dict[str, object]) -> _NativeIdentity:
+        if document.get("status") != 200:
+            refusal = {
+                400: web.HTTPBadRequest,
+                401: web.HTTPUnauthorized,
+                403: web.HTTPForbidden,
+                409: web.HTTPConflict,
+            }.get(cast(int, document.get("status")), web.HTTPServiceUnavailable)
+            body = document.get("body")
+            raise refusal(
+                text=body
+                if isinstance(body, str)
+                else json.dumps({"error": document.get("error", "native-authority-unavailable")}),
+                content_type="application/json",
+                headers={"WWW-Authenticate": "Bearer"} if refusal is web.HTTPUnauthorized else None,
+            )
+        record = document.get("principal")
+        local = document.get("localToMachine")
+        machine_access = document.get("machineAccessEnabled")
+        browser_owner = document.get("browserOwner")
+        transitioned = document.get("transitioned")
+        if (
+            not isinstance(record, dict)
+            or set(cast("dict[str, object]", record)) != {field.name for field in fields(Principal)}
+            or type(local) is not bool
+            or type(machine_access) is not bool
+            or (browser_owner is not None and not isinstance(browser_owner, str))
+            or type(transitioned) is not bool
+        ):
+            raise web.HTTPServiceUnavailable(text="invalid native caller")
+        try:
+            principal = Principal(**cast("dict[str, Any]", record))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise web.HTTPServiceUnavailable(text="invalid native caller") from exc
+        return _NativeIdentity(principal, local, machine_access, browser_owner, transitioned)
+
+    @property
+    def principal(self) -> Principal:
+        return self._admitted.principal
+
+    @property
+    def local_to_machine(self) -> bool:
+        return self._admitted.local_to_machine
+
+    @property
+    def machine_access_enabled(self) -> bool:
+        return self._admitted.machine_access_enabled
+
+    @property
+    def browser_owner(self) -> str | None:
+        return self._admitted.browser_owner
+
+    async def current(self, *, response: bool = False) -> Principal:
+        async with self._lock:
+            if self._invalid or self._closed:
+                raise web.HTTPForbidden(text="native caller ended")
+            try:
+                document = await self._call("current-caller", {"handle": self._handle})
+                current = self._identity(document)
+                if document.get("handle") != self._handle:
+                    raise web.HTTPServiceUnavailable(text="invalid native caller")
+                if current != self._admitted:
+                    if (
+                        response
+                        and current.transitioned
+                        and current.principal.authorization_error == "account-session-ended"
+                        and current.local_to_machine == self.local_to_machine
+                        and current.machine_access_enabled == self.machine_access_enabled
+                        and (self._method, self._path)
+                        in {
+                            ("POST", "/api/account/sign-in"),
+                            ("DELETE", "/api/account/sign-in"),
+                            ("POST", "/api/account/sign-out"),
+                        }
+                    ):
+                        return current.principal
+                    raise web.HTTPForbidden(text="caller authority changed")
+                if (
+                    current.principal.expires_at is not None
+                    and current.principal.expires_at <= time.time()
+                ):
+                    raise web.HTTPForbidden(text="native caller ended")
+                return current.principal
+            except (web.HTTPException, asyncio.CancelledError):
+                self._invalid = True
+                raise
+            except Exception as exc:
+                self._invalid = True
+                raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+
+    async def close(self) -> None:
+        async with self._lock:
+            if not self._closed:
+                self._closed = True
+                await self._call("release-caller", {"handle": self._handle})
 
 
 def install_auth(

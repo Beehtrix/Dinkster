@@ -530,8 +530,13 @@ def test_machine_access_startup_preserves_project_authentication(
     project_auth: bool,
     launcher: str,
 ) -> None:
+    from aiohttp import web
     from dinkster_library import LibraryClient
-    from dinkster_security.auth import DelegationStore, authenticator_from_configuration
+    from dinkster_security.auth import (
+        DelegationStore,
+        NativeCaller,
+        authenticator_from_configuration,
+    )
     from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_security.principals import Principal
     from dinkster_store import library_lock
@@ -748,10 +753,37 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert (
                         await native_call("resolve-caller", arguments | {"authorization": None})
                     )["status"] == 401
+                    resolved = asyncio.Event()
+                    deliver = asyncio.Event()
+                    allocated: dict[str, object] = {}
+
+                    async def delayed_call(
+                        operation: str, values: dict[str, object]
+                    ) -> dict[str, object]:
+                        result = await native_call(operation, values)
+                        if operation == "resolve-caller":
+                            allocated.update(result)
+                            resolved.set()
+                            await deliver.wait()
+                        return result
+
+                    resolving = asyncio.create_task(NativeCaller.resolve(delayed_call, arguments))
+                    await resolved.wait()
+                    resolving.cancel()
+                    deliver.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await resolving
+                    assert (await native_call("current-caller", {"handle": allocated["handle"]}))[
+                        "status"
+                    ] == 409
                     agent = await native_call(
                         "resolve-caller", arguments | {"authorization": "Bearer agent-reader"}
                     )
                     assert cast(dict, agent["principal"])["grants"] == {"local": []}
+                    bound_agent = await NativeCaller.resolve(
+                        native_call, arguments | {"authorization": "Bearer agent-reader"}
+                    )
+                    assert not (await bound_agent.current()).allows("jobs:read")
                     with LibraryClient(published_library) as helper:
                         helper.call(
                             "permissions.patch",
@@ -761,6 +793,9 @@ def test_machine_access_startup_preserves_project_authentication(
                         )
                     current = await native_call("current-caller", {"handle": agent["handle"]})
                     assert cast(dict, current["principal"])["grants"] == {"local": ["jobs:read"]}
+                    with pytest.raises(web.HTTPForbidden) as changed:
+                        await bound_agent.current()
+                    assert changed.value.text == "caller authority changed"
                     with LibraryClient(published_library) as helper:
                         helper.call(
                             "permissions.patch",
@@ -770,6 +805,10 @@ def test_machine_access_startup_preserves_project_authentication(
                         )
                     current = await native_call("current-caller", {"handle": agent["handle"]})
                     assert cast(dict, current["principal"])["grants"] == {"local": []}
+                    with pytest.raises(web.HTTPForbidden) as ended:
+                        await bound_agent.current()
+                    assert ended.value.text == "native caller ended"
+                    await bound_agent.close()
                     native_key_id, native_key = policy.create_key("native-person")
                     policy.set_permissions(None, "native-person", frozenset({"manage-storage"}))
                     machine_caller = await native_call(
@@ -780,6 +819,14 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert cast(dict, machine_caller["principal"])["machine_permissions"] == [
                         "manage-storage"
                     ]
+                    bound_machine = await NativeCaller.resolve(
+                        native_call,
+                        arguments
+                        | {"path": "/api/settings", "authorization": f"Bearer {native_key}"},
+                    )
+                    assert (await bound_machine.current()).machine_permissions == frozenset(
+                        {"manage-storage"}
+                    )
                     database_path = Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3"
                     saved_database = database_path.read_bytes()
                     try:
@@ -791,6 +838,8 @@ def test_machine_access_startup_preserves_project_authentication(
                             "status": 503,
                             "error": "authorization-store-unavailable",
                         }
+                        with pytest.raises(web.HTTPServiceUnavailable):
+                            await bound_machine.current()
                         assert (
                             await asyncio.to_thread(
                                 request_process, lifecycle, "startup-test", "status"
@@ -805,6 +854,18 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert cast(dict, current["principal"])["machine_permissions"] == [
                         "manage-storage"
                     ]
+                    with pytest.raises(web.HTTPForbidden) as ended:
+                        await bound_machine.current()
+                    assert ended.value.text == "native caller ended"
+                    await bound_machine.close()
+                    fresh_machine = await NativeCaller.resolve(
+                        native_call,
+                        arguments
+                        | {"path": "/api/settings", "authorization": f"Bearer {native_key}"},
+                    )
+                    assert (await fresh_machine.current()).machine_permissions == frozenset(
+                        {"manage-storage"}
+                    )
                     policy.revoke_key(native_key_id)
                     current = await native_call(
                         "current-caller", {"handle": machine_caller["handle"]}
@@ -814,6 +875,10 @@ def test_machine_access_startup_preserves_project_authentication(
                         cast(dict, current["principal"])["authorization_error"]
                         == "machine-key-revoked"
                     )
+                    with pytest.raises(web.HTTPForbidden) as changed:
+                        await fresh_machine.current()
+                    assert changed.value.text == "caller authority changed"
+                    await fresh_machine.close()
                     for caller in (admitted, agent, machine_caller):
                         await native_call("release-caller", {"handle": caller["handle"]})
                         assert (await native_call("current-caller", {"handle": caller["handle"]}))[

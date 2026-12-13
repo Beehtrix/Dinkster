@@ -1409,6 +1409,8 @@ def test_browser_account_sign_in_and_logout_cross_engine_process(
 
 
 async def _browser_account_native_flow(identity, tmp_path, entry_kind):
+    from dinkster_security.auth import NATIVE_AUTHORITY_KEY, NativeCaller, entry_request_id
+
     proxied = entry_kind != "direct"
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
@@ -1418,6 +1420,46 @@ async def _browser_account_native_flow(identity, tmp_path, entry_kind):
     app = web.Application()
     install_auth(app, forwarded_by=signer.public_key().public_bytes_raw() if signer else None)
     add_account_routes(app, session, browser_binding_path=binding_path)
+
+    if not proxied and not legacy:
+
+        @web.middleware
+        async def native_account_boundary(request, handler):
+            if (request.method, request.path) not in {
+                ("DELETE", "/api/account/sign-in"),
+                ("POST", "/api/account/sign-out"),
+            }:
+                return await handler(request)
+            arguments: dict[str, object] = {
+                "method": request.method,
+                "path": request.path,
+                "requestId": entry_request_id(request),
+                "authorization": None,
+                "cookie": request.cookies.get("dinkster_account"),
+                "ticket": None,
+                "localToMachine": True,
+                "originAllowed": True,
+                "agent": False,
+                "websocket": False,
+            }
+            caller = await NativeCaller.resolve(app[NATIVE_AUTHORITY_KEY].handle, arguments)
+            unrelated = await NativeCaller.resolve(
+                app[NATIVE_AUTHORITY_KEY].handle, arguments | {"requestId": "unrelated-request"}
+            )
+            try:
+                response = await handler(request)
+                await caller.current(response=True)
+                if caller.browser_owner and response.status < 400:
+                    with pytest.raises(web.HTTPForbidden):
+                        await caller.current()
+                    with pytest.raises(web.HTTPForbidden):
+                        await unrelated.current(response=True)
+                return response
+            finally:
+                await caller.close()
+                await unrelated.close()
+
+        app.middlewares.append(native_account_boundary)
 
     async def who(request):
         return web.json_response({"principal": principal_for(request).principal_id})
