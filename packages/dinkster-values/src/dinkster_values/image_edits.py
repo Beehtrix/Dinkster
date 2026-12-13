@@ -1093,6 +1093,9 @@ def _video_frame_to_pixels(frame: Any, depth: int, alpha: bool) -> Any:
     packed = "rgba64le" if alpha else "rgb48le"
     if depth > 8 and frame.format.name == packed:
         return frame.to_ndarray()
+    if depth > 8 and frame.format.name in ("gbrp16le", "gbrp16be", "gbrap16le", "gbrap16be"):
+        # Integer RGB loses low-order bits in FFmpeg's planar float conversion.
+        return frame.to_ndarray(format=packed)
     byte_output = depth <= 8 and (frame.format.is_rgb or frame.color_range == 2)
     fmt = (
         ("rgba" if alpha else "rgb24") if byte_output else ("gbrapf32le" if alpha else "gbrpf32le")

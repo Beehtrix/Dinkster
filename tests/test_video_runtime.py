@@ -1273,6 +1273,15 @@ def test_ffv1_explicit_output_depth_preserves_selected_precision(
         source = io.BytesIO()
         save_video_stream(value, source, codec="ffv1", bit_depth="16")
         value = video_from_source(source.getvalue())
+        expected_pixels = pixels.astype(np.float32) / 65535
+        np.testing.assert_array_equal(
+            np.stack([frame for _, frame in iter_video_pixels(value)]), expected_pixels
+        )
+        for deferred in (False, True):
+            np.testing.assert_array_equal(
+                image_input(disassemble_video(value, deferred=deferred)["images"]),
+                expected_pixels,
+            )
     original_depth = cast(dict[str, object], value["probe"])["bit_depth"]
     output = io.BytesIO()
     save_video_stream(
