@@ -10,6 +10,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--host", required=True)
 parser.add_argument("--port", type=int, required=True)
 parser.add_argument("--require-entry-authentication", action="store_true")
+parser.add_argument("--require-entry-authentication-match", action="store_true")
 parser.add_argument("--bound-endpoint", type=Path)
 parser.add_argument("--generation", required=True)
 parser.add_argument("--library-root")
@@ -21,6 +22,10 @@ parser.add_argument("--allow-origin", action="append", default=[])
 args = parser.parse_args()
 if args.require_entry_authentication and not os.environ.get("DINKSTER_ENTRY_PUBLIC_KEY"):
     parser.error("private entry authentication requires a public key")
+if args.require_entry_authentication_match and not os.environ.get(
+    "DINKSTER_ENTRY_AUTHENTICATION_SHA256"
+):
+    parser.error("private entry authentication requires a configuration fingerprint")
 
 
 class Handler(BaseHTTPRequestHandler):
