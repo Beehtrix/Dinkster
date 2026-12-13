@@ -898,6 +898,7 @@ class Rule:
     fix_label: str = ""
     severity: Literal["error", "warning"] | None = None
     automatic_fix: Literal["itemOutsideList"] | None = None
+    fix_description: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.check), Formula):
@@ -905,6 +906,10 @@ class Rule:
         check_text_or_formula(self.message, "a Rule's message")
         if not self.message:
             raise ValueError("a Rule needs a message")
+        if self.fix_description is not None and not isinstance(
+            cast("object", self.fix_description), str
+        ):
+            raise ValueError("a Rule's fix_description must be text")
         if self.severity is not None and self.severity not in ("error", "warning"):
             raise ValueError("a Rule's severity is error or warning")
         if self.automatic_fix is not None:
