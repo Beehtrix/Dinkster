@@ -1615,8 +1615,20 @@ class _NativeCaller:
     path: str
     expires: float
     admission: bytes = b""
+    forwarded: ForwardedCaller | None = None
+
+    @property
+    def machine_access_enabled(self) -> bool:
+        return (
+            self.forwarded.machine_access_enabled
+            if self.forwarded is not None
+            else self.authority.machine_access is not None
+        )
 
     def current(self) -> Principal:
+        if self.forwarded is not None:
+            # The entry owns this connection's live checks, as on the HTTP hop.
+            return self.raw
         principal = self.authority.current(self.raw, stream=self.websocket)
         policy = self.authority.machine_access
         if policy is not None:
@@ -1639,16 +1651,22 @@ class NativeRequestAuthority:
         self,
         authenticator: Authenticator | None,
         capture: Callable[[], _RequestAuthority],
+        trusted_entry: Callable[[], bytes | None] | None = None,
     ) -> None:
         self._authenticator = authenticator
         self._capture = capture
+        self._trusted_entry = trusted_entry
         self._callers: dict[str, _NativeCaller] = {}
 
-    async def handle(self, operation: str, arguments: dict[str, object]) -> dict[str, object]:
+    def has_callers(self) -> bool:
         now = time.monotonic()
         self._callers = {
             handle: caller for handle, caller in self._callers.items() if caller.expires > now
         }
+        return bool(self._callers)
+
+    async def handle(self, operation: str, arguments: dict[str, object]) -> dict[str, object]:
+        self.has_callers()
         try:
             if operation == "resolve-caller":
                 return await self._resolve(arguments)
@@ -1693,7 +1711,7 @@ class NativeRequestAuthority:
                 raise web.HTTPForbidden(text='{"error":"native-caller-ended"}')
             permission = required_machine_permission(caller.method, caller.path)
             if (
-                caller.authority.machine_access is not None
+                caller.machine_access_enabled
                 and permission is not None
                 and permission not in principal.machine_permissions
             ):
@@ -1711,7 +1729,7 @@ class NativeRequestAuthority:
 
         principal = await current_writer()
         authority = caller.authority
-        machine_permissions = authority.machine_access is not None
+        machine_permissions = caller.machine_access_enabled
         method, path = caller.method, caller.path
         if method in {"GET", "HEAD"} and path == "/api/principals":
             return authority.list_principals(principal, machine_permissions=machine_permissions)
@@ -1740,7 +1758,13 @@ class NativeRequestAuthority:
     def _document(self, handle: str, caller: _NativeCaller) -> dict[str, object]:
         principal = caller.current()
         browser = caller.authority.browser
-        owner = browser.cookie_owner(caller.cookie) if browser is not None else None
+        owner = (
+            caller.forwarded.browser_owner
+            if caller.forwarded is not None
+            else browser.cookie_owner(caller.cookie)
+            if browser is not None
+            else None
+        )
         if owner != caller.browser_owner and principal.authorization_error is None:
             principal = replace(
                 principal,
@@ -1772,12 +1796,16 @@ class NativeRequestAuthority:
             "handle": handle,
             "principal": record,
             "localToMachine": caller.local,
-            "machineAccessEnabled": caller.authority.machine_access is not None,
+            "machineAccessEnabled": caller.machine_access_enabled,
             "browserOwner": owner,
             "transitioned": transitioned,
         }
 
     async def _resolve(self, arguments: dict[str, object]) -> dict[str, object]:
+        if len(self._callers) >= 4096:
+            return {"status": 503, "error": "native-admission-busy"}
+        if "assertion" in arguments:
+            return self._resolve_forwarded(arguments)
         strings = ("method", "path", "requestId")
         optional_strings = ("authorization", "cookie", "ticket")
         booleans = ("localToMachine", "originAllowed", "agent", "websocket")
@@ -1791,8 +1819,6 @@ class NativeRequestAuthority:
             or any(type(arguments[key]) is not bool for key in booleans)
         ):
             raise ValueError("invalid native admission arguments")
-        if len(self._callers) >= 4096:
-            return {"status": 503, "error": "native-admission-busy"}
         authority = self._capture()
         browser = authority.browser
         cookie = cast("str | None", arguments["cookie"])
@@ -1852,6 +1878,54 @@ class NativeRequestAuthority:
             path=path,
             expires=time.monotonic() + 60,
         )
+        return self._register(caller)
+
+    def _resolve_forwarded(self, arguments: dict[str, object]) -> dict[str, object]:
+        strings = {"assertion", "method", "path", "target"}
+        if set(arguments) != strings or any(
+            not isinstance(arguments[key], str) or not arguments[key] for key in strings
+        ):
+            raise ValueError("invalid native forwarded caller")
+        key = self._trusted_entry() if self._trusted_entry is not None else None
+        if key is None:
+            raise ValueError("native forwarded caller has no trusted entry")
+        forwarded = verify_caller(
+            key,
+            str(arguments["assertion"]),
+            method=str(arguments["method"]),
+            target=str(arguments["target"]),
+        )
+        from yarl import URL
+
+        if URL(str(arguments["target"]), encoded=True).path != arguments["path"]:
+            raise ValueError("native forwarded caller path mismatch")
+        authority = self._capture()
+        authority.validate_caller(
+            forwarded.principal,
+            path=str(arguments["path"]),
+            protected=self._authenticator is not None,
+            forwarded=True,
+            browser_authenticated=False,
+            agent=False,
+        )
+        return self._register(
+            _NativeCaller(
+                authority=authority,
+                raw=forwarded.principal,
+                local=forwarded.local_to_machine,
+                credential=True,
+                websocket=False,
+                cookie=None,
+                browser_owner=forwarded.browser_owner,
+                request_id=forwarded.request_id,
+                method=str(arguments["method"]),
+                path=str(arguments["path"]),
+                expires=time.monotonic() + 60,
+                forwarded=forwarded,
+            )
+        )
+
+    def _register(self, caller: _NativeCaller) -> dict[str, object]:
         handle = secrets.token_urlsafe(32)
         result = self._document(handle, caller)
         caller.admission = canonical(result)
@@ -1874,6 +1948,7 @@ class _AuthorityState:
         user_session_freshness_seconds: float,
         machine_access: MachineAccessPolicy | None,
         signer: Ed25519PrivateKey | None,
+        trusted_entry: Callable[[], bytes | None] | None,
     ) -> None:
         known: dict[str, Principal] = {}
         static_authenticator = None
@@ -1897,7 +1972,7 @@ class _AuthorityState:
             signer=signer,
         )
         self._browser = browser
-        self.native = NativeRequestAuthority(authenticator, self.capture)
+        self.native = NativeRequestAuthority(authenticator, self.capture, trusted_entry)
 
     def capture(self) -> _RequestAuthority:
         return replace(self.stores, browser=self._browser())
@@ -2122,6 +2197,7 @@ def install_auth(
         user_session_freshness_seconds=user_session_freshness_seconds,
         machine_access=machine_access,
         signer=forward_to,
+        trusted_entry=(lambda: forwarded_by) if forwarded_by is not None else trusted_entry,
     )
     app[WS_TICKETS_KEY] = authority_state.stores.tickets
     app[PRINCIPAL_PERMISSIONS_KEY] = authority_state.stores.permissions

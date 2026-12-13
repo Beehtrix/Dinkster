@@ -109,7 +109,7 @@ from .process_family import ProcessFamily
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.auth import Authenticator, NativeCaller, PrincipalPermissionStore
     from dinkster_security.machine_access import MachineAccessPolicy
 
 __all__ = [
@@ -897,6 +897,7 @@ def create_supervisor_app(
     machine_access: MachineAccessPolicy | None = None,
     browser_binding_path: Path | None = None,
     user_session_freshness_seconds: float = 600,
+    native_resolver: Callable[[web.Request], Awaitable[NativeCaller | None]] | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -973,6 +974,7 @@ def create_supervisor_app(
             forward_to=forward_to,
             machine_access=machine_access,
             user_session_freshness_seconds=user_session_freshness_seconds,
+            native_resolver=native_resolver,
         )
 
     async def manage_session(app: web.Application) -> None:
@@ -1056,6 +1058,7 @@ def main() -> None:
         type=Path,
         help="private launcher lifecycle directory; requires --instance",
     )
+    parser.add_argument("--authority-state", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--environment-root",
         type=Path,
@@ -1092,6 +1095,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.process_state is not None and not args.instance:
         parser.error("--process-state requires --instance")
+    if args.authority_state is not None and args.process_state is None:
+        parser.error("--authority-state requires --process-state")
     if args.environment_root is not None and (
         args.process_state is None or not args.environment_root.is_absolute()
     ):
@@ -1212,9 +1217,71 @@ def main() -> None:
         browser_binding_path = (
             Path(inherited_browser_path)
             if inherited_browser_path is not None
+            else args.authority_state / "binding.sqlite3"
+            if args.authority_state is not None
             else Path(browser_directory) / "binding.sqlite3"
         )
         engine.browser_binding_path = browser_binding_path
+        own_key = base64.b64encode(entry_signer.public_key().public_bytes_raw()).decode("ascii")
+
+        async def call_authority(operation: str, arguments: dict[str, object]) -> dict[str, object]:
+            from .environment_process import request_process
+
+            return await asyncio.to_thread(
+                request_process,
+                args.authority_state,
+                args.instance,
+                operation,
+                entry_public_key=own_key,
+                arguments=arguments,
+            )
+
+        async def resolve_native(request: web.Request) -> NativeCaller:
+            from dinkster_security.auth import NativeCaller, caller_is_local, entry_request_id
+            from dinkster_security.browser_account import ACCOUNT_COOKIE
+            from dinkster_security.forwarding import CALLER_HEADER
+
+            if CALLER_HEADER in request.headers:
+                arguments: dict[str, object] = {
+                    "assertion": request.headers[CALLER_HEADER],
+                    "method": request.method,
+                    "path": request.path,
+                    "target": request.rel_url.raw_path_qs,
+                }
+            else:
+                arguments = {
+                    "method": request.method,
+                    "path": request.path,
+                    "requestId": entry_request_id(request),
+                    "authorization": request.headers.get("Authorization"),
+                    "cookie": request.cookies.get(ACCOUNT_COOKIE),
+                    "ticket": request.query.get("ticket"),
+                    "localToMachine": caller_is_local(request),
+                    "originAllowed": True,
+                    "agent": request.headers.get("X-Dinkster-Actor-Kind") == "agent",
+                    "websocket": request.headers.get("Upgrade", "").lower() == "websocket",
+                }
+            return await NativeCaller.resolve(call_authority, arguments)
+
+        if args.authority_state is not None:
+            from dinkster_security.auth import authentication_configuration
+
+            configured = await call_authority(
+                "configure-authority",
+                {
+                    "authentication": authentication_configuration(authenticator),
+                    "machineAccessPath": str(machine_access_path),
+                    "machineAccess": machine_access.level,
+                    "libraryRoot": str(library_root) if library_root is not None else "",
+                    "browserBindingPath": str(browser_binding_path),
+                    "forwardedBy": base64.b64encode(forwarded_by).decode("ascii")
+                    if forwarded_by is not None
+                    else None,
+                    "userSessionFreshnessSeconds": entry_args.user_session_freshness_seconds,
+                },
+            )
+            if configured.get("instance") != args.instance:
+                raise ValueError("authority host identity mismatch")
         stopped = asyncio.Event()
         if os.name == "posix":
             # Exit through cleanup and the lifecycle receipt, not SystemExit.
@@ -1240,6 +1307,7 @@ def main() -> None:
             forward_to=entry_signer,
             browser_binding_path=browser_binding_path,
             user_session_freshness_seconds=entry_args.user_session_freshness_seconds,
+            native_resolver=resolve_native if args.authority_state is not None else None,
         )
 
         async def start_engine(app: web.Application) -> None:
@@ -1270,6 +1338,8 @@ def main() -> None:
                 or arguments is None
             ):
                 raise ValueError("native authority requires the bound entry")
+            if args.authority_state is not None:
+                return await call_authority(operation, arguments)
             return await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
 
         async def native_request(operation: str, entry_public_key: str | None) -> dict[str, object]:
@@ -1287,6 +1357,16 @@ def main() -> None:
                 existing = forwarded_by or trusted_entry_key
                 if existing is not None and existing != key:
                     raise ValueError("supervisor already belongs to another entry")
+                if args.authority_state is not None:
+                    from .environment_process import request_process
+
+                    await asyncio.to_thread(
+                        request_process,
+                        args.authority_state,
+                        args.instance,
+                        "bind-entry",
+                        entry_public_key=entry_public_key,
+                    )
                 trusted_entry_key = key
             if operation in {"security", "bind-entry"}:
                 return {

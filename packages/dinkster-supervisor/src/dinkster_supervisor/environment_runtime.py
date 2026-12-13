@@ -459,6 +459,7 @@ def _start_engine(
         "url": url,
         "state": "starting",
         "nativeControl": True,
+        "nativeAuthority": True,
         "_processState": lifecycle,
         "sandboxPacks": sandbox_packs,
         "packSelection": pack_selection,
@@ -516,6 +517,8 @@ def _start_engine(
         f"--shutdown-token={token}",
         "--process-state",
         str(lifecycle),
+        "--authority-state",
+        str(lifecycle / "authority"),
         "--environment-root",
         str(root),
         "--host",
@@ -573,6 +576,17 @@ def _start_engine(
     if frontend_dev is not None:
         command.extend(["--frontend-dev", frontend_dev])
     prepare_process(lifecycle, instance)
+    authority_directory = lifecycle / "authority"
+    prepare_process(authority_directory, instance)
+    authority_command = [
+        sys.executable,
+        "-m",
+        "dinkster_supervisor.authority_host",
+        "--",
+        str(authority_directory),
+        str(lifecycle),
+        instance,
+    ]
     if activation_journal is not None:
         # Only the supervisor can publish an address it has actually bound.
         write_document(lifecycle / "listener.json", {"instance": instance, "port": None})
@@ -588,8 +602,19 @@ def _start_engine(
             if sys.platform == "darwin":
                 from .macos_process_family import launch_supervisor
 
+                launch_supervisor(
+                    authority_command, authority_directory, root, environment, log_path
+                )
                 launch_supervisor(command, lifecycle, root, environment, log_path)
             else:
+                subprocess.Popen(
+                    authority_command,
+                    cwd=root,
+                    env=environment,
+                    stdout=log,
+                    stderr=log,
+                    start_new_session=os.name != "nt",
+                )
                 process = subprocess.Popen(
                     command,
                     cwd=root,
@@ -600,6 +625,7 @@ def _start_engine(
                 )
         except (OSError, subprocess.SubprocessError):
             cancel_pending_process(lifecycle, instance)
+            cancel_pending_process(authority_directory, instance)
             record["state"] = "stopped"
             _write_record(root, name, record)
             raise
@@ -887,6 +913,8 @@ def control_engine(
         if record.get("nativeControl") is not True:
             raise EnvironmentError("authority resolution requires native supervisor control")
         directory = cast("Path", record["_processState"])
+        if record.get("nativeAuthority") is True:
+            directory = directory / "authority"
         instance = cast("str", record["instance"])
         if process_state(directory, instance) != "running":
             raise EnvironmentError("engine supervisor is not running")
@@ -976,6 +1004,18 @@ def generation_runtime_reason(
             state = process_state(lifecycle, instance)
             if state not in {"stopped", "cancelled"}:
                 return "managed supervisor is live or its child cleanup is unproven"
+            authority = lifecycle / "authority"
+            if authority.is_symlink() or authority.is_junction():
+                raise EnvironmentError("collection refuses linked authority records")
+            if authority.exists():
+                if (authority / "state.json").is_symlink():
+                    raise EnvironmentError("collection refuses linked authority state")
+                authority_state = process_state(authority, instance)
+                if authority_state not in {"stopped", "cancelled"} or (
+                    authority_state == "stopped"
+                    and process_document(authority).get("descendantsStopped") is not True
+                ):
+                    return "request authority is live or its child cleanup is unproven"
             if (
                 state == "stopped"
                 and process_document(lifecycle).get("descendantsStopped") is not True
@@ -1269,6 +1309,7 @@ def _parse_record(path: Path) -> dict[str, object]:
         or pid < 0
         or type(record.get("sandboxPacks", False)) is not bool
         or type(record.get("nativeControl", False)) is not bool
+        or type(record.get("nativeAuthority", False)) is not bool
     ):
         raise EnvironmentError(f"runtime record {path.name} is invalid")
     record["_processState"] = _process_directory(path, instance)

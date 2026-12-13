@@ -549,6 +549,8 @@ def test_machine_access_startup_preserves_project_authentication(
 
     supervised = launcher != "direct"
     lifecycle = tmp_path / "process"
+    authority_directory = lifecycle / "authority"
+    authority_process: subprocess.Popen[bytes] | None = None
     policy = MachineAccessPolicy.from_settings(
         Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3", level=stored_level
     )
@@ -598,12 +600,27 @@ def test_machine_access_startup_preserves_project_authentication(
         ]
     if supervised:
         prepare_process(lifecycle, "startup-test")
+        if launcher == "managed":
+            prepare_process(authority_directory, "startup-test")
+            authority_process, authority_log = start_logged_serve(
+                [
+                    sys.executable,
+                    "-m",
+                    "dinkster_supervisor.authority_host",
+                    "--",
+                    str(authority_directory),
+                    str(lifecycle),
+                    "startup-test",
+                ],
+                authority_directory,
+            )
         command = [
             sys.executable,
             "-m",
             "dinkster_supervisor.supervisor",
             "--process-state",
             str(lifecycle),
+            *(["--authority-state", str(authority_directory)] if launcher == "managed" else []),
             "--instance",
             "startup-test",
             "--shutdown-token",
@@ -702,7 +719,7 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert await restored.authenticate("unknown") is None
                 else:
                     assert restored is None
-                if launcher == "supervised" and project_auth and level == "signed-in-people":
+                if launcher == "managed" and project_auth and level == "signed-in-people":
                     import base64
 
                     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1093,6 +1110,8 @@ def test_machine_access_startup_preserves_project_authentication(
         raise
     finally:
         stop_logged_serve(process, log, error)
+        if authority_process is not None:
+            stop_logged_serve(authority_process, authority_directory / "serve.log", error)
 
 
 def test_partial_identity_auth_configuration_refuses_startup(
