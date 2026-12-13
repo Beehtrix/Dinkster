@@ -158,6 +158,7 @@ async def store_media_output(
     if (
         type_id not in (IMAGE_TYPE, MASK_TYPE)
         or not hasattr(obj, "shape")
+        or str(getattr(obj, "device", "cpu")) != "cpu"
         or storage_dtype(obj) != "fp32"
         or media_semantics(obj).get("preserve_precision") is not False
     ):
