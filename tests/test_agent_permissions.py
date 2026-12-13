@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import cast
 
@@ -227,7 +228,14 @@ def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Pat
             forwarded_by=signer.public_key().public_bytes_raw() if signer else None,
         )
 
-        async def write_setting(_: web.Request) -> web.Response:
+        failing = asyncio.Event()
+        finish_failure = asyncio.Event()
+
+        async def write_setting(request: web.Request) -> web.Response:
+            if request.query.get("fail") == "1":
+                failing.set()
+                await finish_failure.wait()
+                raise web.HTTPConflict(text="private settings diagnostic")
             return web.json_response({"updated": True})
 
         app.router.add_put("/api/settings/probe", write_setting)
@@ -367,6 +375,35 @@ def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Pat
             )
             assert disabled.status == 200
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 403
+            if entry != "engine":
+                for revoke in (False, True):
+                    store.update("worker", {"settings": True})
+                    failing.clear()
+                    finish_failure.clear()
+                    pending = asyncio.ensure_future(
+                        client.put("/api/settings/probe?fail=1", headers=agent_headers)
+                    )
+                    try:
+                        async with asyncio.timeout(10):
+                            await failing.wait()
+                            if revoke:
+                                store.update("worker", {"settings": False})
+                            finish_failure.set()
+                            try:
+                                response = await pending
+                            except aiohttp.ClientConnectionError:
+                                assert revoke
+                            else:
+                                assert response.status == (403 if revoke else 409)
+                                diagnostic = await response.text()
+                                if revoke:
+                                    assert "private settings diagnostic" not in diagnostic
+                                else:
+                                    assert diagnostic == "private settings diagnostic"
+                    finally:
+                        finish_failure.set()
+                        await asyncio.gather(pending, return_exceptions=True)
+                store.update("worker", {"settings": False})
             if native_source is not None:
                 direct = await native_source.get("/api/principals", headers=operator_headers)
                 assert (

@@ -2480,7 +2480,11 @@ def install_auth(
             while True:
                 done, _ = await asyncio.wait({pending}, timeout=1)
                 if done:
-                    response = await pending
+                    try:
+                        response = await pending
+                    except web.HTTPException:
+                        await require_current_forwarding_authority(request, response=True)
+                        raise
                     await require_current_forwarding_authority(request, response=True)
                     return response
                 await require_current_forwarding_authority(request, response=True)
@@ -2502,6 +2506,9 @@ def install_auth(
             response = await authenticate_request(request, handler)
             check_transmission = True
             return response
+        except web.HTTPException:
+            check_transmission = True
+            raise
         finally:
             native = request.get(_NATIVE_CALLER_KEY)
             if native is not None:

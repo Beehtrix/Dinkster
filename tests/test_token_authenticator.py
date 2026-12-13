@@ -33,7 +33,8 @@ SCOPE = "project:01900000-0000-7000-8000-000000000001"
 
 
 @pytest.mark.parametrize("ending", ["complete", "disconnect", "expire", "revoke"])
-def test_native_caller_lives_until_response_transmission_ends(ending, monkeypatch):
+@pytest.mark.parametrize("raised", [False, True])
+def test_native_caller_lives_until_response_transmission_ends(ending, raised, monkeypatch):
     import dinkster_security.auth as auth_module
     from dinkster_security.auth import (
         NATIVE_AUTHORITY_KEY,
@@ -113,12 +114,17 @@ def test_native_caller_lives_until_response_transmission_ends(ending, monkeypatc
             yield current.principal_id.encode()
 
         async def read(request):
+            if raised:
+                response = web.HTTPConflict()
+                response.body = body()
+                raise response
             return web.Response(body=body())
 
         app.router.add_get("/api/jobs", read)
         async with TestClient(TestServer(app)) as client:
             response = await client.get("/api/jobs")
             try:
+                assert response.status == (409 if raised else 200)
                 await writing.wait()
                 assert await response.content.readexactly(7) == b"caller:"
                 # Advance the authority clock past the original lease without
