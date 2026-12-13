@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from aiohttp import web
@@ -101,11 +102,24 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         live_modes = service.model_modes()
         saved_modes = service.model_modes(settings=True)
         saved_locations: list[dict[str, object]] = []
+        parents = {
+            location.path: location.id for location in settings.locations if not location.kind
+        }
+        folder_mounts: dict[Path, list[str]] = {}
+        for descriptor in service.settings_table.descriptors():
+            mount_id = str(descriptor["id"])
+            grant = service.settings_table.get(mount_id)
+            if grant is not None:
+                folder_mounts.setdefault(grant.path, []).append(mount_id)
         for row, location in zip(
             cast("list[dict[str, object]]", document["locations"]), settings.locations, strict=True
         ):
             row["folderName"] = location.path.name
+            parent = parents.get(location.path.parent) if location.kind else None
+            if parent is not None:
+                row["relativeTo"] = {"location": parent, "name": location.path.name}
             saved_locations.append(dict(row))
+            row["folderMounts"] = folder_mounts.get(location.path, [])
             mounts = location.mounts(0)
             row["mounts"] = [mount.id for mount in mounts]
             choices = tuple(mount.id for mount in location.mounts(0, include_absent=True))
@@ -295,7 +309,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                         row = {
                             key: value
                             for key, value in cast("dict[str, object]", item).items()
-                            if key != "folderName"
+                            if key not in {"folderName", "relativeTo"}
                         }
                         if "path" not in row:
                             if retained is None:
@@ -310,6 +324,30 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                             )
                             if existing is not None:
                                 row["path"] = str(existing.path)
+                            elif "relativeTo" in item:
+                                reference = item["relativeTo"]
+                                if (
+                                    not isinstance(reference, dict)
+                                    or set(reference) != {"location", "name"}
+                                    or not isinstance(reference["location"], str)
+                                    or not isinstance(reference["name"], str)
+                                    or not reference["name"]
+                                    or reference["name"] in {".", ".."}
+                                    or any(char in reference["name"] for char in "/\\:\0")
+                                ):
+                                    raise MountsError("expected an immediate model child folder")
+                                parent = next(
+                                    (
+                                        location
+                                        for location in retained.locations
+                                        if location.id == reference["location"]
+                                        and not location.kind
+                                    ),
+                                    None,
+                                )
+                                if parent is None:
+                                    raise MountsError("unknown parent model location")
+                                row["path"] = str(parent.path / reference["name"])
                         item = row
                     locations.append(item)
                 raw = {**raw, "locations": locations}

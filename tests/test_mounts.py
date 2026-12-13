@@ -3178,6 +3178,58 @@ def test_model_settings_use_independent_machine_grants(
                 )
                 assert response.status == 400, await response.text()
                 assert ModelSettings.load().revision == saved.revision
+                child_root = model_root / "portrait-models"
+                child_root.mkdir()
+                child_settings = saved.to_wire()
+                child_rows = cast("list[dict[str, object]]", child_settings["locations"])
+                child: dict[str, object] = {
+                    "id": "portraits",
+                    "mode": "read",
+                    "visibility": "opt-in",
+                    "kind": "model/lora",
+                    "relativeTo": {"location": saved.locations[0].id, "name": child_root.name},
+                }
+                child_rows.append(child)
+                for reference in (
+                    {"location": "missing", "name": child_root.name},
+                    {"location": saved.locations[0].id, "name": "../outside"},
+                    {"location": saved.locations[0].id, "name": ".."},
+                    {"location": saved.locations[0].id, "name": "C:outside"},
+                    {"location": saved.locations[0].id, "name": "nested\\outside"},
+                ):
+                    response = await client.put(
+                        path,
+                        json={
+                            "settings": {
+                                **child_settings,
+                                "locations": [*child_rows[:-1], {**child, "relativeTo": reference}],
+                            },
+                            "revision": saved.revision,
+                        },
+                        headers=headers,
+                    )
+                    assert response.status == 400, await response.text()
+                    assert ModelSettings.load().revision == saved.revision
+                response = await client.put(
+                    path,
+                    json={"settings": child_settings, "revision": saved.revision},
+                    headers=headers,
+                )
+                assert response.status == 200, await response.text()
+                result = await response.json()
+                assert result["settings"]["locations"][-1]["relativeTo"] == child["relativeTo"]
+                assert result["locations"][-1]["folderMounts"] == [
+                    "portraits-lora",
+                    "shared-portrait-models",
+                ]
+                assert ModelSettings.load().locations[-1].path == child_root
+                response = await client.put(
+                    path,
+                    json={"settings": child_settings, "revision": saved.revision},
+                    headers=headers,
+                )
+                assert response.status == 409, await response.text()
+                saved = ModelSettings.load()
                 settings_file = ModelSettings.path()
                 saved_document = settings_file.read_bytes()
                 settings_file.unlink()
