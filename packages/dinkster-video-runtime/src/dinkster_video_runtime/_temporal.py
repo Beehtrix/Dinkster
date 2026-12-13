@@ -50,7 +50,11 @@ def _edits_list(value: Mapping[str, object]) -> list[Mapping[str, object]]:
 def has_temporal_edits(value: Mapping[str, object], *, include_frames: bool = True) -> bool:
     """Return True if value or any nested concat clip contains a temporal edit."""
     for edit in _edits_list(value):
-        if (include_frames and "frames" in edit) or any(op in edit for op in VIDEO_TEMPORAL_OPS):
+        if (
+            include_frames
+            and "frames" in edit
+            and seconds(mapping(edit["frames"], "frames").get("fps", 0), "fps") == 0
+        ) or any(op in edit for op in VIDEO_TEMPORAL_OPS):
             return True
         if "concat" in edit:
             for child in cast("list[object]", edit["concat"]):
@@ -66,12 +70,27 @@ def _decoded_frame_window(
     rate = cast("Fraction | None", facts["fps"])
     if rate is None:
         raise ValueError("frame selection requires a recorded frame rate")
+    edits = _edits_list(prefix)
+    idx = _last_temporal_index(edits)
     # An explicit FPS retains the timestamp grid, rather than selecting decode ordinals.
-    if seconds(params.get("fps", 0), "fps") > 0 or facts["frame_count_kind"] == "header":
+    if (
+        seconds(params.get("fps", 0), "fps") > 0
+        or facts["frame_count_kind"] == "header"
+        or (idx >= 0 and "frames" in edits[idx] and has_temporal_edits(prefix))
+    ):
         return frame_window(cast(int, facts["frame_count"]), rate, params)
     # Trims and variable timing make duration * average rate an inexact frame count.
-    with closing(temporal_timed_frames(prefix)) as frames:
-        count = sum(1 for _ in frames)
+    if not has_temporal_edits(prefix):
+        from .runtime import (
+            _plan,  # pyright: ignore[reportPrivateUsage]
+            _video_frames,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        with closing(_video_frames(_plan(prefix), transform_pixels=False)) as frames:
+            count = sum(1 for _ in frames)
+    else:
+        with closing(temporal_timed_frames(prefix)) as frames:
+            count = sum(1 for _ in frames)
     return frame_window(count, rate, params)
 
 
@@ -80,7 +99,7 @@ def temporal_video_facts(value: Mapping[str, object]) -> dict[str, object]:
     facts = dict(effective_video_facts(value))
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
-    if idx < 0 or "frames" not in edits[idx]:
+    if idx < 0 or "frames" not in edits[idx] or not has_temporal_edits(value):
         return facts
     indices, rate, _, _ = _decoded_frame_window(
         _prefix_value(value, idx), mapping(edits[idx]["frames"], "frames")
