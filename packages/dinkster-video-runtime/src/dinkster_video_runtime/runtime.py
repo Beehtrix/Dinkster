@@ -2161,12 +2161,14 @@ def save_video_stream(
                     if not save_alpha:
                         samples = samples[..., :3]
                     if pixel.components[0].bits > 8:
-                        pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                        pixels = np.rint(
+                            np.clip(samples.astype(np.float32) * 65535, 0, 65535)
+                        ).astype("<u2")
                         frame = av.VideoFrame.from_ndarray(
                             pixels, format="rgba64le" if save_alpha else "rgb48le"
                         )
                     else:
-                        pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                        pixels = np.rint(np.clip(samples * 255, 0, 255)).astype(np.uint8)
                         frame = av.VideoFrame.from_ndarray(
                             pixels, format="rgba" if save_alpha else "rgb24"
                         )

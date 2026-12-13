@@ -334,10 +334,12 @@ def _source_style_video(
         ) = color_values
         for samples in images:
             if depth > 8:
-                pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                pixels = np.rint(np.clip(samples.astype(np.float32) * 65535, 0, 65535)).astype(
+                    "<u2"
+                )
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
             else:
-                pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                pixels = np.rint(np.clip(samples * 255, 0, 255)).astype(np.uint8)
                 frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame = frame.reformat(format=pix_fmt, dst_colorspace=color_values[2])
             (
