@@ -994,8 +994,12 @@ class _Flattener:
                 value = UNKNOWN
             else:
                 value = self.declared_fact_of(where[name], fact)
-            if self.known_only:
-                read_scoped(name, value)
+            # A formula may use known() to select another declared fact, but
+            # an unresolved input's membership cannot establish a declaration.
+            if self.known_only and (
+                name in unknown or not self.known_ancestors(where[name], defaults, frames)
+            ):
+                read(name, UNKNOWN)
             return value
 
         result = parse_formula(formula.text, scope).evaluate(

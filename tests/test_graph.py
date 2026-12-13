@@ -77,10 +77,17 @@ def test_picture_only_rule_uses_declared_connected_kind(kind: str | None, route:
             "forward",
             body=(
                 Input("value", latent),
+                Input("other", latent, required=False),
                 Output(
                     "result",
                     latent,
-                    declared_facts={"latent_kind": Formula('declared(value, "latent_kind")')},
+                    declared_facts={
+                        "latent_kind": Formula(
+                            'declared(other, "latent_kind") '
+                            'if known(declared(other, "latent_kind")) '
+                            'else declared(value, "latent_kind")'
+                        )
+                    },
                 ),
             ),
         ),
