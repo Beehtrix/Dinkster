@@ -161,7 +161,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
                 alias = await client.post(
                     "/api/models/downloads/plan",
-                    headers=headers("POST", "/api/models/downloads/plan"),
+                    headers=headers("POST", "/api/models/downloads/plan", details=False),
                     json={
                         "name": name,
                         "kind": "model/vae",
@@ -176,14 +176,17 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 assert alias_plan["destinationId"] == plan["destinationId"]
                 assert alias_plan["folderName"] == "vae"
                 assert plan["folderName"] == "diffusion_models"
+                assert plan["destination"] == str(models / "diffusion_models" / name)
+                assert "destination" not in alias_plan
                 response = await client.post(
                     "/api/models/downloads/start",
-                    headers=headers("POST", "/api/models/downloads/start"),
+                    headers=headers("POST", "/api/models/downloads/start", details=False),
                     json={"planId": plan["planId"], "consent": True},
                 )
                 assert response.status == 202
                 job = await response.json()
                 assert job["destinationId"] == plan["destinationId"]
+                assert "destination" not in job and "path" not in job
                 async with asyncio.timeout(10):
                     while job["status"] not in {"completed", "failed"}:
                         await asyncio.sleep(0.01)
@@ -226,6 +229,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                             document = await response.json()
                             visible = document["jobs"][0] if "jobs" in document else document
                             assert visible["status"] == "failed"
+                            assert ("destination" in visible) == details
                             assert visible["error"] == (
                                 job["error"]
                                 if details
@@ -237,6 +241,42 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 assert (destination / name).read_bytes() == payload
                 assert (models / "diffusion_models" / name).samefile(destination / name)
                 assert job["asset"]["digest"] == digest_bytes(payload)
+                assert len(transferred) == 1
+                for details in (True, False, True):
+                    for method, path, body in (
+                        ("GET", "/api/models/downloads?scope=local", None),
+                        ("GET", f"/api/models/downloads/{job['jobId']}?scope=local", None),
+                        ("DELETE", f"/api/models/downloads/{job['jobId']}?scope=local", None),
+                        (
+                            "POST",
+                            "/api/models/downloads/start?scope=local",
+                            {"planId": plan["planId"], "consent": True},
+                        ),
+                    ):
+                        response = await client.request(
+                            method, path, json=body, headers=headers(method, path, details=details)
+                        )
+                        if method == "DELETE":
+                            assert response.status == 409
+                            assert await response.json() == {
+                                "error": "download-publication-started"
+                            }
+                            continue
+                        assert response.status == 200, await response.text()
+                        document = await response.json()
+                        visible = document["jobs"][0] if "jobs" in document else document
+                        assert visible["status"] == "completed"
+                        assert visible["asset"] == job["asset"]
+                        assert visible["destinationId"] == plan["destinationId"]
+                        assert visible["folderName"] == "diffusion_models"
+                        assert visible["reused"] is False and visible["renamed"] is False
+                        if details:
+                            assert visible["destination"] == plan["destination"]
+                            assert visible["path"] == job["path"]
+                        else:
+                            assert "destination" not in visible and "path" not in visible
+                            assert str(models) not in json.dumps(visible)
+                            assert str(destination) not in json.dumps(visible)
                 assert len(transferred) == 1
             await mounts.close()
 

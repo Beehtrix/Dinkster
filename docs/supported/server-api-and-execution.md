@@ -490,9 +490,11 @@
   one hour. Jobs are in-memory, not a durable queue or resumable download.
   The list response includes an engine-instance id; after restart, old jobs
   are unavailable and clients must request a new plan and explicit consent.
-  Digest-backed public model download plans include `destination` when the host
-  has a writable model folder for the project. Without one, the plan is not
-  fetchable. Downloading still requires consent to each exact digest.
+  Download plans and jobs identify the writable model folder with `destinationId`
+  and `folderName`. With machine access enabled, only See machine details includes
+  the native `destination` and completed `path`; private execution destinations
+  remain unchanged. Without a writable model folder, the plan is not fetchable.
+  Downloading still requires consent to each exact digest.
   Native and translated model loaders accept these local bindings; translated
   loaders retain category-root confinement and reject shadowed file names.
 - Inbound authentication with operator-managed static Bearer credentials,

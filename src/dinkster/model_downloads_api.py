@@ -54,7 +54,7 @@ class _Plan:
     destination_id: str
     expires: float = field(default_factory=lambda: time.monotonic() + 900)
 
-    def wire(self) -> dict[str, object]:
+    def wire(self, request: web.Request) -> dict[str, object]:
         selected = self.selected
         return {
             "name": Path(selected.file).name,
@@ -69,7 +69,12 @@ class _Plan:
             "sha256": selected.sha256,
             "size": selected.size,
             "license": selected.license,
-            "destination": str(self.target.path / Path(selected.file).name),
+            **(
+                {"destination": str(self.target.path / Path(selected.file).name)}
+                if not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions
+                else {}
+            ),
             "destinationId": self.destination_id,
             "folderName": self.target.path.name,
             "mount": self.target.id,
@@ -103,16 +108,17 @@ class _Job:
     def wire(self, job_id: str, request: web.Request) -> dict[str, object]:
         with self.lock:
             result = dict(self.result)
+            details = (
+                not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions
+            )
+            if not details:
+                result.pop("path", None)
             error = result.get("error")
             if isinstance(error, ModelDownloadSpaceError):
-                result["error"] = (
-                    error.public_message
-                    if machine_access_enabled(request)
-                    and "see-machine-details" not in principal_for(request).machine_permissions
-                    else str(error)
-                )
+                result["error"] = str(error) if details else error.public_message
             return {
-                **self.plan.wire(),
+                **self.plan.wire(request),
                 "jobId": job_id,
                 "status": self.status,
                 "received": self.received,
@@ -569,7 +575,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             plan_id = secrets.token_urlsafe(24)
             plans[plan_id] = result
             document = {
-                **result.wire(),
+                **result.wire(request),
                 "status": "consent-required",
                 "planId": plan_id,
                 "destinationSpace": result.destination_space,
