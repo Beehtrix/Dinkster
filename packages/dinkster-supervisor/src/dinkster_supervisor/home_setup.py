@@ -955,10 +955,15 @@ def installation_error_message(request: web.Request, error: Exception) -> str:
     return str(error)
 
 
-def installation_diagnostics(request: web.Request, value: object) -> object:
-    """Filter returned diagnostics without changing retained plans or job state."""
-    from dinkster_security.auth import machine_access_enabled, principal_for
+async def installation_diagnostics(request: web.Request, value: object) -> object:
+    """Filter returned paths and diagnostics without changing retained plans or job state."""
+    from dinkster_security.auth import (
+        machine_access_enabled,
+        principal_for,
+        require_current_forwarding_authority,
+    )
 
+    await require_current_forwarding_authority(request, response=True)
     if (
         not machine_access_enabled(request)
         or "see-machine-details" in principal_for(request).machine_permissions
@@ -974,6 +979,7 @@ def installation_diagnostics(request: web.Request, value: object) -> object:
                     item, diagnostic or key in {"error", "warning", "refusal", "refusals"}
                 )
                 for key, item in cast("dict[str, object]", value).items()
+                if key != "root" or "locator" not in value
             }
         if isinstance(value, list):
             return [filtered(item, diagnostic) for item in cast("list[object]", value)]
@@ -986,7 +992,7 @@ async def handle_active(request: web.Request) -> web.Response:
     jobs = request.app[SETUP_KEY]
     active = jobs.active_job
     return web.json_response(
-        installation_diagnostics(
+        await installation_diagnostics(
             request,
             {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))},
         )
@@ -1009,7 +1015,7 @@ async def handle_plan(request: web.Request) -> web.Response:
         )
         active = jobs.active_job
         return web.json_response(
-            installation_diagnostics(
+            await installation_diagnostics(
                 request,
                 {
                     "plan": plan,
@@ -1054,7 +1060,7 @@ async def handle_start(request: web.Request) -> web.Response:
         job = await request.app[SETUP_KEY].start(
             body["planId"], operation=operation, authorize=authorize
         )
-        return web.json_response(installation_diagnostics(request, job), status=202)
+        return web.json_response(await installation_diagnostics(request, job), status=202)
     except KeyError:
         return web.json_response(
             {"error": "unknown-plan", "message": "Review a new installation plan."}, status=404
@@ -1062,7 +1068,7 @@ async def handle_start(request: web.Request) -> web.Response:
     except SetupRefused as exc:
         if exc.plan is not None:
             return web.json_response(
-                installation_diagnostics(
+                await installation_diagnostics(
                     request,
                     {
                         "error": exc.code,
@@ -1113,7 +1119,7 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             plan = await jobs.plan_sources(body, operation=operation)
         active = jobs.active_job
         return web.json_response(
-            installation_diagnostics(
+            await installation_diagnostics(
                 request,
                 {
                     "plan": plan,
@@ -1142,7 +1148,7 @@ async def handle_job(request: web.Request) -> web.Response:
             else await jobs.get(request.match_info["id"])
         )
         status = 202 if request.method == "DELETE" and job["state"] == "cancelling" else 200
-        return web.json_response(installation_diagnostics(request, job), status=status)
+        return web.json_response(await installation_diagnostics(request, job), status=status)
     except KeyError:
         return web.json_response(
             {

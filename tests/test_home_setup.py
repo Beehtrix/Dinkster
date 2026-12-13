@@ -2082,6 +2082,47 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 "activeJob": final
             }
             assert (await client.delete(path)).status == 200
+            if outcome == "completed":
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+                from dinkster_security.auth import Principal, install_auth
+                from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+                signer = Ed25519PrivateKey.generate()
+                protected = create_home_app(home, frontend=None)
+                install_auth(protected, forwarded_by=signer.public_key().public_bytes_raw())
+                async with TestClient(TestServer(protected)) as remote:
+                    for details in (False, True, False):
+                        response = await remote.delete(
+                            path,
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    Principal(
+                                        "person",
+                                        {},
+                                        machine_permissions=frozenset(
+                                            {"manage-software", "see-machine-details"}
+                                            if details
+                                            else {"manage-software"}
+                                        ),
+                                    ),
+                                    method="DELETE",
+                                    target=path,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                ),
+                            },
+                        )
+                        assert response.status == 200, await response.text()
+                        public = await response.json()
+                        assert public["locator"] == final["locator"]
+                        assert public["folderName"] == "installation"
+                        assert public["installation"]["locator"] == final["installation"]["locator"]
+                        if details:
+                            assert public["root"] == public["installation"]["root"] == str(root)
+                        else:
+                            assert str(tmp_path) not in json.dumps(public)
+                            assert "root" not in public and "root" not in public["installation"]
 
     run_scenario(scenario())
 

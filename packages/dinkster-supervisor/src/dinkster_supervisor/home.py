@@ -2015,7 +2015,7 @@ async def _handle_update_plan(request: web.Request) -> web.Response:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_update(root)
         return web.json_response(
-            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+            await installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
         )
     except (OSError, ValueError) as error:
         return web.json_response(
@@ -2034,7 +2034,7 @@ async def _handle_maintenance_plan(request: web.Request) -> web.Response:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_maintenance(root, operation=operation)
         return web.json_response(
-            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+            await installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
         )
     except (OSError, ValueError) as error:
         return web.json_response(
@@ -2058,7 +2058,7 @@ async def _handle_restore_plan(request: web.Request) -> web.Response:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_restore(root, entry)
         return web.json_response(
-            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+            await installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
         )
     except (OSError, ValueError) as error:
         return web.json_response(
