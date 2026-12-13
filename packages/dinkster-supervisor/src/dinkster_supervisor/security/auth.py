@@ -1302,6 +1302,10 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "assets:read"
     if read and path == "/api/output-profiles/model":
         return "assets:read"
+    if method in {"GET", "HEAD", "PUT"} and re.fullmatch(
+        r"/supervisor/projects/[^/]+/installation", path
+    ):
+        return "assets:read" if read else "assets:write"
     if path.startswith(("/api/assets", "/api/library", "/api/projects", "/api/mounts", "/assets")):
         return "assets:read" if read else "assets:write"
     return None

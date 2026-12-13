@@ -4416,7 +4416,10 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     import sqlite3
     from contextlib import closing
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_library import LibraryClient
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     libraries = [tmp_path / "library-a", tmp_path / "library-b"]
@@ -4443,7 +4446,11 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                     patch={"environment": {"id": identity}},
                 )
             helper.call("projects.delete", id=f"project-{count:04}", revision=2)
-            helper.call("projects.register", id="unassigned-decoy")
+            helper.call(
+                "projects.register",
+                id="unassigned-decoy",
+                filesFolder=str(library / "project-files"),
+            )
             helper.call("projects.register", id="other-environment-decoy")
             helper.call(
                 "projects.patch",
@@ -4498,6 +4505,85 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             assert saved["root"] == str(roots[2])
             assert saved["locator"] == locator
             assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            signer = Ed25519PrivateKey.generate()
+            protected = create_home_app(
+                Home(installations=lambda: frozenset(roots)), frontend=None, library=libraries[0]
+            )
+            install_auth(protected, forwarded_by=signer.public_key().public_bytes_raw())
+            async with TestClient(TestServer(protected)) as remote:
+                for method, capabilities in (
+                    ("GET", frozenset()),
+                    ("PUT", frozenset({"assets:read"})),
+                ):
+                    denied = await remote.request(
+                        method,
+                        choice,
+                        json={"locator": locator, "revision": 2},
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal("person", {"local": capabilities}),
+                                method=method,
+                                target=choice,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            ),
+                        },
+                    )
+                    assert denied.status == 403, await denied.text()
+                    assert (await denied.json())["error"] == "capability-required"
+                for details in (False, True, False):
+                    response = await remote.get(
+                        choice,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal(
+                                    "person",
+                                    {"local": frozenset({"assets:read"})},
+                                    machine_permissions=frozenset(
+                                        {"see-machine-details"} if details else set()
+                                    ),
+                                ),
+                                method="GET",
+                                target=choice,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            ),
+                        },
+                    )
+                    assert response.status == 200, await response.text()
+                    selected = await response.json()
+                    assert selected["locator"] == locator
+                    if details:
+                        assert selected["root"] == str(roots[2])
+                        assert selected["project"]["filesFolder"] == str(
+                            libraries[0] / "project-files"
+                        )
+                    else:
+                        assert str(tmp_path) not in json.dumps(selected)
+                        assert "root" not in selected
+                        assert "filesFolder" not in selected["project"]
+                        assert selected["folderName"] == "zero"
+                written = await remote.put(
+                    choice,
+                    json={"locator": locator, "revision": 2},
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal("person", {"local": frozenset({"assets:write"})}),
+                            method="PUT",
+                            target=choice,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        ),
+                    },
+                )
+                assert written.status == 200, await written.text()
+                updated = await written.json()
+                assert updated["project"]["revision"] == 3
+                assert updated["locator"] == locator and updated["folderName"] == "zero"
+                assert "root" not in updated and str(tmp_path) not in json.dumps(updated)
             assert (
                 await client.put(choice, json={"root": str(roots[0]), "revision": 1})
             ).status == 409

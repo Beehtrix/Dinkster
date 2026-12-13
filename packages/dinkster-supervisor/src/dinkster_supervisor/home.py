@@ -2360,6 +2360,18 @@ def installation_library(root: Path) -> Path:
 
 
 async def _handle_project_installation(request: web.Request) -> web.Response:
+    from dinkster_security.auth import (
+        machine_access_enabled,
+        principal_for,
+        require_current_forwarding_authority,
+    )
+
+    def include_details() -> bool:
+        return (
+            not machine_access_enabled(request)
+            or "see-machine-details" in principal_for(request).machine_permissions
+        )
+
     home = request.app[HOME_KEY]
     try:
         known = await home.installations()
@@ -2401,18 +2413,26 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         if isinstance(result.get("root"), str):
             from .environment_stores import installation_locator
 
-            result["locator"] = await asyncio.to_thread(
-                installation_locator, Path(cast("str", result["root"]))
-            )
+            selected_root = Path(cast("str", result["root"]))
+            result["locator"] = await asyncio.to_thread(installation_locator, selected_root)
+            result["folderName"] = selected_root.name
+        await require_current_forwarding_authority(request, response=True)
+        details = include_details()
+        result = project_response(result, include_paths=details)
+        if not details and "locator" in result:
+            result.pop("root", None)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
         return web.json_response(
-            library_error_body(error, mutating=request.method == "PUT"),
+            library_error_body(
+                error, mutating=request.method == "PUT", include_details=include_details()
+            ),
             status=ERROR_STATUS.get(error.code, 503),
         )
     except (OSError, ValueError) as error:
         return web.json_response(
-            {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
+            {"error": installation_error_message(request, error)},
+            status=400 if isinstance(error, ValueError) else 503,
         )
 
 
