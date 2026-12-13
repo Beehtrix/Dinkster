@@ -2089,26 +2089,28 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
                 from dinkster_security.auth import Principal, install_auth
                 from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+                from yarl import URL
 
                 signer = Ed25519PrivateKey.generate()
                 protected = create_home_app(home, frontend=None)
                 install_auth(protected, forwarded_by=signer.public_key().public_bytes_raw())
                 async with TestClient(TestServer(protected)) as remote:
                     for details in (False, True, False):
+                        principal = Principal(
+                            "person",
+                            {},
+                            machine_permissions=frozenset(
+                                {"manage-software", "see-machine-details"}
+                                if details
+                                else {"manage-software"}
+                            ),
+                        )
                         response = await remote.delete(
                             path,
                             headers={
                                 CALLER_HEADER: sign_caller(
                                     signer,
-                                    Principal(
-                                        "person",
-                                        {},
-                                        machine_permissions=frozenset(
-                                            {"manage-software", "see-machine-details"}
-                                            if details
-                                            else {"manage-software"}
-                                        ),
-                                    ),
+                                    principal,
                                     method="DELETE",
                                     target=path,
                                     local_to_machine=False,
@@ -2126,6 +2128,38 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                         else:
                             assert str(tmp_path) not in json.dumps(public)
                             assert "root" not in public and "root" not in public["installation"]
+                        reviewed_id = ""
+                        for reference in ("root", "planId"):
+                            target = (
+                                URL("/supervisor/setup")
+                                .with_query(
+                                    {reference: str(root) if reference == "root" else reviewed_id}
+                                )
+                                .raw_path_qs
+                            )
+                            response = await remote.get(
+                                target,
+                                headers={
+                                    CALLER_HEADER: sign_caller(
+                                        signer,
+                                        principal,
+                                        method="GET",
+                                        target=target,
+                                        local_to_machine=False,
+                                        machine_access_enabled=True,
+                                    )
+                                },
+                            )
+                            assert response.status == 200, await response.text()
+                            reviewed = (await response.json())["plan"]
+                            reviewed_id = reviewed["id"]
+                            assert reviewed["folderName"] == "installation"
+                            assert reviewed["host"] == {"kind": "local"}
+                            if details:
+                                assert reviewed["root"] == str(root)
+                            else:
+                                assert "root" not in reviewed
+                                assert str(tmp_path) not in json.dumps(reviewed)
 
     run_scenario(scenario())
 
