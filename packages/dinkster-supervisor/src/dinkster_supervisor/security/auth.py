@@ -2372,19 +2372,41 @@ def install_auth(
     ) -> web.StreamResponse:
         response_task = asyncio.current_task()
         assert response_task is not None
+        check_transmission = False
         try:
-            return await authenticate_request(request, handler)
+            response = await authenticate_request(request, handler)
+            check_transmission = True
+            return response
         finally:
             native = request.get(_NATIVE_CALLER_KEY)
             if native is not None:
                 # aiohttp's per-request task sends the response after middleware
                 # returns. request.task instead owns the keep-alive connection.
-                def release_native(completed: object) -> None:
-                    task = asyncio.create_task(close_native(native))
-                    native_releases.add(task)
-                    task.add_done_callback(native_releases.discard)
+                async def release_native() -> None:
+                    try:
+                        while not response_task.done():
+                            done, _ = await asyncio.wait(
+                                {response_task}, timeout=1 if check_transmission else None
+                            )
+                            if done:
+                                break
+                            try:
+                                await native.current(response=True)
+                            except web.HTTPException:
+                                # Headers may already be sent. Stop this response,
+                                # but never close a reused keep-alive connection.
+                                if not response_task.done():
+                                    if request.transport is not None:
+                                        request.transport.close()
+                                    response_task.cancel()
+                                    await asyncio.gather(response_task, return_exceptions=True)
+                                break
+                    finally:
+                        await close_native(native)
 
-                response_task.add_done_callback(release_native)
+                task = asyncio.create_task(release_native())
+                native_releases.add(task)
+                task.add_done_callback(native_releases.discard)
 
     @web.middleware
     async def federated_authority_errors(

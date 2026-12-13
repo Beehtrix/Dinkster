@@ -8,7 +8,7 @@ from uuid import UUID
 
 import dinkster_token_verifier.verifier as verifier_module
 import pytest
-from aiohttp import web
+from aiohttp import ClientPayloadError, web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_server import (
     CAPABILITIES,
@@ -32,17 +32,32 @@ PRINCIPAL_ID = f"u_{UUID(int=1)}"
 SCOPE = "project:01900000-0000-7000-8000-000000000001"
 
 
-@pytest.mark.parametrize("disconnect", [False, True])
-def test_native_caller_lives_until_response_transmission_ends(disconnect):
-    from dinkster_security.auth import NATIVE_AUTHORITY_KEY, NativeCaller, install_auth
+@pytest.mark.parametrize("ending", ["complete", "disconnect", "expire", "revoke"])
+def test_native_caller_lives_until_response_transmission_ends(ending, monkeypatch):
+    import dinkster_security.auth as auth_module
+    from dinkster_security.auth import (
+        NATIVE_AUTHORITY_KEY,
+        NativeCaller,
+        PrincipalPermissionStore,
+        install_auth,
+    )
 
     async def scenario():
         app = web.Application()
+        permissions = PrincipalPermissionStore()
         writing = asyncio.Event()
         transmit = asyncio.Event()
         released = asyncio.Event()
+        renewed = asyncio.Event()
         admitted: dict[str, object] = {}
         native: NativeCaller | None = None
+        elapsed = 0
+        started = time.time()
+        monkeypatch.setattr(
+            auth_module,
+            "time",
+            SimpleNamespace(monotonic=lambda: elapsed, time=lambda: started + elapsed),
+        )
 
         async def call(operation, arguments):
             result = await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
@@ -50,6 +65,8 @@ def test_native_caller_lives_until_response_transmission_ends(disconnect):
                 admitted.update(result)
             if operation == "release-caller":
                 released.set()
+            if operation == "current-caller" and writing.is_set():
+                renewed.set()
             return result
 
         async def resolve(request):
@@ -74,8 +91,16 @@ def test_native_caller_lives_until_response_transmission_ends(disconnect):
         install_auth(
             app,
             StaticBearerAuthenticator(
-                {"reader": Principal("response-reader", {SCOPE: frozenset({"jobs:read"})})}
+                {
+                    "reader": Principal(
+                        "response-reader",
+                        {SCOPE: frozenset({"jobs:read"})},
+                        kind="agent",
+                        expires_at=started + 120,
+                    )
+                }
             ),
+            permission_store=permissions,
             native_resolver=resolve,
         )
 
@@ -95,13 +120,25 @@ def test_native_caller_lives_until_response_transmission_ends(disconnect):
             response = await client.get("/api/jobs")
             try:
                 await writing.wait()
-                current = await call("current-caller", {"handle": admitted["handle"]})
-                assert current["status"] == 200
-                if disconnect:
+                assert await response.content.readexactly(7) == b"caller:"
+                # Advance the authority clock past the original lease without
+                # advancing asyncio's clock or relying on transmission speed.
+                for _ in range(2):
+                    elapsed += 50
+                    renewed.clear()
+                    await asyncio.wait_for(renewed.wait(), timeout=10)
+                if ending in {"expire", "revoke"}:
+                    if ending == "expire":
+                        elapsed = 120
+                    else:
+                        permissions.update("response-reader", {"read": False})
+                    with pytest.raises(ClientPayloadError):
+                        await response.read()
+                elif ending == "disconnect":
                     response.close()
                 transmit.set()
-                if not disconnect:
-                    assert await response.text() == "caller:response-reader"
+                if ending == "complete":
+                    assert await response.text() == "response-reader"
                 await released.wait()
                 ended = await call("current-caller", {"handle": admitted["handle"]})
                 assert ended["status"] == 409
