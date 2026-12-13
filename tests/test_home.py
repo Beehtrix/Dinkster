@@ -246,6 +246,63 @@ def test_opening_folder_does_not_grant_path_visibility(tmp_path: Path, project: 
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("action", ["stop", "restart", "shutdown"])
+def test_home_control_does_not_grant_machine_details(tmp_path: Path, action: str) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, install_auth
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        engine = TestServer(make_engine("main", supervisor={"state": "ready", "restarts": 0}))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        def stop(target: OpenTarget) -> None:
+            if action == "shutdown":
+                raise OSError(f"Cleanup failed at {target.root}")
+
+        def headers(method: str, path: str, details: bool) -> dict[str, str]:
+            permissions = {"control-engine"}
+            if details:
+                permissions.add("see-machine-details")
+            return {
+                CALLER_HEADER: sign_caller(
+                    signer,
+                    Principal("person", {}, machine_permissions=frozenset(permissions)),
+                    method=method,
+                    target=path,
+                    local_to_machine=False,
+                    machine_access_enabled=True,
+                )
+            }
+
+        home = Home(installations=lambda: frozenset({tmp_path}), start=start, stop=stop)
+        app = create_home_app(home, frontend=None)
+        install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+        path = "/supervisor/shutdown" if action == "shutdown" else f"/supervisor/engine/{action}"
+        async with (
+            engine,
+            TestClient(
+                TestServer(app), headers=headers("GET", "/supervisor/status", True)
+            ) as client,
+        ):
+            for details in (True, False, True):
+                await home.open(tmp_path, "main")
+                await wait_for(client, lambda status: status["state"] == "ready")
+                response = await client.post(path, headers=headers("POST", path, details))
+                assert response.status == 200
+                body = await response.json()
+                assert (str(tmp_path) in json.dumps(body)) is details
+                if action == "shutdown":
+                    assert body["status"] == "partial"
+                    assert len(body["failed"]) == 1
+
+    run_scenario(scenario())
+
+
 def test_library_response_rechecks_path_visibility_after_reading_body(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
     from dinkster_security.machine_access import MachineAccessPolicy

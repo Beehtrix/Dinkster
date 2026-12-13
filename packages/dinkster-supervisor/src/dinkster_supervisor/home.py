@@ -232,6 +232,7 @@ from .supervisor import (
     HTTP_TASKS_KEY,
     INSTANCE_KEY,
     LINK_KEY,
+    PROTOCOL_VERSION,
     SESSION_KEY,
     STATUS_PATH,
     WEBSOCKETS_KEY,
@@ -1667,9 +1668,18 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
 
 
 async def _handle_status(request: web.Request) -> web.Response:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
     from .environment_stores import installation_id, installation_name
 
     home = request.app[HOME_KEY]
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "state": home.link.state, "role": "home"}
+        )
     count = await home.installation_count()
     execution = await _execution_status(request)
     status = home.link.status_wire()
@@ -2637,20 +2647,35 @@ async def _handle_engine_log(request: web.Request) -> web.Response:
 
 
 async def _handle_shutdown(request: web.Request) -> web.Response:
-    from dinkster_security.auth import require_current_machine_permission
+    from dinkster_security.auth import (
+        machine_access_enabled,
+        principal_for,
+        require_current_machine_permission,
+    )
 
     async def authorize() -> None:
         await require_current_machine_permission(request)
         _require_admitted_selection(request)
 
     stopped, failed = await request.app[HOME_KEY].shutdown(authorize=authorize)
+    details = (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    )
     # Exit after this answer is sent; the runner's cleanup waits for it.
     asyncio.get_running_loop().call_soon(request.app[EXIT_KEY])
     return web.json_response(
         {
             "status": "stopped" if not failed else "partial",
-            "stopped": [target.wire() for target in stopped],
-            "failed": [target.wire() | {"message": message} for target, message in failed.items()],
+            "stopped": [
+                target.wire() if details else {"engine": target.engine} for target in stopped
+            ],
+            "failed": [
+                target.wire() | {"message": message}
+                if details
+                else {"engine": target.engine, "message": "Installation operation failed."}
+                for target, message in failed.items()
+            ],
         }
     )
 
