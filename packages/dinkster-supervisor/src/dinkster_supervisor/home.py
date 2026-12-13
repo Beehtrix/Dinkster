@@ -163,8 +163,9 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
@@ -206,11 +207,15 @@ from .home_context import (
 from .home_folders import handle_create_folder, handle_folders, handle_places
 from .home_frontend import (
     FrontendSource,
+    archive_frontend_assets,
     dev_session,
+    frontend_build_identity,
     frontend_file,
     installation_frontend,
     is_engine_path,
     proxy_dev,
+    prune_frontend_archive,
+    touch_frontend_build,
 )
 from .home_setup import (
     SETUP_KEY,
@@ -708,6 +713,7 @@ class Home:
     ) -> None:
         self.link = EngineLink(state="stopped")
         self.home_id = uuid4().hex
+        self.updating = False
         self.selection_epoch = 0
         self.target: OpenTarget | None = None
         self.opened: list[OpenTarget] = []
@@ -1077,6 +1083,14 @@ class Home:
             self.link.base_url = url.rstrip("/")
 
 
+def _empty_archived() -> set[tuple[str, str]]:
+    return set()
+
+
+def _empty_touched() -> dict[str, float]:
+    return {}
+
+
 @dataclass
 class Frontends:
     """The shared frontend, and the installation frontend address once it listens."""
@@ -1084,6 +1098,32 @@ class Frontends:
     shared: FrontendSource | None
     installation_url: str = ""
     installation_warning: str = ""
+    _archived: set[tuple[str, str]] = field(default_factory=_empty_archived, init=False, repr=False)
+    _touched: dict[str, float] = field(default_factory=_empty_touched, init=False, repr=False)
+
+    async def ensure_archived(self, source: FrontendSource | None) -> str | None:
+        if source is None or source.kind not in {"folder", "installed"}:
+            return None
+        identity = await asyncio.to_thread(frontend_build_identity, source)
+        if identity is None:
+            return None
+        key = (source.location, identity)
+        if key not in self._archived:
+            await asyncio.to_thread(
+                archive_frontend_assets, source, dinkster_home() / "frontend-assets"
+            )
+            self._archived.add(key)
+        return identity
+
+    async def note_client_build(self, identity: str | None) -> None:
+        if not identity:
+            return
+        now = time.monotonic()
+        last = self._touched.get(identity)
+        if last is not None and now - last < 60.0:
+            return
+        self._touched[identity] = now
+        await asyncio.to_thread(touch_frontend_build, dinkster_home() / "frontend-assets", identity)
 
 
 class _EngineOpening(Exception):
@@ -1314,7 +1354,10 @@ async def _route(request: web.Request) -> web.StreamResponse:
         and request.method in {"GET", "HEAD"}
         and request.headers.get("Upgrade", "").lower() != "websocket"
     ):
-        asset = frontend_file(Path(source.location), request.path)
+        await request.app[FRONTENDS_KEY].ensure_archived(source)
+        asset = frontend_file(
+            Path(source.location), request.path, archive=dinkster_home() / "frontend-assets"
+        )
         if asset is not None:
             return asset
     if source is None and request.path == "/":
@@ -1499,6 +1542,13 @@ async def _handle_status(request: web.Request) -> web.Response:
                 opened["name"] = name
         status["open"] = opened
     frontends = request.app[FRONTENDS_KEY]
+    await frontends.note_client_build(request.headers.get("X-Dinkster-Build"))
+    served = await _served(request)
+    served_build = await frontends.ensure_archived(served)
+    if served_build is not None:
+        status["frontendBuild"] = served_build
+    if home.updating:
+        status["updating"] = True
     if frontends.shared is not None:
         status["frontend"] = frontends.shared.location
         status["frontendKind"] = frontends.shared.kind
@@ -1575,14 +1625,26 @@ def system_open_folder() -> OpenFolder | None:
     return open_folder
 
 
-def _can_open_folder(request: web.Request) -> bool:
-    """Only a page on this machine can see the file manager the process would open."""
-    if request.app[OPEN_FOLDER_KEY] is None or request.remote is None:
+def _is_loopback(request: web.Request) -> bool:
+    if request.remote is None:
         return False
     try:
         return ipaddress.ip_address(request.remote).is_loopback
     except ValueError:
         return False
+
+
+def _can_open_folder(request: web.Request) -> bool:
+    """Only a page on this machine can see the file manager the process would open."""
+    return request.app[OPEN_FOLDER_KEY] is not None and _is_loopback(request)
+
+
+async def _handle_updating(request: web.Request) -> web.Response:
+    """Mark this Home process as stopping for an update; loopback callers only."""
+    if not _is_loopback(request):
+        return web.json_response({"error": "forbidden"}, status=403)
+    request.app[HOME_KEY].updating = True
+    return web.Response(status=204)
 
 
 async def _handle_open_folder(request: web.Request) -> web.Response:
@@ -2075,6 +2137,14 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
             revision,
             home.readers,
         )
+        if isinstance(result.get("root"), str) and result["root"]:
+            from .environment_stores import installation_id
+
+            with contextlib.suppress(OSError, ValueError):
+                chosen_root = cast("str", result["root"])
+                identity = await asyncio.to_thread(installation_id, Path(chosen_root))
+                if identity != chosen_root:
+                    result["installationId"] = identity
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
         return web.json_response(
@@ -2474,6 +2544,28 @@ def create_home_app(
         # The proxy owns the one fresh-connection retry, including replaying request bodies.
         app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
         app[DEV_SESSION_KEY] = dev_session()
+        if not installation:
+            protected: set[str] = set()
+            frontends_state = app[FRONTENDS_KEY]
+            if (
+                shared_id := await asyncio.to_thread(
+                    frontend_build_identity, frontends_state.shared
+                )
+            ) is not None:
+                protected.add(shared_id)
+            if home.target is not None:
+                target_frontend = await asyncio.to_thread(
+                    installation_frontend, home.target.root, home.target.engine
+                )
+                if (
+                    target_id := await asyncio.to_thread(
+                        frontend_build_identity, target_frontend.source
+                    )
+                ) is not None:
+                    protected.add(target_id)
+            await asyncio.to_thread(
+                prune_frontend_archive, dinkster_home() / "frontend-assets", protected
+            )
 
     async def close(app: web.Application) -> None:
         await home.close()
@@ -2540,6 +2632,7 @@ def create_home_app(
     app.router.add_get("/supervisor/installations/jobs/{id}", handle_job)
     app.router.add_delete("/supervisor/installations/jobs/{id}", handle_job)
     app.router.add_post("/supervisor/shutdown", _handle_shutdown)
+    app.router.add_post("/supervisor/updating", _handle_updating)
     app.router.add_post("/supervisor/projects/{project}/folder", _handle_open_folder)
     app.router.add_get("/supervisor/projects/{project}/installation", _handle_project_installation)
     app.router.add_put("/supervisor/projects/{project}/installation", _handle_project_installation)
