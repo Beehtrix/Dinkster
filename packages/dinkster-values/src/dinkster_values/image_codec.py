@@ -318,15 +318,21 @@ def _decode_probe_wire(raw: Mapping[str, object]) -> dict[str, object]:
 
 
 def _encode_edited_media(obj: Any) -> bytes:
-    from .image_edits import ArrayPixelSource, EditedMedia, VideoFileSource
+    from .image_edits import ArrayPixelSource, EditedMedia, VideoFileSource, VideoRecipeSource
 
     assert isinstance(obj, EditedMedia)
     magic = MASK_EDIT_MAGIC if obj.kind == "mask" else IMAGE_EDIT_MAGIC
     source = obj.source
     tail = b""
 
-    if isinstance(source, VideoFileSource):
-        src_wire: dict[str, object] = {
+    src_wire: dict[str, object]
+    if isinstance(source, VideoRecipeSource):
+        from .video_codec import encode_video
+
+        src_wire = {"kind": "video-recipe", "frame_count": source.frame_count}
+        tail = encode_video(source.plain_video())
+    elif isinstance(source, VideoFileSource):
+        src_wire = {
             "kind": "video",
             "probe": _encode_probe_wire(source.probe),
             "channel": source.channel,
@@ -407,6 +413,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         EditedImage,
         EditedMask,
         VideoFileSource,
+        VideoRecipeSource,
         storage_numpy_dtype,
     )
 
@@ -456,7 +463,14 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         raise ValueError("media recipe source must be an object")
     src_obj = cast("dict[str, object]", raw_src)
     src_kind = src_obj.get("kind")
-    if src_kind == "video":
+    source: VideoFileSource | ArrayPixelSource | VideoRecipeSource
+    if src_kind == "video-recipe":
+        from .video_codec import decode_video
+
+        if set(src_obj) != {"kind", "frame_count"}:
+            raise ValueError("video recipe source contains unknown fields")
+        source = VideoRecipeSource(decode_video(tail), cast(int, src_obj["frame_count"]))
+    elif src_kind == "video":
         allowed = {
             "kind",
             "asset",
@@ -495,7 +509,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             indices_tuple: tuple[int, ...] | None = tuple(cast("list[int]", indices_list))
         else:
             indices_tuple = None
-        source: VideoFileSource | ArrayPixelSource = VideoFileSource(
+        source = VideoFileSource(
             source=raw_source,
             probe=_decode_probe_wire(cast("dict[str, object]", raw_probe)),
             channel=cast(str, src_obj.get("channel", "rgb")),
@@ -748,7 +762,7 @@ def decode_mask_array(data: bytes) -> object:
 
 
 def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
-    from .image_edits import ArrayPixelSource, VideoFileSource
+    from .image_edits import ArrayPixelSource, VideoFileSource, VideoRecipeSource
 
     source = obj.source
     parts: list[bytes | memoryview] = [
@@ -757,7 +771,17 @@ def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
         obj.kind.encode("utf-8"),
         f"rv={MEDIA_RECIPE_VERSION};iv={MEDIA_INTERPRETER_VERSION}".encode(),
     ]
-    if isinstance(source, VideoFileSource):
+    if isinstance(source, VideoRecipeSource):
+        from .video_codec import video_fingerprint
+
+        parts.extend(
+            (
+                b"video-recipe",
+                str(source.frame_count).encode(),
+                video_fingerprint("VIDEO")(source.plain_video()).encode(),
+            )
+        )
+    elif isinstance(source, VideoFileSource):
         parts.append(b"video")
         if isinstance(source.source, bytes):
             parts.append(stable_hash([source.source]).encode("utf-8"))

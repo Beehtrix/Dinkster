@@ -49,6 +49,7 @@ def _source(
     offset: int = 0,
     patterned: bool = False,
     codec: str = "libx264",
+    timestamps: tuple[int, ...] | None = None,
 ) -> bytes:
     output = io.BytesIO()
     with av.open(output, "w", format=container) as opened:
@@ -59,6 +60,8 @@ def _source(
         stream.codec_context.thread_count = 1
         stream.codec_context.max_b_frames = b_frames
         stream.gop_size = 5
+        if timestamps is not None:
+            stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
         if codec == "libx264":
             stream.options = {"crf": "0", "x264-params": "scenecut=0"}
         if depth == 10 or codec == "libvpx":
@@ -66,13 +69,15 @@ def _source(
             stream.codec_context.color_trc = 18
             stream.codec_context.colorspace = 9
             stream.codec_context.color_range = 1
-        for i in range(20):
+        for i in range(20 if timestamps is None else len(timestamps)):
             pixels = np.full((32, 64, 3), (i * 10 + offset) % 256, np.uint8)
             if patterned:
                 y, x, c = np.indices(pixels.shape)
                 pixels = ((x * 17 + y * 31 + c * 71 + i * 19) % 256).astype(np.uint8)
             frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
-            frame.pts, frame.time_base = i, Fraction(1, 10)
+            frame.pts, frame.time_base = (
+                (i, Fraction(1, 10)) if timestamps is None else (timestamps[i], Fraction(1, 1000))
+            )
             for packet in stream.encode(frame):
                 mux.mux(packet)
         for packet in stream.encode():
@@ -85,6 +90,65 @@ def _packets(data: bytes) -> list[bytes]:
     with av.open(io.BytesIO(data), mode="r") as source:
         packets = [bytes(p) for p in source.demux(video=0) if p.size]
     return packets
+
+
+def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values import decode_image_array, encode_image_array, open_media_window
+    from dinkster_values.image_edits import EditedImage, VideoRecipeSource
+    from dinkster_video_runtime import runtime
+
+    source = video_from_source(_source(patterned=True))
+    selected = edit_video(source, {"frames": {"start_frame": 2, "frame_count": 8}})
+    known_prefixes = [
+        selected,
+        edit_video(
+            video_from_source(_source(patterned=True, b_frames=2)),
+            {"frames": {"start_frame": 0, "frame_count": 12}},
+        ),
+    ]
+    trimmed = edit_video(source, {"trim": {"start_time": 0.3, "duration": 0.7}})
+    joined = edit_video(trimmed, {"concat": [selected]})
+    variable = video_from_source(_source(patterned=True, timestamps=(0, 80, 310, 360, 920)))
+    variable_trims = [
+        edit_video(variable, {"trim": {"start_time": start, "duration": duration}})
+        for start, duration in ((0, 0.2), (0.05, 0.4), (0.1, 0.5))
+    ]
+    for value in (
+        *known_prefixes,
+        trimmed,
+        joined,
+        *variable_trims,
+        edit_video(variable, {"frames": {"start_frame": 1, "frame_count": 3}}),
+        edit_video(variable_trims[1], {"concat": [variable_trims[0]]}),
+    ):
+        eager = disassemble_video(value)
+        expected = np.asarray(image_input(eager["images"]))
+        # A whole extraction exceeds this budget, while an individual picture fits.
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", expected[0].nbytes)
+            with monkeypatch.context() as construction:
+                if any(value is prefix for prefix in known_prefixes):
+                    construction.setattr(
+                        runtime,
+                        "_decoded_video",
+                        lambda *_: pytest.fail("known prefix decoded before the first window read"),
+                    )
+                lazy = disassemble_video(value, deferred=True)
+            restored = decode_image_array(encode_image_array(lazy["images"]))
+            with open_media_window(restored) as reader:
+                np.testing.assert_array_equal(reader.read(len(expected) - 1, 1), expected[-1:])
+                np.testing.assert_array_equal(reader.read(0, 1), expected[:1])
+                actual = np.concatenate(list(reader.iter_chunks(chunk_frames=1)))
+        np.testing.assert_array_equal(actual, expected)
+        recipe = cast(VideoRecipeSource, cast(EditedImage, restored).source)
+        assert [t for t, _ in iter_video_pixels(recipe.plain_video())] == [
+            t for t, _ in iter_video_pixels(value)
+        ]
+        assert (lazy["frame_count"], lazy["fps"], lazy["duration"]) == (
+            eager["frame_count"],
+            eager["fps"],
+            eager["duration"],
+        )
 
 
 def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) -> None:
