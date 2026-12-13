@@ -447,6 +447,7 @@ class SetupJobs:
             facts["name"] = name
         facts["id"] = plan_id
         facts["folderName"] = Path(cast("str", facts["root"])).name
+        facts["host"] = {"kind": "local" if installation_context(root) is None else "wsl"}
         self._plans[plan_id] = facts
         self._pack_identities[plan_id] = pack_identity
         while len(self._plans) > 16:
@@ -592,6 +593,7 @@ class SetupJobs:
                 )
             root = Path(cast("str", facts["root"]))
             locator = await asyncio.to_thread(installation_locator, root)
+            context = installation_context(root)
             await authorize()
             if self._closed:
                 raise SetupRefused("setup-stopping", "The process is shutting down.")
@@ -601,6 +603,7 @@ class SetupJobs:
                 "root": facts["root"],
                 "locator": locator,
                 "folderName": root.name,
+                "host": {"kind": "local" if context is None else "wsl"},
                 "channel": facts.get("channel"),
                 "variant": facts.get("variant"),
                 "state": "running",
@@ -613,7 +616,6 @@ class SetupJobs:
             while len(self._jobs) > 16:
                 del self._jobs[next(iter(self._jobs))]
             self._progress = dinkster_home() / "setup-jobs" / f"{job_id}.json"
-            context = installation_context(Path(cast("str", facts["root"])))
             if context is not None:
                 self._progress = context.windows_path(
                     f"/home/dinkster/.dinkster/setup-jobs/{job_id}.json"

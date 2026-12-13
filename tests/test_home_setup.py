@@ -1994,6 +1994,7 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
             assert sorted(response.status for response in responses) == [202, 409]
             response = next(response for response in responses if response.status == 202)
             job = await response.json()
+            assert job["host"] == {"kind": "local"}
             await started.wait()
             path = "/supervisor/setup/" + job["id"]
             if outcome == "completed":
@@ -2205,6 +2206,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             assert second.status == 200
             replanned = (await second.json())["plan"]
             assert replanned["root"] == str(root)
+            assert replanned["host"] == {"kind": "local"}
             assert replanned["folderName"] == "prospective" and replanned["name"] == "Studio"
             assert replanned["buildDetails"] == (
                 {
