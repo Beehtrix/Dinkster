@@ -983,6 +983,79 @@ def test_engine_selection_rechecks_authority_after_registry_lookup(
     run_scenario(scenario())
 
 
+def test_queued_engine_stop_rechecks_authority(tmp_path: Path) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        changing, release, admitted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        hold_change = False
+        stopped: list[OpenTarget] = []
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        async def changed() -> None:
+            if hold_change:
+                changing.set()
+                await release.wait()
+
+        @web.middleware
+        async def observe_stop(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.path == "/supervisor/engine/stop":
+                asyncio.get_running_loop().call_soon(admitted.set)
+            return await handler(request)
+
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        home = Home(installations=lambda: frozenset({tmp_path}), start=start, stop=stopped.append)
+        home.on_change(changed)
+        app = create_home_app(home, frontend=None, machine_access=policy)
+        app.middlewares.append(observe_stop)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        opening = stopping = None
+        try:
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(tmp_path)})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            hold_change = True
+            opening = asyncio.ensure_future(
+                client.post("/supervisor/engine", json={"root": str(tmp_path)})
+            )
+            await asyncio.wait_for(changing.wait(), timeout=5)
+            key_id, token = policy.create_key("stop-engine")
+            stopping = asyncio.ensure_future(
+                client.post("/supervisor/engine/stop", headers={"Authorization": f"Bearer {token}"})
+            )
+            await asyncio.wait_for(admitted.wait(), timeout=5)
+            policy.revoke_key(key_id)
+            release.set()
+            assert (await asyncio.wait_for(opening, timeout=5)).status == 200
+            refused = await asyncio.wait_for(stopping, timeout=5)
+            assert refused.status == 403, await refused.text()
+            assert not stopped
+            await wait_for(client, lambda status: status["state"] == "ready")
+            assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
+            _, replacement = policy.create_key("stop-engine")
+            allowed = await client.post(
+                "/supervisor/engine/stop", headers={"Authorization": f"Bearer {replacement}"}
+            )
+            assert allowed.status == 200, await allowed.text()
+            assert (await allowed.json())["state"] == "stopped"
+            assert stopped == [OpenTarget(tmp_path, "main")]
+        finally:
+            release.set()
+            await asyncio.gather(
+                *(task for task in (opening, stopping) if task is not None), return_exceptions=True
+            )
+            await client.close()
+            await engine.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     "method,path", [("GET", "/api/nodes"), ("POST", "/supervisor/engine/stop")]
 )

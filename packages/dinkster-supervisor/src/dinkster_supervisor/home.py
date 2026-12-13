@@ -926,9 +926,11 @@ class Home:
             target = OpenTarget(root, "main")
         return await asyncio.to_thread(recorded_node_table, target)
 
-    async def stop_open(self) -> None:
+    async def stop_open(self, *, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
         """Stop the open engine and leave its installation open, so restart starts it again."""
         async with self._changing:
+            if authorize is not None:
+                await authorize()
             target = self.target
             if target is None:
                 raise LookupError("No installation is open.")
@@ -2479,10 +2481,18 @@ async def _handle_restart(request: web.Request) -> web.Response:
 
 
 async def _handle_stop_engine(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
+    async def authorize() -> None:
+        await require_current_machine_permission(request)
+        _require_admitted_selection(request)
+
     try:
-        await request.app[HOME_KEY].stop_open()
+        await request.app[HOME_KEY].stop_open(authorize=authorize)
     except LookupError as error:
         return web.json_response({"error": "nothing-open", "message": str(error)}, status=409)
+    except web.HTTPException:
+        raise
     except Exception as error:  # noqa: BLE001 - the refusal is reported to the caller
         return web.json_response(
             {
