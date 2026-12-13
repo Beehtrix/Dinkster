@@ -246,6 +246,81 @@ def test_opening_folder_does_not_grant_path_visibility(tmp_path: Path, project: 
     run_scenario(scenario())
 
 
+def test_library_response_rechecks_path_visibility_after_reading_body(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    library = tmp_path / "library"
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="film")
+        helper.call(
+            "folders.grants.patch",
+            revision=0,
+            patch={
+                "mounts": {
+                    "output": {
+                        "path": str(tmp_path),
+                        "mode": "readwrite",
+                        "priority": 0,
+                        "kind": "image/output",
+                    }
+                }
+            },
+        )
+
+    async def scenario() -> None:
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        body_started, release_body = asyncio.Event(), asyncio.Event()
+
+        @web.middleware
+        async def observe_body(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.method == "PATCH":
+                asyncio.get_running_loop().call_soon(body_started.set)
+            return await handler(request)
+
+        app = create_home_app(
+            Home(installations=frozenset), frontend=None, library=library, machine_access=policy
+        )
+        app.middlewares.append(observe_body)
+        async with TestClient(TestServer(app)) as client:
+            visible = await (await client.get("/api/projects/film")).json()
+            assert str(tmp_path) in json.dumps(visible)
+
+            async def delayed_body() -> AsyncIterator[bytes]:
+                body = json.dumps(
+                    {"revision": visible["project"]["revision"], "patch": {"name": "Renamed"}}
+                ).encode()
+                yield body[:1]
+                await release_body.wait()
+                yield body[1:]
+
+            key_id, token = policy.create_key("library-request")
+            pending = asyncio.ensure_future(
+                client.patch(
+                    "/api/projects/film",
+                    data=delayed_body(),
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            )
+            try:
+                await asyncio.wait_for(body_started.wait(), timeout=5)
+                policy.revoke_key(key_id)
+                release_body.set()
+                response = await asyncio.wait_for(pending, timeout=5)
+                assert response.status == 200, await response.text()
+                body = await response.json()
+                assert body["project"]["name"] == "Renamed"
+                assert "filesFolder" not in body["project"] and "folder" not in body["project"]
+                assert str(tmp_path) not in json.dumps(body)
+                visible = await (await client.get("/api/projects/film")).json()
+                assert str(tmp_path) in json.dumps(visible)
+            finally:
+                release_body.set()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("level", ["locked", "this-computer-only", "signed-in-people", "open"])
 def test_home_machine_policy_guards_folder_actions(tmp_path: Path, level: str) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
