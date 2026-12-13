@@ -1753,6 +1753,8 @@ async def _handle_installations(request: web.Request) -> web.Response:
 
 
 async def _handle_installation_name(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     from .environment_stores import display_name, installation_name
 
     root, fields = await _installation_fields(request, {"root", "name"})
@@ -1762,6 +1764,7 @@ async def _handle_installation_name(request: web.Request) -> web.Response:
             raise ValueError("Enter a name.")
     except ValueError as error:
         return web.json_response({"error": "invalid-name", "message": str(error)}, status=400)
+    await require_current_machine_permission(request)
     try:
         saved = await asyncio.to_thread(installation_name, root, name=name)
     except (OSError, ValueError) as error:
@@ -2319,6 +2322,8 @@ async def _installation_fields(
 
 
 async def _handle_installation_sandbox(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     from .environment_runtime import sandbox_readiness
     from .environment_sandbox import read_sandbox_settings, set_sandbox_switch
     from .environment_state import read_current
@@ -2330,6 +2335,7 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
             enabled = fields.get("sandboxPacks")
             if type(enabled) is not bool:
                 raise ValueError("sandboxPacks must be a boolean")
+            await require_current_machine_permission(request)
             return web.json_response(await asyncio.to_thread(set_sandbox_switch, root, enabled))
         settings = await asyncio.to_thread(read_sandbox_settings, root)
         answer: dict[str, object] = {"root": str(root), "sandboxPacks": settings["sandboxPacks"]}
@@ -2362,6 +2368,8 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
 
 
 async def _handle_pack_internet(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     from .environment_runtime import installation_pack_metadata
     from .environment_sandbox import change_internet_address
 
@@ -2386,6 +2394,7 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
             address = fields.get("address")
             if not isinstance(address, str):
                 raise ValueError("address must be an exact HTTPS origin")
+            await require_current_machine_permission(request)
             row["internetAddresses"] = await asyncio.to_thread(
                 change_internet_address,
                 root,

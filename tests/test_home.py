@@ -1854,6 +1854,8 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
 def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
     root, other = tmp_path / "installation", tmp_path / "other"
     root.mkdir()
@@ -1869,7 +1871,24 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
         home = Home(
             installations=lambda: frozenset((root, other)), start=start, stop=lambda _: None
         )
-        async with engine, TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        body_started, release_body = asyncio.Event(), asyncio.Event()
+
+        @web.middleware
+        async def observe_body(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.headers.get("X-Test-Pause") == "1":
+                asyncio.get_running_loop().call_soon(body_started.set)
+            return await handler(request)
+
+        async def delayed_body() -> AsyncIterator[bytes]:
+            body = json.dumps({"root": str(root), "name": "Revoked rename"}).encode()
+            yield body[:1]
+            await release_body.wait()
+            yield body[1:]
+
+        app = create_home_app(home, frontend=None, machine_access=policy)
+        app.middlewares.append(observe_body)
+        async with engine, TestClient(TestServer(app)) as client:
             assert (await client.post("/supervisor/engine", json={"root": str(root)})).status == 200
             await wait_for(client, lambda status: status["state"] == "ready")
             for target in (root, other):
@@ -1898,6 +1917,34 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
             status = await (await client.get("/supervisor/status")).json()
             assert status["open"]["name"] == "Short film"
             assert status["state"] == "ready"
+            key_id, token = policy.create_key("rename-request")
+            pending = asyncio.ensure_future(
+                client.put(
+                    "/supervisor/installations/name",
+                    data=delayed_body(),
+                    headers={"Authorization": f"Bearer {token}", "X-Test-Pause": "1"},
+                )
+            )
+            try:
+                await asyncio.wait_for(body_started.wait(), timeout=5)
+                policy.revoke_key(key_id)
+                release_body.set()
+                refused = await asyncio.wait_for(pending, timeout=5)
+                assert refused.status == 403, await refused.text()
+                status = await (await client.get("/supervisor/status")).json()
+                assert status["open"]["name"] == "Short film"
+            finally:
+                release_body.set()
+                await asyncio.gather(pending, return_exceptions=True)
+            _, replacement = policy.create_key("rename-request")
+            allowed = await client.put(
+                "/supervisor/installations/name",
+                json={"root": str(root), "name": "Final film"},
+                headers={"Authorization": f"Bearer {replacement}"},
+            )
+            assert allowed.status == 200, await allowed.text()
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Final film"
 
     run_scenario(scenario())
 
