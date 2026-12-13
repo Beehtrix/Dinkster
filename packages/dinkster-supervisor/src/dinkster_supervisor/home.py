@@ -152,6 +152,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -2377,7 +2378,17 @@ async def _handle_provisional_nodes(request: web.Request) -> web.Response:
     )
     if table is None:
         return web.json_response({"error": "no-node-table"}, status=404)
-    return web.json_response(table)
+    body = json.dumps(table).encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()
+    headers = {"ETag": f'"{digest}"', "Cache-Control": "no-cache"}
+    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
+    return web.Response(
+        body=body,
+        content_type="application/json",
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 async def _handle_unknown(request: web.Request) -> web.Response:

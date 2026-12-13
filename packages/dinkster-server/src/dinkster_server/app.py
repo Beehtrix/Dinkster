@@ -2669,7 +2669,17 @@ async def handle_nodes(request: web.Request) -> web.Response:
             dict(library.upload_limits) if library.upload_limits is not None else None
         )
         header["localUploadProof"] = True
-    return web.json_response(wire, headers={"Cache-Control": "no-store"})
+    body = json.dumps(wire).encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()
+    headers = {"ETag": f'"{digest}"', "Cache-Control": "no-cache"}
+    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
+    return web.Response(
+        body=body,
+        content_type="application/json",
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -2683,7 +2693,7 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         if page.kind == "node"
     }
     execution = state.engine.pin_execution()
-    for type_id, schema in state.schemas.items():
+    for type_id, schema in sorted(state.schemas.items()):
         pack_id = state.node_packs.get(type_id, CORE_PACK_ID)
         if enabled is not None and pack_id not in enabled:
             continue
@@ -2771,7 +2781,7 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                     type_id for type_id, entry in nodes.items() if entry["pack"] == pack_id
                 ),
             )
-            for pack_id, info in state.packs.items()
+            for pack_id, info in sorted(state.packs.items())
             if enabled is None or pack_id in enabled
         },
         "nodes": nodes,
