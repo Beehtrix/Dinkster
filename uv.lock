@@ -889,7 +889,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=44" },
     { name = "dinkster-api", editable = "packages/dinkster-api" },
     { name = "dinkster-engine", editable = "packages/dinkster-engine" },
-    { name = "dinkster-inference", marker = "extra == 'inference'", specifier = "==0.1.19.dev6371" },
+    { name = "dinkster-inference", marker = "extra == 'inference'", specifier = "==0.1.19.dev6373" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
     { name = "dinkster-supervisor", marker = "extra == 'default'", editable = "packages/dinkster-supervisor" },
     { name = "dinkster-supervisor", marker = "extra == 'supervisor'", editable = "packages/dinkster-supervisor" },
@@ -1089,7 +1089,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-inference"
-version = "0.1.19.dev6371"
+version = "0.1.19.dev6373"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "comfy-aimdo" },
@@ -1113,7 +1113,7 @@ dependencies = [
     { name = "trimesh" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/ee/0f3100f752be14a2902bd2f55dc561388889de318fd2365a3bbf1751a4b5/dinkster_inference-0.1.19.dev6371-py3-none-any.whl", hash = "sha256:090f21b05c33732a1785865c0cb4681517650bd25a84ef26db40c33dab32dc80", size = 10602531, upload-time = "2026-12-13T03:05:38.738Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/2b/ce5131f797936c65722886848fbd695fa2d93aa015dd7d291cc3936fc8cc/dinkster_inference-0.1.19.dev6373-py3-none-any.whl", hash = "sha256:72ca6509ac1a595cea2583ddf92c1bd2339c599eb0075ad87fbef4e2a01aa981", size = 10602536, upload-time = "2026-12-13T04:45:37.597Z" },
 ]
 
 [[package]]

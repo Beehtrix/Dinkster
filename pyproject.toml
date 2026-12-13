@@ -36,7 +36,7 @@ dinkster-pack = "dinkster.manager:main"
 dinkster-isolated = "dinkster.isolated_demo:main"
 
 [project.optional-dependencies]
-inference = ["dinkster-inference==0.1.19.dev6371"]
+inference = ["dinkster-inference==0.1.19.dev6373"]
 default = [
     "dinkster-supervisor",
 ]
