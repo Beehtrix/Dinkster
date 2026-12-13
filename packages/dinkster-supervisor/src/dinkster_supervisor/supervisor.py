@@ -1245,6 +1245,22 @@ def main() -> None:
         control: asyncio.Task[None] | None = None
         listeners: list[socket.socket] = []
 
+        async def native_authority(
+            operation: str, entry_public_key: str | None, arguments: dict[str, object] | None
+        ) -> dict[str, object]:
+            from dinkster_security.auth import NATIVE_AUTHORITY_KEY
+
+            expected = forwarded_by or trusted_entry_key
+            if (
+                expected is None
+                or entry_public_key is None
+                or len(entry_public_key) != 44
+                or base64.b64decode(entry_public_key, validate=True) != expected
+                or arguments is None
+            ):
+                raise ValueError("native authority requires the bound entry")
+            return await app[NATIVE_AUTHORITY_KEY].handle(operation, arguments)
+
         async def native_request(operation: str, entry_public_key: str | None) -> dict[str, object]:
             nonlocal trusted_entry_key
             from dinkster_security.auth import authentication_configuration
@@ -1413,7 +1429,11 @@ def main() -> None:
 
                 control = asyncio.create_task(
                     serve_process_requests(
-                        args.process_state, args.instance, stopped, native_request
+                        args.process_state,
+                        args.instance,
+                        stopped,
+                        native_request,
+                        handle_authority=native_authority,
                     )
                 )
                 control.add_done_callback(lambda _: stopped.set())

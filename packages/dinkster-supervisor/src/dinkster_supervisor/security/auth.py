@@ -143,6 +143,12 @@ class BrowserAuthenticator(Protocol):
 
     def authenticate(self, request: web.Request) -> Principal | None: ...
 
+    def authenticate_cookie(
+        self, token: str | None, *, origin_allowed: bool, path: str
+    ) -> Principal | None: ...
+
+    def cookie_owner(self, token: str | None) -> str | None: ...
+
     def current(self, principal: Principal) -> bool: ...
 
     def owner(self, request: web.Request) -> str | None: ...
@@ -1447,6 +1453,44 @@ class _RequestAuthority:
             return None
         return _AdmittedCredentials(principal, self.permissions.apply(principal), True)
 
+    def validate_caller(
+        self,
+        raw: Principal,
+        *,
+        path: str,
+        protected: bool,
+        forwarded: bool,
+        browser_authenticated: bool,
+        agent: bool,
+    ) -> None:
+        if not forwarded and raw.browser_session_id is not None and not browser_authenticated:
+            raise web.HTTPUnauthorized(
+                text=json.dumps({"error": "account-session-ended"}), content_type="application/json"
+            )
+        if (
+            not forwarded
+            and (protected or raw.machine_key_id is not None)
+            and raw.kind != "agent"
+            and agent
+        ):
+            raise web.HTTPForbidden(
+                text=json.dumps({"error": "agent-delegation-required"}),
+                content_type="application/json",
+            )
+        if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
+            known = self.known_principals
+            if len(known) >= 4096 and raw.principal_id not in known:
+                known.pop(next(iter(known)))
+            known[raw.principal_id] = raw
+        if raw.session_id is not None and path != "/api/auth/ws-ticket":
+            # A proxy's catch-all has no session_id route parameter.
+            session_path = re.match(r"/api/sessions/([^/]+)(?:/|$)", path)
+            if session_path is None or session_path[1] != raw.session_id:
+                raise web.HTTPForbidden(
+                    text=json.dumps({"error": "delegation-session-required"}),
+                    content_type="application/json",
+                )
+
     def current(self, principal: Principal, *, stream: bool = False) -> Principal:
         """Resolve live authority using the stores that admitted this caller."""
         if principal.machine_key_id is not None and (
@@ -1490,6 +1534,175 @@ class _RequestAuthority:
 _REQUEST_AUTHORITY_KEY: web.RequestKey[_RequestAuthority] = web.RequestKey("request_authority")
 
 
+@dataclass
+class _NativeCaller:
+    authority: _RequestAuthority
+    raw: Principal
+    local: bool
+    credential: bool
+    websocket: bool
+    cookie: str | None
+    request_id: str
+    method: str
+    path: str
+    expires: float
+
+    def current(self) -> Principal:
+        principal = self.authority.current(self.raw, stream=self.websocket)
+        policy = self.authority.machine_access
+        if policy is not None:
+            permissions: frozenset[str] = (
+                policy.permissions_for(
+                    principal, local_to_machine=self.local, authenticated=self.credential
+                )
+                if principal.authorization_error is None
+                and (principal.expires_at is None or principal.expires_at > time.time())
+                else frozenset()
+            )
+            principal = replace(principal, machine_permissions=permissions)
+        return principal
+
+
+class NativeRequestAuthority:
+    """Keep native admission bound to the loaded stores, never their filesystem paths."""
+
+    def __init__(
+        self,
+        authenticator: Authenticator | None,
+        capture: Callable[[], _RequestAuthority],
+    ) -> None:
+        self._authenticator = authenticator
+        self._capture = capture
+        self._callers: dict[str, _NativeCaller] = {}
+
+    async def handle(self, operation: str, arguments: dict[str, object]) -> dict[str, object]:
+        now = time.monotonic()
+        self._callers = {
+            handle: caller for handle, caller in self._callers.items() if caller.expires > now
+        }
+        try:
+            if operation == "resolve-caller":
+                return await self._resolve(arguments)
+            handle = arguments.get("handle")
+            if set(arguments) != {"handle"} or not isinstance(handle, str):
+                raise ValueError("invalid native caller handle")
+            if operation == "release-caller":
+                self._callers.pop(handle, None)
+                return {"released": True}
+            if operation != "current-caller":
+                raise ValueError("invalid native authority operation")
+            caller = self._callers.get(handle)
+            if caller is None:
+                return {"status": 409, "error": "native-caller-ended"}
+            result = self._document(handle, caller)
+            caller.expires = time.monotonic() + 60
+            return result
+        except web.HTTPException as exc:
+            return {"status": exc.status, "body": exc.text, "headers": dict(exc.headers)}
+
+    def _document(self, handle: str, caller: _NativeCaller) -> dict[str, object]:
+        principal = caller.current()
+        record = {field.name: getattr(principal, field.name) for field in fields(Principal)}
+        record["grants"] = {scope: sorted(grants) for scope, grants in principal.grants.items()}
+        record["machine_permissions"] = sorted(principal.machine_permissions)
+        browser = caller.authority.browser
+        transitioned = (
+            principal.authorization_error == "account-session-ended"
+            and browser is not None
+            and browser.transitioned(caller.raw, caller.request_id)
+            and (caller.method, caller.path)
+            in {
+                ("POST", "/api/account/sign-in"),
+                ("DELETE", "/api/account/sign-in"),
+                ("POST", "/api/account/sign-out"),
+            }
+        )
+        return {
+            "status": 200,
+            "handle": handle,
+            "principal": record,
+            "localToMachine": caller.local,
+            "machineAccessEnabled": caller.authority.machine_access is not None,
+            "browserOwner": browser.cookie_owner(caller.cookie) if browser is not None else None,
+            "transitioned": transitioned,
+        }
+
+    async def _resolve(self, arguments: dict[str, object]) -> dict[str, object]:
+        strings = ("method", "path", "requestId")
+        optional_strings = ("authorization", "cookie", "ticket")
+        booleans = ("localToMachine", "originAllowed", "agent", "websocket")
+        if (
+            set(arguments) != {*strings, *optional_strings, *booleans}
+            or any(not isinstance(arguments[key], str) or not arguments[key] for key in strings)
+            or any(
+                arguments[key] is not None and not isinstance(arguments[key], str)
+                for key in optional_strings
+            )
+            or any(type(arguments[key]) is not bool for key in booleans)
+        ):
+            raise ValueError("invalid native admission arguments")
+        if len(self._callers) >= 4096:
+            return {"status": 503, "error": "native-admission-busy"}
+        authority = self._capture()
+        browser = authority.browser
+        cookie = cast("str | None", arguments["cookie"])
+        method, path = str(arguments["method"]), str(arguments["path"])
+        authorization = cast("str | None", arguments["authorization"])
+        browser_principal = (
+            browser.authenticate_cookie(
+                cookie, origin_allowed=bool(arguments["originAllowed"]), path=path
+            )
+            if browser is not None and authorization is None
+            else None
+        )
+        admitted = await authority.admit_credentials(
+            self._authenticator,
+            method=method,
+            path=path,
+            authorization=authorization or "",
+            browser_principal=browser_principal,
+            agent=bool(arguments["agent"]),
+            websocket=bool(arguments["websocket"]),
+            ticket=cast("str | None", arguments["ticket"]),
+        )
+        if isinstance(admitted, web.Response):
+            return {
+                "status": admitted.status,
+                "body": admitted.text,
+                "headers": dict(admitted.headers),
+            }
+        if admitted is None:
+            return {"status": 401, "error": "authentication-required"}
+        raw = admitted.raw
+        authority.validate_caller(
+            raw,
+            path=path,
+            protected=self._authenticator is not None,
+            forwarded=False,
+            browser_authenticated=browser_principal is not None,
+            agent=bool(arguments["agent"]),
+        )
+        caller = _NativeCaller(
+            authority=authority,
+            raw=raw,
+            local=bool(arguments["localToMachine"]),
+            credential=admitted.credential_caller,
+            websocket=bool(arguments["websocket"]),
+            cookie=cookie,
+            request_id=str(arguments["requestId"]),
+            method=method,
+            path=path,
+            expires=time.monotonic() + 60,
+        )
+        handle = secrets.token_urlsafe(32)
+        result = self._document(handle, caller)
+        self._callers[handle] = caller
+        return result
+
+
+NATIVE_AUTHORITY_KEY: web.AppKey[NativeRequestAuthority] = web.AppKey("native_authority")
+
+
 def install_auth(
     app: web.Application,
     authenticator: Authenticator | None = None,
@@ -1525,12 +1738,8 @@ def install_auth(
     app.router.add_delete("/api/auth/delegations/{delegation_id}", handle_delegations)
     app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
 
-    @web.middleware
-    async def authenticate(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        authority = _RequestAuthority(
+    def capture_authority() -> _RequestAuthority:
+        return _RequestAuthority(
             permissions=store,
             delegations=app[DELEGATIONS_KEY],
             user_sessions=app[USER_SESSIONS_KEY],
@@ -1540,6 +1749,15 @@ def install_auth(
             machine_access=machine_access,
             signer=forward_to,
         )
+
+    app[NATIVE_AUTHORITY_KEY] = NativeRequestAuthority(authenticator, capture_authority)
+
+    @web.middleware
+    async def authenticate(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        authority = capture_authority()
         request[_REQUEST_AUTHORITY_KEY] = authority
         route = request.match_info.route
         resource = route.resource if isinstance(route, ResourceRoute) else None
@@ -1631,25 +1849,14 @@ def install_auth(
             request[_CREDENTIAL_CALLER_KEY] = admitted.credential_caller
 
         raw = request[_RAW_PRINCIPAL_KEY]
-        if forwarded is None and raw.browser_session_id is not None and browser_principal is None:
-            return web.json_response({"error": "account-session-ended"}, status=401)
-        if (
-            forwarded is None
-            and (authenticator is not None or raw.machine_key_id is not None)
-            and raw.kind != "agent"
-            and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
-        ):
-            return web.json_response({"error": "agent-delegation-required"}, status=403)
-        if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
-            known = authority.known_principals
-            if len(known) >= 4096 and raw.principal_id not in known:
-                known.pop(next(iter(known)))
-            known[raw.principal_id] = raw
-        if raw.session_id is not None and request.path != "/api/auth/ws-ticket":
-            # A proxy's catch-all has no session_id route parameter.
-            session_path = re.match(r"/api/sessions/([^/]+)(?:/|$)", request.path)
-            if session_path is None or session_path[1] != raw.session_id:
-                return web.json_response({"error": "delegation-session-required"}, status=403)
+        authority.validate_caller(
+            raw,
+            path=request.path,
+            protected=authenticator is not None,
+            forwarded=forwarded is not None,
+            browser_authenticated=browser_principal is not None,
+            agent=request.headers.get("X-Dinkster-Actor-Kind") == "agent",
+        )
 
         capability = (route_capabilities or {}).get(
             (request.method, cast(str, canonical))

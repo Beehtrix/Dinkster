@@ -695,6 +695,105 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert await restored.authenticate("unknown") is None
                 else:
                     assert restored is None
+                if launcher == "supervised" and project_auth and level == "signed-in-people":
+                    import base64
+
+                    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+                    entry_key = base64.b64encode(
+                        Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+                    ).decode("ascii")
+                    arguments: dict[str, object] = {
+                        "method": "GET",
+                        "path": "/api/nodes",
+                        "requestId": "native-startup-admission",
+                        "authorization": "Bearer reader",
+                        "cookie": None,
+                        "ticket": None,
+                        "localToMachine": False,
+                        "originAllowed": True,
+                        "agent": False,
+                        "websocket": False,
+                    }
+
+                    async def native_call(
+                        operation: str, values: dict[str, object]
+                    ) -> dict[str, object]:
+                        return await asyncio.to_thread(
+                            request_process,
+                            lifecycle,
+                            "startup-test",
+                            operation,
+                            entry_public_key=entry_key,
+                            arguments=values,
+                        )
+
+                    with pytest.raises(EnvironmentError):
+                        await native_call("resolve-caller", arguments)
+                    await asyncio.to_thread(
+                        request_process,
+                        lifecycle,
+                        "startup-test",
+                        "bind-entry",
+                        entry_public_key=entry_key,
+                    )
+                    auth_path.write_text("invalid replacement")
+                    try:
+                        admitted = await native_call("resolve-caller", arguments)
+                    finally:
+                        assert original_auth is not None
+                        auth_path.write_text(original_auth)
+                    assert admitted["status"] == 200
+                    assert cast(dict, admitted["principal"])["grants"] == {"local": ["assets:read"]}
+                    assert (
+                        await native_call("resolve-caller", arguments | {"authorization": None})
+                    )["status"] == 401
+                    agent = await native_call(
+                        "resolve-caller", arguments | {"authorization": "Bearer agent-reader"}
+                    )
+                    assert cast(dict, agent["principal"])["grants"] == {"local": []}
+                    with LibraryClient(published_library) as helper:
+                        helper.call(
+                            "permissions.patch",
+                            principalId="agent-reader",
+                            revision=3,
+                            patch={"read": True},
+                        )
+                    current = await native_call("current-caller", {"handle": agent["handle"]})
+                    assert cast(dict, current["principal"])["grants"] == {"local": ["jobs:read"]}
+                    with LibraryClient(published_library) as helper:
+                        helper.call(
+                            "permissions.patch",
+                            principalId="agent-reader",
+                            revision=4,
+                            patch={"read": False},
+                        )
+                    current = await native_call("current-caller", {"handle": agent["handle"]})
+                    assert cast(dict, current["principal"])["grants"] == {"local": []}
+                    native_key_id, native_key = policy.create_key("native-person")
+                    policy.set_permissions(None, "native-person", frozenset({"manage-storage"}))
+                    machine_caller = await native_call(
+                        "resolve-caller",
+                        arguments
+                        | {"path": "/api/settings", "authorization": f"Bearer {native_key}"},
+                    )
+                    assert cast(dict, machine_caller["principal"])["machine_permissions"] == [
+                        "manage-storage"
+                    ]
+                    policy.revoke_key(native_key_id)
+                    current = await native_call(
+                        "current-caller", {"handle": machine_caller["handle"]}
+                    )
+                    assert cast(dict, current["principal"])["machine_permissions"] == []
+                    assert (
+                        cast(dict, current["principal"])["authorization_error"]
+                        == "machine-key-revoked"
+                    )
+                    for caller in (admitted, agent, machine_caller):
+                        await native_call("release-caller", {"handle": caller["handle"]})
+                        assert (await native_call("current-caller", {"handle": caller["handle"]}))[
+                            "status"
+                        ] == 409
                 assert security["machineAccess"] == effective_level
                 assert (
                     await client.get(base + "/supervisor/security", headers=headers)
