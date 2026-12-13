@@ -571,6 +571,8 @@ def test_machine_access_startup_preserves_project_authentication(
             '[tokens.grants]\nlocal = ["assets:read"]\n'
             '[[tokens]]\ntoken = "agent-reader"\nprincipalId = "agent-reader"\nkind = "agent"\n'
             '[tokens.grants]\nlocal = ["jobs:read"]\n'
+            '[[tokens]]\ntoken = "escaped-reader"\nprincipalId = "reader/secondary"\n'
+            '[tokens.grants]\nlocal = ["assets:read"]\n'
         )
         options.extend(["--auth", str(auth), "--library-root", str(published_library)])
         with LibraryClient(published_library) as helper:
@@ -753,6 +755,76 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert (
                         await native_call("resolve-caller", arguments | {"authorization": None})
                     )["status"] == 401
+                    unsupported = await native_call(
+                        "security-caller",
+                        {"handle": admitted["handle"], "body": {}, "bodyError": False},
+                    )
+                    assert unsupported["status"] == 404
+                    unprivileged = await native_call(
+                        "resolve-caller",
+                        arguments
+                        | {
+                            "method": "PUT",
+                            "path": "/api/principals/reader/secondary/permissions",
+                        },
+                    )
+                    denied = await native_call(
+                        "security-caller",
+                        {
+                            "handle": unprivileged["handle"],
+                            "body": {"settings": True},
+                            "bodyError": False,
+                        },
+                    )
+                    assert denied["status"] == 403
+                    manager_id, manager_key = policy.create_key("native-manager")
+                    policy.set_permissions(None, "native-manager", frozenset({"manage-access"}))
+                    edit = arguments | {
+                        "method": "PUT",
+                        "path": "/api/principals/reader/secondary/permissions",
+                        "authorization": f"Bearer {manager_key}",
+                    }
+                    writer = await native_call("resolve-caller", edit)
+                    policy.revoke_key(manager_id)
+                    denied = await native_call(
+                        "security-caller",
+                        {
+                            "handle": writer["handle"],
+                            "body": {"settings": True},
+                            "bodyError": False,
+                        },
+                    )
+                    assert denied["status"] == 403
+                    with LibraryClient(published_library) as helper:
+                        from dinkster_security.auth import PrincipalPermissionStore
+
+                        assert (
+                            PrincipalPermissionStore(helper).categories("reader/secondary")[
+                                "settings"
+                            ]
+                            is False
+                        )
+                    _, manager_key = policy.create_key("native-manager")
+                    writer = await native_call(
+                        "resolve-caller", edit | {"authorization": f"Bearer {manager_key}"}
+                    )
+                    updated = await native_call(
+                        "security-caller",
+                        {
+                            "handle": writer["handle"],
+                            "body": {"settings": True},
+                            "bodyError": False,
+                        },
+                    )
+                    assert updated["status"] == 200
+                    assert json.loads(str(updated["body"]))["settings"] is True
+                    with LibraryClient(published_library) as helper:
+                        assert (
+                            PrincipalPermissionStore(helper).categories("reader/secondary")[
+                                "settings"
+                            ]
+                            is True
+                        )
                     resolved = asyncio.Event()
                     deliver = asyncio.Event()
                     allocated: dict[str, object] = {}

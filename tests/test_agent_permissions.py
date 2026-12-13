@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import aiohttp
 import pytest
@@ -77,10 +78,12 @@ def test_machine_grants_do_not_inherit_project_authority_or_another_issuer(
     )
 
 
-def _authenticator(*, include_limited: bool = False) -> StaticBearerAuthenticator:
+def _authenticator(
+    *, include_limited: bool = False, worker_id: str = "worker"
+) -> StaticBearerAuthenticator:
     principals = {
         "agent-token": Principal(
-            "worker",
+            worker_id,
             {
                 "workspace": frozenset(
                     {
@@ -204,16 +207,17 @@ def test_agent_mask_defaults_intersect_token_grants_and_humans_are_unmasked() ->
     assert human.allows("queue:control")
 
 
-@pytest.mark.parametrize("entry", ["engine", "supervisor", "home"])
+@pytest.mark.parametrize("entry", ["engine", "supervisor", "home", "native"])
 def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Path) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import NATIVE_AUTHORITY_KEY, NativeCaller, entry_request_id
     from dinkster_supervisor.home import Home, create_home_app
     from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
 
     async def scenario() -> None:
         authenticator = _authenticator()
         store = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
-        supervised = entry != "engine"
+        supervised = entry in {"supervisor", "home"}
         signer = Ed25519PrivateKey.generate() if supervised else None
         app = web.Application()
         install_auth(
@@ -227,6 +231,32 @@ def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Pat
             return web.json_response({"updated": True})
 
         app.router.add_put("/api/settings/probe", write_setting)
+        authority = app[NATIVE_AUTHORITY_KEY]
+        native_source = None
+        if entry == "native":
+            native_source = TestClient(TestServer(app))
+            await native_source.start_server()
+
+            async def resolve_native(request):
+                return await NativeCaller.resolve(
+                    authority.handle,
+                    {
+                        "method": request.method,
+                        "path": request.path,
+                        "requestId": entry_request_id(request),
+                        "authorization": request.headers.get("Authorization"),
+                        "cookie": None,
+                        "ticket": request.query.get("ticket"),
+                        "localToMachine": False,
+                        "originAllowed": True,
+                        "agent": False,
+                        "websocket": request.headers.get("Upgrade", "").lower() == "websocket",
+                    },
+                )
+
+            app = web.Application()
+            install_auth(app, native_resolver=resolve_native)
+            app.router.add_put("/api/settings/probe", write_setting)
         engine = TestServer(app) if supervised else None
         if engine is not None:
             await engine.start_server()
@@ -337,8 +367,60 @@ def test_permission_management_and_runtime_toggle_flow(entry: str, tmp_path: Pat
             )
             assert disabled.status == 200
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 403
+            if native_source is not None:
+                direct = await native_source.get("/api/principals", headers=operator_headers)
+                assert (
+                    next(p for p in await direct.json() if p["principalId"] == "worker")[
+                        "categories"
+                    ]["settings"]
+                    is False
+                )
+                delegated = await client.post(
+                    "/api/auth/delegations",
+                    json={"scope": "workspace", "displayName": "Native agent"},
+                    headers=operator_headers,
+                )
+                assert delegated.status == 201
+                delegation = await delegated.json()
+                direct = await native_source.get("/api/auth/delegations", headers=operator_headers)
+                assert any(row["id"] == delegation["id"] for row in await direct.json())
+                revoked = await client.delete(
+                    "/api/auth/delegations/" + delegation["id"], headers=operator_headers
+                )
+                assert revoked.status == 200
+                direct = await native_source.get("/api/auth/delegations", headers=operator_headers)
+                assert all(row["id"] != delegation["id"] for row in await direct.json())
+
+                async def redeem(ticket):
+                    return await authority.handle(
+                        "resolve-caller",
+                        {
+                            "method": "GET",
+                            "path": "/api/events",
+                            "requestId": "shared-ticket-redemption",
+                            "authorization": None,
+                            "cookie": None,
+                            "ticket": ticket,
+                            "localToMachine": False,
+                            "originAllowed": True,
+                            "agent": False,
+                            "websocket": True,
+                        },
+                    )
+
+                for issuer in (client, native_source):
+                    response = await issuer.post("/api/auth/ws-ticket", headers=agent_headers)
+                    assert response.status == 200
+                    ticket = (await response.json())["ticket"]
+                    admitted = await redeem(ticket)
+                    assert admitted["status"] == 200
+                    assert cast(dict, admitted["principal"])["principal_id"] == "worker"
+                    assert (await redeem(ticket))["status"] == 401
+                    await authority.handle("release-caller", {"handle": admitted["handle"]})
         finally:
             await client.close()
+            if native_source is not None:
+                await native_source.close()
             if engine is not None:
                 await engine.close()
             store.close()
@@ -356,7 +438,7 @@ def test_machine_access_controls_permission_roster_and_changes() -> None:
         app = web.Application()
         install_auth(
             app,
-            _authenticator(),
+            _authenticator(worker_id="worker/secondary"),
             permission_store=store,
             forwarded_by=signer.public_key().public_bytes_raw(),
         )
@@ -370,7 +452,11 @@ def test_machine_access_controls_permission_roster_and_changes() -> None:
                     )
                     for method, path, body in (
                         ("GET", "/api/principals", None),
-                        ("PUT", "/api/principals/worker/permissions", {"execute": False}),
+                        (
+                            "PUT",
+                            "/api/principals/worker%2Fsecondary/permissions",
+                            {"execute": False},
+                        ),
                     ):
                         result = await client.request(
                             method,
@@ -392,9 +478,9 @@ def test_machine_access_controls_permission_roster_and_changes() -> None:
                             assert {row["principalId"] for row in await result.json()} == {
                                 "operator",
                                 "reader",
-                                "worker",
+                                "worker/secondary",
                             }
-                    assert store.categories("worker")["execute"] is (not manage)
+                    assert store.categories("worker/secondary")["execute"] is (not manage)
         finally:
             store.close()
 

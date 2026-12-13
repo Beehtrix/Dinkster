@@ -2851,8 +2851,7 @@ def create_home_app(
     ) -> web.StreamResponse:
         _require_admitted_selection(request)
         if _NATIVE_TARGET_KEY in request and (
-            request.path in {"/api/principals", "/api/account"}
-            or request.path.startswith(("/api/auth/", "/api/principals/", "/api/account/"))
+            request.path == "/api/account" or request.path.startswith("/api/account/")
         ):
             return await _route(request)
         response = await handler(request)

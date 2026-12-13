@@ -15,7 +15,9 @@ from filelock import FileLock
 
 from .environment_state import EnvironmentError, read_document, write_document, writer_lock
 
-AUTHORITY_OPERATIONS = frozenset({"resolve-caller", "current-caller", "release-caller"})
+AUTHORITY_OPERATIONS = frozenset(
+    {"resolve-caller", "current-caller", "release-caller", "security-caller"}
+)
 AuthorityHandler = Callable[
     [str, str | None, dict[str, object] | None], Awaitable[dict[str, object]]
 ]

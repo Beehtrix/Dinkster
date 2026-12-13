@@ -789,6 +789,8 @@ WS_TICKETS_KEY: web.AppKey[WebSocketTicketStore] = web.AppKey("ws_tickets")
 
 
 async def handle_ws_ticket(request: web.Request) -> web.Response:
+    if (native := request.get(_NATIVE_CALLER_KEY)) is not None:
+        return await native.security_response()
     return request[_REQUEST_AUTHORITY_KEY].issue_ws_ticket(request[_RAW_PRINCIPAL_KEY])
 
 
@@ -880,6 +882,8 @@ def load_authenticator(path: Path) -> StaticBearerAuthenticator:
 
 
 async def handle_principals(request: web.Request) -> web.Response:
+    if (native := request.get(_NATIVE_CALLER_KEY)) is not None:
+        return await native.security_response()
     return request[_REQUEST_AUTHORITY_KEY].list_principals(
         principal_for(request), machine_permissions=machine_access_enabled(request)
     )
@@ -899,6 +903,8 @@ async def _current_security_writer(request: web.Request) -> Principal:
 
 
 async def handle_principal_permissions(request: web.Request) -> web.Response:
+    if (native := request.get(_NATIVE_CALLER_KEY)) is not None:
+        return await native.security_response(read_body=request.json)
     return await request[_REQUEST_AUTHORITY_KEY].set_principal_permissions(
         principal_for(request),
         request.match_info["principal_id"],
@@ -1168,6 +1174,10 @@ DELEGATIONS_KEY: web.AppKey[DelegationStore] = web.AppKey("delegations")
 
 
 async def handle_delegations(request: web.Request) -> web.Response:
+    if (native := request.get(_NATIVE_CALLER_KEY)) is not None:
+        return await native.security_response(
+            read_body=request.json if request.method == "POST" else None
+        )
     return await request[_REQUEST_AUTHORITY_KEY].manage_delegations(
         principal_for(request),
         request.method,
@@ -1604,6 +1614,7 @@ class _NativeCaller:
     method: str
     path: str
     expires: float
+    admission: bytes = b""
 
     def current(self) -> Principal:
         principal = self.authority.current(self.raw, stream=self.websocket)
@@ -1642,16 +1653,24 @@ class NativeRequestAuthority:
             if operation == "resolve-caller":
                 return await self._resolve(arguments)
             handle = arguments.get("handle")
-            if set(arguments) != {"handle"} or not isinstance(handle, str):
+            expected = (
+                {"handle", "body", "bodyError"} if operation == "security-caller" else {"handle"}
+            )
+            if set(arguments) != expected or not isinstance(handle, str):
                 raise ValueError("invalid native caller handle")
             if operation == "release-caller":
                 self._callers.pop(handle, None)
                 return {"released": True}
-            if operation != "current-caller":
+            if operation not in {"current-caller", "security-caller"}:
                 raise ValueError("invalid native authority operation")
             caller = self._callers.get(handle)
             if caller is None:
                 return {"status": 409, "error": "native-caller-ended"}
+            if operation == "security-caller":
+                if type(arguments["bodyError"]) is not bool:
+                    raise ValueError("invalid native security body")
+                response = await self._security_response(handle, caller, arguments)
+                return {"status": response.status, "body": response.text}
             result = self._document(handle, caller)
             caller.expires = time.monotonic() + 60
             return result
@@ -1659,6 +1678,64 @@ class NativeRequestAuthority:
             return {"status": exc.status, "body": exc.text, "headers": dict(exc.headers)}
         except sqlite3.Error:
             return {"status": 503, "error": "authorization-store-unavailable"}
+
+    async def _security_response(
+        self, handle: str, caller: _NativeCaller, arguments: dict[str, object]
+    ) -> web.Response:
+        async def current_writer() -> Principal:
+            document = self._document(handle, caller)
+            if canonical(document) != caller.admission:
+                raise web.HTTPForbidden(text='{"error":"caller-authority-changed"}')
+            principal = Principal(**cast("dict[str, Any]", document["principal"]))
+            if principal.authorization_error is not None or (
+                principal.expires_at is not None and principal.expires_at <= time.time()
+            ):
+                raise web.HTTPForbidden(text='{"error":"native-caller-ended"}')
+            permission = required_machine_permission(caller.method, caller.path)
+            if (
+                caller.authority.machine_access is not None
+                and permission is not None
+                and permission not in principal.machine_permissions
+            ):
+                raise web.HTTPForbidden(
+                    text=json.dumps(
+                        {"error": "machine-permission-required", "permission": permission}
+                    )
+                )
+            return principal
+
+        async def read_body() -> object:
+            if arguments["bodyError"]:
+                raise json.JSONDecodeError("invalid security body", "", 0)
+            return arguments["body"]
+
+        principal = await current_writer()
+        authority = caller.authority
+        machine_permissions = authority.machine_access is not None
+        method, path = caller.method, caller.path
+        if method in {"GET", "HEAD"} and path == "/api/principals":
+            return authority.list_principals(principal, machine_permissions=machine_permissions)
+        if method == "PUT" and (match := re.fullmatch(r"/api/principals/(.+)/permissions", path)):
+            return await authority.set_principal_permissions(
+                principal,
+                match[1],
+                machine_permissions=machine_permissions,
+                read_body=read_body,
+                current_writer=current_writer,
+            )
+        if (method in {"GET", "HEAD", "POST"} and path == "/api/auth/delegations") or (
+            method == "DELETE" and re.fullmatch(r"/api/auth/delegations/[^/]+", path)
+        ):
+            return await authority.manage_delegations(
+                principal,
+                method,
+                delegation_id=path.rsplit("/", 1)[1] if method == "DELETE" else None,
+                read_body=read_body,
+                current_writer=current_writer,
+            )
+        if method == "POST" and path == "/api/auth/ws-ticket":
+            return authority.issue_ws_ticket(caller.raw)
+        return web.json_response({"error": "unknown-native-security-action"}, status=404)
 
     def _document(self, handle: str, caller: _NativeCaller) -> dict[str, object]:
         principal = caller.current()
@@ -1777,6 +1854,7 @@ class NativeRequestAuthority:
         )
         handle = secrets.token_urlsafe(32)
         result = self._document(handle, caller)
+        caller.admission = canonical(result)
         self._callers[handle] = caller
         return result
 
@@ -1980,6 +2058,33 @@ class NativeCaller:
             except Exception as exc:
                 self._invalid = True
                 raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+
+    async def security_response(
+        self, *, read_body: Callable[[], Awaitable[object]] | None = None
+    ) -> web.Response:
+        arguments: dict[str, object] = {"handle": self._handle, "body": None, "bodyError": False}
+        if read_body is not None:
+            try:
+                arguments["body"] = await read_body()
+            except (ValueError, web.HTTPBadRequest):
+                arguments["bodyError"] = True
+        await self.current()
+        try:
+            document = await self._call("security-caller", arguments)
+        except Exception as exc:
+            self._invalid = True
+            raise web.HTTPServiceUnavailable(text="native authority unavailable") from exc
+        status = document.get("status")
+        body = document.get("body")
+        if type(status) is not int or not 200 <= status < 600:
+            raise web.HTTPServiceUnavailable(text="invalid native security response")
+        return web.Response(
+            status=status,
+            text=body
+            if isinstance(body, str)
+            else json.dumps({"error": document.get("error", "native-authority-unavailable")}),
+            content_type="application/json",
+        )
 
     async def close(self) -> None:
         async with self._lock:

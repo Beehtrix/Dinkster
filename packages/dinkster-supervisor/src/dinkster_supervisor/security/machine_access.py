@@ -253,7 +253,7 @@ _MACHINE_ROUTES = {
 _MACHINE_ROUTE_PATTERNS = {
     ("POST", r"/api/models/providers/huggingface/sign-in/[^/]+"): "manage-access",
     ("DELETE", r"/api/models/providers/huggingface/sign-in/[^/]+"): "manage-access",
-    ("PUT", r"/api/principals/[^/]+/permissions"): "manage-access",
+    ("PUT", r"/api/principals/.+/permissions"): "manage-access",
     ("DELETE", r"/api/auth/delegations/[^/]+"): "manage-access",
     ("DELETE", r"/api/mounts/[^/]+"): "manage-storage",
     ("PUT", r"/api/mounts/[^/]+/access"): "manage-storage",
