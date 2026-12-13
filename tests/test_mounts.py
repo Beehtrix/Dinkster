@@ -3089,11 +3089,19 @@ def test_model_settings_use_independent_machine_grants(
                         assert [row["name"] for row in document["children"]["entries"]] == sorted(
                             folder.name for folder in shared_model_folders.values()
                         )
-                for storage in (False, True):
+                for storage, details in (
+                    (False, False),
+                    (False, True),
+                    (True, False),
+                    (True, True),
+                ):
                     principal = Principal(
                         "editor",
                         {"local": frozenset({"settings:write"} if not storage else ())},
-                        machine_permissions=frozenset({"manage-storage"} if storage else ()),
+                        machine_permissions=frozenset(
+                            ({"manage-storage"} if storage else set())
+                            | ({"see-machine-details"} if details else set())
+                        ),
                     )
                     before = ModelSettings.load()
                     for method, path, body in (
@@ -3133,8 +3141,20 @@ def test_model_settings_use_independent_machine_grants(
                             if method == "PUT":
                                 assert result["changesAllowed"] is True
                                 assert result["settings"]["readFoldersWhileRunning"] is True
+                                for rows in (result["settings"]["locations"], result["locations"]):
+                                    assert rows[0]["folderName"] == model_root.name
+                                    if details:
+                                        assert rows[0]["path"] == str(model_root)
+                                    else:
+                                        assert "path" not in rows[0]
                             else:
-                                assert result["path"] == str(model_root)
+                                assert result["folderName"] == model_root.name
+                                if details:
+                                    assert result["path"] == str(model_root)
+                                else:
+                                    assert "path" not in result
+                            if not details:
+                                assert str(model_root) not in json.dumps(result)
                         else:
                             assert ModelSettings.load().revision == before.revision
                     assert ModelSettings.load().read_folders_while_running is storage
@@ -3236,6 +3256,17 @@ def test_model_settings_use_independent_machine_grants(
                     headers=headers,
                 )
                 assert response.status == 409, await response.text()
+                saved = ModelSettings.load()
+                child_root.rmdir()
+                response = await client.put(
+                    path,
+                    json={"settings": saved.to_wire(), "revision": saved.revision},
+                    headers=headers,
+                )
+                assert response.status == 200, await response.text()
+                result = await response.json()
+                assert result["locations"][-1]["readError"] == "Folder could not be read."
+                assert str(model_root) not in json.dumps(result)
                 saved = ModelSettings.load()
                 settings_file = ModelSettings.path()
                 saved_document = settings_file.read_bytes()

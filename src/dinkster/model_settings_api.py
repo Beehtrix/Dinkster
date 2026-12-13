@@ -162,9 +162,15 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def response(project: str, request: web.Request) -> web.Response:
         result = await run_owned_thread(lambda: settings_document(project))
         if machine_access_enabled(request):
-            result["changesAllowed"] = (
-                "manage-storage" in principal_for(request).machine_permissions
-            )
+            permissions = principal_for(request).machine_permissions
+            result["changesAllowed"] = "manage-storage" in permissions
+            if "see-machine-details" not in permissions:
+                settings = cast("dict[str, object]", result["settings"])
+                for rows in (settings["locations"], result["locations"]):
+                    for row in cast("list[dict[str, object]]", rows):
+                        row.pop("path", None)
+                        if "readError" in row:
+                            row["readError"] = "Folder could not be read."
         scan_pending_models()
         return web.json_response(
             result,
@@ -279,7 +285,12 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         require_storage(request)
         return web.json_response(
             {
-                "path": str(path),
+                **(
+                    {"path": str(path)}
+                    if not machine_access_enabled(request)
+                    or "see-machine-details" in principal_for(request).machine_permissions
+                    else {}
+                ),
                 "folderName": path.name,
                 "children": children,
                 "knownKinds": sorted(MODEL_FOLDERS),
