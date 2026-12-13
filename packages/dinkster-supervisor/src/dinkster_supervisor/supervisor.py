@@ -715,7 +715,12 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
     if link.state != "ready":
         return _not_ready(link)
     if request.headers.get("Upgrade", "").lower() == "websocket":
-        return await _proxy_ws(request, link)
+        tasks = request.app[HTTP_TASKS_KEY]
+        tasks.add(request.task)
+        try:
+            return await _proxy_ws(request, link)
+        finally:
+            tasks.discard(request.task)
 
     session = request.app[SESSION_KEY]
     url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)

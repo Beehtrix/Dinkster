@@ -920,8 +920,19 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
         frontend = make_frontend(tmp_path / "frontend")
         first_root, second_root = tmp_path / "first", tmp_path / "second"
         seen: list[dict[str, str]] = []
+        handshake_started, release_handshake = asyncio.Event(), asyncio.Event()
+
+        @web.middleware
+        async def pause_handshake(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.path == "/api/events" and request.query.get("pause") == "1":
+                handshake_started.set()
+                await release_handshake.wait()
+            return await handler(request)
+
+        first_app = make_engine("first", seen)
+        first_app.middlewares.append(pause_handshake)
         engines = {
-            first_root: TestServer(make_engine("first", seen)),
+            first_root: TestServer(first_app),
             second_root: TestServer(make_engine("second")),
         }
         for server in engines.values():
@@ -938,6 +949,7 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             watch_interval=0.02,
         )
         client = TestClient(TestServer(create_home_app(home, frontend=frontend)))
+        pending_socket = None
         await client.start_server()
         try:
             unknown = await client.post("/supervisor/engine", json={"root": str(tmp_path / "x")})
@@ -974,17 +986,31 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
 
             socket = await client.ws_connect("/api/events")
             assert (await socket.receive(timeout=5)).data == "hello from first"
+            pending_socket = asyncio.ensure_future(client.ws_connect("/api/events?pause=1"))
+            await asyncio.wait_for(handshake_started.wait(), timeout=5)
 
             await client.post("/supervisor/engine", json={"root": str(second_root)})
             closed = await socket.receive(timeout=5)
             assert closed.type == WSMsgType.CLOSE and closed.data == ENGINE_CHANGED
             status = await wait_for(client, lambda s: s["state"] == "ready")
             assert status["open"]["root"] == str(second_root.resolve())
+            release_handshake.set()
+            try:
+                resumed = await asyncio.wait_for(pending_socket, timeout=5)
+            except aiohttp.ClientError:
+                pass
+            else:
+                # A client may retry the disconnected handshake on the new selection.
+                assert (await resumed.receive(timeout=5)).data == "hello from second"
+                await resumed.close()
             assert await (await client.get("/api/nodes")).json() == {"engine": "second"}
             socket = await client.ws_connect("/api/events")
             assert (await socket.receive(timeout=5)).data == "hello from second"
             await socket.close()
         finally:
+            release_handshake.set()
+            if pending_socket is not None:
+                await asyncio.gather(pending_socket, return_exceptions=True)
             await client.close()
             for server in engines.values():
                 await server.close()
