@@ -1297,6 +1297,63 @@ def test_mounts_read_surface(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_restart_keeps_verified_media_before_its_queued_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = tmp_path / "media"
+    seed(media, {"kept.png": b"unchanged", "changed.png": b"before", "removed.png": b"removed"})
+    models = tmp_path / "models"
+    models.mkdir()
+    indexes = tmp_path / "indexes"
+    previous = MountTable(index_root=indexes)
+    previous.add(MountDef("media", media))
+    previous.scan("media")
+    kept = digest_bytes(b"unchanged")
+    changed = digest_bytes(b"before")
+    removed = digest_bytes(b"removed")
+    modified = (media / "changed.png").stat()
+    (media / "changed.png").write_bytes(b"after!")
+    os.utime(media / "changed.png", ns=(modified.st_atime_ns, modified.st_mtime_ns))
+    (media / "removed.png").unlink()
+    previous.close()
+
+    table = MountTable(tmp_path / "mounts.json", index_root=indexes)
+    table.add(MountDef("models", models))
+    table.add(MountDef("media", media))
+    service = MountService(table)
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        scan = service.scan
+
+        async def hold_first_scan(app, mount_id: str, *, pending_only: bool = False) -> None:
+            if mount_id == "models":
+                entered.set()
+                await release.wait()
+            await scan(app, mount_id, pending_only=pending_only)
+
+        monkeypatch.setattr(service, "scan", hold_first_scan)
+        startup = asyncio.create_task(service.scan_all(client.app))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert table.resolve(kept) == media / "kept.png"
+            assert table.resolve(changed) is None
+            assert table.resolve(removed) is None
+            response = await client.get("/api/mounts/media/entries")
+            assert response.status == 200
+            assert [entry["name"] for entry in (await response.json())["entries"]] == ["kept.png"]
+            assert "media" in table.pending()
+        finally:
+            release.set()
+            await startup
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

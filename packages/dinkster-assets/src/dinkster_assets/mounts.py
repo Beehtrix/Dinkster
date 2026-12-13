@@ -1363,6 +1363,29 @@ class MountTable:
             )
         return row.library
 
+    def restore_indexes(self) -> None:
+        """Restore verified, unchanged files without waiting for queued scans.
+
+        This performs filesystem reads and belongs off the event loop. Missing
+        roots stay pending so their scan can report the failure normally.
+        """
+        with self._lock:
+            rows = tuple(self._rows.values())
+        for row in rows:
+            try:
+                with self._lock:
+                    if self._rows.get(row.mount.id) is not row or row.state != "pending":
+                        continue
+                    library = self._library_for(row)
+                count = library.refresh_index()
+            except (AssetError, OSError):
+                continue
+            with self._lock:
+                if self._rows.get(row.mount.id) is row:
+                    row.entry_count = count
+                    self._bump_catalog_locked()
+        self.write_snapshot()
+
     def refresh_publication(self, mount_id: str) -> None:
         """Expose verified writer records without waiting for the mount's full scan."""
         with self._lock:
@@ -1377,7 +1400,7 @@ class MountTable:
         self.write_snapshot()
 
     def entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
-        """Entries indexed so far for one mount (empty until scanning starts)."""
+        """Entries restored or indexed so far for one mount."""
         with self._lock:
             row = self._rows.get(mount_id)
             if row is None:
