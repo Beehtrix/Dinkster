@@ -39,8 +39,13 @@ identity project fields are returned. A service/session failure returns503
 `PUT /api/account/projects/{project}` links an existing library project using
 `{"revision": 1, "accountProject": "account-project-uuid"}`. The revision is the
 library project's current revision. The selected account project must appear in
-the signed-in account's list. The library stores only `{issuer, id}` in
-`accountProject`, and the response contains the updated library project. A null
+the signed-in account's list. The library stores `{issuer, id}` with an optional
+`displayName` in `accountProject`, and the response contains the updated library
+project. The last known name is saved when linking and refreshed when the
+signed-in project list supplies a different name, so it remains available after
+sign-out. Older links without a name remain valid and acquire one on the next
+signed-in lookup. Name refreshes advance the library project's revision only
+when the name changes. A null
 `accountProject` removes the link even when signed out or account services are
 unconfigured. Links are metadata, not OAuth credentials or cloud synchronization;
 saving one does not mint a bearer. Account-backed serving selects gateway

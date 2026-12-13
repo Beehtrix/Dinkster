@@ -387,7 +387,8 @@ def test_run_credentials_stay_project_bound_and_cannot_survive_new_consent(ident
     other = "c660f30c-c170-4312-a08a-542d6ce39e93"
     identity["project_tokens"] = {PROJECT: "film-bearer", other: "other-bearer"}
     identity["gateway_lifetime"] = 1
-    film = {"issuer": identity["base"], "id": PROJECT}
+    film = session.project_link(PROJECT)
+    assert film == {"issuer": identity["base"], "id": PROJECT, "displayName": "My project"}
     second = {"issuer": identity["base"], "id": other}
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda item: session.prepare_run(*item), (("film", film), ("other", second))))
@@ -1589,7 +1590,11 @@ def test_cli_account_link_changes_only_the_named_library_project(
         assert command("link-project", account="ffffffff-ffff-4fff-bfff-ffffffffffff") == 1
         assert command("link-project") == 0
         linked = cast(dict, library.call("projects.get", id="film")["project"])
-        assert linked["accountProject"] == {"issuer": identity["base"], "id": PROJECT}
+        assert linked["accountProject"] == {
+            "issuer": identity["base"],
+            "id": PROJECT,
+            "displayName": "My project",
+        }
         assert linked["revision"] == 2
         assert command("unlink-project") == 1
         assert library.call("projects.get", id="film")["project"] == linked
@@ -1639,6 +1644,15 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
             helper.call("projects.register", id="other")
             helper.call("projects.register", id="deleted")
             helper.call("projects.delete", id="deleted", revision=1)
+            helper.call("projects.register", id="older")
+            old_link = {"issuer": identity["base"], "id": PROJECT}
+            helper.call(
+                "projects.patch", id="older", revision=1, patch={"accountProject": old_link}
+            )
+            assert (
+                cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                == old_link
+            )
             app = web.Application()
             app[PROJECTS_KEY] = AsyncLibraryClient(helper)
             install_auth(app, Auth())
@@ -1666,9 +1680,19 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                 assert choices["projects"][-1] == {"id": PROJECT, "displayName": "My project"}
                 assert all(set(row) == {"id", "displayName"} for row in choices["projects"])
                 assert response.headers["Cache-Control"] == "no-store"
+                remembered = {**old_link, "displayName": "My project"}
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == remembered
+                )
                 identity["project_extra"]["display_name"] = " \t"
                 response = await client.get("/api/account/projects")
                 assert (await response.json())["projects"][-1]["displayName"] is None
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == remembered
+                )
+                identity["project_extra"]["display_name"] = "My project"
                 path = "/api/account/projects/film"
                 for body in (
                     {},
@@ -1699,20 +1723,44 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                 response = await client.put(path, json={"revision": 1, "accountProject": PROJECT})
                 assert response.status == 200
                 linked = (await response.json())["project"]
-                assert linked["accountProject"] == {"issuer": identity["base"], "id": PROJECT}
+                assert linked["accountProject"] == remembered
                 assert linked["revision"] == 2
                 other = cast(dict, helper.call("projects.get", id="other")["project"])
                 assert other["accountProject"] is None
                 assert not session.token_path.exists()
+                identity["project_extra"]["display_name"] = "Renamed studio"
+                response = await client.get("/api/account/projects")
+                assert response.status == 200
+                assert (await response.json())["projects"][-1]["displayName"] == "Renamed studio"
+                linked = cast(dict, helper.call("projects.get", id="film")["project"])
+                renamed = {**old_link, "displayName": "Renamed studio"}
+                assert linked["accountProject"] == renamed
+                assert linked["revision"] == 3
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == renamed
+                )
+                await client.get("/api/account/projects")
+                assert helper.call("projects.get", id="film")["project"] == linked
+                retargeted = helper.call(
+                    "projects.patch",
+                    id="older",
+                    revision=4,
+                    patch={"accountProject": {"id": unknown}},
+                )
+                assert cast(dict, retargeted["project"])["accountProject"] == {
+                    "issuer": identity["base"],
+                    "id": unknown,
+                }
                 stale = await client.put(path, json={"revision": 1, "accountProject": None})
                 assert stale.status == 409
                 await asyncio.to_thread(session.logout)
                 unavailable = await client.put(
-                    path, json={"revision": 2, "accountProject": PROJECT}
+                    path, json={"revision": 3, "accountProject": PROJECT}
                 )
                 assert unavailable.status == 503
                 assert helper.call("projects.get", id="film")["project"] == linked
-                response = await client.put(path, json={"revision": 2, "accountProject": None})
+                response = await client.put(path, json={"revision": 3, "accountProject": None})
                 assert response.status == 200
                 assert (await response.json())["project"]["accountProject"] is None
                 assert not session.state_path.exists()

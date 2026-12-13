@@ -431,8 +431,42 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                             else None,
                         }
                     )
+                client = request.app.get(PROJECTS_KEY)
+                if client is not None:
+                    names = {
+                        row["id"]: row["displayName"]
+                        for row in projects
+                        if row["displayName"] is not None
+                    }
+                    cursor = ""
+                    while True:
+                        page = await client.call("projects.list", cursor=cursor)
+                        for project in cast("list[dict[str, object]]", page["items"]):
+                            link = project.get("accountProject")
+                            if (
+                                not isinstance(link, dict)
+                                or link.get("issuer") != account.services.identity_base
+                            ):
+                                continue
+                            name = names.get(link.get("id"))
+                            if name is None or link.get("displayName") == name:
+                                continue
+                            try:
+                                await client.call(
+                                    "projects.patch",
+                                    id=project["id"],
+                                    revision=project["revision"],
+                                    patch={"accountProject": {**link, "displayName": name}},
+                                )
+                            except LibraryError as error:
+                                if error.code != "stale":
+                                    raise
+                        next_cursor = page["cursor"]
+                        if next_cursor is None:
+                            break
+                        cursor = cast("str", next_cursor)
                 return reply({"issuer": account.services.identity_base, "projects": projects})
-            except (ValueError, OSError):
+            except (ValueError, OSError, LibraryError):
                 return reply({"error": "account-projects-unavailable"}, 503)
 
     async def link_project(request: web.Request) -> web.Response:
