@@ -27,7 +27,6 @@ from tests.fixtures.environments.build import KEYS, build, wheel
 def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None:
     import os
 
-    from aiohttp import web
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.auth import Principal, install_auth
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
@@ -38,17 +37,14 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
     root = tmp_path / "private-installation"
     root.mkdir()
     root.chmod(0)
+    (tmp_path / "current").write_text("1\n")
+    (tmp_path / "history").write_text("not a directory")
 
     async def scenario() -> None:
         signer = Ed25519PrivateKey.generate()
-        app = web.Application()
-        app[home_setup.SETUP_KEY] = Home(installations=lambda: frozenset({tmp_path})).setup
+        home = Home(installations=lambda: frozenset({tmp_path, root}))
+        app = create_home_app(home, frontend=None)
         install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
-        app.router.add_get("/supervisor/setup", home_setup.handle_plan)
-        app.router.add_post(
-            "/supervisor/installations/development/plan", home_setup.handle_sources_plan
-        )
-        app.router.add_post("/supervisor/installations/development", home_setup.handle_start)
         target = URL("/supervisor/setup").with_query(root=str(root)).raw_path_qs
         async with TestClient(TestServer(app)) as client:
             for details in (True, False, True):
@@ -77,6 +73,39 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
                 else:
                     assert body["message"] == "Installation operation failed."
                     assert str(root) not in json.dumps(body)
+                for operation in ("update", "restore"):
+                    target = (
+                        URL(f"/supervisor/installations/{operation}")
+                        .with_query(
+                            {
+                                "root": str(tmp_path),
+                                **({"entry": "1"} if operation == "restore" else {}),
+                            }
+                        )
+                        .raw_path_qs
+                    )
+                    response = await client.get(
+                        target,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="GET",
+                                target=target,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 503, await response.text()
+                    failure = await response.json()
+                    assert failure["error"] == f"{operation}-unavailable"
+                    if details:
+                        assert str(tmp_path) in failure["message"]
+                    else:
+                        assert failure["message"] == "Installation operation failed."
+                        assert str(tmp_path) not in json.dumps(failure)
+                target = URL("/supervisor/setup").with_query(root=str(root)).raw_path_qs
                 plan_id = None
                 for endpoint in (
                     "/supervisor/installations/development/plan",

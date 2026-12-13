@@ -924,7 +924,7 @@ class SetupJobs:
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)
 
 
-def _error_message(request: web.Request, error: Exception) -> str:
+def installation_error_message(request: web.Request, error: Exception) -> str:
     from dinkster_security.auth import machine_access_enabled, principal_for
 
     if (
@@ -935,7 +935,7 @@ def _error_message(request: web.Request, error: Exception) -> str:
     return str(error)
 
 
-def _public_diagnostics(request: web.Request, value: object) -> object:
+def installation_diagnostics(request: web.Request, value: object) -> object:
     """Filter returned diagnostics without changing retained plans or job state."""
     from dinkster_security.auth import machine_access_enabled, principal_for
 
@@ -966,7 +966,7 @@ async def handle_active(request: web.Request) -> web.Response:
     jobs = request.app[SETUP_KEY]
     active = jobs.active_job
     return web.json_response(
-        _public_diagnostics(
+        installation_diagnostics(
             request,
             {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))},
         )
@@ -989,7 +989,7 @@ async def handle_plan(request: web.Request) -> web.Response:
         )
         active = jobs.active_job
         return web.json_response(
-            _public_diagnostics(
+            installation_diagnostics(
                 request,
                 {
                     "plan": plan,
@@ -1003,7 +1003,7 @@ async def handle_plan(request: web.Request) -> web.Response:
         return web.json_response(
             {
                 "error": getattr(exc, "code", "invalid-setup"),
-                "message": _error_message(request, exc),
+                "message": installation_error_message(request, exc),
             },
             status=400,
         )
@@ -1027,7 +1027,7 @@ async def handle_start(request: web.Request) -> web.Response:
             "/supervisor/installations/remove": "remove",
         }.get(request.path, "setup")
         job = await request.app[SETUP_KEY].start(body["planId"], operation=operation)
-        return web.json_response(_public_diagnostics(request, job), status=202)
+        return web.json_response(installation_diagnostics(request, job), status=202)
     except KeyError:
         return web.json_response(
             {"error": "unknown-plan", "message": "Review a new installation plan."}, status=404
@@ -1035,7 +1035,7 @@ async def handle_start(request: web.Request) -> web.Response:
     except SetupRefused as exc:
         if exc.plan is not None:
             return web.json_response(
-                _public_diagnostics(
+                installation_diagnostics(
                     request,
                     {
                         "error": exc.code,
@@ -1046,11 +1046,12 @@ async def handle_start(request: web.Request) -> web.Response:
                 status=409,
             )
         return web.json_response(
-            {"error": exc.code, "message": _error_message(request, exc)}, status=409
+            {"error": exc.code, "message": installation_error_message(request, exc)}, status=409
         )
     except (OSError, ValueError) as exc:
         return web.json_response(
-            {"error": "invalid-setup", "message": _error_message(request, exc)}, status=400
+            {"error": "invalid-setup", "message": installation_error_message(request, exc)},
+            status=400,
         )
 
 
@@ -1079,7 +1080,7 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             plan = await jobs.plan_sources(body, operation=operation)
         active = jobs.active_job
         return web.json_response(
-            _public_diagnostics(
+            installation_diagnostics(
                 request,
                 {
                     "plan": plan,
@@ -1093,7 +1094,7 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
         return web.json_response(
             {
                 "error": getattr(error, "code", "invalid-form"),
-                "detail": _error_message(request, error),
+                "detail": installation_error_message(request, error),
             },
             status=400,
         )
@@ -1108,7 +1109,7 @@ async def handle_job(request: web.Request) -> web.Response:
             else await jobs.get(request.match_info["id"])
         )
         status = 202 if request.method == "DELETE" and job["state"] == "cancelling" else 200
-        return web.json_response(_public_diagnostics(request, job), status=status)
+        return web.json_response(installation_diagnostics(request, job), status=status)
     except KeyError:
         return web.json_response(
             {
@@ -1119,5 +1120,6 @@ async def handle_job(request: web.Request) -> web.Response:
         )
     except (OSError, ValueError) as exc:
         return web.json_response(
-            {"error": "setup-unavailable", "message": _error_message(request, exc)}, status=503
+            {"error": "setup-unavailable", "message": installation_error_message(request, exc)},
+            status=503,
         )

@@ -222,6 +222,8 @@ from .home_setup import (
     handle_plan,
     handle_sources_plan,
     handle_start,
+    installation_diagnostics,
+    installation_error_message,
 )
 from .home_sources import destination_space, handle_git_refs
 from .security.origins import listener_origins
@@ -1754,10 +1756,15 @@ async def _handle_update_plan(request: web.Request) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_update(root)
-        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+        return web.json_response(
+            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+        )
     except (OSError, ValueError) as error:
         return web.json_response(
-            {"error": getattr(error, "code", "update-unavailable"), "message": str(error)},
+            {
+                "error": getattr(error, "code", "update-unavailable"),
+                "message": installation_error_message(request, error),
+            },
             status=409 if isinstance(error, SetupRefused) else 503,
         )
 
@@ -1768,10 +1775,15 @@ async def _handle_maintenance_plan(request: web.Request) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_maintenance(root, operation=operation)
-        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+        return web.json_response(
+            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+        )
     except (OSError, ValueError) as error:
         return web.json_response(
-            {"error": getattr(error, "code", f"{operation}-unavailable"), "message": str(error)},
+            {
+                "error": getattr(error, "code", f"{operation}-unavailable"),
+                "message": installation_error_message(request, error),
+            },
             status=409 if isinstance(error, SetupRefused) else 503,
         )
 
@@ -1787,10 +1799,15 @@ async def _handle_restore_plan(request: web.Request) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_restore(root, entry)
-        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+        return web.json_response(
+            installation_diagnostics(request, {"plan": plan, "activeJob": jobs.active_job})
+        )
     except (OSError, ValueError) as error:
         return web.json_response(
-            {"error": getattr(error, "code", "restore-unavailable"), "message": str(error)},
+            {
+                "error": getattr(error, "code", "restore-unavailable"),
+                "message": installation_error_message(request, error),
+            },
             status=409 if isinstance(error, SetupRefused) else 503,
         )
 
