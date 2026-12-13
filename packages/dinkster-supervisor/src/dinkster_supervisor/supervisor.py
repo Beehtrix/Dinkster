@@ -338,11 +338,13 @@ class EngineLink:
         return wire
 
 
+RestartEngine = Callable[[Callable[[], Awaitable[None]]], Awaitable[None]]
+
 LINK_KEY: web.AppKey[EngineLink] = web.AppKey("supervisor_link")
 SESSION_KEY: web.AppKey[aiohttp.ClientSession] = web.AppKey("supervisor_session")
 WEBSOCKETS_KEY: web.AppKey[set[web.WebSocketResponse]] = web.AppKey("supervisor_websockets")
 HTTP_TASKS_KEY: web.AppKey[set[asyncio.Task[None]]] = web.AppKey("supervisor_http_tasks")
-RESTART_KEY: web.AppKey[Callable[[], Awaitable[None]] | None] = web.AppKey("supervisor_restart")
+RESTART_KEY: web.AppKey[RestartEngine | None] = web.AppKey("supervisor_restart")
 CORS_KEY: web.AppKey[frozenset[str]] = web.AppKey("supervisor_cors")
 INSTANCE_KEY: web.AppKey[str | None] = web.AppKey("supervisor_instance")
 SHUTDOWN_TOKEN_KEY: web.AppKey[str | None] = web.AppKey("supervisor_shutdown_token")
@@ -615,14 +617,18 @@ class EngineProcess:
         self.link.progress = None
         log.error("%s (exit code %d)", detail, exit_code)
 
-    async def restart(self) -> None:
+    async def restart(self, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
         async with self._lifecycle_lock:
+            if authorize is not None:
+                await authorize()
             await self._close()
             self._closing = False
             await self._start()
 
-    async def close(self) -> None:
+    async def close(self, *, authorize: Callable[[], Awaitable[None]] | None = None) -> None:
         async with self._lifecycle_lock:
+            if authorize is not None:
+                await authorize()
             await self._close()
 
     async def _close(self) -> None:
@@ -685,10 +691,12 @@ async def _handle_supervisor_unknown(request: web.Request) -> web.Response:
 
 
 async def _handle_restart(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     restart = request.app[RESTART_KEY]
     if restart is None:
         return web.json_response({"error": "restart-unavailable"}, status=409)
-    await restart()
+    await restart(lambda: require_current_machine_permission(request))
     return web.json_response(request.app[LINK_KEY].status_wire())
 
 
@@ -872,7 +880,7 @@ async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResp
 def create_supervisor_app(
     link: EngineLink,
     *,
-    restart: Callable[[], Awaitable[None]] | None = None,
+    restart: RestartEngine | None = None,
     host: str = "127.0.0.1",
     allow_hosts: Sequence[str] = (),
     allow_origins: Sequence[str] = (),
@@ -892,7 +900,10 @@ def create_supervisor_app(
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
-    directly and point base_url at an in-process engine)."""
+    directly and point base_url at an in-process engine). Restart callbacks
+    await their authorization argument after acquiring lifecycle locks and
+    before changing process state.
+    """
     app = web.Application()
     if (
         os.environ.get("DINKSTER_MOVE_HEALTH") is not None

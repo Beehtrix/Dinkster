@@ -17,10 +17,13 @@ import socket
 import sys
 import textwrap
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from dinkster_registry import Lockfile
 from dinkster_supervisor import (
     IngressDef,
@@ -232,6 +235,78 @@ def test_station_start_stop_restart_lifecycle(tmp_path: Path) -> None:
                         await asyncio.sleep(0.05)
         finally:
             await station.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("action", ["start", "stop", "restart", "supervisor-restart"])
+def test_station_rechecks_queued_control_authority(tmp_path: Path, action: str) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_supervisor.station import ManagedInstall, create_station_app, engine_command
+    from dinkster_supervisor.supervisor import EngineLink, EngineProcess, create_supervisor_app
+
+    async def scenario() -> None:
+        install = stub_install(tmp_path, "solo")
+        link = EngineLink(state="stopped")
+        engine = EngineProcess(engine_command(install, None), link, bound_endpoint=True)
+        entry = ManagedInstall(install, link, engine, asyncio.Lock())
+        policy = MachineAccessPolicy.from_settings(tmp_path / "machine.sqlite3")
+        direct = action == "supervisor-restart"
+        app = (
+            create_supervisor_app(link, restart=engine.restart, machine_access=policy)
+            if direct
+            else create_station_app({"solo": entry}, machine_access=policy)
+        )
+        admitted = asyncio.Event()
+
+        @web.middleware
+        async def observe(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if request.method == "POST":
+                asyncio.get_running_loop().call_soon(admitted.set)
+            return await handler(request)
+
+        app.middlewares.append(observe)
+        pending = None
+        try:
+            if action != "start":
+                await engine.start()
+                await wait_for(lambda: link.state == "ready")
+            original = link.state
+            async with TestClient(TestServer(app)) as client:
+                path = (
+                    "/supervisor/engine/restart"
+                    if direct
+                    else f"/supervisor/installs/solo/{action}"
+                )
+                key_id, token = policy.create_key("operator")
+                lock = engine._lifecycle_lock if direct else entry.lock  # pyright: ignore[reportPrivateUsage]
+                async with lock:
+                    pending = asyncio.ensure_future(
+                        client.post(path, headers={"Authorization": f"Bearer {token}"})
+                    )
+                    await asyncio.wait_for(admitted.wait(), timeout=5)
+                    policy.revoke_key(key_id)
+                refused = await asyncio.wait_for(pending, timeout=10)
+                assert refused.status == 403
+                if direct:
+                    status = await (await client.get("/supervisor/status")).json()
+                else:
+                    listing = await (await client.get("/supervisor/installs")).json()
+                    status = listing["installs"]["solo"]["status"]
+                assert status["state"] == original
+                _, replacement = policy.create_key("operator")
+                allowed = await client.post(
+                    path, headers={"Authorization": f"Bearer {replacement}"}
+                )
+                assert allowed.status == 200
+                await wait_for(lambda: link.state == ("stopped" if action == "stop" else "ready"))
+        finally:
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            await engine.close()
 
     run_scenario(scenario())
 

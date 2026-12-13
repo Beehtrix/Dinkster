@@ -148,6 +148,8 @@ def _managed_or_none(request: web.Request) -> ManagedInstall | None:
 
 
 async def _handle_start(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     entry = _managed_or_none(request)
     if entry is None:
         return web.json_response({"error": "unknown-install"}, status=404)
@@ -158,27 +160,31 @@ async def _handle_start(request: web.Request) -> web.Response:
             )
         # restart(), not start(): it resets the process wrapper's closing
         # flag, so an engine stopped earlier starts cleanly again.
-        await entry.engine.restart()
+        await entry.engine.restart(authorize=lambda: require_current_machine_permission(request))
     return web.json_response({"ok": True, "state": entry.link.state})
 
 
 async def _handle_stop(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     entry = _managed_or_none(request)
     if entry is None:
         return web.json_response({"error": "unknown-install"}, status=404)
     async with entry.lock:
         if entry.link.state == "stopped":
             return web.json_response({"error": "not-running", "state": "stopped"}, status=409)
-        await entry.engine.close()
+        await entry.engine.close(authorize=lambda: require_current_machine_permission(request))
     return web.json_response({"ok": True, "state": entry.link.state})
 
 
 async def _handle_restart_install(request: web.Request) -> web.Response:
+    from dinkster_security.auth import require_current_machine_permission
+
     entry = _managed_or_none(request)
     if entry is None:
         return web.json_response({"error": "unknown-install"}, status=404)
     async with entry.lock:
-        await entry.engine.restart()
+        await entry.engine.restart(authorize=lambda: require_current_machine_permission(request))
     return web.json_response({"ok": True, "state": entry.link.state})
 
 
