@@ -1599,6 +1599,8 @@ class NativeRequestAuthority:
             return result
         except web.HTTPException as exc:
             return {"status": exc.status, "body": exc.text, "headers": dict(exc.headers)}
+        except sqlite3.Error:
+            return {"status": 503, "error": "authorization-store-unavailable"}
 
     def _document(self, handle: str, caller: _NativeCaller) -> dict[str, object]:
         principal = caller.current()

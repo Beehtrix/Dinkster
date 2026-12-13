@@ -2160,7 +2160,7 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                         "main",
                         operation,
                         cast(str, after_restart["instance"]),
-                        **({"entry_public_key": public_key} if operation == "bind-entry" else {}),
+                        entry_public_key=public_key if operation == "bind-entry" else None,
                     )
             unchanged = await asyncio.to_thread(control_engine, root, "main", "status")
             assert (

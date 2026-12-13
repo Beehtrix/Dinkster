@@ -780,6 +780,31 @@ def test_machine_access_startup_preserves_project_authentication(
                     assert cast(dict, machine_caller["principal"])["machine_permissions"] == [
                         "manage-storage"
                     ]
+                    database_path = Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3"
+                    saved_database = database_path.read_bytes()
+                    try:
+                        database_path.write_bytes(b"unreadable authorization store")
+                        unavailable = await native_call(
+                            "current-caller", {"handle": machine_caller["handle"]}
+                        )
+                        assert unavailable == {
+                            "status": 503,
+                            "error": "authorization-store-unavailable",
+                        }
+                        assert (
+                            await asyncio.to_thread(
+                                request_process, lifecycle, "startup-test", "status"
+                            )
+                        )["state"] == "ready"
+                        assert (await client.get(base + "/api/health")).status == 200
+                    finally:
+                        database_path.write_bytes(saved_database)
+                    current = await native_call(
+                        "current-caller", {"handle": machine_caller["handle"]}
+                    )
+                    assert cast(dict, current["principal"])["machine_permissions"] == [
+                        "manage-storage"
+                    ]
                     policy.revoke_key(native_key_id)
                     current = await native_call(
                         "current-caller", {"handle": machine_caller["handle"]}
