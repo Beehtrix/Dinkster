@@ -42,9 +42,13 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
     async def scenario() -> None:
         signer = Ed25519PrivateKey.generate()
         app = web.Application()
-        app[home_setup.SETUP_KEY] = Home(installations=frozenset).setup
+        app[home_setup.SETUP_KEY] = Home(installations=lambda: frozenset({tmp_path})).setup
         install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
         app.router.add_get("/supervisor/setup", home_setup.handle_plan)
+        app.router.add_post(
+            "/supervisor/installations/development/plan", home_setup.handle_sources_plan
+        )
+        app.router.add_post("/supervisor/installations/development", home_setup.handle_start)
         target = URL("/supervisor/setup").with_query(root=str(root)).raw_path_qs
         async with TestClient(TestServer(app)) as client:
             for details in (True, False, True):
@@ -73,6 +77,44 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
                 else:
                     assert body["message"] == "Installation operation failed."
                     assert str(root) not in json.dumps(body)
+                plan_id = None
+                for endpoint in (
+                    "/supervisor/installations/development/plan",
+                    "/supervisor/installations/development",
+                ):
+                    submitted = await client.post(
+                        endpoint,
+                        json={"planId": plan_id}
+                        if plan_id is not None
+                        else {
+                            "root": str(tmp_path),
+                            "engine": {"kind": "folder", "location": str(root)},
+                            "packs": [],
+                            "editor": {"kind": "released"},
+                        },
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="POST",
+                                target=endpoint,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert submitted.status == (200 if plan_id is None else 409)
+                    payload = await submitted.json()
+                    plan = payload["plan"] if plan_id is None else payload
+                    if plan_id is None:
+                        plan_id = plan["id"]
+                    refusal = plan["refusals"]["engine.location"]
+                    assert refusal["code"] == "invalid-source"
+                    if details:
+                        assert str(root) in refusal["detail"]
+                    else:
+                        assert refusal["detail"] == "Installation operation failed."
+                        assert str(root) not in json.dumps(plan["refusals"])
 
     try:
         run_scenario(scenario())

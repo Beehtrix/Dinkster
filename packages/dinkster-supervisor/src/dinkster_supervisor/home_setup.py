@@ -935,11 +935,41 @@ def _error_message(request: web.Request, error: Exception) -> str:
     return str(error)
 
 
+def _public_diagnostics(request: web.Request, value: object) -> object:
+    """Filter returned diagnostics without changing retained plans or job state."""
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    if (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+    ):
+        return value
+
+    def filtered(value: object, diagnostic: bool = False) -> object:
+        if isinstance(value, dict):
+            return {
+                key: "Installation operation failed."
+                if diagnostic and key in {"detail", "message"} and isinstance(item, str)
+                else filtered(
+                    item, diagnostic or key in {"error", "warning", "refusal", "refusals"}
+                )
+                for key, item in cast("dict[str, object]", value).items()
+            }
+        if isinstance(value, list):
+            return [filtered(item, diagnostic) for item in cast("list[object]", value)]
+        return value
+
+    return filtered(value)
+
+
 async def handle_active(request: web.Request) -> web.Response:
     jobs = request.app[SETUP_KEY]
     active = jobs.active_job
     return web.json_response(
-        {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))}
+        _public_diagnostics(
+            request,
+            {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))},
+        )
     )
 
 
@@ -959,10 +989,15 @@ async def handle_plan(request: web.Request) -> web.Response:
         )
         active = jobs.active_job
         return web.json_response(
-            {
-                "plan": plan,
-                "activeJob": None if active is None else await jobs.get(cast("str", active["id"])),
-            }
+            _public_diagnostics(
+                request,
+                {
+                    "plan": plan,
+                    "activeJob": None
+                    if active is None
+                    else await jobs.get(cast("str", active["id"])),
+                },
+            )
         )
     except (OSError, ValueError) as exc:
         return web.json_response(
@@ -992,7 +1027,7 @@ async def handle_start(request: web.Request) -> web.Response:
             "/supervisor/installations/remove": "remove",
         }.get(request.path, "setup")
         job = await request.app[SETUP_KEY].start(body["planId"], operation=operation)
-        return web.json_response(job, status=202)
+        return web.json_response(_public_diagnostics(request, job), status=202)
     except KeyError:
         return web.json_response(
             {"error": "unknown-plan", "message": "Review a new installation plan."}, status=404
@@ -1000,11 +1035,14 @@ async def handle_start(request: web.Request) -> web.Response:
     except SetupRefused as exc:
         if exc.plan is not None:
             return web.json_response(
-                {
-                    "error": exc.code,
-                    "refusal": exc.plan.get("refusal"),
-                    "refusals": exc.plan.get("refusals", {}),
-                },
+                _public_diagnostics(
+                    request,
+                    {
+                        "error": exc.code,
+                        "refusal": exc.plan.get("refusal"),
+                        "refusals": exc.plan.get("refusals", {}),
+                    },
+                ),
                 status=409,
             )
         return web.json_response(
@@ -1041,10 +1079,15 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             plan = await jobs.plan_sources(body, operation=operation)
         active = jobs.active_job
         return web.json_response(
-            {
-                "plan": plan,
-                "activeJob": None if active is None else await jobs.get(cast("str", active["id"])),
-            }
+            _public_diagnostics(
+                request,
+                {
+                    "plan": plan,
+                    "activeJob": None
+                    if active is None
+                    else await jobs.get(cast("str", active["id"])),
+                },
+            )
         )
     except (OSError, ValueError) as error:
         return web.json_response(
@@ -1065,7 +1108,7 @@ async def handle_job(request: web.Request) -> web.Response:
             else await jobs.get(request.match_info["id"])
         )
         status = 202 if request.method == "DELETE" and job["state"] == "cancelling" else 200
-        return web.json_response(job, status=status)
+        return web.json_response(_public_diagnostics(request, job), status=status)
     except KeyError:
         return web.json_response(
             {
