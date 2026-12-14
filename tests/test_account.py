@@ -90,6 +90,7 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
         bad_manifest = False
         pause_renewal = False
         unavailable = False
+        extend_deadline = False
         renewal_entered = asyncio.Event()
         release_renewal = asyncio.Event()
         latest = "first-access"
@@ -118,6 +119,8 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
                 raise web.HTTPUnauthorized()
             latest = "renewed-access"
             claims["iat"] = clock[0]
+            if extend_deadline:
+                claims["deadline"] += 100
             claims["exp"] = min(clock[0] + 100, claims["deadline"])
             return web.json_response(grant())
 
@@ -210,6 +213,23 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
                 await run.refresh()
             assert ended and not run.path.exists()
             await run.refresh()
+
+            run = execution()
+            await run.start(grant(), manifest, calls)
+            extend_deadline = True
+            clock[0] += 50
+            with pytest.raises(AccountError, match="changed during renewal"):
+                await run.refresh()
+            assert ended and not run.path.exists()
+            async with ClientSession() as client:
+                response = await client.post(
+                    base + "/v1/run-passes/introspect",
+                    headers={"Authorization": "Bearer renewed-access"},
+                )
+                assert response.status == 401
+            await run.refresh()
+            assert not run.path.exists()
+            extend_deadline = False
 
             for field in ("project_id", "run_id", "engine_public_key", "manifest_digest"):
                 run = execution()
