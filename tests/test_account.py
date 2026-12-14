@@ -739,6 +739,10 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
         ending = asyncio.Event()
         finish_release = asyncio.Event()
         interrupted_ref = ""
+        hold_preparation = False
+        preparing = asyncio.Event()
+        prepare_release = asyncio.Event()
+        preparing_ref = ""
 
         class Probe(Node):
             @classmethod
@@ -772,7 +776,19 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
         worker = InProcessWorker(build_node_types([Probe]), registry)
 
         async def prepare(job_ref: str, link: Mapping[str, object] | None) -> None:
+            nonlocal preparing_ref
+            cancelled = False
+            if hold_preparation:
+                preparing_ref = job_ref
+                preparing.set()
+                try:
+                    await prepare_release.wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    await prepare_release.wait()
             await run_owned_thread(lambda: session.prepare_run(job_ref, link))
+            if cancelled:
+                raise asyncio.CancelledError
 
         async def finish(job_ref: str) -> None:
             if job_ref == interrupted_ref:
@@ -780,6 +796,8 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                 async with asyncio.timeout(10):
                     await finish_release.wait()
             await run_owned_thread(lambda: session.finish_run(job_ref))
+            if job_ref == preparing_ref:
+                prepare_release.set()
 
         app = create_app(
             lambda event: Engine(
@@ -790,7 +808,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                 on_event=event,
             ),
             schemas,
-            max_running_jobs=3,
+            max_running_jobs=4,
             prepare_remote_run=prepare,
             finish_remote_run=finish,
         )
@@ -806,7 +824,12 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                     revision=project["revision"],
                     patch={"accountProject": {"issuer": identity["base"], "id": remote}},
                 )
-            for action, local in (("cancel", "film"), ("fail", "other"), ("complete", "default")):
+            for action, local in (
+                ("cancel", "film"),
+                ("fail", "other"),
+                ("complete", "default"),
+                ("finish-fail", "film"),
+            ):
                 response = await client.post(
                     "/api/jobs",
                     json={
@@ -826,19 +849,29 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                 )
                 assert response.status == 202, await response.text()
             async with asyncio.timeout(10):
-                observed = dict([await ready.get() for _ in range(3)])
+                observed = dict([await ready.get() for _ in range(4)])
                 assert observed == {
                     "cancel": "film-token",
                     "fail": "other-token",
                     "complete": "unlinked",
+                    "finish-fail": "film-token",
                 }
-                assert len(list(session.run_token_directory.iterdir())) == 2
+                assert len(list(session.run_token_directory.iterdir())) == 3
                 assert (await client.delete("/api/jobs/client/cancel")).status == 200
+                failing = app[STATE_KEY].queue.get("client", "finish-fail")
+                assert failing is not None
+                blocked = (
+                    session.run_token_directory
+                    / hashlib.sha256(failing.run_id.encode()).hexdigest()
+                )
+                blocked.unlink()
+                blocked.mkdir()
                 release.set()
                 for action, terminal in (
                     ("cancel", "cancelled"),
                     ("fail", "failed"),
                     ("complete", "completed"),
+                    ("finish-fail", "failed"),
                 ):
                     while True:
                         status = await (await client.get(f"/api/jobs/client/{action}")).json()
@@ -846,13 +879,57 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                             break
                         await asyncio.sleep(0.005)
                     assert status["state"] == terminal, status
+                    if action == "finish-fail":
+                        assert status["error"]["kind"] == "run-authority"
+            await run_owned_thread(session.refresh_runs)
+            assert (await client.delete("/api/jobs/client/finish-fail")).status == 500
+            blocked.rmdir()
+            assert (await client.delete("/api/jobs/client/finish-fail")).status == 200
+            await run_owned_thread(session.refresh_runs)
             assert not list(session.run_token_directory.iterdir())
             assert not session.token_path.exists()
+
+            hold_preparation = True
+            response = await client.post(
+                "/api/jobs",
+                json={
+                    "clientId": "client",
+                    "jobId": "preparing",
+                    "project": "film",
+                    "graph": {
+                        "nodes": {
+                            "probe": {
+                                "nodeType": "test.run-account",
+                                "inputs": {"action": "preparing"},
+                            }
+                        }
+                    },
+                    "targets": ["probe"],
+                },
+            )
+            assert response.status == 202, await response.text()
+            async with asyncio.timeout(10):
+                await preparing.wait()
+                assert (await client.delete("/api/jobs/client/preparing")).status == 200
+                job = app[STATE_KEY].queue.get("client", "preparing")
+                assert job is not None and job.task is not None
+                with pytest.raises(asyncio.CancelledError):
+                    await job.task
+            assert not list(session.run_token_directory.iterdir())
+            hold_preparation = False
 
             assert (await client.post("/api/queue/pause")).status == 200
             retained = {}
             by_ref = ""
-            for action in ("keyed", "by-ref", "clear", "project", "interrupted", "shutdown"):
+            for action in (
+                "keyed",
+                "by-ref",
+                "clear",
+                "project",
+                "interrupted",
+                "shutdown",
+                "shutdown-fail",
+            ):
                 local = "film" if action == "project" else "other"
                 owner = "clear-only" if action == "clear" else "client"
                 response = await client.post(
@@ -887,7 +964,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                     by_ref = ref
                 if action == "interrupted":
                     interrupted_ref = ref
-            assert len(list(session.run_token_directory.iterdir())) == 6
+            assert len(list(session.run_token_directory.iterdir())) == 7
             assert (await client.delete("/api/jobs/client/keyed")).status == 200
             assert not retained["keyed"].exists()
             assert (await client.delete(f"/api/jobs/by-ref/{by_ref}")).status == 200
@@ -906,6 +983,18 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                 await termination
             assert not retained["interrupted"].exists()
             assert retained["shutdown"].exists()
+            retained["shutdown-fail"].unlink()
+            retained["shutdown-fail"].mkdir()
+            with pytest.raises(IsADirectoryError):
+                await app[STATE_KEY].queue.close()
+            assert app[STATE_KEY].queue.status()["queued"] == 0
+            assert app[STATE_KEY].queue.status()["running"] == []
+            with pytest.raises(IsADirectoryError):
+                await app[STATE_KEY].queue.close()
+            retained["shutdown-fail"].rmdir()
+            assert (await client.delete("/api/jobs/client/shutdown-fail")).status == 200
+            await run_owned_thread(session.refresh_runs)
+            assert not list(session.run_token_directory.iterdir())
         assert not retained["shutdown"].exists()
 
     run_scenario(scenario())

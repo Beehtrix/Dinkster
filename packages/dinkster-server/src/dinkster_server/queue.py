@@ -162,6 +162,7 @@ class Job:
     artifacts_publication_started: bool = False
     artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
+    prepare_task: asyncio.Future[None] | None = None
     finish_task: asyncio.Future[None] | None = None
 
 
@@ -261,12 +262,12 @@ class JobQueue:
         self._closed = True
         self._wakeup.set()
         running = [self._jobs[key] for key in list(self._running)]
+        termination_error: Exception | None = None
         try:
-            await self._cancel_jobs(
-                [*self._pending, *running], error={"message": "server shutting down"}
-            )
-        except Exception:  # noqa: BLE001 - shutdown must still drain local work
+            await self._cancel_jobs(self.jobs(), error={"message": "server shutting down"})
+        except Exception as exc:  # noqa: BLE001 - shutdown must still drain local work
             log.exception("run authority termination failed during queue shutdown")
+            termination_error = exc
         for job in running:
             if job.task is not None:
                 try:
@@ -280,6 +281,8 @@ class JobQueue:
             except asyncio.CancelledError:
                 pass
             self._dispatcher = None
+        if termination_error is not None:
+            raise termination_error
 
     # -- public API ---------------------------------------------------------
 
@@ -544,10 +547,29 @@ class JobQueue:
                 raise result
 
     async def _finish_run(self, job: Job) -> None:
-        if self._finish_run_callback is None:
+        callback = self._finish_run_callback
+        if callback is None:
             return
-        if job.finish_task is None:
-            job.finish_task = asyncio.ensure_future(self._finish_run_callback(job.run_id))
+
+        async def finish() -> None:
+            preparing = job.prepare_task
+            if preparing is None or preparing.done():
+                await callback(job.run_id)
+                return
+            try:
+                await callback(job.run_id)
+            finally:
+                # Stop existing authority now, then remove anything published
+                # by borrowed preparation work that cancellation must drain.
+                await asyncio.gather(asyncio.shield(preparing), return_exceptions=True)
+                await callback(job.run_id)
+
+        if (
+            job.finish_task is None
+            or job.finish_task.cancelled()
+            or (job.finish_task.done() and job.finish_task.exception() is not None)
+        ):
+            job.finish_task = asyncio.create_task(finish())
         cancelled = False
         while not job.finish_task.done():
             try:
@@ -685,7 +707,8 @@ class JobQueue:
         error: dict[str, Any] | None = None
         try:
             if self._prepare_job is not None:
-                await self._prepare_job(job)
+                job.prepare_task = asyncio.ensure_future(self._prepare_job(job))
+                await job.prepare_task
             if self._job_context is not None:
                 ownership.enter_context(self._job_context(job))
             if job.execution is not None:
@@ -812,8 +835,13 @@ class JobQueue:
             try:
                 try:
                     await self._finish_run(job)
-                except Exception:  # noqa: BLE001 - recovery cannot change a terminal result
+                except Exception:  # noqa: BLE001 - settlement must still drain local work
                     log.exception("run authority termination failed for job %s", job.key)
+                    terminal_state = "failed"
+                    error = {
+                        "kind": "run-authority",
+                        "message": "Run authority termination could not be confirmed",
+                    }
             finally:
                 try:
                     if self._settle_job is not None:

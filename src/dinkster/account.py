@@ -827,8 +827,8 @@ class AccountSession:
 
     def finish_run(self, job_ref: str) -> None:
         with hold_lock(self.lock_path, timeout=20):
-            self._run_token_path(job_ref).unlink(missing_ok=True)
             self._runs.pop(job_ref, None)
+            self._run_token_path(job_ref).unlink(missing_ok=True)
 
     def _clear_run_tokens(self) -> None:
         for path in self.run_token_directory.glob("*"):
