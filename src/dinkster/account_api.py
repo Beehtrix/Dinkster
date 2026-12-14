@@ -164,7 +164,20 @@ def add_account_routes(
                 "profile": None,
                 "signIn": {"state": "idle"},
             }
-        if pending is not None and pending.task is not None and not pending.task.done():
+        if (
+            pending is not None
+            and pending.task is not None
+            and (
+                not pending.task.done()
+                or (
+                    browser is not None
+                    and browser.owns(request)
+                    and browser.principal is not None
+                    and principal.browser_session_id != browser.revision
+                )
+            )
+        ):
+            # An admitted-before-login poll must retry with its completed binding.
             sign_in: dict[str, object] = {"state": "pending"}
             if account.services.machine_client_id:
                 # The code stays behind its own route, so status never carries it.

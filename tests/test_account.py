@@ -1831,6 +1831,18 @@ async def _browser_account_native_flow(identity, tmp_path, entry_kind):
     app = web.Application()
     install_auth(app, forwarded_by=signer.public_key().public_bytes_raw() if signer else None)
     add_account_routes(app, session, browser_binding_path=binding_path)
+    hold_status = False
+    status_entered = asyncio.Event()
+    status_release = asyncio.Event()
+
+    @web.middleware
+    async def pending_account_status(request, handler):
+        if hold_status and request.method == "GET" and request.path == "/api/account":
+            status_entered.set()
+            await status_release.wait()
+        return await handler(request)
+
+    app.middlewares.append(pending_account_status)
 
     if not proxied and not legacy:
 
@@ -1997,7 +2009,22 @@ async def _browser_account_native_flow(identity, tmp_path, entry_kind):
                 assert response.status == 200
                 assert f'href="{public_origin}/"' in response.read().decode()
 
+        pending_status = None
+        if not legacy:
+            hold_status = True
+            pending_status = asyncio.ensure_future(client.get("/api/account"))
+            async with asyncio.timeout(5):
+                await status_entered.wait()
         await asyncio.to_thread(finish)
+        if pending_status is not None:
+            async with asyncio.timeout(5):
+                while (await (await client.get("/api/jobs")).json())["principal"] != "account-id":
+                    await asyncio.sleep(0.01)
+            hold_status = False
+            status_release.set()
+            stale_status = await (await pending_status).json()
+            assert stale_status["principalRevision"] == "local"
+            assert stale_status["signIn"] == {"state": "pending"}
         document = {}
         response = out
         for _ in range(100):
