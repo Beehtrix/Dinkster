@@ -33,6 +33,7 @@ from dinkster_inference_wire import (
     GenerationTerminalEvent,
     GenerationTokenEvent,
 )
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import principal_for
 from dinkster_values import MEBIBYTE
 
@@ -1076,7 +1077,12 @@ def _status(error: BaseException) -> int:
     return 502
 
 
-def _message(error: BaseException) -> str:
+def _message(request: web.Request, error: BaseException) -> str:
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        return "generation provider failed"
     if isinstance(error, KeyError) and error.args:
         return str(error.args[0])
     if isinstance(error, (TypeError, ValueError, RuntimeError)):
@@ -1152,7 +1158,7 @@ async def _stream_native(
             await _write_sse(
                 response,
                 event="error",
-                data={"error": "generation-stream-failed", "message": _message(error)},
+                data={"error": "generation-stream-failed", "message": _message(request, error)},
             )
             await response.write_eof()
         return response
@@ -1176,7 +1182,7 @@ async def _handle_native(request: web.Request, service: GenerationService) -> we
         _, result = await _collect(stream, cancelled)
         return web.json_response(_native_result(result), headers={"Cache-Control": "no-store"})
     except Exception as error:
-        return _native_error(_message(error), _status(error))
+        return _native_error(_message(request, error), _status(error))
 
 
 def _completion_response(
@@ -1308,7 +1314,7 @@ async def _stream_completion(
             await _write_sse(
                 response,
                 event=None,
-                data=_openai_error_payload(_message(error), _status(error)),
+                data=_openai_error_payload(_message(request, error), _status(error)),
             )
             await _write_sse(response, event=None, data="[DONE]")
             await response.write_eof()
@@ -1352,7 +1358,7 @@ async def _handle_completion(
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _openai_error(_message(error), _status(error))
+        return _openai_error(_message(request, error), _status(error))
 
 
 def _response_payload(
@@ -1577,7 +1583,7 @@ async def _stream_response(
         failed = {
             **initial,
             "status": "failed",
-            "error": {"code": "server_error", "message": _message(error)},
+            "error": {"code": "server_error", "message": _message(request, error)},
         }
         with contextlib.suppress(ConnectionError, RuntimeError):
             await emit("response.failed", response=failed)
@@ -1628,7 +1634,7 @@ async def _handle_responses(request: web.Request, service: GenerationService) ->
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _openai_error(_message(error), _status(error))
+        return _openai_error(_message(request, error), _status(error))
 
 
 async def _model_action(
@@ -1646,7 +1652,7 @@ async def _model_action(
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _native_error(_message(error), _status(error))
+        return _native_error(_message(request, error), _status(error))
 
 
 def add_generation_routes(
@@ -1697,7 +1703,7 @@ def add_generation_routes(
             )
             return web.Response(status=204)
         except Exception as error:
-            return _native_error(_message(error), _status(error))
+            return _native_error(_message(request, error), _status(error))
 
     app.router.add_post("/api/generation", native)
     app.router.add_get("/api/generation/models", models)

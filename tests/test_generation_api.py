@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
 
@@ -544,7 +545,12 @@ def test_responses_stream_emits_complete_typed_event_lifecycle() -> None:
     run_scenario(scenario())
 
 
-def test_generation_adapters_refuse_malformed_or_unsupported_requests() -> None:
+def test_generation_adapters_refuse_malformed_or_unsupported_requests(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_inference_wire.sources import load_safetensors_header
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server import Principal
+
     async def scenario() -> None:
         client, _, provider, _ = await _client()
         try:
@@ -576,6 +582,58 @@ def test_generation_adapters_refuse_malformed_or_unsupported_requests() -> None:
             assert provider.requests == []
         finally:
             await client.close()
+
+        model_path = tmp_path / "private-model.safetensors"
+        model_path.write_bytes(b"broken")
+
+        def factory() -> _Provider:
+            load_safetensors_header(model_path)
+            return _Provider()
+
+        service = GenerationService((GenerationModel(MODEL, PROVIDER_ID, factory),))
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(_make_engine, {}, forwarded_by=signer.public_key().public_bytes_raw())
+        add_generation_routes(app, service)
+        async with TestClient(TestServer(app)) as client:
+            for details in (False, True, False):
+                principal = Principal(
+                    "person",
+                    {"local": frozenset({"jobs:submit"})},
+                    machine_permissions=frozenset({"see-machine-details"})
+                    if details
+                    else frozenset(),
+                )
+                for path, payload in (
+                    ("/api/generation", {"model": MODEL, "prompt": "x"}),
+                    ("/v1/completions", {"model": MODEL, "prompt": "x"}),
+                    (
+                        "/v1/chat/completions",
+                        {"model": MODEL, "messages": [{"role": "user", "content": "x"}]},
+                    ),
+                    ("/v1/responses", {"model": MODEL, "input": "x"}),
+                ):
+                    response = await client.post(
+                        path,
+                        json=payload,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="POST",
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 400, await response.text()
+                    body = await response.text()
+                    assert (str(model_path) in body) is details
+                    if details:
+                        assert "8-byte header length is missing" in body
+                    else:
+                        assert "private-model.safetensors" not in body
+            assert model_path.read_bytes() == b"broken"
 
     run_scenario(scenario())
 
