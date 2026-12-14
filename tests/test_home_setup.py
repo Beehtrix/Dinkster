@@ -32,7 +32,7 @@ def test_setup_filesystem_error_requires_machine_details(tmp_path: Path) -> None
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from yarl import URL
 
-    if os.geteuid() == 0:
+    if sys.platform != "win32" and os.geteuid() == 0:
         pytest.skip("Root bypasses directory read permissions")
     root = tmp_path / "private-installation"
     root.mkdir()
