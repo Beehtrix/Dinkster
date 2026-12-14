@@ -184,9 +184,12 @@ def test_file3d_submission_rejects_missing_companions_as_client_error(
     tmp_path: Path, preview_union: bool
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_engine import EventListener
     from dinkster_graph import graph_to_wire
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from dinkster_server import create_app
+    from dinkster_server.auth import Principal
     from dinkster_server.library import ServerLibrary
 
     root = tmp_path / "input"
@@ -221,24 +224,51 @@ def test_file3d_submission_rejects_missing_companions_as_client_error(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas, library=library)))
+        signer = Ed25519PrivateKey.generate()
+        client = TestClient(
+            TestServer(
+                create_app(
+                    factory,
+                    schemas,
+                    library=library,
+                    forwarded_by=signer.public_key().public_bytes_raw(),
+                )
+            )
+        )
         await client.start_server()
         try:
-            response = await client.post(
-                "/api/jobs",
-                json={
-                    "clientId": "file3d-test",
-                    "jobId": "missing-companion",
-                    "graph": graph_to_wire(
-                        Graph({"load": GraphNode(schema.node_type, {input_name: "scene.gltf"})})
-                    ),
-                    "targets": ["load"],
-                },
-            )
-            assert response.status == 400
-            assert await response.json() == {
-                "error": "selected file is outside its grant or unavailable"
-            }
+            for managed, details in ((True, False), (True, True), (True, False), (False, False)):
+                response = await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "file3d-test",
+                        "jobId": "missing-companion",
+                        "graph": graph_to_wire(
+                            Graph({"load": GraphNode(schema.node_type, {input_name: "scene.gltf"})})
+                        ),
+                        "targets": ["load"],
+                    },
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal(
+                                "runner",
+                                {"local": frozenset({"jobs:submit", "assets:read"})},
+                                machine_permissions=frozenset({"see-machine-details"})
+                                if details
+                                else frozenset(),
+                            ),
+                            method="POST",
+                            target="/api/jobs",
+                            local_to_machine=False,
+                            machine_access_enabled=managed,
+                        )
+                    },
+                )
+                assert response.status == 400
+                assert await response.json() == {
+                    "error": "selected file is outside its grant or unavailable"
+                }
         finally:
             await client.close()
 
