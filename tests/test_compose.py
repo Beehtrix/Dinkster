@@ -55,7 +55,7 @@ from dinkster_values import (
     default_encode,
     is_absent,
 )
-from dinkster_workers import ManifestError
+from dinkster_workers import ManifestError, SandboxPolicy
 from dinkster_workers.doctor import prepare_catalog
 
 from dinkster.compose import (
@@ -1380,11 +1380,17 @@ def test_composed_server_end_to_end(tmp_path: Path) -> None:
             manifest.read_text() + '\n[pack.sandbox]\nnetwork-origins=["https://api.example.test", '
             '"https://mirror.example.test:8443"]\n'
         )
+        specs = [PackSpec(DEV_PACK_MANIFEST, in_process=True), manifest]
+        with pytest.raises(CompositionError, match="in-process packs cannot be sandboxed"):
+            unexpected = await compose_serving(
+                specs[:1],
+                include_default_packs=False,
+                worker_env=WORKER_ENV,
+                sandbox_policy=SandboxPolicy(),
+            )
+            await unexpected.close()
         composition = await compose_serving(
-            [
-                PackSpec(DEV_PACK_MANIFEST, in_process=True),
-                manifest,
-            ],
+            specs,
             include_default_packs=False,
             worker_env=WORKER_ENV,
         )

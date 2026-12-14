@@ -3267,6 +3267,8 @@ class ServingComposer:
         _validate_worker_group_specs(entries, self._worker_env)
         for entry in entries:
             if isinstance(entry, PackSpec):
+                if self._sandbox_policy is not None and entry.in_process:
+                    raise CompositionError("in-process packs cannot be sandboxed")
                 if entry.worker_group is None and entry.group_parts:
                     raise CompositionError("group selectors require a worker group")
                 if entry.worker_group is not None:
