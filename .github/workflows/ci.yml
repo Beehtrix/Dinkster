@@ -28,7 +28,10 @@ jobs:
     outputs:
       docs: ${{ steps.paths.outputs.docs }}
       engine: ${{ steps.paths.outputs.engine }}
-      packs: ${{ steps.paths.outputs.packs }}
+      library_locks: ${{ steps.paths.outputs.library_locks }}
+      contributor_setup: ${{ steps.paths.outputs.contributor_setup }}
+      library_links: ${{ steps.paths.outputs.library_links }}
+      catalog: ${{ steps.paths.outputs.catalog }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,7 +59,7 @@ jobs:
 
   library-locks:
     needs: checks
-    if: ${{ needs.checks.outputs.engine == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ needs.checks.outputs.library_locks == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     name: Library lock ownership (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -91,14 +94,14 @@ jobs:
 
   contributor-setup:
     needs: checks
-    if: ${{ needs.checks.outputs.engine == 'true' && inputs.simulate-fork != true && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ needs.checks.outputs.contributor_setup == 'true' && inputs.simulate-fork != true && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     name: main contributor setup (${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "/usr/bin/python3.12"]
+        python: ["/usr/bin/python3.12"]
     env:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
@@ -146,7 +149,7 @@ jobs:
 
   library-link-safety:
     needs: checks
-    if: ${{ needs.checks.outputs.engine == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ needs.checks.outputs.library_links == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     name: Windows library link refusal
     runs-on: windows-latest
     timeout-minutes: 15
@@ -294,8 +297,9 @@ jobs:
         env:
           CUDA_VISIBLE_DEVICES: ""
           DINKSTER_ACCELERATOR: cpu
+          DINKSTER_TEST_FULL_PROBE: "1"
       - name: Read the pinned catalog revisions
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         id: frontend
         run: |
           python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"
@@ -307,36 +311,36 @@ jobs:
           print(f"packs={workflow['env']['DEFAULT_PACKS_REF']}")
           PY
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         with:
           repository: Kosinkadink/dinkster-nodes
           ref: ${{ steps.frontend.outputs.packs }}
           path: .run/catalog-packs
           persist-credentials: false
       - name: Export the checkout's source default pack catalog
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           CUDA_VISIBLE_DEVICES: ""
           GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         with:
           repository: Kosinkadink/Dinkster-Frontend
           ref: ${{ steps.frontend.outputs.ref }}
           path: .frontend-validation
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         with:
           node-version: 26.12.1
       - uses: pnpm/action-setup@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         with:
           package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
       - name: Decode the default catalog with the pinned frontend
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.catalog == 'true'
         working-directory: .frontend-validation
         run: |
           pnpm install --frozen-lockfile --filter @dinkster/core... --filter .

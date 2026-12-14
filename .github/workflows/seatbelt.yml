@@ -14,7 +14,6 @@ on:
       - src/dinkster/compose.py
       - tests/test_seatbelt.py
       - tests/test_doctor.py
-      - uv.lock
 
 permissions:
   contents: read

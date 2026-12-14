@@ -152,7 +152,29 @@ def standalone_tree(root: Path) -> None:
     subprocess.run([str(python), "-I", "-B", "-c", "import colorsys, http.server, ssl"], check=True)
 
 
+_DEFAULT_CANONICAL_JSON = canonical_json
+_DEFAULT_WHEEL = wheel
+_DEFAULT_STANDALONE_TREE = standalone_tree
+_BASE_CACHE: dict[tuple[str, str], tuple[dict, bytes, bytes]] = {}
+
+
 def build_base(mirror: Path, scratch: Path, variant: str, *, version: str = "1.0") -> dict:
+    use_cache = (
+        wheel is _DEFAULT_WHEEL
+        and standalone_tree is _DEFAULT_STANDALONE_TREE
+        and canonical_json is _DEFAULT_CANONICAL_JSON
+    )
+    cache_key = (variant, version)
+    cached = _BASE_CACHE.get(cache_key) if use_cache else None
+    if cached is not None:
+        cached_base, manifest_bytes, part_bytes = cached
+        identity = cached_base["id"][7:]
+        directory = mirror / "base" / variant / identity
+        directory.mkdir(parents=True)
+        (directory / "base.tar.zst.001").write_bytes(part_bytes)
+        (directory / "manifest.json").write_bytes(manifest_bytes)
+        return json.loads(manifest_bytes)
+
     tree = scratch / "tree"
     standalone_tree(tree / "python")
     (tree / "wheels").mkdir()
@@ -199,16 +221,20 @@ def build_base(mirror: Path, scratch: Path, variant: str, *, version: str = "1.0
         with tarfile.open(fileobj=encoded, mode="w|", dereference=False) as archive:
             archive.add(tree / "python", "python")
             archive.add(tree / "wheels", "wheels")
+    part_bytes = part.read_bytes()
     base.update(
         id="sha256:" + identity,
         archive={
             "format": "tar+zstd",
-            "parts": [artifact(part.name, part.read_bytes(), key="filename")],
+            "parts": [artifact(part.name, part_bytes, key="filename")],
         },
         signature=None,
     )
-    (directory / "manifest.json").write_bytes(canonical_json(base))
-    return base
+    manifest_bytes = canonical_json(base)
+    (directory / "manifest.json").write_bytes(manifest_bytes)
+    if use_cache:
+        _BASE_CACHE[cache_key] = (base, manifest_bytes, part_bytes)
+    return json.loads(manifest_bytes)
 
 
 def executable_release(

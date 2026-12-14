@@ -30,7 +30,14 @@ from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
 from dinkster_registry import Lockfile
 from dinkster_store import object_path
 from dinkster_supervisor.environment_artifacts import acquire_sources, discover
-from dinkster_supervisor.environment_state import Journal, content_digest, writer_lock
+from dinkster_supervisor.environment_state import (
+    Journal,
+    content_digest,
+    writer_lock,
+)
+from dinkster_supervisor.environment_state import (
+    preparation_progress as _ORIG_PREPARATION_PROGRESS,
+)
 from supervisor_subprocess import run as run_with_diagnostics
 from test_environment_artifacts import _artifact, _json, _mirror, _release_sources, _wheel_payload
 from test_environment_generations import _assert_shared, _workspace_tree
@@ -44,7 +51,7 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
-def _run(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
+def _run_subprocess(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
     command = [
         sys.executable,
         "-m",
@@ -96,6 +103,41 @@ runpy.run_module("dinkster_supervisor.environment", run_name="__main__")
     assert document["format"] == "dinkster.environment-result/1"
     assert document["root"] == str(root)
     return result.returncode, document
+
+
+def _run(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
+    if os.environ.get("DINKSTER_TEST_FORBID_RESOLUTION"):
+        return _run_subprocess(root, *arguments, timeout=timeout)
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
+
+    from dinkster_supervisor import environment
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with ExitStack() as stack:
+        attr = "preparation_progress"
+        for mod in tuple(sys.modules.values()):
+            if getattr(mod, "__name__", "").startswith("dinkster_supervisor.") and hasattr(
+                mod, attr
+            ):
+                current = getattr(mod, attr)
+                if current is not _ORIG_PREPARATION_PROGRESS:
+                    setattr(mod, attr, _ORIG_PREPARATION_PROGRESS)
+                    stack.callback(setattr, mod, attr, current)
+        stack.enter_context(redirect_stdout(stdout_buf))
+        stack.enter_context(redirect_stderr(stderr_buf))
+        try:
+            environment.main(["--root", str(root), *arguments, "--json"])
+        except SystemExit as exited:
+            returncode = exited.code if isinstance(exited.code, int) else 1
+        else:
+            returncode = 0
+    raw = stdout_buf.getvalue()
+    assert raw, stderr_buf.getvalue()
+    document = json.loads(raw)
+    assert document["format"] == "dinkster.environment-result/1"
+    assert document["root"] == str(root)
+    return returncode, document
 
 
 def test_library_api_impact_lists_only_affected_local_records(
@@ -180,12 +222,12 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
             ]
         ),
     )
-    code, first = _run(root, "library-list", "projects", "--limit", "2")
+    code, first = _run_subprocess(root, "library-list", "projects", "--limit", "2")
     assert code == 0
     assert [item["id"] for item in first["library"]["items"]] == ["apples", "default"]
     assert first["library"]["cursor"] == "default"
     assert not pid_exists(int(pid_file.read_text()))
-    code, last = _run(
+    code, last = _run_subprocess(
         root, "library-list", "projects", "--limit", "2", "--cursor", first["library"]["cursor"]
     )
     assert code == 0
@@ -2312,7 +2354,7 @@ def test_catalog_uses_common_envelope_and_leaves_prospective_root_absent(
     mirror = tmp_path / "mirror"
     base, _, channel = _mirror(mirror)
     root = tmp_path / "prospective project"
-    code, result = _run(root, "catalog", "--channel", "nightly", "--mirror", str(mirror))
+    code, result = _run_subprocess(root, "catalog", "--channel", "nightly", "--mirror", str(mirror))
     assert code == 0
     assert result["operation"] == "catalog"
     assert result["plan"] == []

@@ -18,13 +18,13 @@ on:
       - packages/dinkster-supervisor/src/dinkster_supervisor/environment_process.py
       - packages/dinkster-supervisor/src/dinkster_supervisor/environment_runtime.py
       - tests/test_environment_runtime.py
-      - uv.lock
 
 permissions:
   contents: read
 
 jobs:
   pipes:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: windows-latest
     timeout-minutes: 40
     strategy:

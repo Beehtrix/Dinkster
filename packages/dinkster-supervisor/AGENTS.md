@@ -1,3 +1,4 @@
-# Supervisor request performance
+# Supervisor invariants (`dinkster-supervisor`)
 
-- Rule: Home stays reachable while the engine starts, and a dropped safe read is retried once before response headers arrive. Keep safe pre-header disconnect recovery in `proxy_to_engine` on one fresh connection; mutations and started response streams remain single-shot. Keep Home reachable during startup and follow the listener through the existing engine-start callback rather than waiting for the start command to finish. Why: closing pooled sockets caused 502s; startup measured 25 seconds without Home, then 16 more seconds of 503s ([measurement](https://github.com/Kosinkadink/comfy-vibe-station/issues/2190)). Check: repository-root `tests/test_supervisor.py::test_proxy_retries_disconnections_once_without_replaying_mutations` and `tests/test_home.py::test_open_engine_receives_the_api_and_events_until_another_opens`; launcher ordering needs a live restart diagnostic.
+- **Reachable Home during engine boot:** Keep Home responsive while an engine starts, following the engine listener through the engine-start callback without blocking on startup completion.
+- **Safe pre-header proxy retry:** In `proxy_to_engine`, retry dropped safe (`GET` / `HEAD`) requests once on a fresh connection before response headers arrive; mutations and started streams remain strictly single-shot.
