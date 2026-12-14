@@ -539,6 +539,7 @@ async def make_asset_client(
     mounts: MountTable | None = None,
     resolver: AssetResolver | None = None,
     authenticator: Authenticator | None = None,
+    forwarded_by: bytes | None = None,
     asset_needs: Mapping[str, AssetNeed] | None = None,
 ) -> tuple[TestClient, ServerLibrary]:
     vault = AssetVault(tmp_path / "vault")
@@ -563,7 +564,13 @@ async def make_asset_client(
             on_event=on_event,
         )
 
-    app = create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
+    app = create_app(
+        make_engine,
+        SCHEMAS,
+        library=library,
+        authenticator=authenticator,
+        forwarded_by=forwarded_by,
+    )
     if mounts is not None:
         add_mount_routes(app, MountService(mounts))
     client = TestClient(TestServer(app))
@@ -1375,6 +1382,9 @@ def test_submit_consent_fields_validated(tmp_path: Path) -> None:
 
 
 def test_asset_metadata_endpoint(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
     async def scenario() -> None:
         client, _library = await make_asset_client(tmp_path)
         try:
@@ -1397,6 +1407,78 @@ def test_asset_metadata_endpoint(tmp_path: Path) -> None:
             missing = await client.get(f"/api/assets/blake3:{'0' * 64}/metadata")
             assert missing.status == 404
             assert (await client.get("/api/assets/nope/metadata")).status == 400
+        finally:
+            await client.close()
+
+        signer = Ed25519PrivateKey.generate()
+        client, library = await make_asset_client(
+            tmp_path / "machine", forwarded_by=signer.public_key().public_bytes_raw()
+        )
+
+        def headers(method: str, path: str, *, details: bool = False) -> dict[str, str]:
+            principal = Principal(
+                "person",
+                {"local": frozenset({"assets:read", "assets:write"})},
+                machine_permissions=frozenset({"see-machine-details"}) if details else frozenset(),
+            )
+            return {
+                CALLER_HEADER: sign_caller(
+                    signer,
+                    principal,
+                    method=method,
+                    target=path,
+                    local_to_machine=False,
+                    machine_access_enabled=True,
+                )
+            }
+
+        try:
+            uploaded = await client.post(
+                "/api/assets", data=data, headers=headers("POST", "/api/assets")
+            )
+            assert uploaded.status == 201, await uploaded.text()
+            digest = (await uploaded.json())["digest"]
+            path = f"/api/assets/{digest}/metadata"
+            response = await client.get(path, headers=headers("GET", path))
+            assert response.status == 200
+            assert (await response.json())["metadata"]["parameterCount"] == 6
+            assert "immutable" in response.headers["Cache-Control"]
+            conditional = await client.get(
+                path, headers={**headers("GET", path), "If-None-Match": f'"{digest}"'}
+            )
+            assert conditional.status == 304
+
+            data = b"GIF89a" + b"broken"
+            uploaded = await client.post(
+                "/api/assets", data=data, headers=headers("POST", "/api/assets")
+            )
+            assert uploaded.status == 201, await uploaded.text()
+            digest = (await uploaded.json())["digest"]
+            source = library.locate(digest)
+            assert source is not None
+            path = f"/api/assets/{digest}/metadata"
+            for details in (False, True, False):
+                response = await client.get(path, headers=headers("GET", path, details=details))
+                assert response.status == 200, await response.text()
+                metadata = (await response.json())["metadata"]
+                assert metadata["format"] == "media"
+                assert metadata["mediaType"] == "image/gif"
+                assert metadata["facts"] == {}
+                assert (str(source) in metadata["factsError"]) is details
+                if details:
+                    assert "cannot identify image file" in metadata["factsError"]
+                assert response.headers["Cache-Control"] == "no-store"
+                conditional = await client.get(
+                    path,
+                    headers={
+                        **headers("GET", path, details=details),
+                        "If-None-Match": f'"{digest}"',
+                    },
+                )
+                assert conditional.status == 200
+                assert (await conditional.json())["metadata"] == metadata
+                assert conditional.headers["Cache-Control"] == "no-store"
+            assert source.read_bytes() == data
         finally:
             await client.close()
 

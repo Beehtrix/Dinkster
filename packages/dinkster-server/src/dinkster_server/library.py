@@ -1865,14 +1865,25 @@ async def handle_asset_metadata(request: web.Request) -> web.Response:
         return _json_error(404, "asset not held here")
     if metadata is None:
         return _json_error(404, "asset not held here")
+    private_diagnostic = machine_access_enabled(request) and "factsError" in metadata
+    if (
+        private_diagnostic
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        metadata = {**metadata, "factsError": "Cannot read file facts."}
     etag = f'"{digest}"'
-    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
+    # A digest alone cannot validate a diagnostic filtered by current authority.
+    if not private_diagnostic and any(
+        tag.value in (digest, "*") for tag in (request.if_none_match or ())
+    ):
         return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})
     return web.json_response(
         {"digest": digest, "metadata": metadata},
         headers={
             "ETag": etag,
-            "Cache-Control": "private, max-age=31536000, immutable",
+            "Cache-Control": "no-store"
+            if private_diagnostic
+            else "private, max-age=31536000, immutable",
             "Vary": "Authorization",
         },
     )
