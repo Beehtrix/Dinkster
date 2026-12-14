@@ -58,6 +58,7 @@ from dinkster.account import (
 )
 from dinkster.account_api import add_account_routes
 from dinkster.cli import main
+from dinkster.partner_run import PartnerRun
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 
@@ -65,6 +66,191 @@ PROJECT = "89790f18-fdad-4f48-bf67-823fdddb89da"
 MACHINE_CLIENT = "native-machine-client"
 MACHINE_REQUEST = "urn:dinkster:machine-request:pending-sign-in"
 MACHINE_CODE = "KQ7M-2XPD"
+
+
+def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    import dinkster.partner_run as partner_run
+
+    clock = [10000]
+    monkeypatch.setattr(partner_run, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    async def scenario():
+        claims = {}
+        manifest = {"version": 1, "steps": [{"id": "step", "model": "approved-model"}]}
+        calls = [{"path": "loop[*]/paid"}]
+        pass_id = "5f142b08-794c-4b28-a52c-6c753dff825a"
+        registered = False
+        ended = False
+        bad_manifest = False
+        pause_renewal = False
+        unavailable = False
+        renewal_entered = asyncio.Event()
+        release_renewal = asyncio.Event()
+        latest = "first-access"
+
+        def grant():
+            return {"id": pass_id, "access_token": latest, "renewal_token": "renew-only"}
+
+        async def identity_request(request):
+            nonlocal latest, ended
+            assert "Cookie" not in request.headers
+            if unavailable:
+                raise web.HTTPServiceUnavailable()
+            token = request.headers.get("Authorization")
+            if request.path.endswith("/introspect"):
+                if ended or token != f"Bearer {latest}":
+                    raise web.HTTPUnauthorized()
+                return web.json_response(claims)
+            assert token == "Bearer renew-only"
+            if request.method == "DELETE":
+                ended = True
+                return web.Response(status=204)
+            if pause_renewal:
+                renewal_entered.set()
+                await release_renewal.wait()
+            if ended or clock[0] >= claims["deadline"]:
+                raise web.HTTPUnauthorized()
+            latest = "renewed-access"
+            claims["iat"] = clock[0]
+            claims["exp"] = min(clock[0] + 100, claims["deadline"])
+            return web.json_response(grant())
+
+        async def gateway_request(request):
+            nonlocal registered, ended
+            assert "Cookie" not in request.headers
+            if unavailable:
+                raise web.HTTPServiceUnavailable()
+            assert request.headers["Authorization"] == f"Bearer {latest}"
+            proof = request.headers["X-Dinkster-Run-Proof"].split(".")
+
+            def decode(value):
+                return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+            try:
+                Ed25519PublicKey.from_public_bytes(decode(claims["engine_public_key"])).verify(
+                    decode(proof[2]), f"{proof[0]}.{proof[1]}".encode()
+                )
+            except InvalidSignature:
+                pytest.fail("Engine proof signature did not verify")
+            raw = await request.read()
+            payload = json.loads(decode(proof[1]))
+            assert payload == {
+                "iat": clock[0],
+                "method": request.method,
+                "url": str(request.url),
+                "body_sha256": hashlib.sha256(raw).hexdigest(),
+                "token_sha256": hashlib.sha256(latest.encode()).hexdigest(),
+                "headers": {"content-type": "application/json"} if raw else {},
+            }
+            if request.method == "DELETE":
+                ended = True
+                return web.Response(status=204)
+            if ended:
+                raise web.HTTPForbidden()
+            if request.method == "PUT":
+                assert json.loads(raw) == manifest
+                registered = True
+                return web.Response(status=204)
+            assert registered
+            assert json.loads(raw) == calls
+            return web.json_response({"manifest": {} if bad_manifest else manifest})
+
+        app = web.Application()
+        app.router.add_route("*", "/v1/run-passes/{tail:.*}", identity_request)
+        app.router.add_route("*", "/v1/runs/{tail:.*}", gateway_request)
+        app.router.add_post("/v1/run-manifests", gateway_request)
+        async with TestServer(app) as server:
+            base = str(server.make_url("")).rstrip("/")
+            services = resolve_services(identity_base=base, catalog_base=base)
+
+            def execution():
+                nonlocal registered, ended, latest
+                registered, ended, latest = False, False, "first-access"
+                run = PartnerRun(services, tmp_path / "runs", uuid4().hex, PROJECT)
+                digest = hashlib.sha256(
+                    json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                claims.clear()
+                claims.update(
+                    run.authorization_request(digest),
+                    iss=base,
+                    aud="gateway:run",
+                    purpose="partner-run",
+                    pass_id=pass_id,
+                    sub="browser-person",
+                    acct=PROJECT,
+                    org=None,
+                    iat=clock[0],
+                    exp=clock[0] + 100,
+                    deadline=clock[0] + 180,
+                )
+                return run
+
+            run = execution()
+            await run.start(grant(), manifest, calls)
+            worker = json.loads(run.path.read_text())
+            assert worker["access_token"] == "first-access"
+            assert worker["step_paths"] == ["loop[*]/paid"]
+            assert "renew-only" not in run.path.read_text()
+            if os.name != "nt":
+                assert run.path.stat().st_mode & 0o777 == 0o600
+            with pytest.raises(AccountError, match="already consumed"):
+                await run.start(grant(), manifest, calls)
+            clock[0] += 50
+            await run.refresh()
+            assert json.loads(run.path.read_text())["access_token"] == "renewed-access"
+            clock[0] = claims["deadline"]
+            with pytest.raises(AccountError):
+                await run.refresh()
+            assert ended and not run.path.exists()
+            await run.refresh()
+
+            for field in ("project_id", "run_id", "engine_public_key", "manifest_digest"):
+                run = execution()
+                claims[field] = "wrong-binding"
+                with pytest.raises(AccountError, match="does not match"):
+                    await run.start(grant(), manifest, calls)
+                assert not registered and not run.path.exists()
+
+            run = execution()
+            bad_manifest = True
+            with pytest.raises(AccountError, match="call plan differs"):
+                await run.start(grant(), manifest, calls)
+            assert ended and not run.path.exists()
+            bad_manifest = False
+
+            run = execution()
+            await run.start(grant(), manifest, calls)
+            unavailable = True
+            with pytest.raises(AccountError, match="termination is unconfirmed"):
+                await run.finish()
+            assert not run.path.exists() and not ended
+            unavailable = False
+            await run.finish()
+            assert ended
+
+            run = execution()
+            await run.start(grant(), manifest, calls)
+            pause_renewal = True
+            clock[0] += 50
+            renewal = asyncio.create_task(run.refresh())
+            await renewal_entered.wait()
+            await run.finish()
+            assert ended and not run.path.exists()
+            release_renewal.set()
+            with pytest.raises(AccountError):
+                await renewal
+            assert not run.path.exists()
+            with pytest.raises(AccountError, match="ended"):
+                await run.start(grant(), manifest, calls)
+
+    run_scenario(scenario())
 
 
 def _legacy_selection(
