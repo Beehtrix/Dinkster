@@ -696,6 +696,7 @@ def test_resolver_machine_permissions_protect_persisted_subscriptions(tmp_path: 
             forwarded_by=signer.public_key().public_bytes_raw(),
         )
         add_resolver_index_routes(app, store)
+        add_guess_routes(app)
         async with TestClient(TestServer(app)) as client:
 
             async def call(
@@ -729,6 +730,25 @@ def test_resolver_machine_permissions_protect_persisted_subscriptions(tmp_path: 
             response = await call("POST", path, "manage-storage", {"source": str(source)})
             assert response.status == 201, await response.text()
             subscription = await response.json()
+            assert "source" not in subscription
+            assert subscription["entryCount"] == 1
+            response = await call(
+                "POST", "/api/assets/guess", "", {"names": ["example.safetensors"]}
+            )
+            assert response.status == 200, await response.text()
+            candidate = (await response.json())["matches"][0]["candidates"][0]
+            assert candidate["digest"] == MODEL_DIGEST
+            assert candidate["resolverIndex"] == subscription["id"]
+            assert "resolverSource" not in candidate
+            response = await call(
+                "POST",
+                "/api/assets/guess",
+                "see-machine-details",
+                {"names": ["example.safetensors"]},
+            )
+            assert (await response.json())["matches"][0]["candidates"][0]["resolverSource"] == str(
+                source
+            )
             assert provenance.sources(MODEL_DIGEST) == (
                 "https://models.example/default.safetensors",
             )
@@ -745,11 +765,27 @@ def test_resolver_machine_permissions_protect_persisted_subscriptions(tmp_path: 
                     await call("DELETE", path + "/" + subscription["id"], permission)
                 ).status == 403
                 assert len(store.subscriptions()) == 1
-            assert (await call("POST", path + "/refresh", "manage-storage", {})).status == 200
+            response = await call("POST", path + "/refresh", "manage-storage", {})
+            assert response.status == 200
+            refreshed = (await response.json())["refreshed"][0]
+            assert "source" not in refreshed
+            assert refreshed["entryCount"] == 1
             assert provenance.sources(MODEL_DIGEST) == ()
             assert provenance.sources(OTHER_DIGEST) == (
                 "https://models.example/default.safetensors",
             )
+            source.unlink()
+            response = await call("POST", path + "/refresh", "manage-storage", {})
+            assert response.status == 200
+            refreshed = (await response.json())["refreshed"][0]
+            assert refreshed["error"]
+            assert str(tmp_path) not in str(refreshed)
+            response = await call("GET", path, "see-machine-details")
+            assert str(source) in (await response.json())["subscriptions"][0]["error"]
+            source.mkdir()
+            response = await call("POST", path, "manage-storage", {"source": str(source)})
+            assert response.status == 400
+            assert str(tmp_path) not in await response.text()
             assert (
                 await call("DELETE", path + "/" + subscription["id"], "manage-storage")
             ).status == 200

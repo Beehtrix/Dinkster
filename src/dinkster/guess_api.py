@@ -51,7 +51,9 @@ from dinkster_assets import (
     normalize_guess_query,
 )
 from dinkster_assets.model import model_ref_is_hidden
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import LIBRARY_KEY
+from dinkster_server.auth import principal_for
 from dinkster_server.projects import validate_project
 from dinkster_values.asset_folders import current_asset_folders, use_asset_folders
 
@@ -138,15 +140,22 @@ def _declared_wire(
     return wire
 
 
-def _resolver_wire(suggestion: ResolverSuggestion, held: bool) -> dict[str, object]:
+def _resolver_wire(
+    request: web.Request, suggestion: ResolverSuggestion, held: bool
+) -> dict[str, object]:
     wire: dict[str, object] = {
         "digest": suggestion.digest,
         "name": suggestion.name,
         "confidence": "name",
         "resolverIndex": suggestion.source_id,
-        "resolverSource": suggestion.source,
         "held": held,
     }
+    if (
+        not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+        or suggestion.source.startswith(("https://", "http://"))
+    ):
+        wire["resolverSource"] = suggestion.source
     if suggestion.index_name:
         wire["resolverName"] = suggestion.index_name
     if suggestion.kind:
@@ -234,7 +243,7 @@ def _guess_one(
                     _TIER_RANK["name"],
                     2,
                     suggestion.name,
-                    _resolver_wire(suggestion, held),
+                    _resolver_wire(request, suggestion, held),
                 )
             )
     ranked.sort(key=lambda row: row[:3])

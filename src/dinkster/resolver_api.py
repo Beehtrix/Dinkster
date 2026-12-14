@@ -12,7 +12,9 @@ from dinkster_assets import (
     ResolverSubscriptionError,
     ResolverSubscriptionStore,
 )
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import STATE_KEY
+from dinkster_server.auth import principal_for
 
 __all__ = ["RESOLVER_INDEXES_KEY", "add_resolver_index_routes"]
 
@@ -23,6 +25,29 @@ RESOLVER_INDEXES_KEY: web.AppKey[ResolverSubscriptionStore] = web.AppKey(
 
 def _json_error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
+
+
+def _operation_error(request: web.Request, status: int, error: Exception) -> web.Response:
+    message = (
+        "Resolver index operation failed."
+        if machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+        else str(error)
+    )
+    return _json_error(status, message)
+
+
+def _descriptor(request: web.Request, descriptor: dict[str, object]) -> dict[str, object]:
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        descriptor = dict(descriptor)
+        if descriptor.get("sourceType") == "local":
+            descriptor.pop("source", None)
+        if descriptor.get("error"):
+            descriptor["error"] = "Resolver index operation failed."
+    return descriptor
 
 
 async def _json_body(request: web.Request) -> dict[str, object] | web.Response:
@@ -48,9 +73,13 @@ async def handle_resolver_indexes_list(request: web.Request) -> web.Response:
     try:
         subscriptions = await asyncio.to_thread(store.subscriptions)
     except ResolverSubscriptionError as exc:
-        return _json_error(503, str(exc))
+        return _operation_error(request, 503, exc)
     return web.json_response(
-        {"subscriptions": [subscription.descriptor() for subscription in subscriptions]}
+        {
+            "subscriptions": [
+                _descriptor(request, subscription.descriptor()) for subscription in subscriptions
+            ]
+        }
     )
 
 
@@ -64,9 +93,9 @@ async def handle_resolver_index_subscribe(request: web.Request) -> web.Response:
     try:
         subscription = await asyncio.to_thread(store.subscribe, cast("str", body["source"]))
     except (ResolverIndexError, ResolverSubscriptionError) as exc:
-        return _json_error(400, str(exc))
+        return _operation_error(request, 400, exc)
     _publish(request.app)
-    return web.json_response(subscription.descriptor(), status=201)
+    return web.json_response(_descriptor(request, subscription.descriptor()), status=201)
 
 
 async def handle_resolver_index_unsubscribe(request: web.Request) -> web.Response:
@@ -75,7 +104,7 @@ async def handle_resolver_index_unsubscribe(request: web.Request) -> web.Respons
     try:
         removed = await asyncio.to_thread(store.unsubscribe, subscription_id)
     except ResolverSubscriptionError as exc:
-        return _json_error(503, str(exc))
+        return _operation_error(request, 503, exc)
     if not removed:
         return _json_error(404, f"unknown resolver index subscription: {subscription_id}")
     _publish(request.app)
@@ -97,10 +126,10 @@ async def handle_resolver_indexes_refresh(request: web.Request) -> web.Response:
             cast("str | None", subscription_id),
         )
     except ResolverSubscriptionError as exc:
-        return _json_error(404, str(exc))
+        return _operation_error(request, 404, exc)
     if refreshed:
         _publish(request.app)
-    return web.json_response({"refreshed": refreshed})
+    return web.json_response({"refreshed": [_descriptor(request, row) for row in refreshed]})
 
 
 def add_resolver_index_routes(
