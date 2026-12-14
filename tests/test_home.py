@@ -5165,8 +5165,26 @@ def test_provisional_nodes_serve_the_last_recorded_table_whatever_the_engine_sta
             answer = await client.get("/api/nodes/provisional")
             assert answer.status == 200
             table = await answer.json()
-            assert table == {**recorded_table("2"), "provisional": True}
+            expected = recorded_table("2")
+            if machine_access:
+                cast("dict[str, dict[str, object]]", expected["packs"])["live"].pop("source")
+            assert table == {**expected, "provisional": True}
             assert "epoch" not in table
+            if policy is not None:
+                for details in (False, True, False):
+                    policy.level = "open" if details else "locked"
+                    response = await client.get("/api/nodes/provisional")
+                    assert response.status == 200
+                    visible = await response.json()
+                    expected = recorded_table("2")
+                    if not details:
+                        cast("dict[str, dict[str, object]]", expected["packs"])["live"].pop(
+                            "source"
+                        )
+                    assert visible == {**expected, "provisional": True}
+                assert json.loads((recorded / "node-tables" / "main.json").read_text()) == (
+                    recorded_table("2")
+                )
             # /api/nodes stays the engine's own.
             assert (await client.get("/api/nodes")).status == 503
 

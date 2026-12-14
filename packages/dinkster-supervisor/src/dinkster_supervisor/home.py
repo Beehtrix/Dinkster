@@ -168,7 +168,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
@@ -2836,12 +2836,26 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
 
 
 async def _handle_provisional_nodes(request: web.Request) -> web.Response:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
     shared = request.app[LIBRARY_KEY]
     table = await request.app[HOME_KEY].provisional_nodes(
         request.query.get("project"), shared.root if shared is not None else None
     )
     if table is None:
         return web.json_response({"error": "no-node-table"}, status=404)
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        for pack in cast("dict[str, dict[str, object]]", table.get("packs", {})).values():
+            source = pack.get("source")
+            if isinstance(source, str):
+                kind, _, location = source.partition(":")
+                if kind in {"local", "local-build"} and (
+                    Path(location).is_absolute() or PureWindowsPath(location).is_absolute()
+                ):
+                    pack.pop("source")
     return web.json_response(table)
 
 

@@ -1374,6 +1374,10 @@ def test_composed_server_end_to_end(tmp_path: Path) -> None:
     through the same queue; /api/nodes attributes each side truthfully and
     carries the manifest's declared presentation."""
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal
+
     async def scenario() -> None:
         manifest = write_iso_manifest(tmp_path)
         manifest.write_text(
@@ -1404,18 +1408,23 @@ def test_composed_server_end_to_end(tmp_path: Path) -> None:
             for pack_id, info in composition.packs.items()
             if pack_id in {"isopack", "dinkster-nodes-dev"}
         }
-        app = create_app(
-            composition.make_engine,
-            published_schemas,
-            packs=published_packs,
-            node_packs={
-                node_type: pack_id
-                for node_type, pack_id in composition.node_packs.items()
-                if node_type in published_schemas
-            },
-            choices=composition.choices,
-            lazy_choices=composition.lazy_choices,
-        )
+
+        def make_app(forwarded_by: bytes | None = None):
+            return create_app(
+                composition.make_engine,
+                published_schemas,
+                packs=published_packs,
+                node_packs={
+                    node_type: pack_id
+                    for node_type, pack_id in composition.node_packs.items()
+                    if node_type in published_schemas
+                },
+                choices=composition.choices,
+                lazy_choices=composition.lazy_choices,
+                forwarded_by=forwarded_by,
+            )
+
+        app = make_app()
 
         async def close_composition(_: object) -> None:
             await composition.close()
@@ -1443,6 +1452,38 @@ def test_composed_server_end_to_end(tmp_path: Path) -> None:
             assert "networkOrigins" not in data["packs"]["dinkster-nodes-dev"]
             assert data["nodes"]["iso.chatty"]["pack"] == "isopack"
             assert data["nodes"]["dev.util.delay"]["pack"] == "dinkster-nodes-dev"
+            signer = Ed25519PrivateKey.generate()
+            async with TestClient(
+                TestServer(make_app(signer.public_key().public_bytes_raw()))
+            ) as restricted:
+                for details in (False, True, False):
+                    response = await restricted.get(
+                        "/api/nodes",
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                Principal(
+                                    "reader",
+                                    {},
+                                    machine_permissions=frozenset(
+                                        {"see-machine-details"} if details else ()
+                                    ),
+                                ),
+                                method="GET",
+                                target="/api/nodes",
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 200, await response.text()
+                    visible = await response.json()
+                    assert visible["nodes"] == data["nodes"]
+                    for pack_id in ("isopack", "dinkster-nodes-dev"):
+                        expected = dict(data["packs"][pack_id])
+                        if not details:
+                            expected.pop("source")
+                        assert visible["packs"][pack_id] == expected
             blob_size = next(
                 item
                 for item in data["nodes"]["iso.blob_out"]["body"]

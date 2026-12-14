@@ -223,7 +223,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any, Protocol, cast
 
@@ -2661,6 +2661,18 @@ async def handle_nodes(request: web.Request) -> web.Response:
             *(str(pack["pack"]) for pack in cast("list[dict[str, object]]", needs["packs"])),
         }
     wire = nodes_wire(state, enabled)
+    if (
+        machine_access_enabled(request)
+        and "see-machine-details" not in principal_for(request).machine_permissions
+    ):
+        for pack in cast("dict[str, dict[str, object]]", wire["packs"]).values():
+            source = pack.get("source")
+            if isinstance(source, str):
+                kind, _, location = source.partition(":")
+                if kind in {"local", "local-build"} and (
+                    Path(location).is_absolute() or PureWindowsPath(location).is_absolute()
+                ):
+                    pack.pop("source")
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
         limits = effective_upload_limits(request)
