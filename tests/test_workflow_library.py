@@ -301,14 +301,19 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
         root = tmp_path / "library"
+        policy = MachineAccessPolicy("open")
         with LibraryClient(root) as helper:
             helper.call("references.engine.attach", engine="12" * 16)
             store = LibraryStore(helper)
             library = ServerLibrary(AssetVault(tmp_path / "vault"), store)
-            client = TestClient(TestServer(create_app(make_engine, SCHEMAS, library=library)))
+            app = create_app(make_engine, SCHEMAS, library=library, machine_access=policy)
+            add_project_routes(app, helper, engine_version="0.0.17")
+            client = TestClient(TestServer(app))
             await client.start_server()
             try:
                 body = b'{"graphs":{"main":{}}}'
@@ -372,6 +377,30 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
                         assert response.status == 409, await response.text()
                     retained = store.get("local", record["id"])
                     assert retained is not None and retained.name == "Concurrent edit"
+                gate = root / "records-format.lock"
+                saved_gate = root / "saved-format.lock"
+                gate.rename(saved_gate)
+                gate.mkdir()
+                try:
+                    for level in ("locked", "open", "locked"):
+                        policy.level = level
+                        for endpoint in (
+                            "/api/library?scope=local",
+                            f"/api/library/{record['id']}?scope=local",
+                            "/api/assets/catalog?scope=local",
+                        ):
+                            response = await client.get(endpoint)
+                            assert response.status == 503, await response.text()
+                            failure = await response.text()
+                            assert (str(gate) in failure) == (level == "open")
+                            if response.content_type == "application/json":
+                                assert (await response.json())["code"] == "storage"
+                            assert gate.is_dir()
+                finally:
+                    gate.rmdir()
+                    saved_gate.rename(gate)
+                    policy.level = "open"
+                assert store.get("local", record["id"]) == retained
                 response = await client.delete(
                     "/api/library/" + record["id"], params={"scope": "local"}
                 )

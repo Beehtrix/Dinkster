@@ -1661,7 +1661,11 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
 
         if isinstance(exc.__cause__, LibraryError):
             return web.json_response(
-                library_error_body(exc.__cause__),
+                library_error_body(
+                    exc.__cause__,
+                    include_details=not machine_access_enabled(request)
+                    or "see-machine-details" in principal_for(request).machine_permissions,
+                ),
                 status=ERROR_STATUS.get(exc.__cause__.code, 503),
             )
         return _json_error(400, "invalid asset kind")
@@ -2040,14 +2044,21 @@ def _require_scope(value: object) -> str:
     return value.strip()
 
 
-def _unwrap_library_error(exc: BaseException, *, mutating: bool = False) -> web.Response | None:
+def _unwrap_library_error(
+    request: web.Request, exc: BaseException, *, mutating: bool = False
+) -> web.Response | None:
     from dinkster_library import LibraryError
     from dinkster_library.http_routes import ERROR_STATUS, library_error_body
 
     cause = exc if isinstance(exc, LibraryError) else exc.__cause__
     if isinstance(cause, LibraryError):
         return web.json_response(
-            library_error_body(cause, mutating=mutating),
+            library_error_body(
+                cause,
+                mutating=mutating,
+                include_details=not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions,
+            ),
             status=ERROR_STATUS.get(cause.code, 503),
         )
     return None
@@ -2103,7 +2114,7 @@ async def handle_library_create(request: web.Request) -> web.Response:
         )
         wire = await workflow_record_wire(request, record, project=project)
     except (AssetError, StaleRevision, web.HTTPException, LibraryError) as exc:
-        unwrapped = _unwrap_library_error(exc, mutating=True)
+        unwrapped = _unwrap_library_error(request, exc, mutating=True)
         if unwrapped is not None:
             return unwrapped
         if isinstance(exc, AssetError):
@@ -2138,7 +2149,12 @@ async def handle_library_list(request: web.Request) -> web.Response:
             result = await helper.call("records.list", **library_list_call(request.query))
         except LibraryError as error:
             return web.json_response(
-                library_error_body(error), status=LIST_ERROR_STATUS.get(error.code, 503)
+                library_error_body(
+                    error,
+                    include_details=not machine_access_enabled(request)
+                    or "see-machine-details" in principal_for(request).machine_permissions,
+                ),
+                status=LIST_ERROR_STATUS.get(error.code, 503),
             )
         if result["cursor"] is None:
             del result["cursor"]
@@ -2178,7 +2194,7 @@ async def handle_library_get(request: web.Request) -> web.Response:
             return _json_error(404, "no such record")
         return web.json_response(await workflow_record_wire(request, record))
     except (AssetError, web.HTTPException, LibraryError) as exc:
-        unwrapped = _unwrap_library_error(exc)
+        unwrapped = _unwrap_library_error(request, exc)
         if unwrapped is not None:
             return unwrapped
         raise
@@ -2261,7 +2277,7 @@ async def handle_library_update(request: web.Request) -> web.Response:
             return _json_error(404, "no such record")
         return web.json_response(await workflow_record_wire(request, record, project=project))
     except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
-        unwrapped = _unwrap_library_error(exc, mutating=True)
+        unwrapped = _unwrap_library_error(request, exc, mutating=True)
         if unwrapped is not None:
             return unwrapped
         if isinstance(exc, StaleRevision):
@@ -2283,7 +2299,7 @@ async def handle_library_delete(request: web.Request) -> web.Response:
             library.store.delete, scope, request.match_info["record_id"]
         )
     except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
-        unwrapped = _unwrap_library_error(exc, mutating=True)
+        unwrapped = _unwrap_library_error(request, exc, mutating=True)
         if unwrapped is not None:
             return unwrapped
         if isinstance(exc, StaleRevision):

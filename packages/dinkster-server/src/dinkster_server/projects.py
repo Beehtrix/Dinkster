@@ -119,6 +119,20 @@ async def record_project_run(
                 raise
 
 
+def _library_error_text(request: web.Request, error: LibraryError) -> str:
+    from dinkster_library.http_routes import library_error_body
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    return cast(
+        str,
+        library_error_body(
+            error,
+            include_details=not machine_access_enabled(request)
+            or "see-machine-details" in principal_for(request).machine_permissions,
+        )["message"],
+    )
+
+
 async def validate_project(request: web.Request, project: object) -> str | None:
     client = request.app.get(PROJECTS_KEY)
     if client is None:
@@ -135,8 +149,8 @@ async def validate_project(request: web.Request, project: object) -> str | None:
         return cast(str, cast("dict[str, object]", selected)["uid"])
     except LibraryError as error:
         if error.code == "invalid":
-            raise web.HTTPBadRequest(text=str(error)) from error
-        raise web.HTTPServiceUnavailable(text=str(error)) from error
+            raise web.HTTPBadRequest(text=_library_error_text(request, error)) from error
+        raise web.HTTPServiceUnavailable(text=_library_error_text(request, error)) from error
 
 
 async def workflow_project(
@@ -152,7 +166,7 @@ async def workflow_project(
             else None
         )
     except LibraryError as error:
-        raise web.HTTPServiceUnavailable(text=str(error)) from error
+        raise web.HTTPServiceUnavailable(text=_library_error_text(request, error)) from error
     project = body.get("project", owner["project"] if owner is not None else "default")
     await validate_project(request, project)
     if owner is not None and owner["project"] != project:
@@ -195,7 +209,7 @@ async def workflow_record_wire(
                 project=project,
             )
     except LibraryError as error:
-        raise web.HTTPServiceUnavailable(text=str(error)) from error
+        raise web.HTTPServiceUnavailable(text=_library_error_text(request, error)) from error
     facts = await asyncio.to_thread(read_facts)
     if facts is None:
         return wire
@@ -211,7 +225,7 @@ async def workflow_record_wire(
         if error.code in {"stale", "missing"}:
             # A concurrent save or deletion wins; facts stay digest-checked.
             return wire
-        raise web.HTTPServiceUnavailable(text=str(error)) from error
+        raise web.HTTPServiceUnavailable(text=_library_error_text(request, error)) from error
     return wire
 
 
