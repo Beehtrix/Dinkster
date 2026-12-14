@@ -3325,7 +3325,7 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
             body = submit_body(echo_graph(), ["s"], jobId="cancel-during-admission")
             assert (await client.post("/api/jobs", json=body)).status == 202
             await asyncio.wait_for(replacement_started.wait(), 5)
-            queue.cancel("c1", "cancel-during-admission")
+            await queue.cancel("c1", "cancel-during-admission")
             replacement_finished.set()
             body = submit_body(echo_graph("still serving"), ["s"], jobId="after-cancel")
             assert (await client.post("/api/jobs", json=body)).status == 202

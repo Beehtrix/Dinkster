@@ -1217,6 +1217,7 @@ class ServerState:
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         job_context: Callable[[Job], contextlib.AbstractContextManager[object]] | None = None,
         publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None,
         publish_image_documents: (
@@ -1340,6 +1341,7 @@ class ServerState:
             prepare_job=prepare_job,
             complete_result=complete_result,
             settle_job=settle_job,
+            finish_run=finish_run,
             job_context=job_context,
             publish_outputs=publish_outputs,
             publish_image_documents=publish_image_documents,
@@ -4543,7 +4545,7 @@ async def handle_cancel(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(
             text=json.dumps({"error": "no such job"}), content_type="application/json"
         )
-    job = state.queue.cancel(job.key.client_id, job.key.job_id)
+    job = await state.queue.cancel(job.key.client_id, job.key.job_id)
     assert job is not None
     return web.json_response(
         job_to_wire(
@@ -4566,7 +4568,7 @@ async def handle_cancel_by_ref(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(
             text=json.dumps({"error": "no such job"}), content_type="application/json"
         )
-    cancelled = state.queue.cancel(job.key.client_id, job.key.job_id)
+    cancelled = await state.queue.cancel(job.key.client_id, job.key.job_id)
     assert cancelled is job
     return web.json_response(
         job_to_wire(
@@ -4658,7 +4660,7 @@ async def handle_queue_clear(request: web.Request) -> web.Response:
     client_id = body.get("clientId")
     if client_id is not None and (not isinstance(client_id, str) or not client_id):
         raise _bad_request("'clientId' must be a non-empty string when present")
-    cleared = state.queue.clear(client_id)
+    cleared = await state.queue.clear(client_id)
     # Each cleared job already emitted its cancelled job_state transition.
     return web.json_response(
         {"cleared": [{"clientId": j.key.client_id, "jobId": j.key.job_id} for j in cleared]}
@@ -5421,11 +5423,6 @@ def create_app(
                     client_id=None,
                     droppable=False,
                 )
-        if finish_remote_run is not None:
-            try:
-                await finish_remote_run(job.run_id)
-            except (ValueError, OSError):
-                _log.warning("could not remove remote credentials for completed run")
         if job.execution_started_at is not None:
             try:
                 await record_project_run(
@@ -5704,6 +5701,7 @@ def create_app(
         prepare_job=prepare_job,
         complete_result=complete_result if has_library else None,
         settle_job=settle_job,
+        finish_run=finish_remote_run,
         job_context=job_context if has_library else None,
         publish_outputs=publish_outputs if has_library else None,
         publish_image_documents=publish_image_documents if has_library else None,

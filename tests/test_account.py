@@ -716,6 +716,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
         build_schemas,
     )
     from dinkster_server import create_app
+    from dinkster_server.app import STATE_KEY
     from dinkster_server.library import run_owned_thread
     from dinkster_server.projects import add_project_routes
     from dinkster_values import TypeRegistry, register_core_types
@@ -735,6 +736,9 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
     async def scenario() -> None:
         ready: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         release = asyncio.Event()
+        ending = asyncio.Event()
+        finish_release = asyncio.Event()
+        interrupted_ref = ""
 
         class Probe(Node):
             @classmethod
@@ -771,6 +775,10 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             await run_owned_thread(lambda: session.prepare_run(job_ref, link))
 
         async def finish(job_ref: str) -> None:
+            if job_ref == interrupted_ref:
+                ending.set()
+                async with asyncio.timeout(10):
+                    await finish_release.wait()
             await run_owned_thread(lambda: session.finish_run(job_ref))
 
         app = create_app(
@@ -840,6 +848,65 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                     assert status["state"] == terminal, status
             assert not list(session.run_token_directory.iterdir())
             assert not session.token_path.exists()
+
+            assert (await client.post("/api/queue/pause")).status == 200
+            retained = {}
+            by_ref = ""
+            for action in ("keyed", "by-ref", "clear", "project", "interrupted", "shutdown"):
+                local = "film" if action == "project" else "other"
+                owner = "clear-only" if action == "clear" else "client"
+                response = await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": owner,
+                        "jobId": action,
+                        "project": local,
+                        "graph": {
+                            "nodes": {
+                                "probe": {
+                                    "nodeType": "test.run-account",
+                                    "inputs": {"action": action},
+                                }
+                            }
+                        },
+                        "targets": ["probe"],
+                    },
+                )
+                assert response.status == 202, await response.text()
+                job = await response.json()
+                ref = job["jobRef"]
+                await run_owned_thread(
+                    lambda ref=ref, remote=PROJECT if local == "film" else other: (
+                        session.prepare_run(ref, {"issuer": identity["base"], "id": remote})
+                    )
+                )
+                retained[action] = (
+                    session.run_token_directory / hashlib.sha256(ref.encode()).hexdigest()
+                )
+                if action == "by-ref":
+                    by_ref = ref
+                if action == "interrupted":
+                    interrupted_ref = ref
+            assert len(list(session.run_token_directory.iterdir())) == 6
+            assert (await client.delete("/api/jobs/client/keyed")).status == 200
+            assert not retained["keyed"].exists()
+            assert (await client.delete(f"/api/jobs/by-ref/{by_ref}")).status == 200
+            assert not retained["by-ref"].exists()
+            assert (
+                await client.post("/api/queue/clear", json={"clientId": "clear-only"})
+            ).status == 200
+            assert not retained["clear"].exists()
+            await app[STATE_KEY].queue.remove_project("film")
+            assert not retained["project"].exists()
+            termination = asyncio.create_task(app[STATE_KEY].queue.cancel("client", "interrupted"))
+            await ending.wait()
+            termination.cancel()
+            finish_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await termination
+            assert not retained["interrupted"].exists()
+            assert retained["shutdown"].exists()
+        assert not retained["shutdown"].exists()
 
     run_scenario(scenario())
 

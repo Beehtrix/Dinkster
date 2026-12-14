@@ -162,6 +162,7 @@ class Job:
     artifacts_publication_started: bool = False
     artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
+    finish_task: asyncio.Future[None] | None = None
 
 
 JobListener = Callable[[Job], None]
@@ -204,6 +205,7 @@ class JobQueue:
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         job_context: Callable[[Job], AbstractContextManager[object]] | None = None,
         publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None,
         publish_image_documents: (
@@ -230,6 +232,7 @@ class JobQueue:
         self._prepare_job = prepare_job
         self._complete_result = complete_result
         self._settle_job = settle_job
+        self._finish_run_callback = finish_run
         self._job_context = job_context
         self._publish_outputs = publish_outputs
         self._publish_image_documents = publish_image_documents
@@ -257,13 +260,13 @@ class JobQueue:
         """Stop dispatching, cancel everything in flight, and drain."""
         self._closed = True
         self._wakeup.set()
-        for job in list(self._pending):
-            self._finish(job, "cancelled", error={"message": "server shutting down"})
-        self._pending.clear()
         running = [self._jobs[key] for key in list(self._running)]
-        for job in running:
-            if job.task is not None:
-                job.task.cancel()
+        try:
+            await self._cancel_jobs(
+                [*self._pending, *running], error={"message": "server shutting down"}
+            )
+        except Exception:  # noqa: BLE001 - shutdown must still drain local work
+            log.exception("run authority termination failed during queue shutdown")
         for job in running:
             if job.task is not None:
                 try:
@@ -501,29 +504,59 @@ class JobQueue:
         if raised:
             self._wakeup.set()
 
-    def clear(self, client_id: str | None = None) -> list[Job]:
+    async def clear(self, client_id: str | None = None) -> list[Job]:
         """Cancel every queued job (or one client's). Running jobs are not
         touched - cancel them individually; clearing a queue should not
         yank work already on the hardware."""
         victims = [
             job for job in self.pending() if client_id is None or job.key.client_id == client_id
         ]
-        for job in victims:
-            self._pending.remove(job)
-            self._finish(job, "cancelled")
+        await self._cancel_jobs(victims)
         return victims
 
-    def cancel(self, client_id: str, job_id: str) -> Job | None:
+    async def cancel(self, client_id: str, job_id: str) -> Job | None:
         """Cancel a queued or running job; terminal jobs are left alone."""
         job = self._jobs.get(JobKey(client_id, job_id))
-        if job is None or job.state in TERMINAL_STATES:
+        if job is None:
             return job
+        self._cancel_job(job)
+        await self._finish_run(job)
+        return job
+
+    def _cancel_job(self, job: Job, *, error: dict[str, Any] | None = None) -> None:
         if job.state == "queued":
             self._pending.remove(job)
-            self._finish(job, "cancelled")
-        elif job.task is not None:
+            self._finish(job, "cancelled", error=error)
+        elif job.state not in TERMINAL_STATES and job.task is not None:
             job.task.cancel()  # _run_job's handler marks it cancelled
-        return job
+
+    async def _cancel_jobs(
+        self, jobs: Sequence[Job], *, error: dict[str, Any] | None = None
+    ) -> None:
+        for job in jobs:
+            self._cancel_job(job, error=error)
+        results = await asyncio.gather(
+            *(self._finish_run(job) for job in jobs),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _finish_run(self, job: Job) -> None:
+        if self._finish_run_callback is None:
+            return
+        if job.finish_task is None:
+            job.finish_task = asyncio.ensure_future(self._finish_run_callback(job.run_id))
+        cancelled = False
+        while not job.finish_task.done():
+            try:
+                await asyncio.shield(job.finish_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        job.finish_task.result()
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def remove_project(self, project: str, *, submitted_before: float | None = None) -> None:
         """Stop a project's work, settle its publications, then forget its jobs."""
@@ -533,8 +566,7 @@ class JobQueue:
             if job.project == project
             and (submitted_before is None or job.submitted_at < submitted_before)
         ]
-        for job in jobs:
-            self.cancel(job.key.client_id, job.key.job_id)
+        await self._cancel_jobs(jobs)
         await asyncio.gather(
             *(job.task for job in jobs if job.task is not None), return_exceptions=True
         )
@@ -778,26 +810,34 @@ class JobQueue:
             }
         finally:
             try:
-                if self._settle_job is not None:
-                    try:
-                        settlement = asyncio.ensure_future(self._settle_job(job, terminal_state))
-                        cancelled = False
-                        while not settlement.done():
-                            try:
-                                await asyncio.shield(settlement)
-                            except asyncio.CancelledError:
-                                cancelled = True
-                        settlement.result()
-                        if cancelled:
-                            raise asyncio.CancelledError
-                    except Exception:  # noqa: BLE001 - recovery cannot change a terminal result
-                        log.exception("job settlement failed for job %s", job.key)
+                try:
+                    await self._finish_run(job)
+                except Exception:  # noqa: BLE001 - recovery cannot change a terminal result
+                    log.exception("run authority termination failed for job %s", job.key)
             finally:
                 try:
-                    self._finish(job, terminal_state, error=error)
+                    if self._settle_job is not None:
+                        try:
+                            settlement = asyncio.ensure_future(
+                                self._settle_job(job, terminal_state)
+                            )
+                            cancelled = False
+                            while not settlement.done():
+                                try:
+                                    await asyncio.shield(settlement)
+                                except asyncio.CancelledError:
+                                    cancelled = True
+                            settlement.result()
+                            if cancelled:
+                                raise asyncio.CancelledError
+                        except Exception:  # noqa: BLE001 - recovery cannot change a terminal result
+                            log.exception("job settlement failed for job %s", job.key)
                 finally:
                     try:
-                        ownership.close()
+                        self._finish(job, terminal_state, error=error)
                     finally:
-                        self._running.discard(job.key)
-                        self._wakeup.set()
+                        try:
+                            ownership.close()
+                        finally:
+                            self._running.discard(job.key)
+                            self._wakeup.set()
