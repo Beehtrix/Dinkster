@@ -227,7 +227,9 @@ class PartnerRun:
 
     async def _renew(self) -> None:
         while not self._ended:
-            await sleep(max(1, self._expiry - time.time() - 60))
+            assert self._binding is not None
+            margin = 0 if self._expiry == self._binding["deadline"] else 60
+            await sleep(max(1, self._expiry - time.time() - margin))
             await self.refresh()
 
     async def refresh(self) -> None:
