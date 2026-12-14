@@ -288,6 +288,10 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         )
     if operation == "node-table":
         return home.recorded_node_table(home.OpenTarget(root, cast("str", arguments[0])))
+    if operation == "node-replacements":
+        return home.recorded_node_replacements(
+            home.OpenTarget(root, cast("str", arguments[0])), cast("str", arguments[1])
+        )
     if operation == "frontend":
         found = home_frontend.installation_frontend(root, cast("str", arguments[0]))
         return {

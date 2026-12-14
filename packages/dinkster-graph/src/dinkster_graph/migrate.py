@@ -99,6 +99,24 @@ def _matches(
         return False
     if predicate.kind == "outputConnected":
         return predicate.output in connected_outputs
+    if predicate.kind == "indexedInputUnconnected":
+        present, raw = _stored_value(node, predicate.count_input)
+        count = raw if present else predicate.default_count
+        if (
+            count is None
+            or isinstance(count, bool)
+            or not isinstance(count, int | float)
+            or not math.isfinite(count)
+            or int(count) != count
+        ):
+            return False
+        limit = int(count)
+        if not predicate.first <= limit <= predicate.max:
+            return False
+        return any(
+            not isinstance(node.inputs.get(f"{predicate.prefix}{index}"), Link)
+            for index in range(predicate.first, limit + 1)
+        )
     present, value = _stored_value(node, predicate.input)
     if predicate.kind == "valuePresent":
         return present
@@ -137,12 +155,30 @@ def _mapped_value(mapping: MappingSource, node: GraphNode) -> tuple[bool, object
     return True, result
 
 
+def effective_case_warning(
+    case: ReplacementCase, node: GraphNode, connected_outputs: frozenset[str] = frozenset()
+) -> tuple[str, tuple[str, ...]]:
+    """Combine a chosen case's warning and warning_inputs with applying notices."""
+    texts: list[str] = [case.warning] if case.warning else []
+    inputs: list[str] = list(case.warning_inputs)
+    seen = set(inputs)
+    for notice in case.notices:
+        if _matches(notice.when, node, connected_outputs):
+            texts.append(notice.text)
+            for input_id in notice.inputs:
+                if input_id not in seen:
+                    seen.add(input_id)
+                    inputs.append(input_id)
+    return " ".join(texts), tuple(inputs)
+
+
 def _apply_case(
     graph: Graph,
     node_id: str,
     source: GraphNode,
     case: ReplacementCase,
     schemas: Mapping[str, NodeSchema],
+    connected_outputs: frozenset[str] = frozenset(),
 ) -> tuple[Graph, dict[str, Link]]:
     targets = {
         "": (node_id, case.to),
@@ -186,7 +222,8 @@ def _apply_case(
     for local_id, helper in case.nodes or ():
         automatic_inputs[local_id].difference_update(dict(helper.values))
     fixed_seeds: dict[str, set[str]] = {local_id: set() for local_id in targets}
-    consumed_connections: set[str] = set(case.discard_inputs)
+    effective_case_warning(case, source, connected_outputs)
+    consumed_connections: set[str] = set(case.all_discard_inputs)
 
     def consume(input_id: str, mapping: MappingSource) -> None:
         if mapping.kind not in ("copy", "link") or not isinstance(
@@ -247,9 +284,10 @@ def _apply_case(
             ]
             input_members = [(suffix, (), source) for suffix in suffixes]
             spread_items = dict(zip(suffixes, items, strict=False))
-        elif mapping.kind == "members":
-            input_members = [(member.suffix, member.inputs, source) for member in mapping.members]
-            for member in mapping.members:
+        elif mapping.kind in ("members", "indexed"):
+            expanded = mapping.expand_members()
+            input_members = [(member.suffix, member.inputs, source) for member in expanded]
+            for member in expanded:
                 for _, value_mapping in member.inputs:
                     consume(value_mapping.input, value_mapping)
         else:
@@ -559,7 +597,9 @@ def _migrate(
                             raise ValueError("indexed input count must be a saved widget value")
                         present, count = _stored_value(node, chain.count_input)
                         case = case.expand_indexed_inputs(count if present else chain.min_count)
-                    migrated, ports = _apply_case(current, node_id, node, case, schemas)
+                    migrated, ports = _apply_case(
+                        current, node_id, node, case, schemas, connected_outputs
+                    )
                 except ValueError as exc:
                     failures.append(str(exc))
                     continue

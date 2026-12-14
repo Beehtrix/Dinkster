@@ -157,6 +157,7 @@ from .node import (
 from .output_descriptors import output_descriptor_entries
 from .pack import PackCompatibility
 from .replace import (
+    DiscardInputRange,
     IndexedInputChain,
     InputFamilyMapping,
     InputFamilyMember,
@@ -168,6 +169,7 @@ from .replace import (
     ReplacementLink,
     ReplacementMigration,
     ReplacementNode,
+    ReplacementNotice,
     ReplacementPredicate,
     ReplacementProblem,
     ReplacementRule,
@@ -301,6 +303,7 @@ __all__ = [
     "ComboWidget",
     "AfterRunMode",
     "Deprecation",
+    "DiscardInputRange",
     "ElaborationError",
     "FileReader",
     "IndexedInputChain",
@@ -332,6 +335,7 @@ __all__ = [
     "ReplacementLink",
     "ReplacementMigration",
     "ReplacementNode",
+    "ReplacementNotice",
     "ReplacementPredicate",
     "ReplacementProblem",
     "ReplacementRule",

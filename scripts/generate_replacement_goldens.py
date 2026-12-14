@@ -25,14 +25,19 @@ from dinkster_schema import (
     ComboOption,
     ComboWidget,
     Deprecation,
+    DiscardInputRange,
+    Group,
     Input,
+    InputFamilyMapping,
     MappingSource,
     MultiComboWidget,
     NodeSchema,
+    Numbered,
     NumberWidget,
     Option,
     Output,
     ReplacementCase,
+    ReplacementNotice,
     ReplacementPredicate,
     ReplacementRule,
     StringWidget,
@@ -155,7 +160,75 @@ def _vocabulary_schemas() -> dict[str, NodeSchema]:
             Output("out", _STRING),
         ),
     )
-    return {schema.node_type: schema for schema in (predecessor, modern, alternate)}
+    indexed_legacy = NodeSchema(
+        node_type="fixture.indexed-legacy",
+        body=(
+            Input("inputcount", _INT, default=2),
+            Input("item_1", _STRING),
+            Input("item_2", _STRING, required=False),
+            Input("item_3", _STRING, required=False),
+            Input("item_4", _STRING, required=False),
+            Input("extra", _STRING, required=False),
+            Output("result", _STRING),
+        ),
+    )
+    indexed_modern = NodeSchema(
+        node_type="fixture.indexed-modern",
+        body=(
+            Group(
+                "items",
+                value=Input("item", _STRING),
+                keys=Numbered("item", start=0),
+                min_members=1,
+                max_members=4,
+            ),
+            Output("output", _STRING),
+        ),
+        replacements=(
+            ReplacementRule(
+                from_type="fixture.indexed-legacy",
+                cases=(
+                    ReplacementCase.build(
+                        "fixture.indexed-modern",
+                        input_families={
+                            "items": InputFamilyMapping.indexed(
+                                member_prefix="item",
+                                member_first=0,
+                                member_input="item",
+                                source_prefix="item_",
+                                source_first=1,
+                                count=2,
+                            )
+                        },
+                        outputs={"output": "result"},
+                        discard_inputs=("inputcount", "extra"),
+                        discard_input_ranges=(DiscardInputRange(prefix="item_", first=3, last=4),),
+                        notices=(
+                            ReplacementNotice(
+                                when=ReplacementPredicate.indexed_input_unconnected(
+                                    prefix="item_",
+                                    first=2,
+                                    count_input="inputcount",
+                                    max=4,
+                                    default_count=2,
+                                ),
+                                text="Unwired indexed inputs are skipped.",
+                            ),
+                            ReplacementNotice(
+                                when=ReplacementPredicate.input_connected("extra"),
+                                text="The extra wire is not kept.",
+                                inputs=("extra",),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    return {
+        schema.node_type: schema
+        for schema in (predecessor, modern, alternate, indexed_legacy, indexed_modern)
+    }
 
 
 def _chain_schemas() -> dict[str, NodeSchema]:

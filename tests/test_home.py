@@ -4396,3 +4396,60 @@ def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
                     )
 
     run_scenario(scenario())
+
+
+def test_home_archives_previous_frontend_build_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "dinkster-home"))
+    folder_a = make_frontend(tmp_path / "frontend-a")
+    (folder_a / "build.json").write_text('{"build": "build-a"}', encoding="utf-8")
+    worker_bytes = b"self.onmessage = () => postMessage('from-a')\n"
+    (folder_a / "assets" / "worker-a.js").write_bytes(worker_bytes)
+
+    folder_b = tmp_path / "frontend-b"
+    (folder_b / "assets").mkdir(parents=True)
+    (folder_b / "index.html").write_text("<!doctype html><title>Dinkster B</title>")
+    (folder_b / "build.json").write_text('{"build": "build-b"}', encoding="utf-8")
+    (folder_b / "assets" / "index-def.js").write_text("export const built = 2\n", newline="\n")
+
+    async def scenario() -> None:
+        engine_root = (tmp_path / "engine").resolve()
+        engine_app = web.Application()
+
+        async def ready(_request: web.Request) -> web.Response:
+            return web.json_response({"protocol": 1, "state": "ready"})
+
+        engine_app.router.add_get("/supervisor/status", ready)
+        async with TestServer(engine_app) as engine_server:
+            engine_url = str(engine_server.make_url("")).rstrip("/")
+
+            async def start(_target: OpenTarget, found: Callable[[str], None]) -> str:
+                found(engine_url)
+                return engine_url
+
+            app_a = create_home_app(Home(installations=frozenset), frontend=folder_a)
+            async with TestClient(TestServer(app_a)) as client_a:
+                first = await client_a.get("/")
+                assert first.status == 200
+
+            home_b = Home(
+                installations=lambda: frozenset({engine_root}),
+                start=start,
+                watch_interval=0.02,
+            )
+            async with TestClient(
+                TestServer(create_home_app(home_b, frontend=folder_b))
+            ) as client_b:
+                opened = await client_b.post("/supervisor/engine", json={"root": str(engine_root)})
+                assert opened.status == 200
+                await wait_for(client_b, lambda status: status["state"] == "ready")
+
+                archived = await client_b.get("/assets/worker-a.js")
+                assert archived.status == 200
+                assert await archived.read() == worker_bytes
+
+                missing = await client_b.get("/assets/not-in-either.js")
+                assert missing.status == 404
+
+    run_scenario(scenario())
