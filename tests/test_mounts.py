@@ -3225,7 +3225,18 @@ def test_model_settings_use_independent_machine_grants(
 
     async def scenario() -> None:
         signer = Ed25519PrivateKey.generate()
-        app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"),
+            LibraryStore(tmp_path / "library.sqlite"),
+            project_folders_for=service.project_context,
+            submission_assets_for=service.submission_assets,
+        )
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
         add_mount_routes(app, service)
         try:
             async with TestClient(TestServer(app)) as client:
@@ -3496,9 +3507,68 @@ def test_model_settings_use_independent_machine_grants(
                         else:
                             assert str(tmp_path) not in json.dumps(failure)
                             assert failure["error"] == "Model settings operation failed."
+                        principal = Principal(
+                            "runner",
+                            {"local": frozenset({"assets:read", "jobs:submit"})},
+                            machine_permissions=frozenset({"see-machine-details"})
+                            if details
+                            else frozenset(),
+                        )
+                        for method, route, body in (
+                            ("GET", "/api/assets/selections?kind=model/vae", None),
+                            (
+                                "POST",
+                                "/api/jobs",
+                                {
+                                    "clientId": "folders",
+                                    "jobId": "unavailable",
+                                    "graph": graph_to_wire(
+                                        Graph(nodes={"echo": GraphNode("test.echo", {"text": "x"})})
+                                    ),
+                                    "targets": ["echo"],
+                                },
+                            ),
+                        ):
+                            response = await client.request(
+                                method,
+                                route,
+                                json=body,
+                                headers={
+                                    CALLER_HEADER: sign_caller(
+                                        signer,
+                                        principal,
+                                        method=method,
+                                        target=route,
+                                        local_to_machine=False,
+                                        machine_access_enabled=True,
+                                    )
+                                },
+                            )
+                            assert response.status == 400, await response.text()
+                            failure = await response.json()
+                            assert (str(settings_file) in failure["error"]) is details
+                            if not details:
+                                assert str(tmp_path) not in json.dumps(failure)
+                                assert failure["error"] == "Project folders could not be read."
                 finally:
                     settings_file.rmdir()
                     settings_file.write_bytes(saved_document)
+                route = "/api/assets/selections?kind=model/diffusers"
+                response = await client.get(
+                    route,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal("runner", {"local": frozenset({"assets:read"})}),
+                            method="GET",
+                            target=route,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+                assert response.status == 200, await response.text()
+                assert (await response.json())["options"] == []
         finally:
             await service.close()
 

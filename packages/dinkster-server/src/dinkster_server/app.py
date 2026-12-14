@@ -3657,13 +3657,13 @@ async def handle_submit(request: web.Request) -> web.Response:
     from .projects import validate_project
 
     project_uid = await validate_project(request, project)
-    asset_folders = _project_asset_folders(library, project)
+    asset_folders = _project_asset_folders(request, project)
     submission_resolver = None
     if library is not None and library.submission_assets_for is not None:
         try:
             submission_resolver, asset_folders = library.submission_assets_for(project)
         except (ValueError, MountsError) as exc:
-            raise _bad_request(str(exc)) from exc
+            raise _asset_folder_error(request, exc) from exc
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
         raise _bad_request(parsed)
@@ -5142,7 +5142,7 @@ async def handle_asset_selections(request: web.Request) -> web.Response:
     kind = request.query.get("kind", "")
     project = request.query.get("project", "default")
     await validate_project(request, project)
-    folders = _project_asset_folders(request.app.get(LIBRARY_KEY), project)
+    folders = _project_asset_folders(request, project)
     try:
         with use_asset_folders(folders):
             options = await asyncio.to_thread(asset_selection_options, kind)
@@ -5151,17 +5151,26 @@ async def handle_asset_selections(request: web.Request) -> web.Response:
     return web.json_response({"kind": kind, "options": list(options)})
 
 
-def _project_asset_folders(
-    library: ServerLibrary | None, project: object
-) -> AssetFolderContext | None:
+def _asset_folder_error(request: web.Request, error: Exception) -> web.HTTPBadRequest:
+    message = (
+        str(error)
+        if not machine_access_enabled(request)
+        or "see-machine-details" in principal_for(request).machine_permissions
+        else "Project folders could not be read."
+    )
+    return _bad_request(message)
+
+
+def _project_asset_folders(request: web.Request, project: object) -> AssetFolderContext | None:
     if not isinstance(project, str) or not project:
         raise _bad_request("project must be a non-empty project id")
+    library = request.app.get(LIBRARY_KEY)
     if library is None or library.project_folders_for is None:
         return None
     try:
         return library.project_folders_for(project)
     except (ValueError, MountsError) as exc:
-        raise _bad_request(str(exc)) from exc
+        raise _asset_folder_error(request, exc) from exc
 
 
 async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
