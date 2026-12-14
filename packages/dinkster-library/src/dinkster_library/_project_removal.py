@@ -49,7 +49,6 @@ def project_removal(records: Records, identifier: str) -> dict[str, object]:
     return {
         "project": project,
         "workflows": counts.get("application/x-dinkster-workflow+json", 0),
-        "boards": counts.get("application/x-dinkster-board+json", 0),
         "history": history,
         "folders": folders,
         "folderRevision": grants["revision"],
@@ -117,8 +116,8 @@ def remove_project(records: Records, document: dict[str, object]) -> None:
     identifier = cast(str, document["id"])
     records.db.execute(
         "DELETE FROM saved_records WHERE project=? AND (deleted=1 OR "
-        "json_extract(document,'$.mediaType') IN (?,?))",
-        (identifier, "application/x-dinkster-workflow+json", "application/x-dinkster-board+json"),
+        "json_extract(document,'$.mediaType')=?)",
+        (identifier, "application/x-dinkster-workflow+json"),
     )
     records.db.execute(
         "UPDATE saved_records SET project='',revision=revision+1,"

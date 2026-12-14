@@ -1090,9 +1090,9 @@ def install_session_extension(
     app: web.Application,
     *,
     database: Path | None,
-    snapshot_validator: Callable[[str, str, object], str | None],
     principal_for: Callable[[web.Request], ScopePrincipal],
     resolve_scope: Callable[[Any, str, object | None], str],
+    snapshot_validator: Callable[[str, str, object], str | None] | None = None,
     write_check: WriteCheck | None = None,
     document_admission: Callable[[web.Request, str, str, object], None] | None = None,
 ) -> None:

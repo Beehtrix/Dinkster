@@ -4,8 +4,7 @@ A session is a server-authoritative, append-only log of forward JSON
 patches over one document. The server orders operations with contiguous
 revisions and optimistic concurrency on baseRevision, makes operations
 replayable after a revision cursor, and keeps one snapshot checkpoint so
-the log stays bounded. Board operations are materialized and validated
-before ordering. Clients materialize documents and retain inverse
+the log stays bounded. Clients materialize documents and retain inverse
 patches for undo. Presence is an ephemeral relay in the routes layer and
 never touches this module.
 
@@ -55,13 +54,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from .board import validate_board, validate_board_json
-
 if TYPE_CHECKING:
     from .store import SessionStore
 
 PROTOCOL_VERSION = 1
-DOCUMENT_KINDS = ("workflow", "image", "board")
+DOCUMENT_KINDS = ("workflow",)
 MAX_SESSION_TITLE = 200
 
 SESSION_ROLES = ("banned", "viewer", "editor", "owner")
@@ -415,13 +412,7 @@ class SessionService:
         self._sessions = {session.session_id: session for session in loaded}
 
     def _validated_snapshot(self, document_kind: str, document_id: str, snapshot: object) -> object:
-        if document_kind == "board" and (problem := validate_board_json(snapshot)):
-            raise InvalidSnapshotError(problem)
         normalized = _normalize_json(snapshot, "snapshot")
-        if document_kind == "board":
-            problem = validate_board(document_id, normalized)
-            if problem is not None:
-                raise InvalidSnapshotError(problem)
         if self._snapshot_validator is not None:
             problem = self._snapshot_validator(document_kind, document_id, normalized)
             if problem is not None:
@@ -471,9 +462,7 @@ class SessionService:
                 break
             try:
                 document = apply_patch(document, op.patch)
-            except PatchConflictError as exc:
-                if session.document_kind == "board":
-                    raise InvalidSnapshotError(str(exc)) from exc
+            except PatchConflictError:
                 continue
             self._remember(session, document, [tuple(entry["path"]) for entry in op.patch])
         if revision == session.revision:
@@ -634,8 +623,6 @@ class SessionService:
         unchanged (idempotent resubmission, e.g. a retried request)."""
         session = self._get_authoritative(session_id)
         self.require_role(session_id, principal_id, "editor")
-        if session.document_kind == "board" and (problem := validate_board_json(list(patch))):
-            raise InvalidSnapshotError(problem)
         normalized_patch = tuple(
             cast("dict[str, Any]", _normalize_json(dict(entry), "patch entry")) for entry in patch
         )
@@ -658,22 +645,14 @@ class SessionService:
         if len(session.ops) >= self._max_retained_ops:
             raise SnapshotRequiredError(session.revision, session.snapshot_revision)
         document: object | None = None
-        if session.document_kind == "board":
-            if problem := validate_patch(list(normalized_patch)):
-                raise InvalidSnapshotError(problem)
-        if (
-            admission_check is not None
-            or self._write_check is not None
-            or session.document_kind == "board"
-            or corrections
-        ):
+        if admission_check is not None or self._write_check is not None or corrections:
             document = self._document(session)
             try:
                 after = apply_patch(document, normalized_patch)
             except PatchConflictError as exc:
                 if corrections:
                     raise InvalidNumericCorrectionsError(str(exc)) from exc
-                if admission_check is not None or session.document_kind == "board":
+                if admission_check is not None:
                     raise InvalidSnapshotError(str(exc)) from exc
             else:
                 for correction in corrections:
@@ -690,10 +669,6 @@ class SessionService:
                         raise InvalidNumericCorrectionsError(
                             "correction owner must identify a changed numeric stored workflow value"
                         )
-                if session.document_kind == "board":
-                    after = self._validated_snapshot(
-                        session.document_kind, session.document_id, after
-                    )
                 if self._write_check is not None:
                     refusal = self._write_check.refusal(
                         session.document_kind, document, after, self._held(session)
@@ -720,12 +695,7 @@ class SessionService:
         session.ops.append(op)
         session.ops_by_id[op_id] = op
         session.actor_bindings.setdefault(actor_id, principal_id)
-        if (
-            admission_check is not None
-            or self._write_check is not None
-            or session.document_kind == "board"
-            or corrections
-        ):
+        if admission_check is not None or self._write_check is not None or corrections:
             self._documents[session_id] = (op.revision, document)
         return deepcopy(op), False
 
@@ -790,8 +760,6 @@ class SessionService:
                 f"snapshot revision {revision} is ahead of the session (at {session.revision})"
             )
         snapshot = self._validated_snapshot(session.document_kind, session.document_id, document)
-        if session.document_kind == "board" and snapshot != self._document(session, revision):
-            raise InvalidSnapshotError("Board checkpoint must match its accepted revision")
         if admission_check is not None:
             admission_check(session.scope, session.document_kind, snapshot)
         # Remember the values of the ops about to be pruned before they are gone.

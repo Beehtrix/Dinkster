@@ -37,7 +37,7 @@ def test_sessions_survive_restart(tmp_path: Path) -> None:
     surviving = first.create(
         scope="team",
         document_id="document",
-        document_kind="image",
+        document_kind="workflow",
         snapshot={"value": 0},
     )
     closed = first.create(scope="team", document_id="closed", snapshot=None)

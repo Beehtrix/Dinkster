@@ -2518,28 +2518,8 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
                 assert (
                     await client.post("/api/jobs", json=body | {"jobId": job, "project": project})
                 ).status == 202
-            board = {
-                "documentId": "board-one",
-                "documentKind": "board",
-                "snapshot": {
-                    "format": "dinkster-board",
-                    "formatVersion": 1,
-                    "lineage": "board-one",
-                    "items": {},
-                    "order": [],
-                },
-            }
-            sessions: dict[str, str] = {}
-            for project in ("film", "other"):
-                response = await client.post(
-                    "/api/sessions", json=board | {"scope": f"shared:board:{project}"}
-                )
-                assert response.status == 201, await response.text()
-                sessions[project] = (await response.json())["sessionId"]
-            socket = await client.ws_connect(f"/api/sessions/{sessions['film']}/events")
-            assert (await socket.receive_json())["type"] == "session"
             preview = await (await client.get("/api/projects/film/removal")).json()
-            assert (preview["runs"], preview["sessions"]) == (2, 1)
+            assert preview["runs"] == 2
             deletion = {"revision": 1}
             if delete_files:
                 deletion.update(
@@ -2556,9 +2536,6 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
                 await cancelling.wait()
                 assert not deleting.done()
                 assert (await client.post("/api/jobs", json=body | {"jobId": "late"})).status == 400
-                assert (
-                    await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
-                ).status == 409
             finally:
                 released.set()
             response = await deleting
@@ -2576,16 +2553,9 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
                 assert result == {"deleted": True}
                 assert (tmp_path / "film" / "output" / "retained.txt").read_bytes() == b"film"
             assert (tmp_path / "other" / "output" / "retained.txt").read_bytes() == b"other"
-            assert await socket.receive_json() == {"type": "session_closed"}
-            await socket.close()
             for job in ("running", "pending"):
                 assert (await client.get(f"/api/jobs/client/{job}")).status == 404
             assert (await client.get("/api/jobs/client/kept")).status == 200
-            assert (await client.get(f"/api/sessions/{sessions['film']}")).status == 404
-            assert (await client.get(f"/api/sessions/{sessions['other']}")).status == 200
-            assert (
-                await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
-            ).status == 404
             assert await (await client.get("/api/projects/film")).json() == {"project": None}
 
     run_scenario(scenario())
@@ -2674,44 +2644,23 @@ def test_pending_project_deletion_never_removes_a_replacement(
     run_scenario(scenario())
 
 
-def test_project_deletion_retires_other_engines_and_cold_boards_even_after_id_reuse(
+def test_project_deletion_retires_other_engines_even_after_id_reuse(
     tmp_path: Path,
 ) -> None:
     from dinkster_server.projects import add_project_routes
 
-    from dinkster.serve import _add_collaboration_routes
-
-    def app(database: str):
+    def app():
         server = create_app(make_engine, SCHEMAS)
         add_project_routes(server, tmp_path / "library", engine_version="test")
-        assert _add_collaboration_routes(server, tmp_path / database)
         return server
 
     async def scenario() -> None:
-        board = {
-            "documentId": "board-one",
-            "documentKind": "board",
-            "snapshot": {
-                "format": "dinkster-board",
-                "formatVersion": 1,
-                "lineage": "board-one",
-                "items": {},
-                "order": [],
-            },
-        }
-        cold_sessions: dict[str, str] = {}
-        async with TestClient(TestServer(app("cold.sqlite"))) as cold:
-            for identifier in ("film", "other"):
-                assert (await cold.post("/api/projects", json={"id": identifier})).status == 200
-                response = await cold.post(
-                    "/api/sessions", json=board | {"scope": f"shared:board:{identifier}"}
-                )
-                assert response.status == 201, await response.text()
-                cold_sessions[identifier] = (await response.json())["sessionId"]
         async with (
-            TestClient(TestServer(app("primary.sqlite"))) as primary,
-            TestClient(TestServer(app("peer.sqlite"))) as peer,
+            TestClient(TestServer(app())) as primary,
+            TestClient(TestServer(app())) as peer,
         ):
+            for identifier in ("film", "other"):
+                assert (await primary.post("/api/projects", json={"id": identifier})).status == 200
             assert (await peer.post("/api/queue/pause")).status == 200
             body = {
                 "clientId": "client",
@@ -2726,30 +2675,14 @@ def test_project_deletion_retires_other_engines_and_cold_boards_even_after_id_re
                         "/api/jobs", json=body | {"jobId": identifier, "project": identifier}
                     )
                 ).status == 202
-            response = await peer.post("/api/sessions", json=board | {"scope": "shared:board:film"})
-            assert response.status == 201, await response.text()
-            session = (await response.json())["sessionId"]
-            socket = await peer.ws_connect(f"/api/sessions/{session}/events")
-            assert (await socket.receive_json())["type"] == "session"
             assert (await primary.delete("/api/projects/film", json={"revision": 1})).status == 200
             assert (await primary.post("/api/projects", json={"id": "film"})).status == 200
-            async with asyncio.timeout(10):
-                assert await socket.receive_json() == {"type": "session_closed"}
-            await socket.close()
-            assert (await peer.get("/api/jobs/client/film")).status == 404
+            deadline = asyncio.get_running_loop().time() + 10
+            while (await peer.get("/api/jobs/client/film")).status != 404:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.05)
             assert (await peer.get("/api/jobs/client/other")).status == 200
-            assert (await peer.get(f"/api/sessions/{session}")).status == 404
             assert (await peer.post("/api/jobs", json=body | {"jobId": "new"})).status == 202
-            async with TestClient(TestServer(app("cold.sqlite"))) as restarted:
-                assert (await restarted.get(f"/api/sessions/{cold_sessions['film']}")).status == 404
-                assert (
-                    await restarted.get(f"/api/sessions/{cold_sessions['other']}")
-                ).status == 200
-                response = await restarted.post(
-                    "/api/sessions", json=board | {"scope": "shared:board:film"}
-                )
-                assert response.status == 201, await response.text()
-                assert (await response.json())["sessionId"] != cold_sessions["film"]
 
     run_scenario(scenario())
 

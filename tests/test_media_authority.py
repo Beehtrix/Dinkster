@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import sqlite3
 import struct
@@ -779,12 +778,12 @@ def test_verified_mount_sources_grant_only_local_bytes(tmp_path: Path) -> None:
                 json={
                     "path": str(root / "foreign.txt"),
                     "project": "default",
-                    "scope": "shared:board:film",
+                    "scope": "shared",
                 },
             )
             assert response.status == 200
             assert (await response.json())["status"] == "resolved"
-            for scope in ("local", "shared:board:film"):
+            for scope in ("local", "shared"):
                 response = await client.get(f"/api/assets/{digest_bytes(foreign)}?scope={scope}")
                 assert response.status == 404
             for data in (scanned, selected):
@@ -792,7 +791,7 @@ def test_verified_mount_sources_grant_only_local_bytes(tmp_path: Path) -> None:
                 response = await client.get(f"/api/assets/{digest}")
                 assert response.status == 200
                 assert await response.read() == data
-                response = await client.get(f"/api/assets/{digest}?scope=shared:board:film")
+                response = await client.get(f"/api/assets/{digest}?scope=shared")
                 assert response.status == 404
             replacement = b"changed bytes require a fresh verified scan"
             (root / "scanned.txt").write_bytes(replacement)
@@ -1867,7 +1866,6 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
         b = {"Authorization": "Bearer b"}
         try:
             for media_type in (
-                "application/x-dinkster-board+json",
                 "application/x-dinkster-workflow+json",
                 "application/octet-stream",
             ):
@@ -1922,16 +1920,11 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(
-    "document_kind", ("board", "board card value", "image", "workflow", "workflow value source")
-)
+@pytest.mark.parametrize("document_kind", ("workflow", "workflow value source"))
 def test_shared_documents_admit_only_exact_scope_asset_grants(
     tmp_path: Path, document_kind: str
 ) -> None:
     from copy import deepcopy
-
-    from tests.test_collab import board_snapshot
-    from tests.test_image_document_adoption import _document
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write", "sessions:read", "sessions:write"})
@@ -1948,16 +1941,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         Image.new("RGBA", (2, 1), (11, 57, 133, 255)).save(image, "PNG")
         data = image.getvalue()
         digest = digest_bytes(data)
-        media = {"picture": data, "video": _mp4(), "sound": _wav()}
-        board = board_snapshot()
-        for item in board["items"].values():
-            if "asset" in item:
-                item["asset"]["digest"] = digest_bytes(media[item["kind"]])
-        image_document = _document(data, digest)
-        empty_image = {**image_document, "layers": {}, "rootLayerIds": [], "resources": {}}
         metadata = {"digest": digest_bytes(b"opaque metadata, not an asset reference")}
-        board["items"]["picture"]["asset"]["origin"] = metadata
-        image_document["extensions"] = {"example": metadata}
         empty_workflow = {
             "format": "dinkster-workflow",
             "formatVersion": 1,
@@ -1983,25 +1967,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         source_workflow["graphs"]["main"]["valueSources"] = {
             "shared": {"value": [{"nested": {"digest": digest, "name": "image.png"}}]}
         }
-        card_board = {
-            **board,
-            "items": {
-                "card": {
-                    "id": "card",
-                    "kind": "workflow",
-                    "name": "Card",
-                    "source": {"kind": "library", "recordId": "saved-workflow"},
-                    "values": {"image": {"nested": [{"digest": digest, "name": "image.png"}]}},
-                    "rect": {"x": 0, "y": 0, "width": 340, "height": 240},
-                }
-            },
-            "order": ["card"],
-        }
-        empty_board = {**board, "items": {}, "order": []}
         cases = (
-            ("board", "board", "board-one", board, empty_board),
-            ("board card value", "board", "board-one", card_board, empty_board),
-            ("image", "image", "lineage-1", image_document, empty_image),
             ("workflow", "workflow", "workflow-one", workflow, empty_workflow),
             ("workflow value source", "workflow", "workflow-two", source_workflow, empty_workflow),
         )
@@ -2010,33 +1976,8 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
             return {"Authorization": f"Bearer {token}"}
 
         try:
-            if document_kind == "image":
-                inline = deepcopy(image_document)
-                inline["formatVersion"] = 2
-                resources = cast("dict[str, dict[str, object]]", inline["resources"])
-                resources["r0"]["inline"] = base64.b64encode(data).decode("ascii")
-                created = await client.post(
-                    "/api/sessions",
-                    json={
-                        "scope": "a",
-                        "documentKind": "image",
-                        "documentId": "lineage-1",
-                        "snapshot": inline,
-                    },
-                    headers=headers("writer"),
-                )
-                assert created.status == 201, await created.text()
-            for payload in media.values():
-                upload = await client.post(
-                    "/api/assets?scope=a", data=payload, headers=headers("a")
-                )
-                assert upload.status == 201
-            if document_kind == "board":
-                for payload in (data, media["video"]):
-                    upload = await client.post(
-                        "/api/assets?scope=b", data=payload, headers=headers("b")
-                    )
-                    assert upload.status == 201
+            upload = await client.post("/api/assets?scope=a", data=data, headers=headers("a"))
+            assert upload.status == 201
             for case, kind, identity, document, empty in cases:
                 if case != document_kind:
                     continue
@@ -2089,27 +2030,20 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                     json={"revision": 1, "document": document},
                     headers=headers("b"),
                 )
-                assert checkpoint.status == (400 if kind == "board" else 404), (
-                    await checkpoint.text()
-                )
+                assert checkpoint.status == 404, await checkpoint.text()
                 snapshot = await client.get(path + "/snapshot", headers=headers("b"))
                 assert await snapshot.json() == {"revision": 0, "document": empty}
                 # Independently supplied bytes authorize the same reference in B, not A's identity.
-                payload = media["sound"] if document_kind == "board" else data
-                upload = await client.post(
-                    "/api/assets?scope=b", data=payload, headers=headers("b")
-                )
+                upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
                 op["baseRevision"] = 1
                 op["opId"] = "granted"
                 accepted = await client.post(path + "/ops", json=op, headers=headers("b"))
                 assert accepted.status == 200, await accepted.text()
-                # Remove authority out of band so even a matching Board checkpoint
-                # must recheck the grant rather than rely on append admission.
                 with sqlite3.connect(tmp_path / "library.sqlite") as connection:
                     connection.execute(
                         "DELETE FROM media_grants WHERE scope = ? AND digest = ?",
-                        ("b", digest_bytes(payload)),
+                        ("b", digest_bytes(data)),
                     )
                 checkpoint = await client.put(
                     path + "/snapshot",
@@ -2122,9 +2056,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 assert await snapshot.json() == {"revision": 0, "document": empty}
                 operations = await client.get(path + "/ops?after=0", headers=headers("b"))
                 assert [item["revision"] for item in (await operations.json())["ops"]] == [1, 2]
-                upload = await client.post(
-                    "/api/assets?scope=b", data=payload, headers=headers("b")
-                )
+                upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
                 checkpoint = await client.put(
                     path + "/snapshot",

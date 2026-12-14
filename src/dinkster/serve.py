@@ -48,7 +48,6 @@ import tomllib
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -127,7 +126,6 @@ from dinkster_server import (
     write_node_table_record,
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
-from dinkster_server.image_document import InvalidDocument, validate_document
 from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
 from dinkster_server.workflow_facts import is_node_number, number_write_refusal
 from dinkster_values import MEBIBYTE
@@ -193,24 +191,8 @@ _SERVING_PYTHON_ENV = "DINKSTER_SERVING_PYTHON"
 _PACK_VENV_LOCK_TIMEOUT = 600.0
 
 
-def _validate_collaboration_snapshot(
-    document_kind: str, document_id: str, snapshot: object
-) -> str | None:
-    if document_kind in ("workflow", "board"):
-        return None
-    try:
-        validate_document(snapshot)
-    except InvalidDocument as error:
-        return f"snapshot is not a valid ImageDocument: {error}"
-    if not isinstance(snapshot, dict) or snapshot.get("lineage") != document_id:
-        return "ImageDocument lineage must match documentId"
-    return None
-
-
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
     """Ask the optional collaboration package to register its server extension."""
-    from dinkster_server.projects import PROJECT_SESSIONS_KEY, PROJECTS_KEY, project_is_deleting
-
     try:
         collab = importlib.import_module("dinkster_collab")
     except ModuleNotFoundError as error:
@@ -234,59 +216,31 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
 
     def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
-        if scope.startswith("shared:board:"):
-            identifier = scope.removeprefix("shared:board:")
-            if project_is_deleting(app, identifier):
-                raise web.HTTPConflict(text="project deletion is in progress")
-            helper = app.get(PROJECTS_KEY)
-            if helper is not None:
-                project = helper.sync.call("projects.get", id=identifier)["project"]
-                if project is None or cast("dict[str, object]", project)["deleted"]:
-                    raise web.HTTPNotFound(text="project is unavailable")
-        if not isinstance(document, dict):
+        if not isinstance(document, dict) or kind != "workflow":
             return
         document = cast("dict[str, object]", document)
-        # Direct media descriptors; nested fields such as a Board asset's origin are metadata.
-        pending: list[object] = []
-        # Input values, searched at any depth for asset literals.
         values: list[object] = []
-        if kind == "board":
-            items = cast("dict[str, dict[str, object]]", document["items"])
-            pending.extend(item["asset"] for item in items.values() if "asset" in item)
-            for item in items.values():
-                card_values = item.get("values")
-                if isinstance(card_values, dict):
-                    values.extend(cast("dict[str, object]", card_values).values())
-        elif kind == "image":
-            resources = cast("dict[str, dict[str, object]]", document["resources"])
-            pending.extend(resource for resource in resources.values() if "inline" not in resource)
-        elif kind == "workflow":
-            graphs = document.get("graphs")
-            if isinstance(graphs, dict):
-                # The same semantic values derive_workflow_requirements collects:
-                # node values and shared value sources, never view or extension data.
-                for graph in cast("dict[str, object]", graphs).values():
-                    if not isinstance(graph, dict):
-                        continue
-                    graph = cast("dict[str, object]", graph)
-                    nodes = graph.get("nodes")
-                    if isinstance(nodes, dict):
-                        for node in cast("dict[str, object]", nodes).values():
-                            if isinstance(node, dict):
-                                node_values = cast("dict[str, object]", node).get("values")
-                                if isinstance(node_values, dict):
-                                    values.extend(cast("dict[str, object]", node_values).values())
-                    sources = graph.get("valueSources")
-                    if isinstance(sources, dict):
-                        for source in cast("dict[str, object]", sources).values():
-                            if isinstance(source, dict) and "value" in source:
-                                values.append(cast("dict[str, object]", source)["value"])
+        graphs = document.get("graphs")
+        if isinstance(graphs, dict):
+            # The same semantic values derive_workflow_requirements collects:
+            # node values and shared value sources, never view or extension data.
+            for graph in cast("dict[str, object]", graphs).values():
+                if not isinstance(graph, dict):
+                    continue
+                graph = cast("dict[str, object]", graph)
+                nodes = graph.get("nodes")
+                if isinstance(nodes, dict):
+                    for node in cast("dict[str, object]", nodes).values():
+                        if isinstance(node, dict):
+                            node_values = cast("dict[str, object]", node).get("values")
+                            if isinstance(node_values, dict):
+                                values.extend(cast("dict[str, object]", node_values).values())
+                sources = graph.get("valueSources")
+                if isinstance(sources, dict):
+                    for source in cast("dict[str, object]", sources).values():
+                        if isinstance(source, dict) and "value" in source:
+                            values.append(cast("dict[str, object]", source)["value"])
         digests: set[str] = set()
-        for value in pending:
-            if isinstance(value, dict):
-                digest = cast("dict[str, object]", value).get("digest")
-                if isinstance(digest, str) and is_digest(digest):
-                    digests.add(digest)
         while values:
             value = values.pop()
             if isinstance(value, dict):
@@ -312,54 +266,11 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
     collab.install_session_extension(
         app,
         database=database,
-        snapshot_validator=_validate_collaboration_snapshot,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
         write_check=NumberLimits(),
         document_admission=admit_document,
     )
-
-    class BoardSessions:
-        def count(self, identifier: str) -> int:
-            return len(app[collab.SESSIONS_KEY].sessions(f"shared:board:{identifier}"))
-
-        async def close(self, identifier: str) -> None:
-            await collab.close_scope(app, f"shared:board:{identifier}")
-
-        async def prune(self) -> None:
-            helper = app.get(PROJECTS_KEY)
-            if helper is None:
-                return
-            scopes = {
-                session.scope
-                for session in app[collab.SESSIONS_KEY].sessions()
-                if session.scope.startswith("shared:board:")
-            }
-            for scope in scopes:
-                project = helper.sync.call("projects.get", id=scope.removeprefix("shared:board:"))[
-                    "project"
-                ]
-                if project is None:
-                    await collab.close_scope(app, scope)
-                else:
-                    created = cast("dict[str, object]", project)["created"]
-                    await collab.close_scope(
-                        app,
-                        scope,
-                        created_before=datetime.fromisoformat(cast(str, created)).timestamp(),
-                    )
-
-    app[PROJECT_SESSIONS_KEY] = BoardSessions()
-
-    @web.middleware
-    async def check_board_projects(
-        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
-    ) -> web.StreamResponse:
-        if request.path.startswith("/api/sessions"):
-            await app[PROJECT_SESSIONS_KEY].prune()
-        return await handler(request)
-
-    app.middlewares.append(check_board_projects)
     return True
 
 

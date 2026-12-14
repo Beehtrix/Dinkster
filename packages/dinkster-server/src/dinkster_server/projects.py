@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LibraryRecord
@@ -23,17 +23,6 @@ PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", Asyn
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
 INSTALLATION_ENVIRONMENTS_KEY: web.AppKey[frozenset[str]] = web.AppKey("installation_environments")
 _DELETING_PROJECTS_KEY: web.AppKey[set[str]] = web.AppKey("deleting_projects")
-
-
-class ProjectSessions(Protocol):
-    def count(self, identifier: str) -> int: ...
-
-    async def close(self, identifier: str) -> None: ...
-
-    async def prune(self) -> None: ...
-
-
-PROJECT_SESSIONS_KEY: web.AppKey[ProjectSessions] = web.AppKey("project_sessions")
 
 
 def project_is_deleting(app: web.Application, identifier: object) -> bool:
@@ -326,8 +315,6 @@ async def project_request(request: web.Request) -> web.Response:
                 job.project == identifier and job.state in ("queued", "running")
                 for job in request.app[STATE_KEY].queue.jobs()
             )
-            sessions = request.app.get(PROJECT_SESSIONS_KEY)
-            result["sessions"] = sessions.count(identifier) if sessions is not None else 0
             return web.json_response(result, headers={"Cache-Control": "no-store"})
         if route.endswith("/outputs"):
             assert identifier is not None
@@ -372,9 +359,6 @@ async def project_request(request: web.Request) -> web.Response:
                 state = request.app[STATE_KEY]
                 await state.queue.remove_project(identifier)
                 state.prune_job_state()
-                sessions = request.app.get(PROJECT_SESSIONS_KEY)
-                if sessions is not None:
-                    await sessions.close(identifier)
                 return web.json_response(await client.call(operation, **arguments))
             finally:
                 deleting.discard(identifier)
@@ -433,9 +417,6 @@ def add_project_routes(
                     else None,
                 )
                 app[STATE_KEY].prune_job_state()
-            sessions = app.get(PROJECT_SESSIONS_KEY)
-            if sessions is not None and any(item["kind"] == "project" for item in items):
-                await sessions.prune()
             # Working-reference publications do not change a library view. No
             # record identities or scope details cross the broadcast; subscribers
             # refetch through their authorized HTTP routes.
@@ -492,9 +473,6 @@ def add_project_routes(
                 )
             app[PROJECTS_KEY] = client
             app[ACTIVE_ENVIRONMENT_KEY] = environment
-            sessions = app.get(PROJECT_SESSIONS_KEY)
-            if sessions is not None:
-                await sessions.prune()
             cursor = cast(int, (await client.call("changes.head"))["cursor"])
             relay = asyncio.create_task(relay_changes(client, cursor))
             yield

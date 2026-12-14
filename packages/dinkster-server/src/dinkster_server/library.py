@@ -2117,8 +2117,7 @@ async def handle_library_create(request: web.Request) -> web.Response:
             return _json_error(409, "image document must be adopted before it enters the library")
         project = (
             await workflow_project(request, body | {"scope": scope})
-            if media_type
-            in {"application/x-dinkster-workflow+json", "application/x-dinkster-board+json"}
+            if media_type == "application/x-dinkster-workflow+json"
             else None
         )
         if project is None and "project" in body:

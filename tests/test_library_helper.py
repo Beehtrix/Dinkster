@@ -1652,11 +1652,11 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(
             assert list(database.iterdump()) == before
 
 
-@pytest.mark.parametrize("kind", ("workflow", "board"))
 def test_document_names_are_unique_per_project_without_renaming_existing_duplicates(
-    tmp_path: Path, kind: str
+    tmp_path: Path,
 ) -> None:
-    media_type = f"application/x-dinkster-{kind}+json"
+    kind = "workflow"
+    media_type = "application/x-dinkster-workflow+json"
     record = {"name": "Untitled", "digest": "blake3:" + "ab" * 32, "mediaType": media_type}
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
         first.call("projects.register", id="other")
@@ -5493,21 +5493,20 @@ def test_project_registration_allocates_known_folders_and_retains_them(
             )["record"],
         )
         saved_ids: list[object] = []
-        for kind in ("workflow", "board"):
-            record = cast(
-                "dict[str, object]",
-                helper.call(
-                    "records.create",
-                    scope="local",
-                    project="film",
-                    record={
-                        "name": kind,
-                        "digest": "blake3:" + "ab" * 32,
-                        "mediaType": f"application/x-dinkster-{kind}+json",
-                    },
-                )["record"],
-            )
-            saved_ids.append(record["id"])
+        record = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                project="film",
+                record={
+                    "name": "workflow",
+                    "digest": "blake3:" + "ab" * 32,
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )["record"],
+        )
+        saved_ids.append(record["id"])
         for identifier in ("film", "portraits"):
             helper.call(
                 "history.append",
@@ -5527,7 +5526,7 @@ def test_project_registration_allocates_known_folders_and_retains_them(
                 | {"assetDigests": []},
             )
         preview = helper.call("projects.removal", id="film")
-        assert (preview["workflows"], preview["boards"], preview["history"]) == (1, 1, 1)
+        assert (preview["workflows"], preview["history"]) == (1, 1)
         assert {
             row["id"]
             for row in cast("list[dict[str, object]]", preview["folders"])
