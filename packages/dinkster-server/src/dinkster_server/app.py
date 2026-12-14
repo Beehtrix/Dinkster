@@ -3701,6 +3701,13 @@ async def handle_submit(request: web.Request) -> web.Response:
             acquired_kinds=acquired_kinds,
             model_kinds={digest: kind for digest, (_name, kind) in models.items()},
         )
+        if (
+            machine_access_enabled(request)
+            and "see-machine-details" not in principal_for(request).machine_permissions
+        ):
+            for entry in plan:
+                if entry.get("status") == "failed" and entry.get("detail"):
+                    entry["detail"] = "Asset acquisition failed."
         announce_asset_kinds(request.app, acquired_kinds)
         return plan
 

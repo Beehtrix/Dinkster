@@ -541,6 +541,7 @@ async def make_asset_client(
     authenticator: Authenticator | None = None,
     forwarded_by: bytes | None = None,
     asset_needs: Mapping[str, AssetNeed] | None = None,
+    pack_assets: PackAssetCatalog | None = None,
 ) -> tuple[TestClient, ServerLibrary]:
     vault = AssetVault(tmp_path / "vault")
     library = ServerLibrary(
@@ -550,6 +551,7 @@ async def make_asset_client(
         resolver=resolver or mounts,
         local_resolver=mounts,
         asset_needs=asset_needs or {},
+        pack_assets=pack_assets,
     )
 
     def make_engine(on_event: EventListener | None = None) -> Engine:
@@ -1186,6 +1188,104 @@ def test_submit_with_consent_acquires_and_runs(tmp_path: Path) -> None:
         finally:
             await client.close()
             await host.close()
+
+    run_scenario(scenario())
+
+
+def test_submission_acquisition_diagnostics_respect_machine_details(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        pack_root = tmp_path / "starter"
+        pack_root.mkdir()
+        source = pack_root / "model.bin"
+        source.write_bytes(MODEL_BYTES)
+        catalog = PackAssetCatalog()
+        catalog.replace_all(
+            [
+                (
+                    "starter",
+                    pack_root,
+                    [
+                        DeclaredAsset(
+                            id="model",
+                            need=AssetNeed(
+                                name="model.bin",
+                                digest=MODEL_DIGEST,
+                                sources=(PackagedSource(pack="starter", path="model.bin"),),
+                            ),
+                        )
+                    ],
+                )
+            ]
+        )
+        signer = Ed25519PrivateKey.generate()
+        client, library = await make_asset_client(
+            tmp_path, pack_assets=catalog, forwarded_by=signer.public_key().public_bytes_raw()
+        )
+
+        def headers(
+            method: str, path: str, *, managed: bool = True, details: bool = False
+        ) -> dict[str, str]:
+            return {
+                CALLER_HEADER: sign_caller(
+                    signer,
+                    Principal(
+                        "runner",
+                        {"local": frozenset({"assets:read", "jobs:submit", "jobs:read"})},
+                        machine_permissions=frozenset({"see-machine-details"})
+                        if details
+                        else frozenset(),
+                    ),
+                    method=method,
+                    target=path,
+                    local_to_machine=False,
+                    machine_access_enabled=managed,
+                )
+            }
+
+        obstruction = library.vault.root / MODEL_DIGEST.split(":")[1][:2]
+        obstruction.write_bytes(b"not a directory")
+        body = submit_body(asset_graph())
+        try:
+            response = await client.post(
+                "/api/jobs", json=body, headers=headers("POST", "/api/jobs")
+            )
+            assert response.status == 409, await response.text()
+            assert (await response.json())["assets"][0]["status"] == "missing"
+            assert not (library.vault.root / ".upload-observations").exists()
+            body["acquireAssets"] = [MODEL_DIGEST]
+            for managed, details in ((True, False), (True, True), (True, False), (False, False)):
+                response = await client.post(
+                    "/api/jobs",
+                    json=body,
+                    headers=headers("POST", "/api/jobs", managed=managed, details=details),
+                )
+                assert response.status == 409, await response.text()
+                (entry,) = (await response.json())["assets"]
+                assert entry["status"] == "failed"
+                assert entry["digest"] == MODEL_DIGEST
+                assert entry["packagedFrom"] == ["starter"]
+                assert entry["sources"] == []
+                assert (str(obstruction) in entry["detail"]) is (details or not managed)
+                if managed and not details:
+                    assert str(tmp_path) not in json.dumps(entry)
+                    assert entry["detail"] == "Asset acquisition failed."
+                assert obstruction.read_bytes() == b"not a directory"
+                assert source.read_bytes() == MODEL_BYTES
+                assert not library.store.has_asset_grant("local", MODEL_DIGEST)
+            obstruction.unlink()
+            response = await client.post(
+                "/api/jobs", json=body, headers=headers("POST", "/api/jobs")
+            )
+            assert response.status == 202, await response.text()
+            status = await wait_terminal(client, headers=headers("GET", "/api/jobs/c1/j1"))
+            assert status["state"] == "completed"
+            acquired = library.vault.resolve(MODEL_DIGEST)
+            assert acquired is not None and acquired.read_bytes() == MODEL_BYTES
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 
