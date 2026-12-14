@@ -60,6 +60,8 @@ def trim_window(
     start_time: object,
     duration: object,
     strict_duration: object = False,
+    *,
+    check_bounds: bool = True,
 ) -> tuple[Fraction, Fraction | None]:
     """Resolve a trim against the current clip, never against discarded frames."""
     start = seconds(start_time, "start_time")
@@ -76,10 +78,10 @@ def trim_window(
     if start < 0:
         start = max(Fraction(0), current_duration + start)
     available = max(Fraction(0), current_duration - start)
-    if strict_duration and length > available:
+    if check_bounds and strict_duration and length > available:
         raise ValueError(f"requested duration {length} exceeds available duration {available}")
     selected = min(length, available) if length else available
-    if selected <= 0:
+    if check_bounds and selected <= 0:
         raise ValueError("video trim contains no frames")
     return start, selected
 
@@ -156,7 +158,7 @@ def scale_geometry(
 
 
 def frame_window(
-    count: int, rate: Fraction, params: Mapping[str, object]
+    count: int, rate: Fraction, params: Mapping[str, object], *, check_bounds: bool = True
 ) -> tuple[Sequence[int], Fraction, Fraction, Fraction]:
     """Select source frame indices and their presentation rate without decoding."""
     if set(params) - {"start_frame", "frame_count", "fps", "pick"}:
@@ -168,8 +170,8 @@ def frame_window(
     available = math.ceil(Fraction(count) * target / rate)
     start = integer(params.get("start_frame", 0), "start frame", 0)
     requested = integer(params.get("frame_count", 0), "frame count", 0)
-    length = min(requested or available, available - start)
-    if length <= 0:
+    length = max(0, min(requested or available, available - start))
+    if check_bounds and length == 0:
         raise ValueError("video window contains no frames")
     pick = mapping(params.get("pick", {"kind": "every-nth", "nth": 1}), "pick")
     kind = pick.get("kind", "every-nth")
@@ -195,7 +197,7 @@ def frame_window(
             indices = sorted(
                 np.random.RandomState(seed).choice(length, size=size, replace=False).tolist()
             )
-        selected_rate = target * size / length
+        selected_rate = target * size / length if length else target
     else:
         raise ValueError("pick must be every-nth, evenly-spaced or random")
     source_indices = [min(count - 1, math.floor((start + i) * rate / target)) for i in indices]
@@ -440,6 +442,7 @@ def effective_video_facts(
                 params.get("start_time", 0),
                 params.get("duration", 0),
                 edit.get("strict_duration", False),
+                check_bounds=exact_duration,
             )
             count = math.ceil(length * rate) if length is not None and rate else None
             count_kind = "estimated" if count is not None else "unknown"
@@ -555,11 +558,16 @@ def effective_video_facts(
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")
-            indices, rate, _, _ = frame_window(cast(int, count), rate, mapping(edit[op], "frames"))
+            params = mapping(edit[op], "frames")
+            # An estimate may undercount, but it must not grow to satisfy a request.
+            indices, rate, _, _ = frame_window(
+                cast(int, count), rate, params, check_bounds=count_kind == "header"
+            )
             count = len(indices)
             length = Fraction(count) / rate
             constant_rate = True
-            exact_duration = True
+            # Ordinal windows over estimates need decoded counts before validating trims.
+            exact_duration = count_kind == "header"
         else:
             clips = edit[op]
             if (

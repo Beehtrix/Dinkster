@@ -68,10 +68,14 @@ fails the invocation honestly instead of silently reserving zero.
 
 @runtime_checkable
 class ReservationService(Protocol):
-    """Admission for a batch of reservation requests, held as one lease."""
+    """Admission for a batch of reservation requests, held as one lease.
+
+    With wait=False, shed available consumers but fail rather than waiting
+    for outstanding leases. Use this while earlier allocations remain live.
+    """
 
     def reserve(
-        self, requests: Sequence[ReservationRequest]
+        self, requests: Sequence[ReservationRequest], *, wait: bool = True
     ) -> AbstractAsyncContextManager[None]: ...
 
 
@@ -80,8 +84,8 @@ class GovernorReservationService:
 
     Duplicate residency classes are merged (one governor reservation per
     class), and classes are acquired in sorted order - the same total-order
-    discipline the engine's admission lanes use, so two multi-class
-    reservations can never deadlock each other.
+    discipline the engine's admission lanes use. Nested batches must use
+    wait=False so a later batch never waits for its caller's earlier lease.
     """
 
     def __init__(self, governor: MemoryGovernor, *, timeout: float | None = None) -> None:
@@ -89,13 +93,17 @@ class GovernorReservationService:
         self._timeout = timeout
 
     @asynccontextmanager
-    async def reserve(self, requests: Sequence[ReservationRequest]) -> AsyncGenerator[None]:
+    async def reserve(
+        self, requests: Sequence[ReservationRequest], *, wait: bool = True
+    ) -> AsyncGenerator[None]:
         merged: dict[str, int] = {}
         for request in requests:
             merged[request.residency] = merged.get(request.residency, 0) + request.nbytes
         async with AsyncExitStack() as stack:
             for residency in sorted(merged):
                 await stack.enter_async_context(
-                    self._governor.reserve(residency, merged[residency], timeout=self._timeout)
+                    self._governor.reserve(
+                        residency, merged[residency], timeout=self._timeout if wait else 0
+                    )
                 )
             yield

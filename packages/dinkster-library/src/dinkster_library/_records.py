@@ -984,10 +984,15 @@ class Records:
                     if field not in patch or patch[field] is None:
                         continue
                     nested = object_value(patch[field], field)
-                    if set(nested) - required:
+                    allowed = required | {"displayName"} if field == "accountProject" else required
+                    if set(nested) - allowed:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     previous = document.get(field)
                     base = object_value(previous, field) if previous else {}
+                    if field == "accountProject" and any(
+                        nested.get(key, base.get(key)) != base.get(key) for key in required
+                    ):
+                        base = {key: value for key, value in base.items() if key != "displayName"}
                     if field == "environment" and nested.get("id", base.get("id")) != base.get(
                         "id"
                     ):
@@ -1008,6 +1013,13 @@ class Records:
                         )
                     else:
                         valid = all(isinstance(value, str) and value for value in nested.values())
+                        name = merged.get("displayName")
+                        valid = valid and (
+                            name is None
+                            or isinstance(name, str)
+                            and bool(name.strip())
+                            and len(name) <= 2048
+                        )
                     if not valid:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     patch[field] = merged

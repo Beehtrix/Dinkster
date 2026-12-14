@@ -325,6 +325,7 @@ from dinkster_values import (
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
+    VIDEO_TYPE,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
@@ -672,6 +673,7 @@ def job_to_wire(
         "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
+        "imageStorageFloat16": job.image_storage_float16,
     }
     if job.execution is not None:
         wire["extensionSnapshotDigest"] = job.execution.extension_snapshot_digest
@@ -1329,7 +1331,7 @@ class ServerState:
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
         self.leases = LeaseBroker(governor) if governor is not None else None
-        self.engine = make_engine(self._on_engine_event)
+        self.engine = make_engine(self.on_engine_event)
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -2167,7 +2169,7 @@ class ServerState:
             _, evicted = self._rendition_cache.popitem(last=False)
             self._rendition_cache_bytes -= len(evicted.data)
 
-    def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
+    def on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
             data = event.detail.get("data")
             if isinstance(data, Mapping) and not self.progress_throttle.admit(
@@ -3601,6 +3603,9 @@ async def handle_submit(request: web.Request) -> web.Response:
     cache_enabled = body.get("cacheEnabled", True)
     if type(cache_enabled) is not bool:
         raise _bad_request("'cacheEnabled' must be a boolean")
+    image_storage_float16 = body.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise _bad_request("'imageStorageFloat16' must be a boolean")
     try:
         submitted_attention = (
             attention_policy_config_from_wire(body["attention"]) if "attention" in body else None
@@ -3771,6 +3776,8 @@ async def handle_submit(request: web.Request) -> web.Response:
         )
     if not cache_enabled:
         fingerprint_payload["cacheEnabled"] = False
+    if image_storage_float16:
+        fingerprint_payload["imageStorageFloat16"] = True
     fingerprint = hashlib.sha256(
         json.dumps(
             fingerprint_payload,
@@ -4156,6 +4163,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 cache_enabled=cache_enabled,
                 automatic=automatic,
                 corrected=corrected,
+                image_storage_float16=image_storage_float16,
             )
         except JobGraphAdmissionError as exc:
             return web.json_response(
@@ -4405,6 +4413,27 @@ async def handle_value(request: web.Request) -> web.Response:
             )
         if values:
             raw_parameters[name] = values[0]
+
+    def unavailable(error: RenditionUnavailable) -> web.Response:
+        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
+            state.on_engine_event(
+                EngineEvent(
+                    "node_event",
+                    job.run_id,
+                    node_id,
+                    {
+                        "name": "log",
+                        "data": {
+                            "level": "info",
+                            "logOnly": True,
+                            "ts": time.time(),
+                            "message": f"Video preview {output_id}{element_path}: {error}",
+                        },
+                    },
+                )
+            )
+        return _rendition_problem(404, "rendition_unavailable", str(error))
+
     try:
         _mime, normalized_parameters = await registry.resolve_rendition(
             spec,
@@ -4414,7 +4443,7 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     # Immutable responses require the version in the URL; ETag alone cannot
     # rotate a fresh immutable cache entry. Kind/default aliases revalidate.
     etag_value = spec.cache_key(value.fingerprint, normalized_parameters)
@@ -4529,7 +4558,7 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     except (AssetError, InvalidDocument):
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     except UnresolvablePayload:

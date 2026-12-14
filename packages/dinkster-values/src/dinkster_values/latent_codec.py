@@ -10,6 +10,7 @@ import math
 import re
 import struct
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -491,13 +492,17 @@ def validate_latent_encoded(
 
 
 def latent_meta(value: object) -> Mapping[str, object]:
-    """The size of a latent's samples, so clients can state it without the payload."""
+    """Sample size and explicit kind/packing, without opening the payload."""
     if not isinstance(value, Mapping):
         return {}
-    shape = getattr(cast("Mapping[str, object]", value).get("samples"), "shape", None)
+    latent = cast("Mapping[str, object]", value)
+    shape = getattr(latent.get("samples"), "shape", None)
     if shape is None:
         return {}
-    return {"shape": [int(n) for n in shape]}
+    meta: dict[str, object] = {"shape": [int(n) for n in shape]}
+    if "description" in latent:
+        meta["description"] = deepcopy(latent["description"])
+    return meta
 
 
 def latent_fingerprint(type_id: str) -> Callable[[object], str]:

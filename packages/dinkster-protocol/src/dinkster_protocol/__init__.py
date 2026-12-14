@@ -501,6 +501,10 @@ class Invocation:
     media_sources: tuple[MediaSourceAuthority, ...] = ()
     """Exact current-run media authorities. They are execution data only and
     deliberately do not participate in graph, schema, or cache identity."""
+    preserve_image_precision: bool = False
+    """An upstream precision requirement shared with the invocation's cache identity."""
+    image_storage_float16: bool = False
+    """Workflow opt-in to reduced image storage, never reduced node computation."""
     saved_file_previews_enabled: bool = False
     """Host permission for lazy optional saved-file preview encoding."""
     preview_mode: PreviewMode = "off"
@@ -542,6 +546,10 @@ class Invocation:
             raise ValueError("Invocation.job_ref must be a non-empty string when present")
         if type(self.attempt_id) is not int or self.attempt_id < 1:
             raise ValueError("Invocation.attempt_id must be a positive integer")
+        if type(self.preserve_image_precision) is not bool:
+            raise ValueError("Invocation.preserve_image_precision must be a boolean")
+        if type(self.image_storage_float16) is not bool:
+            raise ValueError("Invocation.image_storage_float16 must be a boolean")
         validate_preview_mode(self.preview_mode)
         validate_preview_animation(self.preview_animation)
         if len(set(self.connected_undemanded_inputs)) != len(self.connected_undemanded_inputs):

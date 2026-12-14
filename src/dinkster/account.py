@@ -679,9 +679,15 @@ class AccountSession:
 
     def project_link(self, project_id: str) -> dict[str, str] | None:
         project = str(UUID(project_id))
-        if not any(str(UUID(str(row.get("id", "")))) == project for row in self.projects()):
-            return None
-        return {"issuer": self.services.identity_base, "id": project}
+        for row in self.projects():
+            if str(UUID(str(row.get("id", "")))) != project:
+                continue
+            link = {"issuer": self.services.identity_base, "id": project}
+            name = row.get("display_name")
+            if isinstance(name, str) and name.strip() and len(name) <= 2048:
+                link["displayName"] = name.strip()
+            return link
+        return None
 
     def migrate_project_link(
         self, library: LibraryClient, *, library_root: Path, environment: str
@@ -780,7 +786,10 @@ class AccountSession:
             path.unlink(missing_ok=True)
             if link is None:
                 return
-            if set(link) != {"issuer", "id"} or link["issuer"] != self.services.identity_base:
+            if (
+                set(link) not in ({"issuer", "id"}, {"issuer", "id", "displayName"})
+                or link["issuer"] != self.services.identity_base
+            ):
                 raise AccountError("Project account issuer does not match the configured service")
             project = str(UUID(_text(link, "id")))
             state = self._read()

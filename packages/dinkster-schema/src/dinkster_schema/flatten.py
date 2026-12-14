@@ -1264,6 +1264,8 @@ class _Flattener:
                 tooltip=choice.tooltip,
                 label=choice.label,
                 accepts_edits=choice.accepts_edits,
+                preserve_precision=choice.preserve_precision,
+                allow_rounding_when=choice.allow_rounding_when,
             )
             self.flat.inputs.append(spec)
             self.flat.sites.append(InputSite(spec, tuple(self.frames)))
@@ -1300,6 +1302,8 @@ class _Flattener:
             tooltip=choice.tooltip,
             label=choice.label,
             accepts_edits=choice.accepts_edits or variant.accepts_edits,
+            preserve_precision=choice.preserve_precision,
+            allow_rounding_when=choice.allow_rounding_when,
         )
         self.flat.inputs.append(spec)
         self.flat.sites.append(InputSite(spec, tuple(self.frames)))

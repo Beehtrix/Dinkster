@@ -1631,6 +1631,10 @@ class Input:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
+    preserve_precision: bool = True
+    allow_rounding_when: Mapping[str, tuple[str | int | float | bool | None, ...]] = field(
+        default_factory=dict[str, tuple[str | int | float | bool | None, ...]]
+    )
     pin: bool = True
     on_edit: tuple[Step, ...] = ()
     after_run: AfterRunMode | None = None
@@ -1705,6 +1709,10 @@ class Input:
     one value. An atom type id instead of True admits lists of that type,
     without changing the scalar input or its widget. The node consumes the
     unchanged envelope; this never requests repeated execution or scalar wrapping.
+
+    ``allow_rounding_when`` relaxes ``preserve_precision`` only when every
+    named sibling setting is a known scalar matching one of its listed values
+    before upstream execution. Linked or unresolved settings keep precision.
 
     ``on_absent`` is what happens when this input's *linked* value arrives absent
     (DESIGN 3.15). Applied by the engine before invocation - node code never
@@ -1833,6 +1841,10 @@ class Input:
             raise ValueError(
                 f"input {self.id}: accepts_list must be a bool or an atom type id on a scalar input"
             )
+        validate_input_precision(self.id, self.preserve_precision, self.allow_rounding_when)
+        object.__setattr__(
+            self, "allow_rounding_when", MappingProxyType(dict(self.allow_rounding_when))
+        )
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)
@@ -2128,6 +2140,8 @@ class Output:
     """Pre-run media facts over held inputs, never execution values or cache identity."""
     own_row: bool = False
     """Keep this output at its declared position on a row without an input."""
+    preserve_precision: bool = True
+    """Unknown outputs keep their precision; display-image producers may opt into compaction."""
 
     def __post_init__(self) -> None:
         from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
@@ -2145,6 +2159,8 @@ class Output:
             if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
                 raise ValueError(f"output {self.id}: media facts need formulas without fallbacks")
         object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
+        if type(self.preserve_precision) is not bool:
+            raise ValueError(f"output {self.id}: preserve_precision must be a bool")
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
         if type(self.own_row) is not bool:
@@ -2247,6 +2263,29 @@ def _type_variables(expr: TypeExpr) -> Iterable[TypeExpr]:
     elif expr.kind == "tuple":
         for position in expr.elements:
             yield from _type_variables(position)
+
+
+def validate_input_precision(
+    input_id: str,
+    preserve_precision: bool,
+    allow_rounding_when: Mapping[str, tuple[str | int | float | bool | None, ...]],
+) -> None:
+    if type(preserve_precision) is not bool:
+        raise ValueError(f"input {input_id}: preserve_precision must be a bool")
+    if not isinstance(cast("object", allow_rounding_when), Mapping):
+        raise ValueError(f"input {input_id}: allow_rounding_when must be a mapping")
+    if allow_rounding_when and not preserve_precision:
+        raise ValueError(f"input {input_id}: conditional rounding requires preserve_precision")
+    for setting, values in allow_rounding_when.items():
+        if not isinstance(cast("object", setting), str) or not setting or setting == input_id:
+            raise ValueError(f"input {input_id}: rounding condition must name a sibling setting")
+        if not isinstance(cast("object", values), tuple) or not values:
+            raise ValueError(f"input {input_id}: rounding values must be a non-empty tuple")
+        for value in values:
+            if value is not None and type(value) not in (str, int, float, bool):
+                raise ValueError(f"input {input_id}: rounding values must be JSON scalars")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"input {input_id}: rounding values must be finite")
 
 
 @dataclass(frozen=True)

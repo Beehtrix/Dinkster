@@ -283,6 +283,8 @@ Metadata is bounded JSON data, not executable workflow instructions. Saving
 uses existing mount authorization, streamed atomic publication, and the
 1 GiB encoded-output bound. Failure or cancellation closes the spool and
 publishes nothing. Audio tracks remain ordered and preserved during remux;
+new files declare two unnamed channels as left and right in source order,
+without mixing. Other unnamed channel counts retain their preserving behavior;
 transcode uses supported explicit layouts, not silent stereo downmix.
 
 ### Precision and color

@@ -3113,6 +3113,71 @@ def test_no_cache_submission_reexecutes_with_warm_runtime_and_process(
     run_scenario(scenario())
 
 
+def test_image_storage_submission_keeps_default_results_and_separates_cached_pixels() -> None:
+    import numpy as np
+    from dinkster_memory import GovernorReservationService
+
+    from tests.test_media_contract import SemanticSource, register_semantic_types
+
+    schemas = build_schemas((SemanticSource,))
+
+    def storage_engine(on_event=None):
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_semantic_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(
+                build_node_types((SemanticSource,)),
+                registry,
+                reservations=GovernorReservationService(MemoryGovernor({"ram": 4096})),
+            ),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario():
+        app = create_app(storage_engine, schemas)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        graph = Graph(nodes={"source": GraphNode("test.semantic-source")})
+        try:
+            for index, policy in enumerate((None, True, False, True)):
+                body = submit_body(graph, ["source"], jobId=f"storage-{index}")
+                if policy is not None:
+                    body["imageStorageFloat16"] = policy
+                response = await client.post("/api/jobs", json=body)
+                assert response.status == 202, await response.text()
+                assert (await response.json())["imageStorageFloat16"] is bool(policy)
+                job = app[STATE_KEY].queue.get("c1", f"storage-{index}")
+                assert job is not None
+                await wait_for_state(job, "completed")
+                assert job.result is not None
+                assert job.result.cached == (("source",) if index >= 2 else ())
+                value = job.result.outputs["source"]["ordinary"]
+                assert value.meta.get("storage_dtype") == ("fp16" if policy else "fp32")
+                expected = np.full(
+                    (1, 2, 3, 3), 0.50146484375 if policy else 0.5012345, dtype=np.float32
+                )
+                expected[:, :, 0, 0] = 0.125
+                expected[:, :, 2, 2] = 0.75
+                np.testing.assert_array_equal(value.resolve(), expected)
+            invalid = await client.post(
+                "/api/jobs",
+                json=submit_body(
+                    graph,
+                    ["source"],
+                    imageStorageFloat16="false",
+                ),
+            )
+            assert invalid.status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_active_submit_idempotency_over_http() -> None:
     async def scenario() -> None:
         reset_sleeper()
@@ -3134,6 +3199,7 @@ def test_active_submit_idempotency_over_http() -> None:
 
             different_submissions = (
                 submit_body(graph, ["n"], priority=1),
+                submit_body(graph, ["n"], imageStorageFloat16=True),
                 submit_body(graph, ["other"]),
                 submit_body(
                     Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "y"})}),
@@ -3268,7 +3334,7 @@ def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> No
                 while (await (await client.get("/api/jobs/c1/j1")).json())["state"] != "completed":
                     await asyncio.sleep(0.01)
             for step in range(1, 2001):
-                state._on_engine_event(
+                state.on_engine_event(
                     EngineEvent(
                         "node_event",
                         run_ref,
@@ -4561,6 +4627,7 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
 
 def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """AV discovery and bytes resolve MIME from the same value metadata."""
     import struct
@@ -4629,10 +4696,24 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        import dinkster_video_runtime.renditions as video_renditions
+        from dinkster_server.execution_journal import ExecutionJournal
+        from dinkster_server.journal import JournalStore
+        from dinkster_values import RenditionUnavailable
+
+        reason = "video cannot be represented by the browser preview codec"
+
+        def refuse_preview(_value: object) -> bytes:
+            raise RenditionUnavailable(reason)
+
+        monkeypatch.setattr(video_renditions, "render_preview", refuse_preview)
+        journal = ExecutionJournal(JournalStore(tmp_path / "execution.sqlite"), flush_interval=0.01)
+        client = TestClient(TestServer(create_app(factory, schemas, execution_journal=journal)))
         await client.start_server()
         try:
-            await finish_job(client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"])
+            job = await finish_job(
+                client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"]
+            )
             cases = (
                 ("audio", "wav", "audio/wav", None),
                 ("mp4", "original", "video/mp4", mp4),
@@ -4769,6 +4850,27 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
             assert response.status == 404
             assert response.headers["Content-Type"].startswith("application/problem+json")
             assert data["reason"] == "rendition_unavailable"
+
+            response = await client.get(values_url("av", output_id="mp4") + "&rendition=preview")
+            assert response.status == 404
+            assert (await response.json())["error"] == reason
+            async with asyncio.timeout(5):
+                while True:
+                    response = await client.get(f"/api/runs/{job['jobRef']}/journal?scope=local")
+                    records = (await response.json())["records"]
+                    logs = [record["payload"] for record in records if record["name"] == "log"]
+                    if any(reason in log["data"]["message"] for log in logs):
+                        break
+                    await asyncio.sleep(0.01)
+            refusal = next(log for log in logs if reason in log["data"]["message"])
+            assert refusal["nodeId"] == "av"
+            assert "mp4" in refusal["data"]["message"]
+            assert refusal["data"]["level"] == "info"
+            assert refusal["data"]["logOnly"] is True
+            assert (
+                next(record for record in records if record["payload"] == refusal)["durable"]
+                is True
+            )
         finally:
             await client.close()
 

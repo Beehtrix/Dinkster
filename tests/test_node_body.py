@@ -1090,6 +1090,8 @@ def test_rule_messages_report_the_values_that_failed_and_keep_unknown_checks_qui
 
 
 def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:
+    from dataclasses import replace
+
     from dinkster_schema.body import Formula, Lookup, Queue, Randomize, Rule, Set
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
@@ -1107,6 +1109,14 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
     wire = schema_to_wire(labeled)
     wire_rule = cast("list[dict[str, Any]]", wire["validate"])[0]
     assert wire_rule["fixLabel"] == "Use three"
+    assert wire_rule == {
+        "check": {"formula": "count > 0"},
+        "message": "Needs a count",
+        "fix": [{"step": "set", "field": "count", "value": {"value": 3}}],
+        "fixLabel": "Use three",
+    }
+    assert "fixDescription" not in wire_rule
+    assert rule.fix_description is None
     assert "automaticFix" not in wire_rule
     assert schema_from_wire(wire) == labeled
 
@@ -1124,6 +1134,33 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
         "itemOutsideList"
     )
     assert schema_from_wire(automatic_wire) == automatic
+    for description in ("Set the count to three so the node can run.", ""):
+        for original in (labeled, automatic):
+            described = schema(replace(original.validate[0], fix_description=description))
+            described_wire = schema_to_wire(described)
+            described_rule = cast("list[dict[str, Any]]", described_wire["validate"])[0]
+            assert described_rule["fixDescription"] == description
+            assert described_rule["fixLabel"] == "Use three"
+            assert schema_from_wire(described_wire) == described
+            if original is automatic:
+                assert described_rule["automaticFix"] == "itemOutsideList"
+            described_rule["unknownFixField"] = "still unknown"
+            with pytest.raises(ValueError, match="unknown fields.*unknownFixField"):
+                schema_from_wire(described_wire)
+    for invalid_description in (False, 7, [], {}):
+        with pytest.raises(ValueError, match="fix_description"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                fix=fix,
+                fix_label="Use three",
+                fix_description=cast("Any", invalid_description),
+            )
+    for invalid_description in (None, False, 7, [], {}):
+        wire_rule["fixDescription"] = invalid_description
+        with pytest.raises(ValueError, match="fixDescription"):
+            schema_from_wire(wire)
+    del wire_rule["fixDescription"]
     for invalid in ("", "numberOutsideLimits", False, 1, []):
         with pytest.raises(ValueError, match="automatic"):
             Rule(

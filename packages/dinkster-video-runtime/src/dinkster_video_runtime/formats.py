@@ -146,6 +146,10 @@ def encoded_diagnostics(
         notices: list[Mapping[str, object]] = []
         bound.arguments["on_diagnostic"] = notices.append
         result = encode(*bound.args, **bound.kwargs)
+        for notice in notices:
+            if notice["code"] != "media_format_fallback":
+                report(notice)
+        notices = [notice for notice in notices if notice["code"] == "media_format_fallback"]
         if notices:
             facts = _encoded_format_facts(bound.arguments["destination"], result[0])
             audio = facts.pop("audioStreams")

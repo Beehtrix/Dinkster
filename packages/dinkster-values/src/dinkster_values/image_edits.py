@@ -1,7 +1,7 @@
 """Immutable recorded-edit IMAGE and MASK values and bounded window reader.
 
 An :class:`EditedImage` or :class:`EditedMask` carries an immutable source
-descriptor (:class:`VideoFileSource` or :class:`ArrayPixelSource`), normalized
+descriptor (video file, video recipe, or array), normalized
 media semantics, and an immutable ordered tuple of validated edit descriptors.
 
 - Appending an edit returns a new value sharing the immutable source.
@@ -508,10 +508,135 @@ class ArrayPixelSource:
 
 
 @dataclass(frozen=True)
+class VideoRecipeSource:
+    """An edited file-backed VIDEO; pixel reads use the optional VIDEO runtime."""
+
+    video: Mapping[str, object]
+    frame_count: int
+    residency_id: object = None
+
+    def __post_init__(self) -> None:
+        from .video_codec import coerce_video
+        from .video_edits import effective_video_facts
+
+        value = coerce_video(_thaw_value(self.video))
+        pending = [value]
+        while pending:
+            clip = pending.pop()
+            if "source" not in clip:
+                raise ValueError("video image recipes require file-backed sources")
+            clip.pop("complete_audio", None)
+            clip.pop("complete_audio_start", None)
+            for edit in cast(list[Mapping[str, object]], clip["edits"]):
+                if set(edit) - {
+                    "crop",
+                    "scale",
+                    "resize",
+                    "flip",
+                    "rotate_90",
+                    "trim",
+                    "frames",
+                    "concat",
+                    "strict_duration",
+                }:
+                    raise ValueError("unsupported video image recipe edit")
+                pending.extend(cast(list[dict[str, object]], edit.get("concat", [])))
+        facts = effective_video_facts(value)
+        if type(self.frame_count) is not int or not 1 <= self.frame_count <= MEDIA_MAX_BATCH:
+            raise ValueError("video image source requires a bounded exact frame count")
+        for name, limit in (
+            ("height", MEDIA_MAX_DIMENSION),
+            ("width", MEDIA_MAX_DIMENSION),
+        ):
+            number = facts[name]
+            if type(number) is not int or not 1 <= number <= limit:
+                raise ValueError(f"video image source requires a bounded known {name}")
+        object.__setattr__(self, "video", _freeze_value(value))
+        if self.residency_id is None:
+            object.__setattr__(self, "residency_id", object())
+
+    def plain_video(self) -> dict[str, object]:
+        return cast(dict[str, object], _thaw_value(self.video))
+
+    @property
+    def shape(self) -> tuple[int, int, int, int]:
+        from .video_edits import effective_video_facts
+
+        facts = effective_video_facts(self.plain_video())
+        return (
+            self.frame_count,
+            cast(int, facts["height"]),
+            cast(int, facts["width"]),
+            4 if cast(Mapping[str, object], self.video["probe"])["alpha"] else 3,
+        )
+
+    @property
+    def batch_size(self) -> int:
+        return self.shape[0]
+
+    @property
+    def height(self) -> int:
+        return self.shape[1]
+
+    @property
+    def width(self) -> int:
+        return self.shape[2]
+
+    @property
+    def channels(self) -> int:
+        return self.shape[3]
+
+    @property
+    def is_mask(self) -> bool:
+        return False
+
+    @property
+    def storage_dtype(self) -> str:
+        return "fp32"
+
+    @property
+    def source_kind(self) -> str:
+        return "video-recipe"
+
+    @property
+    def max_stage_frame_pixels(self) -> int:
+        from .video_edits import effective_video_facts
+
+        maximum = 0
+        pending = [self.plain_video()]
+        while pending:
+            clip = pending.pop()
+            edits = cast(list[Mapping[str, object]], clip["edits"])
+            for stop in range(len(edits) + 1):
+                facts = effective_video_facts({**clip, "edits": edits[:stop]})
+                maximum = max(maximum, cast(int, facts["height"]) * cast(int, facts["width"]))
+            for edit in edits:
+                pending.extend(cast(list[dict[str, object]], edit.get("concat", [])))
+        return maximum
+
+    def resident_ram_bytes(self) -> int:
+        from .video_codec import video_meta
+
+        return cast(dict[str, int], video_meta(self.plain_video())["cost"])["ram"]
+
+    def bind(self, factory: Callable[[Mapping[str, object]], object]) -> VideoRecipeSource:
+        from .video_codec import VideoAssetSource, bind_video_sources
+
+        return VideoRecipeSource(
+            bind_video_sources(
+                self.plain_video(),
+                cast(Callable[[Mapping[str, object]], VideoAssetSource], factory),
+            ),
+            self.frame_count,
+            self.residency_id,
+        )
+
+
+@dataclass(frozen=True)
 class EditedMedia:
     """Immutable source + ordered edit list for IMAGE or MASK values."""
 
-    source: VideoFileSource | ArrayPixelSource
+    source: VideoFileSource | ArrayPixelSource | VideoRecipeSource
     edits: tuple[Mapping[str, object], ...] = ()
     semantics: Mapping[str, object] = MappingProxyType({})
     _facts: Mapping[str, object] = MappingProxyType({})
@@ -639,11 +764,21 @@ class EditedMedia:
 
     @property
     def asset_refs(self) -> list[dict[str, object]]:
+        if isinstance(self.source, VideoRecipeSource):
+            from .video_codec import video_meta
+
+            return cast(
+                list[dict[str, object]], video_meta(self.source.plain_video())["asset_refs"]
+            )
         wire = self.source.asset_wire()
         return [wire] if wire is not None else []
 
     @property
     def max_stage_frame_pixels(self) -> int:
+        if isinstance(self.source, VideoRecipeSource):
+            return max(
+                self.source.max_stage_frame_pixels, cast(int, self._facts["max_stage_frame_pixels"])
+            )
         return cast(int, self._facts["max_stage_frame_pixels"])
 
     @property
@@ -1093,6 +1228,9 @@ def _video_frame_to_pixels(frame: Any, depth: int, alpha: bool) -> Any:
     packed = "rgba64le" if alpha else "rgb48le"
     if depth > 8 and frame.format.name == packed:
         return frame.to_ndarray()
+    if depth > 8 and frame.format.name in ("gbrp16le", "gbrp16be", "gbrap16le", "gbrap16be"):
+        # Integer RGB loses low-order bits in FFmpeg's planar float conversion.
+        return frame.to_ndarray(format=packed)
     byte_output = depth <= 8 and (frame.format.is_rgb or frame.color_range == 2)
     fmt = (
         ("rgba" if alpha else "rgb24") if byte_output else ("gbrapf32le" if alpha else "gbrpf32le")
@@ -1345,6 +1483,9 @@ class MediaWindowReader:
             self._npy_handle = None
         container = self._video_state.pop("container", None)
         handle_cm = self._video_state.pop("handle_cm", None)
+        iterator = self._video_state.pop("recipe_iter", None)
+        if iterator is not None:
+            iterator.close()
         self._video_state.clear()
         if container is not None:
             with contextlib.suppress(Exception):
@@ -1377,6 +1518,31 @@ class MediaWindowReader:
             return {idx: self._plain_array[idx] for idx in unique_indices}
 
         source = self._value.source
+        if isinstance(source, VideoRecipeSource):
+            from dinkster_video_runtime import iter_video_pixels
+
+            next_index = self._video_state.get("next_index", 0)
+            iterator = self._video_state.get("recipe_iter")
+            if iterator is None or min(unique_indices) < next_index:
+                if iterator is not None:
+                    iterator.close()
+                iterator = iter_video_pixels(source.plain_video())
+                self._video_state["recipe_iter"] = iterator
+                next_index = 0
+            result: dict[int, Any] = {}
+            wanted = set(unique_indices)
+            while next_index <= max(unique_indices):
+                try:
+                    _, pixels = next(iterator)
+                except StopIteration as exc:
+                    raise ValueError(
+                        "video selection ended before the requested image window"
+                    ) from exc
+                if next_index in wanted:
+                    result[next_index] = pixels
+                next_index += 1
+                self._video_state["next_index"] = next_index
+            return result
         if isinstance(source, VideoFileSource):
             raw_map: dict[int, int] = {}
             for idx in unique_indices:

@@ -78,7 +78,7 @@ def timeline_plan(value: object) -> dict[str, object]:
             "duration": length,
             "fps": rate,
             "frame_count": math.ceil(length * rate),
-            "frame_count_kind": "estimated",
+            "frame_count_kind": "header",
             "rotation": 0,
             "bit_depth": 8,
             "alpha": False,

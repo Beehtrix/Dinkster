@@ -119,8 +119,17 @@ def canonical_media_semantics(value: object, shape: tuple[int, ...]) -> dict[str
     if not isinstance(value, Mapping):
         raise ValueError("media semantics must be an object")
     metadata = dict(cast("Mapping[str, object]", value))
-    if set(metadata) - {"alpha", "color", "polarity", "semantic", "interpretation"}:
+    if set(metadata) - {
+        "alpha",
+        "color",
+        "polarity",
+        "semantic",
+        "interpretation",
+        "preserve_precision",
+    }:
         raise ValueError("unknown media semantic field")
+    if "preserve_precision" in metadata and type(metadata["preserve_precision"]) is not bool:
+        raise ValueError("preserve_precision must be a bool")
     alpha = metadata.get("alpha")
     if alpha is not None:
         if alpha not in ("straight", "premultiplied", "none"):
@@ -130,9 +139,19 @@ def canonical_media_semantics(value: object, shape: tuple[int, ...]) -> dict[str
             raise ValueError("alpha mode does not match image channel count")
         if alpha != "premultiplied":
             metadata.pop("alpha")
+        else:
+            metadata["preserve_precision"] = True
     if "color" in metadata:
         color = image_color(metadata["color"])
         metadata["color"] = color
+        if not (
+            1 <= cast(int, color.get("bit_depth", 8)) <= 8
+            and color["primaries"] == 1
+            and color["transfer"] in (1, 13)
+            and color["range"] == 2
+            and color.get("matrix", 0) in (0, 1)
+        ):
+            metadata["preserve_precision"] = True
         if color == _DEFAULT_COLOR:
             metadata.pop("color")
     if "polarity" in metadata:
@@ -145,6 +164,8 @@ def canonical_media_semantics(value: object, shape: tuple[int, ...]) -> dict[str
             raise ValueError("invalid mask semantic")
         if metadata["semantic"] == "selection":
             metadata.pop("semantic")
+        else:
+            metadata["preserve_precision"] = True
     if "interpretation" in metadata:
         if metadata["interpretation"] not in MASK_INTERPRETATIONS:
             raise ValueError("invalid mask interpretation")
@@ -173,7 +194,10 @@ def media_semantics(obj: object) -> dict[str, object]:
 
     if isinstance(obj, EditedMedia):
         return obj.plain_semantics()
-    return _canonical_semantics(getattr(obj, "_dinkster_media", {}), _shape(obj))
+    metadata = _canonical_semantics(getattr(obj, "_dinkster_media", {}), _shape(obj))
+    if storage_dtype(obj) in ("uint16", "float64"):
+        metadata["preserve_precision"] = True
+    return metadata
 
 
 def _annotate(obj: object, metadata: Mapping[str, object]) -> Any:
@@ -194,13 +218,21 @@ def _annotate(obj: object, metadata: Mapping[str, object]) -> Any:
 
 
 def annotate_image(
-    obj: object, *, alpha: str | None = None, color: Mapping[str, object] | None = None
+    obj: object,
+    *,
+    alpha: str | None = None,
+    color: Mapping[str, object] | None = None,
+    preserve_precision: bool | None = None,
 ) -> Any:
     metadata = media_semantics(obj)
     if alpha is not None:
         metadata["alpha"] = alpha
     if color is not None:
         metadata["color"] = dict(color)
+    if preserve_precision is not None:
+        metadata["preserve_precision"] = (
+            metadata.get("preserve_precision") is True or preserve_precision
+        )
     return _annotate(obj, metadata)
 
 
@@ -210,11 +242,21 @@ def annotate_mask(
     polarity: str = "coverage",
     semantic: str = "selection",
     interpretation: str = "soft",
+    preserve_precision: bool | None = None,
 ) -> Any:
-    return _annotate(
-        obj,
-        {"polarity": polarity, "semantic": semantic, "interpretation": interpretation},
-    )
+    previous = media_semantics(obj)
+    metadata: dict[str, object] = {
+        "polarity": polarity,
+        "semantic": semantic,
+        "interpretation": interpretation,
+    }
+    if "preserve_precision" in previous:
+        metadata["preserve_precision"] = previous["preserve_precision"]
+    if preserve_precision is not None:
+        metadata["preserve_precision"] = (
+            metadata.get("preserve_precision") is True or preserve_precision
+        )
+    return _annotate(obj, metadata)
 
 
 def copy_media_semantics(source: object, result: object) -> Any:
@@ -318,15 +360,21 @@ def _decode_probe_wire(raw: Mapping[str, object]) -> dict[str, object]:
 
 
 def _encode_edited_media(obj: Any) -> bytes:
-    from .image_edits import ArrayPixelSource, EditedMedia, VideoFileSource
+    from .image_edits import ArrayPixelSource, EditedMedia, VideoFileSource, VideoRecipeSource
 
     assert isinstance(obj, EditedMedia)
     magic = MASK_EDIT_MAGIC if obj.kind == "mask" else IMAGE_EDIT_MAGIC
     source = obj.source
     tail = b""
 
-    if isinstance(source, VideoFileSource):
-        src_wire: dict[str, object] = {
+    src_wire: dict[str, object]
+    if isinstance(source, VideoRecipeSource):
+        from .video_codec import encode_video
+
+        src_wire = {"kind": "video-recipe", "frame_count": source.frame_count}
+        tail = encode_video(source.plain_video())
+    elif isinstance(source, VideoFileSource):
+        src_wire = {
             "kind": "video",
             "probe": _encode_probe_wire(source.probe),
             "channel": source.channel,
@@ -407,6 +455,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         EditedImage,
         EditedMask,
         VideoFileSource,
+        VideoRecipeSource,
         storage_numpy_dtype,
     )
 
@@ -456,7 +505,14 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         raise ValueError("media recipe source must be an object")
     src_obj = cast("dict[str, object]", raw_src)
     src_kind = src_obj.get("kind")
-    if src_kind == "video":
+    source: VideoFileSource | ArrayPixelSource | VideoRecipeSource
+    if src_kind == "video-recipe":
+        from .video_codec import decode_video
+
+        if set(src_obj) != {"kind", "frame_count"}:
+            raise ValueError("video recipe source contains unknown fields")
+        source = VideoRecipeSource(decode_video(tail), cast(int, src_obj["frame_count"]))
+    elif src_kind == "video":
         allowed = {
             "kind",
             "asset",
@@ -495,7 +551,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             indices_tuple: tuple[int, ...] | None = tuple(cast("list[int]", indices_list))
         else:
             indices_tuple = None
-        source: VideoFileSource | ArrayPixelSource = VideoFileSource(
+        source = VideoFileSource(
             source=raw_source,
             probe=_decode_probe_wire(cast("dict[str, object]", raw_probe)),
             channel=cast(str, src_obj.get("channel", "rgb")),
@@ -748,7 +804,7 @@ def decode_mask_array(data: bytes) -> object:
 
 
 def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
-    from .image_edits import ArrayPixelSource, VideoFileSource
+    from .image_edits import ArrayPixelSource, VideoFileSource, VideoRecipeSource
 
     source = obj.source
     parts: list[bytes | memoryview] = [
@@ -757,7 +813,17 @@ def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
         obj.kind.encode("utf-8"),
         f"rv={MEDIA_RECIPE_VERSION};iv={MEDIA_INTERPRETER_VERSION}".encode(),
     ]
-    if isinstance(source, VideoFileSource):
+    if isinstance(source, VideoRecipeSource):
+        from .video_codec import video_fingerprint
+
+        parts.extend(
+            (
+                b"video-recipe",
+                str(source.frame_count).encode(),
+                video_fingerprint("VIDEO")(source.plain_video()).encode(),
+            )
+        )
+    elif isinstance(source, VideoFileSource):
         parts.append(b"video")
         if isinstance(source.source, bytes):
             parts.append(stable_hash([source.source]).encode("utf-8"))
@@ -947,8 +1013,14 @@ def _resident_array_meta(obj: object, *, mask: bool) -> dict[str, object]:
 def _array_meta(
     shape: tuple[int | None, ...], dtype: str, semantics: Mapping[str, object], *, mask: bool
 ) -> dict[str, object]:
+    precision = (
+        {"preserve_precision": semantics["preserve_precision"]}
+        if "preserve_precision" in semantics
+        else {}
+    )
     if mask:
         result: dict[str, object] = {
+            **precision,
             "shape": shape,
             "dtype": dtype,
             "polarity": semantics.get("polarity", "coverage"),
@@ -959,6 +1031,7 @@ def _array_meta(
         return result
     channels = shape[-1] if len(shape) in (3, 4) else 1
     return {
+        **precision,
         "shape": shape,
         "dtype": dtype,
         "channels": {
@@ -1205,6 +1278,9 @@ def merge_image_batches(batches: Sequence[object]) -> object:
         result,
         alpha="premultiplied" if premultiplied else None,
         color=color,
+        preserve_precision=True
+        if any(meta.get("preserve_precision") is True for meta in semantics)
+        else None,
     )
 
 
@@ -1312,7 +1388,7 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
         color_type = 6  # RGBA
     else:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
-    pixels = (np.clip(array, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
+    pixels = np.rint(np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
     height, width = pixels.shape[0], pixels.shape[1]
     if height < 1 or width < 1:
         raise ValueError(f"cannot render shape {array.shape} as PNG")

@@ -1442,7 +1442,7 @@ def _check_pack(
                 "error",
                 "catalog.missing",
                 "the runtime probe did not return a schema catalog",
-                "use the execution environment matching this backend release",
+                "use the execution environment matching this engine release",
             )
         )
 

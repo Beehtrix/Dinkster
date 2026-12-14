@@ -4,11 +4,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import av
+import cv2
 import numpy as np
 import pytest
 from dinkster_api.v1 import ImageComponents, decode_image_components, open_image_components
 from dinkster_assets import AssetRef, digest_file
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 
 class _Resolver:
@@ -62,7 +64,13 @@ def _reference_nonbyte_pixels(path: Path) -> np.ndarray:
         return sink.pull().to_ndarray(format="gbrpf32le")[: frame.height, : frame.width]
 
 
-def test_decode_image_components_preserves_rgb_rgba_and_odd_width(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("primaries", "transfer", "protected"),
+    ((1, 13, False), (2, 2, True), (9, 13, True), (9, 14, True), (9, 16, True), (9, 18, True)),
+)
+def test_decode_image_components_preserves_rgb_rgba_and_odd_width(
+    tmp_path: Path, primaries: int, transfer: int, protected: bool
+) -> None:
     rgb = np.array(
         [[[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[10, 11, 12], [13, 14, 15], [16, 17, 18]]],
         dtype=np.uint8,
@@ -75,11 +83,14 @@ def test_decode_image_components_preserves_rgb_rgba_and_odd_width(tmp_path: Path
         ("rgba.png", rgba, rgba[..., 3:] / 255),
     ):
         path = tmp_path / name
-        Image.fromarray(pixels).save(path)
+        metadata = PngInfo()
+        metadata.add(b"cICP", bytes([primaries, transfer, 0, 1]))
+        Image.fromarray(pixels).save(path, pnginfo=metadata)
 
         decoded = decode_image_components(_asset(path))
 
         assert isinstance(decoded, ImageComponents)
+        assert decoded.preserve_precision is protected
         assert decoded.pixels.dtype == np.float32
         np.testing.assert_array_equal(decoded.pixels, pixels[..., :3].astype(np.float32) / 255)
         if expected_alpha is None:
@@ -96,6 +107,7 @@ def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path)
 
     decoded = decode_image_components(_asset(path))
 
+    assert decoded.preserve_precision is True
     assert decoded.pixels.dtype == np.float32
     np.testing.assert_allclose(
         decoded.pixels,
@@ -114,6 +126,45 @@ def test_decode_image_components_matches_reference_nonbyte_odd_width(tmp_path: P
 
     np.testing.assert_array_equal(decoded.pixels, expected[..., :3])
     assert decoded.alpha is None
+
+
+@pytest.mark.parametrize(
+    ("width", "height"), ((1, 1), (2, 2), (15, 17), (17, 15), (16, 16), (33, 1), (32, 8))
+)
+def test_open_image_components_preserves_narrow_rgb16_pixels(
+    tmp_path: Path, width: int, height: int
+) -> None:
+    y, x = np.indices((height, width), dtype=np.uint32)
+    pixels = np.stack(
+        (
+            (x * 1733 + y * 619 + 3280) % 65536,
+            (x * 3571 + y * 977 + 20348) % 65536,
+            (x * 6211 + y * 293 + 60006) % 65536,
+        ),
+        axis=-1,
+    ).astype(np.uint16)
+    path = tmp_path / "narrow-rgb16.png"
+    assert cv2.imwrite(str(path), pixels[..., ::-1])
+    # A known RGB array at an aligned size needs no pad/fill filter graph.
+    # Use FFmpeg's direct conversion as the oracle for its float color math.
+    aligned = np.pad(pixels, ((0, (-height) % 32), (0, (-width) % 32), (0, 0)), mode="edge")
+    expected = av.VideoFrame.from_ndarray(aligned, format="rgb48le").to_ndarray(format="gbrpf32le")[
+        :height, :width
+    ]
+
+    with open_image_components(_asset(path)) as frames:
+        decoded = next(frames)
+        np.testing.assert_array_equal(decoded.pixels, expected)
+        assert decoded.preserve_precision is True
+        assert decoded.alpha is None
+        with pytest.raises(StopIteration):
+            next(frames)
+    budget_pixels = width * height if width % 32 == 0 else aligned.shape[0] * aligned.shape[1]
+    with pytest.raises(ValueError, match="image working-set limit"):
+        with open_image_components(
+            _asset(path), max_working_set_bytes=budget_pixels * 96 + 32767
+        ) as frames:
+            next(frames)
 
 
 @pytest.mark.parametrize(
