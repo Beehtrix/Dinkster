@@ -514,23 +514,17 @@ def add_project_routes(
             relay = asyncio.create_task(relay_changes(client, cursor))
             yield
         finally:
-            from .app import STATE_KEY
-
             try:
-                try:
-                    if relay is not None:
-                        relay.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await relay
-                finally:
-                    state = app.get(STATE_KEY)
-                    if state is not None:
-                        await state.queue.close()
+                if relay is not None:
+                    relay.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await relay
             finally:
                 if not isinstance(root, LibraryClient):
                     await client.close()
 
-    app.cleanup_ctx.append(helper_lifetime)
+    # The queue settles through the helper, so the helper must outlive it.
+    app.cleanup_ctx.insert(0, helper_lifetime)
     app.router.add_get("/api/environment", active_environment)
     app.router.add_get("/api/projects", project_request)
     app.router.add_post("/api/projects", project_request)

@@ -809,6 +809,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             ),
             schemas,
             max_running_jobs=4,
+            history_limit=4,
             prepare_remote_run=prepare,
             finish_remote_run=finish,
         )
@@ -922,6 +923,8 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             retained = {}
             by_ref = ""
             for action in (
+                "replaced-fail",
+                "evicted-fail",
                 "keyed",
                 "by-ref",
                 "clear",
@@ -964,7 +967,32 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                     by_ref = ref
                 if action == "interrupted":
                     interrupted_ref = ref
-            assert len(list(session.run_token_directory.iterdir())) == 7
+            assert len(list(session.run_token_directory.iterdir())) == 9
+            obstructed = {}
+            for action in ("replaced-fail", "evicted-fail"):
+                path = retained[action]
+                obstructed[action] = path.read_bytes()
+                path.unlink()
+                path.mkdir()
+                assert (await client.delete(f"/api/jobs/client/{action}")).status == 500
+            response = await client.post(
+                "/api/jobs",
+                json={
+                    "clientId": "client",
+                    "jobId": "replaced-fail",
+                    "project": "other",
+                    "graph": {
+                        "nodes": {
+                            "probe": {
+                                "nodeType": "test.run-account",
+                                "inputs": {"action": "replaced-fail"},
+                            }
+                        }
+                    },
+                    "targets": ["probe"],
+                },
+            )
+            assert response.status == 202, await response.text()
             assert (await client.delete("/api/jobs/client/keyed")).status == 200
             assert not retained["keyed"].exists()
             assert (await client.delete(f"/api/jobs/by-ref/{by_ref}")).status == 200
@@ -982,6 +1010,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             with pytest.raises(asyncio.CancelledError):
                 await termination
             assert not retained["interrupted"].exists()
+            assert (await client.get("/api/jobs/client/evicted-fail")).status == 404
             assert retained["shutdown"].exists()
             retained["shutdown-fail"].unlink()
             retained["shutdown-fail"].mkdir()
@@ -991,8 +1020,15 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             assert app[STATE_KEY].queue.status()["running"] == []
             with pytest.raises(IsADirectoryError):
                 await app[STATE_KEY].queue.close()
+            subscription = app[STATE_KEY].hub.subscribe()
+            with pytest.raises(IsADirectoryError):
+                await app.cleanup()
+            assert subscription.closed
             retained["shutdown-fail"].rmdir()
-            assert (await client.delete("/api/jobs/client/shutdown-fail")).status == 200
+            for action, credential in obstructed.items():
+                retained[action].rmdir()
+                retained[action].write_bytes(credential)
+            await app[STATE_KEY].queue.close()
             await run_owned_thread(session.refresh_runs)
             assert not list(session.run_token_directory.iterdir())
         assert not retained["shutdown"].exists()

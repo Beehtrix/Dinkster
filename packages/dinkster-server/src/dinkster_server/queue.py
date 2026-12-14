@@ -244,6 +244,7 @@ class JobQueue:
         self._order: dict[JobKey, int] = {}
         self._by_run: dict[str, JobKey] = {}
         self._history: deque[Job] = deque()  # terminal jobs, oldest first
+        self._unfinished_runs: dict[str, Job] = {}
         self._running: set[JobKey] = set()
         self._paused = False
         self._maintenance_active = False
@@ -262,9 +263,11 @@ class JobQueue:
         self._closed = True
         self._wakeup.set()
         running = [self._jobs[key] for key in list(self._running)]
+        jobs = {job.run_id: job for job in self.jobs()}
+        jobs.update(self._unfinished_runs)
         termination_error: Exception | None = None
         try:
-            await self._cancel_jobs(self.jobs(), error={"message": "server shutting down"})
+            await self._cancel_jobs(list(jobs.values()), error={"message": "server shutting down"})
         except Exception as exc:  # noqa: BLE001 - shutdown must still drain local work
             log.exception("run authority termination failed during queue shutdown")
             termination_error = exc
@@ -550,6 +553,8 @@ class JobQueue:
         callback = self._finish_run_callback
         if callback is None:
             return
+        # History eviction and replacement must not discard credential cleanup.
+        self._unfinished_runs[job.run_id] = job
 
         async def finish() -> None:
             preparing = job.prepare_task
@@ -577,6 +582,7 @@ class JobQueue:
             except asyncio.CancelledError:
                 cancelled = True
         job.finish_task.result()
+        self._unfinished_runs.pop(job.run_id, None)
         if cancelled:
             raise asyncio.CancelledError
 

@@ -5883,36 +5883,47 @@ def create_app(
                 sample_memory(memory_status_interval)
             )
 
-    async def on_cleanup(app: web.Application) -> None:
-        if sampler_task is not None:
-            sampler_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sampler_task
-        await state.queue.close()
-        if export_grants is not None:
-            await asyncio.to_thread(export_grants.close)
-        if library is not None and not library.keep_temporary_files:
-            from .cleanup import inspect_engine_temporary
+    async def queue_lifetime(app: web.Application) -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            if sampler_task is not None:
+                sampler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sampler_task
+            await state.queue.close()
 
-            inspect_engine_temporary(app, collect=True, clear_staging=True)
-        if history is not None:
-            # Queue close just wrote its terminal transitions inline
-            # through the store; nothing writes after this point.
-            await asyncio.to_thread(history.close)
-        if training_sessions is not None:
-            # The store owns its journal file (TrainingSessionStore.close
-            # closes it); nothing here writes after queue close.
-            await asyncio.to_thread(training_sessions.close)
-        if execution_journal is not None:
-            # Queue close just emitted terminal transitions; the journal's
-            # close lands them (and their finalize pruning) before the
-            # store goes away.
-            await execution_journal.close()
-        await asyncio.to_thread(permission_store.close)
-        if state.leases is not None:
-            await state.leases.close()
-        state.hub.close()
+    async def engine_lifetime(app: web.Application) -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            if export_grants is not None:
+                await asyncio.to_thread(export_grants.close)
+            if library is not None and not library.keep_temporary_files:
+                from .cleanup import inspect_engine_temporary
+
+                inspect_engine_temporary(app, collect=True, clear_staging=True)
+            if history is not None:
+                # Queue close just wrote its terminal transitions inline
+                # through the store; nothing writes after this point.
+                await asyncio.to_thread(history.close)
+            if training_sessions is not None:
+                # The store owns its journal file (TrainingSessionStore.close
+                # closes it); nothing here writes after queue close.
+                await asyncio.to_thread(training_sessions.close)
+            if execution_journal is not None:
+                # Queue close just emitted terminal transitions; the journal's
+                # close lands them (and their finalize pruning) before the
+                # store goes away.
+                await execution_journal.close()
+            await asyncio.to_thread(permission_store.close)
+            if state.leases is not None:
+                await state.leases.close()
+            state.hub.close()
 
     app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
+    # Drain jobs before stopping library services, then release their stores.
+    # Separate contexts let aiohttp finish both even if run termination fails.
+    app.cleanup_ctx.insert(0, engine_lifetime)
+    app.cleanup_ctx.append(queue_lifetime)
     return app
