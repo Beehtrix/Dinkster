@@ -383,6 +383,7 @@ from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
+from .partner_runs import PartnerRunService
 from .preflight import (
     ModelLicenseRequired,
     asset_preflight,
@@ -5289,6 +5290,7 @@ def create_app(
     prepare_project_run: Callable[[str], Awaitable[None]] | None = None,
     prepare_remote_run: Callable[[str, Mapping[str, object] | None], Awaitable[None]] | None = None,
     finish_remote_run: Callable[[str], Awaitable[None]] | None = None,
+    partner_runs: PartnerRunService | None = None,
     federated_asset_paths: Mapping[str, str] | None = None,
     federated_asset_store: ResolutionStore | None = None,
     federated_asset_sources: Sequence[AcquisitionSource] = (),
@@ -5311,6 +5313,10 @@ def create_app(
     """
     if library is not None and make_library is not None:
         raise ValueError("supply a library or its factory, not both")
+    if partner_runs is not None and (
+        prepare_remote_run is not None or finish_remote_run is not None
+    ):
+        raise ValueError("one-run authority cannot use native account callbacks")
     has_library = library is not None or make_library is not None
     export_grants = (
         LibraryStore(":memory:") if asset_export is not None and not has_library else None
@@ -5554,6 +5560,13 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
+        project = await project_for_run(app, job.project, project_uid=job.project_uid)
+        link = cast("Mapping[str, object] | None", project["accountProject"]) if project else None
+        if partner_runs is not None:
+            await partner_runs.prepare_run(job, link)
+            current = await project_for_run(app, job.project, project_uid=job.project_uid)
+            if (current["accountProject"] if current else None) != link:
+                raise ValueError("The project's partner account link changed during preparation")
         if (
             library is not None
             and library.model_license_review is not None
@@ -5684,16 +5697,21 @@ def create_app(
                     publish_saved_file_previews if publish_saved_previews is not None else None
                 ),
             )
-        project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
         if prepare_remote_run is not None:
-            link = (
-                cast("Mapping[str, object] | None", project["accountProject"]) if project else None
-            )
             await prepare_remote_run(job.run_id, link)
-        if prepare_project_run is not None or prepare_remote_run is not None:
-            await project_for_run(app, job.project, project_uid=job.project_uid)
+        if (
+            prepare_project_run is not None
+            or prepare_remote_run is not None
+            or partner_runs is not None
+        ):
+            current = await project_for_run(app, job.project, project_uid=job.project_uid)
+            if (
+                partner_runs is not None
+                and (current["accountProject"] if current else None) != link
+            ):
+                raise ValueError("The project's partner account link changed during preparation")
 
     def prepare_engine(on_event: EventListener) -> Engine:
         nonlocal library
@@ -5748,7 +5766,7 @@ def create_app(
         prepare_job=prepare_job,
         complete_result=complete_result if has_library else None,
         settle_job=settle_job,
-        finish_run=finish_remote_run,
+        finish_run=partner_runs.finish_run if partner_runs is not None else finish_remote_run,
         job_context=job_context if has_library else None,
         publish_outputs=publish_outputs if has_library else None,
         publish_image_documents=publish_image_documents if has_library else None,

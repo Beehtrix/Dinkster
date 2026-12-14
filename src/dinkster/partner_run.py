@@ -7,9 +7,9 @@ import hashlib
 import json
 import time
 from asyncio import sleep
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
@@ -19,8 +19,80 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .account import AccountError, _base64url, _private_write, _text
 from .services import Services
 
+if TYPE_CHECKING:
+    from dinkster_server.queue import Job
 
-class PartnerRun:
+
+class PartnerRuns:
+    """Own one-run authority through the server's preparation and cleanup hooks."""
+
+    def __init__(
+        self,
+        services: Services,
+        directory: Path,
+        receive_grant: Callable[
+            [Mapping[str, str], Sequence[Mapping[str, object]]],
+            Awaitable[tuple[Mapping[str, object], Mapping[str, object]]],
+        ],
+    ) -> None:
+        self.services = services
+        self.directory = directory
+        self.receive_grant = receive_grant
+        self._runs: dict[str, _PartnerRun] = {}
+        self._preparing: set[str] = set()
+
+    async def prepare_run(self, job: Job, link: Mapping[str, object] | None) -> None:
+        from dinkster_server.partner_runs import partner_call_plan
+
+        assert job.execution is not None and job.execution.schemas is not None
+        graph = job.compiled_graph.graph if job.compiled_graph is not None else job.graph
+        targets = job.compiled_graph.targets if job.compiled_graph is not None else job.targets
+        if job.compiled_graph is None and job.execution.resolve_providers is not None:
+            graph = job.execution.resolve_providers(graph)
+        plan = partner_call_plan(graph, targets, job.execution.schemas)
+        if plan["problems"]:
+            raise AccountError("The partner call plan cannot be authorized")
+        calls = cast("list[Mapping[str, object]]", plan["calls"])
+        if not calls:
+            return
+        if link is None or link.get("issuer") != self.services.identity_base:
+            raise AccountError("The project has no matching partner account link")
+        if job.run_id in self._runs:
+            raise AccountError("The partner run was already prepared")
+        run = _PartnerRun(self.services, self.directory, job.run_id, _text(link, "id"))
+        self._runs[job.run_id] = run
+        self._preparing.add(job.run_id)
+        binding = {
+            "project_id": run.project_id,
+            "engine_public_key": run._public,
+            "run_id": run.run_id,
+        }
+        try:
+            # Grant delivery cannot change the plan pinned by admission.
+            grant, manifest = await self.receive_grant(binding, json.loads(json.dumps(calls)))
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                await run.finish()
+            await run.start(grant, manifest, calls)
+        except BaseException:
+            self._preparing.discard(job.run_id)
+            await self.finish_run(job.run_id)
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise asyncio.CancelledError from None
+            raise
+        finally:
+            self._preparing.discard(job.run_id)
+
+    async def finish_run(self, run_id: str) -> None:
+        run = self._runs.get(run_id)
+        if run is not None:
+            await run.finish()
+            if run_id not in self._preparing:
+                self._runs.pop(run_id, None)
+
+
+class _PartnerRun:
     """Keep renewal authority in the engine, exposing only a bound worker file.
 
     The caller supplies a browser-issued grant and the admitted call plan. This
@@ -185,7 +257,7 @@ class PartnerRun:
     ) -> None:
         """Validate the issued binding and gateway-derived plan before publication."""
         async with self._lock:
-            if self._claimed or self._ended:
+            if self._claimed:
                 raise AccountError("The partner run was already consumed or ended")
             self._claimed = True
             self.path.unlink(missing_ok=True)
@@ -193,6 +265,8 @@ class PartnerRun:
                 self._pass_id = str(UUID(_text(grant, "id")))
                 self._token = _text(grant, "access_token")
                 self._renewal = _text(grant, "renewal_token")
+                if self._ended:
+                    raise AccountError("The partner run has ended")
                 self._manifest = json.loads(json.dumps(dict(manifest), ensure_ascii=True))
                 admitted = json.loads(json.dumps(list(calls), ensure_ascii=True))
                 self._paths = [_text(call, "path") for call in admitted]

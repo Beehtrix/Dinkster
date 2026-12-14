@@ -58,7 +58,7 @@ from dinkster.account import (
 )
 from dinkster.account_api import add_account_routes
 from dinkster.cli import main
-from dinkster.partner_run import PartnerRun
+from dinkster.partner_run import PartnerRuns, _PartnerRun
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 
@@ -91,6 +91,8 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
         pause_renewal = False
         unavailable = False
         extend_deadline = False
+        derive_calls = False
+        authority_ended = asyncio.Event()
         renewal_entered = asyncio.Event()
         release_renewal = asyncio.Event()
         latest = "first-access"
@@ -111,6 +113,7 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             assert token == "Bearer renew-only"
             if request.method == "DELETE":
                 ended = True
+                authority_ended.set()
                 return web.Response(status=204)
             if pause_renewal:
                 renewal_entered.set()
@@ -129,7 +132,8 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             assert "Cookie" not in request.headers
             if unavailable:
                 raise web.HTTPServiceUnavailable()
-            assert request.headers["Authorization"] == f"Bearer {latest}"
+            if request.headers["Authorization"] != f"Bearer {latest}":
+                raise web.HTTPUnauthorized()
             proof = request.headers["X-Dinkster-Run-Proof"].split(".")
 
             def decode(value):
@@ -161,6 +165,22 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
                 registered = True
                 return web.Response(status=204)
             assert registered
+            if derive_calls:
+                return web.json_response(
+                    {
+                        "manifest": {
+                            "version": 1,
+                            "steps": [
+                                {
+                                    "id": call["id"],
+                                    "model": call["inputs"]["model"],
+                                    "maxInvocations": call["maxInvocations"],
+                                }
+                                for call in json.loads(raw)
+                            ],
+                        }
+                    }
+                )
             assert json.loads(raw) == calls
             return web.json_response({"manifest": {} if bad_manifest else manifest})
 
@@ -175,7 +195,7 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             def execution(job_ref=None):
                 nonlocal registered, ended, latest
                 registered, ended, latest = False, False, "first-access"
-                run = PartnerRun(services, tmp_path / "runs", job_ref or uuid4().hex, PROJECT)
+                run = _PartnerRun(services, tmp_path / "runs", job_ref or uuid4().hex, PROJECT)
                 digest = hashlib.sha256(
                     json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest()
@@ -406,6 +426,319 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
                     release_preparation.set()
                     if cancellation is not None:
                         await asyncio.gather(cancellation, return_exceptions=True)
+
+            from dinkster_caches import MemoryLRUCache
+            from dinkster_engine import Engine
+            from dinkster_graph import Graph, GraphNode, graph_to_wire
+            from dinkster_protocol import GRAPH_COMPILE_RESULT_TYPE
+            from dinkster_schema import Input, Node, NodeSchema, Output, build_node_types
+            from dinkster_server.projects import add_project_routes
+            from dinkster_values import TypeRegistry, register_core_types
+            from dinkster_workers import InProcessWorker
+
+            from tests.test_server import NODES, STRING, compiler_runtime, poll_job
+
+            derive_calls = True
+            pause_renewal = False
+            directory = tmp_path / "queued-runs"
+            submitted = asyncio.Event()
+            entered = asyncio.Event()
+            prepared = asyncio.Event()
+            grant_cancelled = asyncio.Event()
+            release_execution = asyncio.Event()
+            release_preparation = asyncio.Event()
+            release_grant = asyncio.Event()
+            observed = []
+            mode = "allowed"
+            manifest = {
+                "version": 1,
+                "steps": [
+                    {
+                        "id": hashlib.sha256(b"paid").hexdigest(),
+                        "model": "compiled-approved",
+                        "maxInvocations": 1,
+                    }
+                ],
+            }
+
+            class Paid(Node):
+                @classmethod
+                def define_schema(cls):
+                    return NodeSchema(
+                        "dinkster.remote.nanobanana.image",
+                        body=(Input("model", STRING), Output("image", STRING)),
+                        idempotent=False,
+                    )
+
+                @classmethod
+                async def execute(cls, *, model):
+                    observed.append(model)
+                    entered.set()
+                    await release_execution.wait()
+                    return cls.outputs(image=model)
+
+            schemas = {**SCHEMAS, Paid.define_schema().node_type: Paid.define_schema()}
+
+            async def compile_transport(generation, wire, targets):
+                graph = json.loads(json.dumps(wire))
+                if "paid" in graph["nodes"]:
+                    graph["nodes"]["paid"]["inputs"]["model"] = (
+                        "compiled-" + graph["nodes"]["paid"]["inputs"]["model"]
+                    )
+                return {
+                    "type": GRAPH_COMPILE_RESULT_TYPE,
+                    "requestId": "queue-compile",
+                    "blobs": [],
+                    "generationKey": generation,
+                    "graph": graph,
+                    "targets": list(targets),
+                    "passCount": 1,
+                    "attemptedGeneratedCounts": [0],
+                    "origins": [],
+                }
+
+            def queue_engine(on_event):
+                registry = TypeRegistry()
+                register_core_types(registry)
+                worker = InProcessWorker(build_node_types([*NODES, Paid]), registry)
+                runtime = replace(
+                    compiler_runtime(
+                        Engine(
+                            schemas=schemas,
+                            registry=registry,
+                            worker=worker,
+                            cache=MemoryLRUCache(),
+                        )
+                    ),
+                    graph_compile_transport=compile_transport,
+                )
+                return Engine(
+                    schemas=schemas,
+                    registry=registry,
+                    worker=worker,
+                    cache=MemoryLRUCache(),
+                    on_event=on_event,
+                    pin_execution=lambda: runtime,
+                )
+
+            async def relink_project() -> None:
+                current = (await helper.call("projects.get", id="film"))["project"]
+                assert isinstance(current, dict)
+                await helper.call(
+                    "projects.patch",
+                    id="film",
+                    revision=current["revision"],
+                    patch={"accountProject": {"issuer": base, "id": str(uuid4())}},
+                )
+
+            async def receive_grant(binding, planned):
+                nonlocal registered, ended, latest
+                if mode != "spent":
+                    registered, ended, latest = False, mode == "revoked", "first-access"
+                    claims.clear()
+                    claims.update(
+                        binding,
+                        manifest_digest=hashlib.sha256(
+                            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+                        ).hexdigest(),
+                        iss=base,
+                        aud="gateway:run",
+                        purpose="partner-run",
+                        pass_id=pass_id,
+                        sub="browser-person",
+                        iat=clock[0],
+                        exp=clock[0] if mode == "expired" else clock[0] + 100,
+                        deadline=clock[0] + 180,
+                    )
+                submitted.set()
+                if mode == "late-grant":
+                    try:
+                        await release_grant.wait()
+                    except asyncio.CancelledError:
+                        grant_cancelled.set()
+                        await release_grant.wait()
+                if mode == "changed":
+                    # An internal delivery callback cannot rewrite admitted selectors.
+                    planned[0]["inputs"]["model"] = "compiled-approved"
+                if mode == "relinked":
+                    await relink_project()
+                return grant(), manifest
+
+            async def prepare_project(_project):
+                prepared.set()
+                if mode == "relinked-preparation":
+                    await relink_project()
+                if mode == "cancel-preparation":
+                    try:
+                        await release_preparation.wait()
+                    except asyncio.CancelledError:
+                        await release_preparation.wait()
+                        raise
+
+            manager = PartnerRuns(services, directory, receive_grant)
+            with pytest.raises(ValueError, match="cannot use native account"):
+                create_app(queue_engine, schemas, partner_runs=manager, prepare_remote_run=prepare)
+            app = create_app(
+                queue_engine,
+                schemas,
+                partner_runs=manager,
+                prepare_project_run=prepare_project,
+            )
+            add_project_routes(app, tmp_path / "queued-library", engine_version="0.0.17")
+            async with TestClient(TestServer(app)) as client:
+                helper = app[PROJECTS_KEY]
+                project = (await helper.call("projects.register", id="film"))["project"]
+                assert isinstance(project, dict)
+                await helper.call(
+                    "projects.patch",
+                    id="film",
+                    revision=project["revision"],
+                    patch={"accountProject": {"issuer": base, "id": PROJECT}},
+                )
+                for mode in (
+                    "allowed",
+                    "spent",
+                    "changed",
+                    "expired",
+                    "revoked",
+                    "renewal",
+                    "extended-deadline",
+                    "refused-renewal",
+                    "cancel-preparation",
+                    "late-grant",
+                    "relinked",
+                    "relinked-preparation",
+                ):
+                    submitted.clear()
+                    entered.clear()
+                    prepared.clear()
+                    authority_ended.clear()
+                    release_execution.clear()
+                    release_preparation.clear()
+                    release_grant.clear()
+                    refused = mode in {
+                        "spent",
+                        "changed",
+                        "expired",
+                        "revoked",
+                        "relinked",
+                        "relinked-preparation",
+                    }
+                    if refused:
+                        release_execution.set()
+                    ticks = asyncio.Queue()
+                    waiting = asyncio.Queue()
+                    before = len(observed)
+                    cancellation = None
+                    async with asyncio.timeout(10):
+                        try:
+                            response = await client.post(
+                                "/api/jobs",
+                                json={
+                                    "clientId": "c1",
+                                    "jobId": mode,
+                                    "project": "film",
+                                    "graph": graph_to_wire(
+                                        Graph(
+                                            {
+                                                "paid": GraphNode(
+                                                    Paid.define_schema().node_type,
+                                                    {
+                                                        "model": "changed"
+                                                        if mode == "changed"
+                                                        else "approved"
+                                                    },
+                                                )
+                                            }
+                                        )
+                                    ),
+                                    "targets": ["paid"],
+                                },
+                            )
+                            assert response.status == 202, await response.text()
+                            job_ref = (await response.json())["runId"]
+                            path = directory / hashlib.sha256(job_ref.encode()).hexdigest()
+                            await submitted.wait()
+                            if refused:
+                                status = await poll_job(client, mode)
+                                assert status["state"] == "failed", status
+                                assert prepared.is_set() == (mode == "relinked-preparation")
+                                assert not entered.is_set()
+                                assert len(observed) == before and not path.exists()
+                                continue
+                            if mode == "late-grant":
+                                cancellation = asyncio.create_task(
+                                    client.delete(f"/api/jobs/c1/{mode}")
+                                )
+                                await grant_cancelled.wait()
+                                release_grant.set()
+                                await authority_ended.wait()
+                                response = await cancellation
+                                assert response.status == 200, await response.text()
+                                assert not prepared.is_set() and not entered.is_set()
+                                assert not path.exists()
+                                status = await (await client.get(f"/api/jobs/c1/{mode}")).json()
+                                assert status["state"] == "cancelled", status
+                                continue
+                            await prepared.wait()
+                            assert path.is_file()
+                            assert json.loads(path.read_text())["step_paths"] == ["paid"]
+                            if mode == "cancel-preparation":
+                                cancellation = asyncio.create_task(
+                                    client.delete(f"/api/jobs/c1/{mode}")
+                                )
+                                await authority_ended.wait()
+                                assert not path.exists() and not cancellation.done()
+                                assert not entered.is_set()
+                                release_preparation.set()
+                                response = await cancellation
+                                assert response.status == 200, await response.text()
+                                assert not path.exists()
+                                status = await (await client.get(f"/api/jobs/c1/{mode}")).json()
+                                assert status["state"] == "cancelled", status
+                                continue
+                            await entered.wait()
+                            assert observed[-1] == "compiled-approved"
+                            await waiting.get()
+                            if mode in {"renewal", "extended-deadline", "refused-renewal"}:
+                                extend_deadline = mode == "extended-deadline"
+                                if mode == "refused-renewal":
+                                    ended = True
+                                clock[0] += 50
+                                ticks.put_nowait(None)
+                                if mode == "renewal":
+                                    await waiting.get()
+                                    assert (
+                                        json.loads(path.read_text())["access_token"]
+                                        == "renewed-access"
+                                    )
+                                else:
+                                    while path.exists():
+                                        await asyncio.sleep(0.005)
+                                    assert ended
+                            release_execution.set()
+                            status = await poll_job(client, mode)
+                            assert status["state"] == (
+                                "failed"
+                                if mode in {"extended-deadline", "refused-renewal"}
+                                else "completed"
+                            ), status
+                            assert ended and not path.exists()
+                        finally:
+                            extend_deadline = False
+                            release_grant.set()
+                            release_preparation.set()
+                            release_execution.set()
+                            if cancellation is not None:
+                                await asyncio.gather(cancellation, return_exceptions=True)
+                submitted.clear()
+                response = await client.post(
+                    "/api/jobs",
+                    json=submit_body(echo_graph("local-without-account"), ["s"], jobId="local"),
+                )
+                assert response.status == 202, await response.text()
+                assert (await poll_job(client, "local"))["state"] == "completed"
+                assert not submitted.is_set()
 
     run_scenario(scenario())
 

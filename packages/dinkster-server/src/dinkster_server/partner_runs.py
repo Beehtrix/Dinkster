@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from math import prod
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from dinkster_graph import AbsentInput, Graph, GraphNode, Link, RegionNode, validate
 from dinkster_graph.counts import ListCounts
@@ -14,6 +14,16 @@ from dinkster_graph.model import PORTS_NODE_ID, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_schema import NodeSchema
 from dinkster_schema.formula import UNKNOWN
+
+if TYPE_CHECKING:
+    from .queue import Job
+
+
+class PartnerRunService(Protocol):
+    async def prepare_run(self, job: Job, link: Mapping[str, object] | None) -> None: ...
+
+    async def finish_run(self, run_id: str) -> None: ...
+
 
 _SELECTORS = {
     "dinkster.remote.nanobanana.image": ("model",),
