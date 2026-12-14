@@ -1778,6 +1778,11 @@ def save_video_stream(
             alpha = any(
                 pixels.shape[-1] == 4 and not np.all(pixels[..., 3] == 1) for _, pixels in frames
             )
+    flatten_alpha = alpha and (
+        name in ("hevc", "av1") or name == "prores" and profile in ("lt", "standard", "hq")
+    )
+    if flatten_alpha:
+        alpha = False
     if bit_depth != "auto":
         if name == "ffv1":
             if bit_depth not in ("8", "16"):
@@ -1785,8 +1790,6 @@ def save_video_stream(
         elif name in ("hevc", "av1"):
             if bit_depth not in ("8", "10"):
                 raise ValueError("H.265 and AV1 bit_depth must be 8 or 10")
-            if alpha:
-                raise ValueError("explicit H.265 and AV1 bit_depth cannot preserve opacity")
         else:
             raise ValueError("explicit bit_depth requires FFV1, H.265 or AV1")
         depth = int(bit_depth)
@@ -1850,7 +1853,13 @@ def save_video_stream(
     copy_requested = (
         crf is None and profile == "auto" and audio_layout == "preserve" and bit_depth == "auto"
     )
-    copy_requested = copy_requested and not trim_to_audio and not ping_pong and not loop_count
+    copy_requested = (
+        copy_requested
+        and not trim_to_audio
+        and not ping_pong
+        and not loop_count
+        and not flatten_alpha
+    )
     audio_layout_unchanged = all(
         _encoding_audio_layout(track["layout"]) == track["layout"]
         for segment in plan
@@ -2074,6 +2083,9 @@ def save_video_stream(
         color.update(matrix=0, range=2)
     elif color["matrix"] == 0:
         color["matrix"] = _MATRIX_FOR_PRIMARIES.get(cast(int, color["primaries"]), 2)
+    if name == "prores":
+        # ProRes writes limited-range YUV, including when the source is full-range RGB.
+        color["range"] = 1
     destination_matrix = 0 if pixel.is_rgb else color["matrix"] if color["matrix"] != 2 else 5
     destination_range = color["range"] or 1
     with (
@@ -2162,7 +2174,7 @@ def save_video_stream(
                             video_items,
                             rate,
                             depth,
-                            alpha,
+                            alpha or flatten_alpha,
                             ping_pong=ping_pong,
                             loop_count=loop_count,
                         )
@@ -2306,6 +2318,27 @@ def save_video_stream(
                 if following is not None:
                     heapq.heappush(queue, (following[0], index, following[1]))
                 continue
+            if index == 0 and flatten_alpha:
+                source_item = cast(Any, item)
+                samples = cast(
+                    np.ndarray,
+                    image_input(cast(np.ndarray, item))
+                    if isinstance(source_item, np.ndarray)
+                    else image_input(
+                        _pixels(
+                            source_item,
+                            depth,
+                            any(c.is_alpha for c in source_item.format.components),
+                        )
+                    ),
+                )
+                if samples.shape[-1] == 4:
+                    item = (
+                        samples[..., :3]
+                        if media_semantics(cast(object, source_item)).get("alpha")
+                        == "premultiplied"
+                        else samples[..., :3] * samples[..., 3:]
+                    )
             if index == 0 and source_components:
                 if isinstance(item, np.ndarray):
                     samples = cast(np.ndarray, item)
@@ -2404,4 +2437,11 @@ def save_video_stream(
                         output.mux(packet)
             for packet in stream.encode():
                 mux_packet(index, packet)
+    if flatten_alpha and on_diagnostic is not None:
+        on_diagnostic(
+            {
+                "code": "transparency_over_black",
+                "message": "See-through parts were saved over black in the chosen format.",
+            }
+        )
     return "." + kind, mime

@@ -487,7 +487,6 @@ def test_declared_surround_and_explicit_downmix(
     "codec,container,alpha,depth,effective",
     [
         ("h264", "mp4", True, 8, "ffv1"),
-        ("av1", "webm", True, 8, "ffv1"),
         ("vp9", "webm", True, 10, "ffv1"),
         ("unknown", "unknown", True, 10, "ffv1"),
     ],
@@ -515,6 +514,98 @@ def test_preserving_defaults_report_requested_and_actual(
     np.testing.assert_allclose(
         cast(np.ndarray, image_input(disassemble_video(value)["images"])), expected, atol=0.025
     )
+
+
+@pytest.mark.parametrize(
+    "codec,container,profile,depth",
+    [
+        ("prores", "mov", "lt", "auto"),
+        ("prores", "mov", "standard", "auto"),
+        ("prores", "mov", "hq", "auto"),
+        ("hevc", "mp4", "auto", "8"),
+        ("hevc", "mp4", "auto", "10"),
+        ("av1", "webm", "auto", "8"),
+        ("av1", "webm", "auto", "10"),
+    ],
+)
+@pytest.mark.parametrize("translucent", [False, True])
+@pytest.mark.parametrize("source", ["straight", "premultiplied", "file"])
+@pytest.mark.parametrize("ping_pong,loop_count", [(False, 0), (False, 1), (True, 0)])
+def test_chosen_format_composites_transparency_over_black(
+    codec: str,
+    container: str,
+    profile: str,
+    depth: str,
+    translucent: bool,
+    source: str,
+    ping_pong: bool,
+    loop_count: int,
+) -> None:
+    rgba = pixels(True)
+    rgba[..., 3] = 1
+    if translucent:
+        rgba[1:, ..., 3] = np.linspace(0, 1, 64, dtype=np.float32)
+    expected = rgba[..., :3] * rgba[..., 3:]
+    order = [0, 1, 2, 1] if ping_pong else [0, 1, 2]
+    expected = expected[order * (loop_count + 1)]
+    if source == "premultiplied":
+        rgba[..., :3] *= rgba[..., 3:]
+        rgba = annotate_image(rgba, alpha="premultiplied")
+    original = assemble_video(rgba, fps=10)
+    if source == "file":
+        encoded_source = io.BytesIO()
+        save_video_stream(original, encoded_source, codec="ffv1", container="mkv")
+        original = video_from_source(encoded_source.getvalue())
+    diagnostics: list[Mapping[str, object]] = []
+    output = io.BytesIO()
+    save_video_stream(
+        original,
+        output,
+        codec=codec,
+        container=container,
+        profile=profile,
+        bit_depth=depth,
+        crf=0 if codec == "av1" else None,
+        ping_pong=ping_pong,
+        loop_count=loop_count,
+        on_diagnostic=diagnostics.append,
+    )
+    value = video_from_source(output.getvalue())
+    probe = cast(dict[str, Any], value["probe"])
+    assert probe["video_codec"] == codec
+    assert probe["alpha"] is False
+    if depth != "auto":
+        assert probe["bit_depth"] == int(depth)
+    with av.open(io.BytesIO(output.getvalue())) as opened:
+        if codec == "prores":
+            assert (
+                opened.streams.video[0].codec_context.profile
+                == {"lt": "LT", "standard": "Standard", "hq": "HQ"}[profile]
+            )
+    assert [d["code"] for d in diagnostics] == (["transparency_over_black"] if translucent else [])
+    actual = cast(np.ndarray, image_input(disassemble_video(value)["images"]))
+    np.testing.assert_allclose(actual, expected, atol=0.025)
+
+
+def test_transparency_note_requires_a_successful_black_composite() -> None:
+    diagnostics: list[Mapping[str, object]] = []
+    original = assemble_video(pixels(True), fps=10)
+    with pytest.raises(ValueError, match="bit_depth must be 8 or 10"):
+        save_video_stream(
+            original, io.BytesIO(), codec="av1", bit_depth="16", on_diagnostic=diagnostics.append
+        )
+    assert diagnostics == []
+    output = io.BytesIO()
+    save_video_stream(
+        assemble_video(pixels(True)[:, :32, :32], fps=10),
+        output,
+        codec="av1",
+        container="webm",
+        on_diagnostic=diagnostics.append,
+    )
+    assert [notice["code"] for notice in diagnostics] == ["media_format_fallback"]
+    probe = cast(Mapping[str, object], video_from_source(output.getvalue())["probe"])
+    assert probe["video_codec"] == "ffv1" and probe["alpha"] is True
 
 
 @pytest.mark.parametrize("format", ["gif_pillow", "gif_ffmpeg", "webp"])
