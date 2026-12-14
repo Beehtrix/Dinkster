@@ -152,6 +152,7 @@ def _isolate_dinkster_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     # Setup binds new installations to the library in the Dinkster home folder,
     # so even an inherited contributor home must not be shared between tests.
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "dinkster-home"))
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
 
