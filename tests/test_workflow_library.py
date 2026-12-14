@@ -377,6 +377,12 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
                         assert response.status == 409, await response.text()
                     retained = store.get("local", record["id"])
                     assert retained is not None and retained.name == "Concurrent edit"
+                catalog_client = TestClient(
+                    TestServer(
+                        create_app(make_engine, SCHEMAS, library=library, machine_access=policy)
+                    )
+                )
+                await catalog_client.start_server()
                 gate = root / "records-format.lock"
                 saved_gate = root / "saved-format.lock"
                 gate.rename(saved_gate)
@@ -396,10 +402,17 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
                             if response.content_type == "application/json":
                                 assert (await response.json())["code"] == "storage"
                             assert gate.is_dir()
+                        response = await catalog_client.get("/api/assets/catalog?scope=local")
+                        assert response.status == 503, await response.text()
+                        failure = await response.json()
+                        assert failure["code"] == "storage"
+                        assert (str(gate) in json.dumps(failure)) == (level == "open")
+                        assert gate.is_dir()
                 finally:
                     gate.rmdir()
                     saved_gate.rename(gate)
                     policy.level = "open"
+                    await catalog_client.close()
                 assert store.get("local", record["id"]) == retained
                 response = await client.delete(
                     "/api/library/" + record["id"], params={"scope": "local"}
