@@ -258,32 +258,35 @@ class PartnerRun:
                 raise
 
     async def finish(self) -> None:
-        """Remove local authority before ending both remote authorities."""
+        """Stop renewal and revoke remotely even if local file removal fails."""
         self._ended = True
-        self.path.unlink(missing_ok=True)
-        remote_ended = not self._token and not self._renewal
-        if self._token and self._binding is not None:
-            try:
-                await self._request(
-                    self.services.gateway_base,
-                    "DELETE",
-                    f"/v1/runs/{self.run_id}",
-                    self._token,
-                    signed=True,
-                )
-                remote_ended = True
-            except AccountError:
-                pass
-        if self._renewal and self._pass_id:
-            try:
-                await self._request(
-                    self.services.identity_base,
-                    "DELETE",
-                    f"/v1/run-passes/{self._pass_id}",
-                    self._renewal,
-                )
-                remote_ended = True
-            except AccountError:
-                pass
-        if not remote_ended:
-            raise AccountError("Local run authority removed; remote termination is unconfirmed")
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            # A failed local removal must not leave queued partner calls authorized.
+            remote_ended = not self._token and not self._renewal
+            if self._token and self._binding is not None:
+                try:
+                    await self._request(
+                        self.services.gateway_base,
+                        "DELETE",
+                        f"/v1/runs/{self.run_id}",
+                        self._token,
+                        signed=True,
+                    )
+                    remote_ended = True
+                except AccountError:
+                    pass
+            if self._renewal and self._pass_id:
+                try:
+                    await self._request(
+                        self.services.identity_base,
+                        "DELETE",
+                        f"/v1/run-passes/{self._pass_id}",
+                        self._renewal,
+                    )
+                    remote_ended = True
+                except AccountError:
+                    pass
+            if not remote_ended:
+                raise AccountError("Remote run termination is unconfirmed")

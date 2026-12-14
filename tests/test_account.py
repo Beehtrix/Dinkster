@@ -237,6 +237,26 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
 
             run = execution()
             await run.start(grant(), manifest, calls)
+            run.path.unlink()
+            run.path.mkdir()
+            try:
+                with pytest.raises(OSError):
+                    await run.finish()
+                async with ClientSession() as client:
+                    response = await client.post(
+                        base + "/v1/run-passes/introspect",
+                        headers={"Authorization": "Bearer first-access"},
+                    )
+                    assert response.status == 401
+                assert ended and run.path.is_dir()
+                await run.refresh()
+                assert run.path.is_dir()
+            finally:
+                run.path.rmdir()
+                await run.finish()
+
+            run = execution()
+            await run.start(grant(), manifest, calls)
             pause_renewal = True
             clock[0] += 50
             renewal = asyncio.create_task(run.refresh())
