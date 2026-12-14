@@ -2949,8 +2949,14 @@ async def handle_choices(request: web.Request) -> web.Response:
                 headers={"Cache-Control": "no-store"},
             ) from None
         except Exception as exc:
+            message = f"choice list {choice_id!r} provider failed"
+            if (
+                not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions
+            ):
+                message += f": {exc}"
             raise web.HTTPBadGateway(
-                text=json.dumps({"error": f"choice list {choice_id!r} provider failed: {exc}"}),
+                text=json.dumps({"error": message}),
                 content_type="application/json",
                 headers={"Cache-Control": "no-store"},
             ) from None

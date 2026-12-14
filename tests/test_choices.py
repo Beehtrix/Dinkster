@@ -202,6 +202,10 @@ def test_compose_surfaces_lazy_choices(tmp_path: Path) -> None:
     exceptions and invalid results map to 502, an empty list is a legal
     200 [], and remove retires the routes."""
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal
+
     async def scenario() -> None:
         counter = tmp_path / "count"
         composer = ServingComposer(
@@ -226,6 +230,7 @@ def test_compose_surfaces_lazy_choices(tmp_path: Path) -> None:
             assert set(composition.lazy_choices) == set(delta.lazy_choices)
             assert not counter.exists()  # startup and hello ran no provider
 
+            signer = Ed25519PrivateKey.generate()
             app = create_app(
                 composition.make_engine,
                 composition.schemas,
@@ -233,38 +238,78 @@ def test_compose_surfaces_lazy_choices(tmp_path: Path) -> None:
                 node_packs=composition.node_packs,
                 choices=composition.choices,
                 lazy_choices=composition.lazy_choices,
+                forwarded_by=signer.public_key().public_bytes_raw(),
             )
             client = TestClient(TestServer(app))
             await client.start_server()
+
+            async def get(choice_id: str, details: bool | None = None):
+                path = f"/api/choices/{choice_id}"
+                return await client.get(
+                    path,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            Principal(
+                                "reader",
+                                {"local": frozenset({"jobs:read"})},
+                                machine_permissions=frozenset(
+                                    {"see-machine-details"} if details else ()
+                                ),
+                            ),
+                            method="GET",
+                            target=path,
+                            local_to_machine=False,
+                            machine_access_enabled=details is not None,
+                        )
+                    },
+                )
+
             try:
-                resp = await client.get("/api/choices/cp.devices")
+                resp = await get("cp.devices")
                 assert resp.status == 200
                 assert resp.headers["Cache-Control"] == "no-store"
                 assert await resp.json() == ["dev-1", "common"]
-                resp = await client.get("/api/choices/cp.devices")
+                resp = await get("cp.devices")
                 assert await resp.json() == ["dev-2", "common"]
                 assert counter.read_text() == "2"
 
-                resp = await client.get("/api/choices/cp.empty-lazy")
+                resp = await get("cp.empty-lazy")
                 assert resp.status == 200
                 assert await resp.json() == []
 
-                resp = await client.get("/api/choices/cp.boom")
+                resp = await get("cp.boom")
                 assert resp.status == 502
                 assert resp.headers["Cache-Control"] == "no-store"
                 assert "provider failed" in (await resp.json())["error"]
-                resp = await client.get("/api/choices/cp.bad")
+                resp = await get("cp.bad")
                 assert resp.status == 502
 
                 # The static list from the same hello serves without any
                 # provider involvement.
-                resp = await client.get("/api/choices/cp.samplers")
+                resp = await get("cp.samplers")
                 assert await resp.json() == ["euler", "ddim"]
                 assert counter.read_text() == "2"
 
+                counter.unlink()
+                counter.mkdir()
+                for details in (False, True, False, None):
+                    resp = await get("cp.devices", details)
+                    assert resp.status == 502
+                    assert resp.headers["Cache-Control"] == "no-store"
+                    error = (await resp.json())["error"]
+                    assert "provider failed" in error
+                    assert (str(counter) in error) is (details is not False)
+                    assert counter.is_dir()
+                counter.rmdir()
+                counter.write_text("2")
+                resp = await get("cp.devices", False)
+                assert resp.status == 200
+                assert await resp.json() == ["dev-3", "common"]
+
                 await apply_remove(app[STATE_KEY], composer, "choicepack")
                 assert composition.lazy_choices == {}
-                resp = await client.get("/api/choices/cp.devices")
+                resp = await get("cp.devices")
                 assert resp.status == 404
             finally:
                 await client.close()
