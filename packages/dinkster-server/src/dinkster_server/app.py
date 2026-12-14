@@ -317,6 +317,7 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_security.auth import machine_access_enabled
 from dinkster_security.machine_access import MachineAccessPolicy
 from dinkster_values import (
     CORE_COMBO,
@@ -3072,13 +3073,25 @@ async def handle_pack_settings_put(request: web.Request) -> web.Response:
         from dinkster_library.http_routes import library_error_body
 
         return web.json_response(
-            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
+            library_error_body(
+                exc,
+                mutating=True,
+                include_details=not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions,
+            ),
+            status=409 if exc.code == "stale" else 503,
         )
     except (json.JSONDecodeError, ValueError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except OSError as exc:
         return web.json_response(
-            {"error": f"pack settings could not be persisted: {exc}"}, status=500
+            {
+                "error": f"pack settings could not be persisted: {exc}"
+                if not machine_access_enabled(request)
+                or "see-machine-details" in principal_for(request).machine_permissions
+                else "Pack settings could not be saved."
+            },
+            status=500,
         )
     return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
 

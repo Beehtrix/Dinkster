@@ -2429,6 +2429,9 @@ def test_secret_results_are_reused_only_within_the_paying_account() -> None:
 
 
 def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
     schema = PackSettingsSchema.from_wire(
         {
             "type": "object",
@@ -2539,6 +2542,50 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
             assert (await (await client.get("/api/packs/other-pack/settings")).json())[
                 "values"
             ] == {"label": "other"}
+
+        signer = Ed25519PrivateKey.generate()
+        blocked = tmp_path / "private-settings-folder"
+        blocked.write_text("not a directory")
+        restricted = create_app(
+            make_engine,
+            SCHEMAS,
+            packs=packs,
+            pack_settings_root=blocked,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        async with TestClient(TestServer(restricted)) as client:
+            path = "/api/packs/visual-pack/settings"
+            for details in (False, True, False):
+                principal = Principal(
+                    "controller",
+                    {},
+                    machine_permissions=frozenset({"control-engine"})
+                    | (frozenset({"see-machine-details"}) if details else frozenset()),
+                )
+                body = json.dumps({"enabled": False, "strength": 0.25}).encode()
+                headers = {
+                    "Content-Type": "application/json",
+                    CALLER_HEADER: sign_caller(
+                        signer,
+                        principal,
+                        method="PUT",
+                        target=path,
+                        local_to_machine=False,
+                        machine_access_enabled=True,
+                    ),
+                }
+                response = await client.put(path, data=body, headers=headers)
+                assert response.status == 500
+                assert (str(blocked) in await response.text()) is details
+                assert blocked.read_text() == "not a directory"
+            blocked.unlink()
+            response = await client.put(path, data=body, headers=headers)
+            assert response.status == 200
+            assert (await response.json())["values"] == {"enabled": False, "strength": 0.25}
+            assert json.loads((blocked / "visual-pack.json").read_text()) == {
+                "enabled": False,
+                "strength": 0.25,
+            }
 
     run_scenario(scenario())
 
