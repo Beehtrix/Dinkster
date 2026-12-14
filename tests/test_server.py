@@ -2586,6 +2586,31 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
                 "enabled": False,
                 "strength": 0.25,
             }
+            stored = blocked / "visual-pack.json"
+            stored.unlink()
+            stored.mkdir()
+            for details in (False, True, False):
+                principal = Principal(
+                    "controller",
+                    {},
+                    machine_permissions=frozenset({"control-engine"})
+                    | (frozenset({"see-machine-details"}) if details else frozenset()),
+                )
+                headers = {
+                    CALLER_HEADER: sign_caller(
+                        signer,
+                        principal,
+                        method="GET",
+                        target=path,
+                        local_to_machine=False,
+                        machine_access_enabled=True,
+                    ),
+                }
+                response = await client.get(path, headers=headers)
+                assert response.status == (500 if details else 403)
+                assert (str(stored) in await response.text()) is details
+                assert stored.is_dir()
+            stored.rmdir()
 
     run_scenario(scenario())
 
