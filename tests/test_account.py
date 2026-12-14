@@ -172,10 +172,10 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             base = str(server.make_url("")).rstrip("/")
             services = resolve_services(identity_base=base, catalog_base=base)
 
-            def execution():
+            def execution(job_ref=None):
                 nonlocal registered, ended, latest
                 registered, ended, latest = False, False, "first-access"
-                run = PartnerRun(services, tmp_path / "runs", uuid4().hex, PROJECT)
+                run = PartnerRun(services, tmp_path / "runs", job_ref or uuid4().hex, PROJECT)
                 digest = hashlib.sha256(
                     json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest()
@@ -334,6 +334,78 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             finally:
                 release_renewal.set()
                 await run.finish()
+
+            from dinkster_server import create_app
+
+            from tests.test_server import SCHEMAS, echo_graph, make_engine, submit_body
+
+            pause_renewal = False
+            prepared = asyncio.Event()
+            release_preparation = asyncio.Event()
+            authority_ended = asyncio.Event()
+            runs = {}
+
+            async def prepare(job_ref, _link):
+                run = execution(job_ref)
+                runs[job_ref] = run
+                await run.start(grant(), manifest, calls)
+                prepared.set()
+                try:
+                    await release_preparation.wait()
+                except asyncio.CancelledError:
+                    await release_preparation.wait()
+                    raise
+
+            async def finish(job_ref):
+                run = runs.get(job_ref)
+                if run is not None:
+                    await run.finish()
+                    authority_ended.set()
+
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                prepare_remote_run=prepare,
+                finish_remote_run=finish,
+            )
+            async with TestClient(TestServer(app)) as client:
+                cancellation = None
+                try:
+                    async with asyncio.timeout(10):
+                        response = await client.post(
+                            "/api/jobs", json=submit_body(echo_graph("local"), ["s"])
+                        )
+                        assert response.status == 202, await response.text()
+                        job_ref = (await response.json())["runId"]
+                        await prepared.wait()
+                        run = runs[job_ref]
+                        assert run.path.is_file()
+                        cancellation = asyncio.create_task(client.delete("/api/jobs/c1/j1"))
+                        await authority_ended.wait()
+                        assert not run.path.exists()
+                        assert not cancellation.done()
+                        async with ClientSession() as identity_client:
+                            response = await identity_client.post(
+                                base + "/v1/run-passes/introspect",
+                                headers={"Authorization": "Bearer first-access"},
+                            )
+                            assert response.status == 401
+                        release_preparation.set()
+                        response = await cancellation
+                        assert response.status == 200, await response.text()
+                        while True:
+                            status = await (await client.get("/api/jobs/c1/j1")).json()
+                            if status["state"] in {"completed", "failed", "cancelled"}:
+                                break
+                            await asyncio.sleep(0.005)
+                        assert status["state"] == "cancelled", status
+                        assert not run.path.exists()
+                        with pytest.raises(AccountError, match="ended"):
+                            await run.start(grant(), manifest, calls)
+                finally:
+                    release_preparation.set()
+                    if cancellation is not None:
+                        await asyncio.gather(cancellation, return_exceptions=True)
 
     run_scenario(scenario())
 
