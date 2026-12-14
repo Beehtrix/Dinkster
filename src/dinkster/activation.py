@@ -47,10 +47,13 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from aiohttp import web
 from dinkster_schema import core_logger
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import STATE_KEY, ServerState
+from dinkster_server.auth import principal_for
 
 from .compose import CompositionError, PackSpec, ServingComposer, resolve_manifest_path
 from .installer import Installer
@@ -377,6 +380,18 @@ def add_activation_routes(
                     f"{current} is current; re-fetch the plan",
                 )
             payload = await apply_activation(state, composer, installer)
+        if (
+            machine_access_enabled(request)
+            and "see-machine-details" not in principal_for(request).machine_permissions
+        ):
+            payload["failed"] = {
+                name: "Pack activation failed."
+                for name in cast("dict[str, str]", payload["failed"])
+            }
+            payload["diagnostics"] = [
+                {**row, "error": "Pack activation failed."}
+                for row in cast("list[dict[str, str]]", payload["diagnostics"])
+            ]
         return web.json_response(payload)
 
     app.router.add_get("/api/install/activation", handle_plan)

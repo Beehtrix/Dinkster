@@ -300,6 +300,57 @@ def test_activation_plan_and_apply_end_to_end(
             # re-activating is the retry path.
             plan = await (await client.get("/api/install/activation")).json()
             assert plan["add"] == ["broken"]
+
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+            from dinkster_server import Principal
+
+            signer = Ed25519PrivateKey.generate()
+            signed_app = create_app(
+                composition.make_engine,
+                composition.schemas,
+                forwarded_by=signer.public_key().public_bytes_raw(),
+            )
+            add_activation_routes(signed_app, composer, installer)
+            async with TestClient(TestServer(signed_app)) as signed_client:
+                for details in (False, True, False):
+                    principal = Principal(
+                        "person",
+                        {"local": frozenset({"settings:write"})},
+                        machine_permissions=frozenset({"see-machine-details"})
+                        if details
+                        else frozenset(),
+                    )
+                    response = await signed_client.post(
+                        "/api/install/activation",
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="POST",
+                                target="/api/install/activation",
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == 200, await response.text()
+                    report = await response.json()
+                    assert report["rolledBack"] is True
+                    assert list(report["failed"]) == ["broken", "devpack"]
+                    assert [row["kind"] for row in report["diagnostics"]] == [
+                        "incompatible-pack",
+                        "missing-pack",
+                    ]
+                    if details:
+                        assert str(dev_dir) in report["failed"]["devpack"]
+                        assert "schema catalog is missing or stale" in report["failed"]["broken"]
+                    else:
+                        assert set(report["failed"].values()) == {"Pack activation failed."}
+                        assert {row["error"] for row in report["diagnostics"]} == {
+                            "Pack activation failed."
+                        }
+                        assert str(tmp_path) not in str(report)
         finally:
             if client is not None:
                 await client.close()
