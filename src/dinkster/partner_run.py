@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import time
+from asyncio import sleep
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
@@ -53,6 +54,7 @@ class PartnerRun:
         self._manifest: dict[str, object] = {}
         self._paths: list[str] = []
         self._expiry = 0
+        self._refresh_task: asyncio.Task[None] | None = None
 
     def authorization_request(self, manifest_digest: str) -> dict[str, str]:
         """Public binding for the browser; it contains no execution credential."""
@@ -218,9 +220,15 @@ class PartnerRun:
                         "The submitted call plan differs from the authorized manifest"
                     )
                 self._publish()
+                self._refresh_task = asyncio.create_task(self._renew())
             except BaseException:
                 await self.finish()
                 raise
+
+    async def _renew(self) -> None:
+        while not self._ended:
+            await sleep(max(1, self._expiry - time.time() - 60))
+            await self.refresh()
 
     async def refresh(self) -> None:
         """Renew only this live run, retaining its original authority binding."""
@@ -260,6 +268,18 @@ class PartnerRun:
     async def finish(self) -> None:
         """Stop renewal and revoke remotely even if local file removal fails."""
         self._ended = True
+        failure: Exception | None = None
+        task = self._refresh_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as error:
+                failure = error
+            finally:
+                self._refresh_task = None
         try:
             self.path.unlink(missing_ok=True)
         finally:
@@ -290,3 +310,5 @@ class PartnerRun:
                     pass
             if not remote_ended:
                 raise AccountError("Remote run termination is unconfirmed")
+        if failure is not None:
+            raise failure

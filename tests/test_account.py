@@ -290,6 +290,51 @@ def test_browser_partner_run_files_renewal_and_termination(tmp_path, monkeypatch
             with pytest.raises(AccountError, match="ended"):
                 await run.start(grant(), manifest, calls)
 
+            pause_renewal = False
+            ticks = asyncio.Queue()
+            waiting = asyncio.Queue()
+
+            async def wait_for_tick(delay):
+                waiting.put_nowait(delay)
+                await ticks.get()
+
+            monkeypatch.setattr(partner_run, "sleep", wait_for_tick)
+            run = execution()
+            await run.start(grant(), manifest, calls)
+            try:
+                async with asyncio.timeout(10):
+                    await waiting.get()
+                    clock[0] += 50
+                    ticks.put_nowait(None)
+                    await waiting.get()
+                assert json.loads(run.path.read_text())["access_token"] == "renewed-access"
+            finally:
+                await run.finish()
+            assert ended and not run.path.exists()
+            async with ClientSession() as client:
+                response = await client.post(
+                    base + "/v1/run-passes/introspect",
+                    headers={"Authorization": "Bearer renewed-access"},
+                )
+                assert response.status == 401
+
+            run = execution()
+            pause_renewal = True
+            renewal_entered.clear()
+            release_renewal.clear()
+            await run.start(grant(), manifest, calls)
+            try:
+                async with asyncio.timeout(10):
+                    await waiting.get()
+                    clock[0] += 50
+                    ticks.put_nowait(None)
+                    await renewal_entered.wait()
+                    await run.finish()
+                assert ended and not run.path.exists()
+            finally:
+                release_renewal.set()
+                await run.finish()
+
     run_scenario(scenario())
 
 
