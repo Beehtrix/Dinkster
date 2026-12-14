@@ -4661,6 +4661,52 @@ def test_helper_describes_api_without_opening_a_library(tmp_path: Path) -> None:
         assert helper.hello["capabilities"] == description["capabilities"]
 
 
+def test_helper_inherits_import_paths_without_running_startup_hooks(tmp_path: Path) -> None:
+    import venv
+
+    library = tmp_path / "library"
+    runtime = tmp_path / "runtime"
+    venv.EnvBuilder(with_pip=False).create(runtime)
+    interpreter = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site = (
+        runtime / "Lib/site-packages"
+        if os.name == "nt"
+        else runtime / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    )
+    (site / "parent-paths.pth").write_text(
+        "\n".join(str(Path(path).absolute()) for path in sys.path) + "\n", encoding="utf-8"
+    )
+    markers = (tmp_path / "pth-executed", tmp_path / "sitecustomize-executed")
+    for hook, marker in zip(
+        (site / "library-startup.pth", site / "sitecustomize.py"), markers, strict=True
+    ):
+        hook.write_text(
+            f"import pathlib; pathlib.Path({str(marker)!r}).write_text('executed')\n",
+            encoding="utf-8",
+        )
+    script = f"""
+import sys
+sys.path[:] = {sys.path!r}
+from pathlib import Path
+from dinkster_library import LibraryClient
+with LibraryClient(Path({str(library)!r})) as helper:
+    helper.call("projects.register", id="startup", name="Startup")
+    print(helper.call("projects.get", id="startup")["project"]["name"])
+"""
+    environment = dict(os.environ)
+    environment.pop("DINKSTER_LIBRARY_COMMAND", None)
+    result = subprocess.run(
+        [str(interpreter), "-I", "-S", "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=environment,
+    )
+    assert result.stdout.strip() == "Startup"
+    assert not any(marker.exists() for marker in markers)
+
+
 def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_path: Path) -> None:
     from dinkster_assets import LibraryStore, digest_bytes
 

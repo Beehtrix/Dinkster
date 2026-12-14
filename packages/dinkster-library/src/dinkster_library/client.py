@@ -85,7 +85,12 @@ class LibraryError(RuntimeError):
 def helper_command() -> list[str]:
     configured = os.environ.get(COMMAND_ENV)
     if configured is None:
-        return [sys.executable, "-m", "dinkster_library"]
+        # Reuse resolved imports without executing startup hooks again in the helper.
+        bootstrap = (
+            f"import runpy,sys;sys.path[:]={sys.path!r};"
+            "runpy.run_module('dinkster_library',run_name='__main__',alter_sys=True)"
+        )
+        return [sys.executable, "-I", "-S", "-c", bootstrap]
     value: object = json.loads(configured)
     if (
         not isinstance(value, list)
