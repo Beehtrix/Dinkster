@@ -76,6 +76,7 @@ from dinkster_server import (
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_values import (
+    COST_META_KEY,
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
     Curve,
@@ -3114,6 +3115,7 @@ def test_memory_shed_and_cache_trim() -> None:
             # Consumer names are discoverable through status.
             data = await (await client.get("/memory/status")).json()
             assert data["memoryGovernor"]["ram"]["consumers"] == {
+                "execution-cache": 0,
                 "cache": 40,
                 "pool": 30,
             }
@@ -3143,6 +3145,41 @@ def test_memory_shed_and_cache_trim() -> None:
             assert (cache.holding, pool.holding) == (0, 0)
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_governed_server_sheds_its_execution_cache_under_memory_pressure() -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register("test.blob", meta=lambda obj: {COST_META_KEY: {"ram": obj}})
+        cache = MemoryLRUCache()
+
+        def governed_engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        governor = MemoryGovernor({"ram": 100})
+        client = TestClient(TestServer(create_app(governed_engine, SCHEMAS, governor=governor)))
+        await client.start_server()
+        try:
+            await cache.put("old", {"out": registry.wrap("test.blob", 40)})
+            await cache.put("new", {"out": registry.wrap("test.blob", 30)})
+            data = await (await client.get("/memory/status")).json()
+            assert data["memoryGovernor"]["ram"]["consumers"] == {"execution-cache": 70}
+            # A reservation that does not fit evicts the oldest result first.
+            async with governor.reserve("ram", 50):
+                assert await cache.get("old") is None
+                assert await cache.get("new") is not None
+        finally:
+            await client.close()
+        assert governor.status()["ram"]["consumers"] == {}
 
     run_scenario(scenario())
 

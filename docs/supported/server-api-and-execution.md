@@ -634,7 +634,11 @@
   Pure list construction and element selection retain cross-run cache reuse.
 - Memory governance: budgets, headroom, reservations with renewal,
   governed shedding, admission waiting, and item details with Aimdo model-weight
-  page residency when the active Aimdo build exposes it
+  page residency when the active Aimdo build exposes it. The execution cache
+  is a governed consumer named `execution-cache`: a reservation that does not
+  fit, RAM pressure and `POST /cache/trim` evict its least recently used
+  results before worker consumers release anything, and a configured disk cache
+  receives each evicted result first.
 - Memory status HTTP and live events include worker torch allocated/reserved,
   process RSS and registered pinned-host bytes when available, plus GPU name
   and optional UUID-matched NVML utilization, temperature and power. Device

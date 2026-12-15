@@ -20,10 +20,12 @@ import contextlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import replace
 from itertools import pairwise
 from typing import cast
 from weakref import WeakValueDictionary
 
+from dinkster_memory import PressureSignal
 from dinkster_protocol import (
     CachedResult,
     CacheKey,
@@ -232,6 +234,26 @@ class LayeredCache:
                 dropped += cast(int, clearer())
         self._hit_layer.set(None)
         return dropped
+
+    # -- governed consumer (dinkster_memory.Shedder, structurally) ---------
+
+    def footprint(self, device: str) -> int:
+        return sum(
+            layer.footprint(device) for layer in self._layers if isinstance(layer, MemoryLRUCache)
+        )
+
+    async def shed(self, pressure: PressureSignal) -> int:
+        """Evict from the memory layers; entries not on disk yet are written
+        there first, so shedding frees memory without losing results."""
+        freed = 0
+        for layer in self._layers:
+            if freed >= pressure.bytes_needed:
+                break
+            if isinstance(layer, MemoryLRUCache):
+                freed += await layer.shed(
+                    replace(pressure, bytes_needed=pressure.bytes_needed - freed)
+                )
+        return freed
 
     def take_hit_layer(self) -> str | None:
         """Return the source of the latest hit for engine telemetry."""

@@ -196,9 +196,12 @@ def test_admission_does_not_wait_for_disk_and_keeps_worker_values_resident(
         assert reads == 1 and released == []
         assert payload.handle_ref == ("worker-1", "wh-1")
         assert payload.is_deferred_unmaterialized
-        # Persisted entries leave RAM without another write.
+        # Persisted entries leave RAM without another write, and the layered
+        # cache reports and sheds its memory layer as one governed consumer.
         monkeypatch.setattr(disk, "put", None)
-        assert await memory.shed(PressureSignal("ram", 10)) == 10
+        assert cache.footprint("ram") == memory.footprint("ram") == 10
+        assert await cache.shed(PressureSignal("ram", 10)) == 10
+        assert cache.footprint("ram") == 0
 
     run_scenario(scenario())
 

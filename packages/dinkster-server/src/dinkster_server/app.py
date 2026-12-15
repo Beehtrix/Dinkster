@@ -276,6 +276,7 @@ from dinkster_memory import (
     LeaseBroker,
     MemoryGovernor,
     ReservationTimeout,
+    Shedder,
 )
 from dinkster_protocol import (
     AssetFolderContext,
@@ -416,6 +417,9 @@ _log = core_logger("server")
 
 SCHEMA_VERSION = 1
 JOB_EVENT_BUFFER = 512
+EXECUTION_CACHE_CONSUMER = "execution-cache"
+"""The execution cache's name among the governor's consumers, as /memory/status
+lists it and /cache/trim targets it."""
 _EVENT_AUTHORITY_RECHECK_SECONDS = 1.0
 
 PlaceExecution = Callable[
@@ -1333,6 +1337,10 @@ class ServerState:
         # mortality to reservations for holders on the other end of a wire.
         self.leases = LeaseBroker(governor) if governor is not None else None
         self.engine = make_engine(self.on_engine_event)
+        # The execution cache is a governed consumer: memory pressure evicts
+        # its oldest results before worker resource pools give anything up.
+        if governor is not None and isinstance(self.engine.cache, Shedder):
+            governor.register_shedder(self.engine.cache, name=EXECUTION_CACHE_CONSUMER)
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -6036,6 +6044,8 @@ def create_app(
         await asyncio.to_thread(permission_store.close)
         if state.leases is not None:
             await state.leases.close()
+        if governor is not None and isinstance(state.engine.cache, Shedder):
+            governor.unregister_shedder(state.engine.cache)
         state.hub.close()
 
     app.on_startup.append(on_startup)
