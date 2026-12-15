@@ -334,6 +334,10 @@ class ExecutionRuntime:
     """Run-local worker attribution for placed nodes without a dispatch selection."""
     publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None
     """Persist host ownership before exposing this runtime node's output descriptors."""
+    resident_results: bool = False
+    """Return run-target outputs where they live. The caller reads a value
+    that is still in a worker on demand and decides who keeps it; without
+    this the run copies every such value into this process before returning."""
     on_artifacts: Callable[[tuple[SavedArtifact, ...]], None] | None = None
     """Receive validated files when the run exits, including failure or cancellation."""
     publish_preview_artifacts: (
@@ -2506,7 +2510,9 @@ class Engine:
                 image_storage_float16=image_storage_float16,
                 saved_file_previews_enabled=self._runtime().saved_file_previews_enabled,
                 allow_deferred_outputs=(
-                    top_level_node_id(label) not in self._run_top_targets.get(run_id, frozenset())
+                    self._runtime().resident_results
+                    or top_level_node_id(label)
+                    not in self._run_top_targets.get(run_id, frozenset())
                 ),
                 preview_mode=(
                     # Schema capability gates the policy: unflagged node types
@@ -4471,14 +4477,15 @@ class Engine:
                     requested_outputs=requested_outputs,
                 )
                 outputs = {t: produced[t] for t in targets}
-                for target_outputs in outputs.values():
-                    for target_val in target_outputs.values():
-                        for leaf in iter_value_tree(target_val):
-                            if (
-                                isinstance(leaf.payload, EncodedPayload)
-                                and leaf.payload.is_deferred_unmaterialized
-                            ):
-                                await leaf.payload.materialize_async()
+                if not self._runtime().resident_results:
+                    for target_outputs in outputs.values():
+                        for target_val in target_outputs.values():
+                            for leaf in iter_value_tree(target_val):
+                                if (
+                                    isinstance(leaf.payload, EncodedPayload)
+                                    and leaf.payload.is_deferred_unmaterialized
+                                ):
+                                    await leaf.payload.materialize_async()
             finally:
                 # Recursive scheduler closures can survive until cyclic GC.
                 # Only RunResult, not a completed scheduler, owns the exports.

@@ -277,6 +277,19 @@ class UnresolvablePayload(Exception):
     bytes stay relayable - only ``load()`` is off the table."""
 
 
+@dataclass(frozen=True)
+class DetachedPayload:
+    """Stands in for a payload this envelope's holder does not keep.
+
+    The envelope stays inspectable (type, fingerprint, metadata). The value
+    itself belongs to another holder, such as the cache, and is read there."""
+
+    transport: str = "detached"
+
+    def load(self) -> object:
+        raise UnresolvablePayload("this record keeps the value's description, not the value")
+
+
 class _EncodedBufferStorage:
     """Owned encoded buffer whose backing resource may outlive its sender."""
 

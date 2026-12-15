@@ -112,9 +112,6 @@ DEFAULT_HANDLE_THRESHOLD = 64 * 1024
 """Intermediate outputs at or above this many bytes stay soft-resident in the
 worker process unless materialized across workers or persisted to disk."""
 
-DEFAULT_HANDLE_STORE_MAX_BYTES = 1024 * 1024 * 1024
-DEFAULT_HANDLE_STORE_MAX_ENTRIES = 256
-
 DEFAULT_CAS_THRESHOLD = 256 * 1024
 """Encoded payloads at or above this many bytes are content-addressed over
 a network boundary: repeat crossings of the same bytes send a digest-only
@@ -382,21 +379,20 @@ class WorkerHandleEntry:
 
 
 class WorkerHandleStore:
-    """Bounded soft-resident intermediate value store for one worker process.
+    """Soft-resident intermediate value store for one worker process.
 
     A handle descriptor names the producing process, so every conversation that
     process serves must resolve handles from the same store: a value one grouped
     pack produced is then read in place by another pack in that process.
+
+    The store has no limit of its own. It holds exactly what the engine still
+    references, and the engine releases a handle when its cache drops the
+    value, so the cache's memory budget bounds what stays here. Declining a
+    value would not save memory: the value would cross as a copy and be held
+    by the engine under that same budget.
     """
 
-    def __init__(
-        self,
-        *,
-        max_bytes: int = DEFAULT_HANDLE_STORE_MAX_BYTES,
-        max_entries: int = DEFAULT_HANDLE_STORE_MAX_ENTRIES,
-    ) -> None:
-        self._max_bytes = max_bytes
-        self._max_entries = max_entries
+    def __init__(self) -> None:
         self._entries: OrderedDict[str, WorkerHandleEntry] = OrderedDict()
         self._bytes = 0
         self._lock = threading.Lock()
@@ -410,17 +406,8 @@ class WorkerHandleStore:
         with self._lock:
             return len(self._entries)
 
-    def try_put(
-        self, type_id: str, obj: object, size_bytes: int, owner: object | None = None
-    ) -> str | None:
-        if size_bytes < 0:
-            return None
+    def put(self, type_id: str, obj: object, size_bytes: int, owner: object | None = None) -> str:
         with self._lock:
-            if (
-                len(self._entries) >= self._max_entries
-                or self._bytes + size_bytes > self._max_bytes
-            ):
-                return None
             handle_id = "wh-" + uuid.uuid4().hex[:16]
             self._entries[handle_id] = WorkerHandleEntry(type_id, obj, size_bytes, owner)
             self._bytes += size_bytes
@@ -779,26 +766,25 @@ class ValueCodec:
                     prepared_encoding = spec.prepare_buffer_encoding(obj)
                     est_bytes = prepared_encoding.size
                 if est_bytes >= self._handle_threshold:
-                    handle_id = self._handle_store.try_put(value.type_id, obj, est_bytes, self)
-                    if handle_id is not None:
-                        codec_ms = (time.perf_counter() - started) * 1000.0
-                        wire = {
-                            "typeId": value.type_id,
-                            "fingerprint": value.fingerprint,
-                            "metaBlob": len(blobs),
-                            "payload": {
-                                "transport": "handle",
-                                "handleId": handle_id,
-                                "owner": process_instance_token(),
-                                "size": est_bytes,
-                            },
-                        }
-                        if (stored_by := self._stored_by(value.type_id)) is not None:
-                            wire["storing"] = stored_by
-                        blobs.append(meta_data)
-                        return wire, TransferStat(
-                            "handle", est_bytes, codec_ms, spec.declared_codec, False
-                        )
+                    handle_id = self._handle_store.put(value.type_id, obj, est_bytes, self)
+                    codec_ms = (time.perf_counter() - started) * 1000.0
+                    wire = {
+                        "typeId": value.type_id,
+                        "fingerprint": value.fingerprint,
+                        "metaBlob": len(blobs),
+                        "payload": {
+                            "transport": "handle",
+                            "handleId": handle_id,
+                            "owner": process_instance_token(),
+                            "size": est_bytes,
+                        },
+                    }
+                    if (stored_by := self._stored_by(value.type_id)) is not None:
+                        wire["storing"] = stored_by
+                    blobs.append(meta_data)
+                    return wire, TransferStat(
+                        "handle", est_bytes, codec_ms, spec.declared_codec, False
+                    )
             if self._use_shm and spec.prepare_buffer_encoding is not None:
                 encoding = spec.prepare_buffer_encoding(obj)
                 if self._shm_threshold <= encoding.size:
@@ -1031,12 +1017,16 @@ class ValueCodec:
                 if releaser is not None
                 else (lambda: None)
             )
+            # Every value left in a worker is charged to whoever references it
+            # here: the cache's memory budget is the only limit on the store.
+            held_meta = encoded_storage_meta(meta.entries, raw_size)
+            held_meta.setdefault(COST_META_KEY, {"ram": raw_size})
             codec_ms = (time.perf_counter() - started) * 1000.0
             return (
                 Value(
                     type_id=type_id,
                     fingerprint=fingerprint,
-                    meta=ValueMeta(encoded_storage_meta(meta.entries, raw_size)),
+                    meta=ValueMeta(held_meta),
                     payload=EncodedPayload.from_deferred(
                         type_id,
                         handle_id,

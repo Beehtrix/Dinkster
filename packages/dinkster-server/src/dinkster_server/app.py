@@ -324,6 +324,7 @@ from dinkster_values import (
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     VIDEO_TYPE,
+    DetachedPayload,
     EncodedPayload,
     InvalidRenditionRequest,
     Rendition,
@@ -331,6 +332,7 @@ from dinkster_values import (
     TypeRegistry,
     UnresolvablePayload,
     Value,
+    iter_value_tree,
     list_children,
 )
 from dinkster_values.asset_folders import use_asset_folders
@@ -1346,6 +1348,7 @@ class ServerState:
             publish_outputs=publish_outputs,
             publish_image_documents=publish_image_documents,
             cache_hit_valid=cache_hit_valid,
+            result_cache_key=self.run_cache_key,
         )
         default_budgets = {
             device: budget
@@ -4349,6 +4352,18 @@ async def handle_value(request: web.Request) -> web.Response:
             )
         value = children[index]
         element_path.append(index)
+
+    if any(isinstance(leaf.payload, DetachedPayload) for leaf in iter_value_tree(value)):
+        # The job kept this output's description; the cache owns the value.
+        cache_key = state.run_cache_key(job.run_id, node_id)
+        retained = await state.engine.cache.get(cache_key) if cache_key is not None else None
+        held = retained.get(output_id) if retained is not None else None
+        for index in element_path:
+            children = list_children(held) if held is not None else None
+            held = children[index] if children is not None and index < len(children) else None
+        if held is None or held.fingerprint != value.fingerprint:
+            return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
+        value = held
 
     registry = state.engine.registry
     kind = query.get("rendition")

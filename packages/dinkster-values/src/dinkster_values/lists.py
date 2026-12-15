@@ -17,7 +17,7 @@ type ids can never drift apart.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import cast
 
@@ -134,6 +134,21 @@ def value_children(value: Value) -> tuple[Value, ...] | None:
         if isinstance(payload, ListPayload | TuplePayload | RecordPayload)
         else None
     )
+
+
+def replace_value_leaves(value: Value, leaf: Callable[[Value], Value]) -> Value:
+    """``value`` with every non-container envelope passed through ``leaf``.
+
+    Containers keep their identity fields and an unchanged subtree is shared,
+    so ``leaf`` must keep each envelope's type and fingerprint."""
+    children = value_children(value)
+    if children is None:
+        return leaf(value)
+    replaced = tuple(replace_value_leaves(child, leaf) for child in children)
+    if all(new is old for new, old in zip(replaced, children, strict=True)):
+        return value
+    payload = cast("ListPayload | TuplePayload | RecordPayload", value.payload)
+    return replace(value, payload=replace(payload, children=replaced))
 
 
 def iter_value_tree(value: Value) -> Iterator[Value]:

@@ -62,13 +62,29 @@ from dinkster_protocol import (
     single_job_multi_gpu_config_to_wire,
 )
 from dinkster_schema.reporting import ImageDocumentArtifact
-from dinkster_values import Value
+from dinkster_values import (
+    DetachedPayload,
+    EncodedPayload,
+    Value,
+    iter_value_tree,
+    replace_value_leaves,
+)
 
 from .preflight import ModelLicenseRequired
 from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
+
+
+def _worker_held(value: Value) -> bool:
+    payload = value.payload
+    return isinstance(payload, EncodedPayload) and payload.is_deferred_unmaterialized
+
+
+def _description_only(value: Value) -> Value:
+    return replace(value, payload=DetachedPayload()) if _worker_held(value) else value
+
 
 TERMINAL_STATES: frozenset[JobState] = frozenset({"completed", "failed", "cancelled"})
 log = logging.getLogger("dinkster.server.queue")
@@ -212,7 +228,12 @@ class JobQueue:
             | None
         ) = None,
         cache_hit_valid: Callable[[str, Mapping[str, Value]], bool] | None = None,
+        result_cache_key: Callable[[str, str], str | None] | None = None,
     ) -> None:
+        """``result_cache_key`` maps a run and node to the cache key the run
+        reported for that node. Given it, a finished job keeps only the
+        description of a final output the cache holds, and its readers go
+        through the cache."""
         if max_running_jobs < 1:
             raise ValueError("max_running_jobs must be >= 1")
         if history_limit < 1:
@@ -234,6 +255,7 @@ class JobQueue:
         self._publish_outputs = publish_outputs
         self._publish_image_documents = publish_image_documents
         self._cache_hit_valid = cache_hit_valid
+        self._result_cache_key = result_cache_key
         self._jobs: dict[JobKey, Job] = {}
         self._pending: list[Job] = []  # sorted by (-priority, seq) at dispatch
         self._seq = itertools.count()
@@ -319,6 +341,8 @@ class JobQueue:
             execution = replace(execution, cache_hit_valid=cache_hit_valid)
         if self._publish_outputs is not None:
             execution = replace(execution, publish_outputs=self._publish_outputs)
+        if self._result_cache_key is not None:
+            execution = replace(execution, resident_results=True)
         execution = replace(
             execution,
             publish_image_documents=self._publish_image_documents,
@@ -445,6 +469,37 @@ class JobQueue:
 
     def get(self, client_id: str, job_id: str) -> Job | None:
         return self._jobs.get(JobKey(client_id, job_id))
+
+    async def _settle_result_owners(self, job: Job, result: RunResult) -> RunResult:
+        """Give each final output that is still in a worker one owner.
+
+        When the cache holds the output, the cache owns it: the job keeps its
+        description and the worker's copy lives and dies with the cache
+        entry. Otherwise the job owns it and reads it out of the worker now.
+        Keeping the worker's value referenced from the job as well would hold
+        it for as long as the job is listed, outside every cache budget."""
+        assert self._result_cache_key is not None
+        settled: dict[str, Mapping[str, Value]] = {}
+        for node_id, outputs in result.outputs.items():
+            if not any(
+                _worker_held(leaf) for value in outputs.values() for leaf in iter_value_tree(value)
+            ):
+                settled[node_id] = outputs
+                continue
+            key = self._result_cache_key(job.run_id, node_id)
+            held = await self._engine.cache.get(key) if key is not None else None
+            kept: dict[str, Value] = {}
+            for output_id, value in outputs.items():
+                cached = held.get(output_id) if held is not None else None
+                if cached is not None and cached.fingerprint == value.fingerprint:
+                    kept[output_id] = replace_value_leaves(value, _description_only)
+                    continue
+                for leaf in iter_value_tree(value):
+                    if isinstance(leaf.payload, EncodedPayload):
+                        await leaf.payload.materialize_async()
+                kept[output_id] = value
+            settled[node_id] = kept
+        return replace(result, outputs=settled)
 
     def job_for_run(self, run_id: str) -> Job | None:
         """Correlate an engine event's run_id back to its job."""
@@ -663,6 +718,8 @@ class JobQueue:
                         cache_enabled=job.cache_enabled,
                         image_storage_float16=job.image_storage_float16,
                     )
+            if self._result_cache_key is not None:
+                result = await self._settle_result_owners(job, result)
             if self._complete_result is not None:
                 completion = asyncio.ensure_future(self._complete_result(job, result))
                 cancelled = False

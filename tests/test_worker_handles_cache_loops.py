@@ -3,6 +3,7 @@ deterministic resident model fingerprints, and loop/region caching."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
 from collections.abc import Mapping
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 from async_scenarios import run_scenario
 from dinkster_caches import (
     DiskCacheStore,
@@ -18,7 +20,7 @@ from dinkster_caches import (
     MemoryLRUCache,
     use_transient_cache_writes,
 )
-from dinkster_engine import Engine
+from dinkster_engine import Engine, EventListener
 from dinkster_graph import (
     PORTS_NODE_ID,
     Graph,
@@ -26,6 +28,7 @@ from dinkster_graph import (
     Link,
     RegionNode,
     RegionOutput,
+    graph_to_wire,
 )
 from dinkster_inference_wire import (
     CONDITIONING_TYPE_ID,
@@ -58,6 +61,7 @@ from dinkster_schema import (
     build_node_types,
     build_schemas,
 )
+from dinkster_server import create_app
 from dinkster_values import (
     COST_META_KEY,
     IMAGE_COMPACT_MAGIC,
@@ -658,6 +662,124 @@ def test_soft_resident_worker_handles_same_worker_and_cross_worker_materializati
         finally:
             await worker.close()
             await worker2.close()
+
+    run_scenario(scenario())
+
+
+def test_a_worker_keeps_every_value_the_cache_still_holds(tmp_path: Path) -> None:
+    """The worker's store has no limit of its own: outputs keep staying in
+    the worker for as long as the cache holds them, and each one is charged
+    to the cache's memory budget."""
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
+
+    async def scenario() -> None:
+        diagnostics: list[BoundaryDiagnostic] = []
+        registry = iso_registry()
+        worker = IsolatedWorker(manifest, registry, on_diagnostic=diagnostics.append)
+        await worker.start()
+        try:
+            memory = MemoryLRUCache()
+            engine = Engine(
+                schemas=dict(worker.schemas), registry=registry, worker=worker, cache=memory
+            )
+            runs = 300
+            for index in range(runs):
+                graph = Graph(
+                    nodes={
+                        "make": GraphNode("testiso.make_image", {"fill": index / runs}),
+                        "mean": GraphNode("testiso.mean_image", {"image": Link("make", "image")}),
+                    }
+                )
+                await engine.run(graph, ["mean"])
+            made = [d.outputs[0] for d in diagnostics if d.node_id == "make"]
+            assert {stat.transport for stat in made} == {"handle"}
+            assert memory.footprint("ram") == sum(stat.size_bytes for stat in made)
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
+
+
+def test_a_finished_job_reads_a_worker_held_final_output_through_the_cache(
+    tmp_path: Path,
+) -> None:
+    """A final output that lives in a worker is not copied into the job: the
+    cache owns it, the viewer reads it there, and it is gone when the cache
+    drops it. An output the cache does not hold is kept by the job."""
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
+
+    async def scenario() -> None:
+        diagnostics: list[BoundaryDiagnostic] = []
+        registry = iso_registry()
+        registry.register_rendition(
+            "testiso.IMAGE",
+            "shape",
+            mime="text/plain",
+            render=lambda image: str(np.asarray(image).shape).encode(),
+            default=True,
+        )
+        worker = IsolatedWorker(manifest, registry, on_diagnostic=diagnostics.append)
+        await worker.start()
+        memory = MemoryLRUCache()
+
+        def factory(on_event: EventListener) -> Engine:
+            return Engine(
+                schemas=dict(worker.schemas),
+                registry=registry,
+                worker=worker,
+                cache=memory,
+                on_event=on_event,
+            )
+
+        client = TestClient(TestServer(create_app(factory, dict(worker.schemas))))
+        await client.start_server()
+        graph = Graph(nodes={"make": GraphNode("testiso.make_image", {"fill": 0.25})})
+
+        async def finish(job_id: str, **options: object) -> None:
+            body = {
+                "clientId": "c1",
+                "jobId": job_id,
+                "graph": graph_to_wire(graph),
+                "targets": ["make"],
+                **options,
+            }
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            async with asyncio.timeout(30):
+                while True:
+                    status = await (await client.get(f"/api/jobs/c1/{job_id}")).json()
+                    if status["state"] in ("completed", "failed", "cancelled"):
+                        assert status["state"] == "completed", status
+                        return
+                    await asyncio.sleep(0.01)
+
+        def view(job_id: str) -> str:
+            return (
+                f"/api/values?clientId=c1&jobId={job_id}&nodeId=make&outputId=image&rendition=shape"
+            )
+
+        try:
+            await finish("held")
+            made = [d for d in diagnostics if d.node_id == "make"]
+            assert [d.outputs[0].transport for d in made] == ["handle"]
+            (entry,) = memory._entries.values()
+            payload = entry["image"].payload
+            assert isinstance(payload, EncodedPayload)
+
+            shown = await client.get(view("held"))
+            assert (shown.status, await shown.text()) == (200, "(1, 96, 96, 3)")
+            # Neither the run nor the viewer took the image out of the worker.
+            assert payload.is_deferred_unmaterialized
+
+            memory.clear()
+            gone = await client.get(view("held"))
+            assert (gone.status, (await gone.json())["reason"]) == (410, "evicted")
+
+            await finish("owned", cacheEnabled=False)
+            kept = await client.get(view("owned"))
+            assert (kept.status, await kept.text()) == (200, "(1, 96, 96, 3)")
+        finally:
+            await client.close()
+            await worker.close()
 
     run_scenario(scenario())
 
