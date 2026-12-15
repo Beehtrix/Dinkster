@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_server import PackInfo, validate_comfy_args
 from dinkster_values import TypeRegistry
+
+if TYPE_CHECKING:
+    from dinkster_workers import PackManifest
 
 
 @dataclass(frozen=True)
@@ -168,3 +172,31 @@ class PackSpec:
         ):
             raise ValueError("PackSpec execution_config must map non-empty strings to strings")
         object.__setattr__(self, "execution_config", MappingProxyType(execution_config))
+
+
+def shared_process_refusal(
+    spec: PackSpec,
+    manifest: PackManifest,
+    *,
+    sandbox_packs: bool,
+    isolated: Collection[str] = (),
+) -> str | None:
+    """Why this pack must keep its own process, or None when it may share one.
+
+    This is the only statement of the hosting rule. A shared process has one
+    set of authorities, so a pack whose launch needs a different process
+    placement or a wider grant than its neighbors stays out. Writable mounts
+    are a sandbox grant: without pack sandboxing no process is confined, and
+    the request no longer distinguishes the pack.
+    """
+    if manifest.name in isolated:
+        return "kept isolated by the per-pack inference switch"
+    if spec.in_process:
+        return "selected for in-process hosting, not the shared inference process"
+    if spec.asset_vault_write:
+        return "requests asset-vault write authority"
+    if manifest.sandbox.network:
+        return "requests pack.sandbox.network"
+    if sandbox_packs and manifest.sandbox.writable_mounts:
+        return "requests pack.sandbox.writable-mounts"
+    return None

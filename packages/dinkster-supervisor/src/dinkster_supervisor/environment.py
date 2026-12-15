@@ -3291,6 +3291,9 @@ def _run(args: argparse.Namespace) -> int:
             admission = cast("dict[str, object]", result["inferenceAdmission"])
             members = cast("list[str]", admission["members"])
             print("Shared inference members: " + (", ".join(members) or "none"))
+            unsandboxed = cast("list[str]", admission.get("unsandboxedMembers", []))
+            if unsandboxed:
+                print("Shared inference members without pack sandboxing: " + ", ".join(unsandboxed))
             refusals = cast("dict[str, dict[str, object]]", admission.get("refusals", {}))
             for refusal in refusals.values():
                 print(refusal["reason"])

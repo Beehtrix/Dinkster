@@ -178,6 +178,7 @@ from .model_downloads_api import add_model_download_routes
 from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
+from .pack_spec import shared_process_refusal
 from .reload_api import add_reload_routes, apply_reload
 from .remote_reconnect import RemoteReconnectSupervisor
 from .remotes import RemotesError, RemoteSpec, load_remotes
@@ -2591,8 +2592,6 @@ def _serve(
                     not isinstance(candidate, PackSpec)
                     or candidate.worker_group is not None
                     or not candidate.trust_reserved
-                    or candidate.in_process
-                    or candidate.asset_vault_write
                     or candidate.part is not None
                     or _is_standard_vision_pack(candidate)
                     or candidate.replica_cuda_indices
@@ -2600,7 +2599,10 @@ def _serve(
                 ):
                     continue
                 manifest = load_manifest(resolve_manifest_path(candidate.manifest))
-                if manifest.parts or manifest.sandbox.network:
+                if (
+                    manifest.parts
+                    or shared_process_refusal(candidate, manifest, sandbox_packs=False) is not None
+                ):
                     continue
                 group_candidates.append(idx)
             if len(group_candidates) >= 2:
