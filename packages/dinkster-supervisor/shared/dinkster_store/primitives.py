@@ -1,0 +1,261 @@
+"""Standard-library file publication, SQLite opening and retained-inode locks."""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+import tempfile
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+
+if TYPE_CHECKING:
+    import sqlite3
+
+
+def _windows_file_api() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    win_dll = getattr(ctypes, "WinDLL")  # noqa: B009 - Linux stubs omit it
+    kernel: Any = win_dll("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _windows_replace(source: str, destination: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = _windows_file_api()
+    kernel.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    name = str(destination.absolute()).encode("utf-16-le", errors="surrogatepass")
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("RootDirectory", wintypes.HANDLE),
+            ("FileNameLength", wintypes.DWORD),
+            ("FileName", ctypes.c_ubyte * (len(name) + 2)),
+        ]
+
+    info = RenameInfo()
+    # REPLACE_IF_EXISTS | POSIX_SEMANTICS keeps open readers on the old snapshot.
+    info.Flags = 3
+    info.FileNameLength = len(name)
+    # Win32 scans for NUL even though FileNameLength excludes the terminator.
+    info.FileName[:] = name + b"\0\0"
+    # DELETE access is required for rename; the flushed temporary file is closed.
+    handle = kernel.CreateFileW(source, 0x10000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
+        raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
+    try:
+        # FileRenameInfoEx publishes the new name without a delete-pending interval.
+        if kernel.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info)):
+            return
+        error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
+        # Some filesystems and redirectors do not implement FileRenameInfoEx.
+        if error not in (1, 50, 87):
+            raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
+    finally:
+        kernel.CloseHandle(handle)
+    os.replace(source, destination)
+
+
+def replace_file(source: Path, target: Path, *, durable: bool = True) -> None:
+    """Publish staged bytes; retain the source if publication fails.
+
+    Durability syncs the file and immediate target parent, not newly created
+    ancestors or the removal of a source in a different directory.
+    Windows readers must allow delete sharing. Held readers keep their snapshot
+    only where the filesystem supports FileRenameInfoEx with POSIX semantics;
+    other filesystems use ordinary replacement.
+    """
+    if durable:
+        with source.open("r+b" if os.name == "nt" else "rb") as handle:
+            os.fsync(handle.fileno())
+    if os.name == "nt":
+        _windows_replace(str(source), target)
+    else:
+        os.replace(source, target)
+    if durable and os.name != "nt":
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def atomic_write(path: Path, data: str | bytes, *, durable: bool = True, mode: int = 0o600) -> None:
+    """Write a unique sibling, publish it, and clean up on failure."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if os.name != "nt":
+                os.fchmod(handle.fileno(), mode)
+            handle.write(data.encode("utf-8") if isinstance(data, str) else data)
+        replace_file(Path(temporary), path, durable=durable)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def open_sqlite(
+    path: Path | str,
+    *,
+    mode: Literal["rwc", "rw", "ro"] = "rwc",
+    immutable: bool = False,
+    timeout: float = 5.0,
+    isolation_level: str | None = "",
+    check_same_thread: bool = True,
+    row_factory: Any = None,
+    wal: bool = False,
+) -> sqlite3.Connection:
+    """Open a database with explicit policy and no schema changes."""
+    import sqlite3
+
+    if immutable and mode != "ro":
+        raise ValueError("immutable requires mode='ro'")
+    if wal and mode == "ro":
+        raise ValueError("read-only connections cannot establish WAL")
+    uri = Path(path).absolute().as_uri() + f"?mode={mode}"
+    if immutable:
+        uri += "&immutable=1"
+    connection = sqlite3.connect(
+        uri,
+        uri=True,
+        timeout=timeout,
+        isolation_level=cast(Any, isolation_level),
+        check_same_thread=check_same_thread,
+    )
+    try:
+        connection.row_factory = row_factory
+        if wal:
+            connection.execute("PRAGMA journal_mode=WAL")
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+@contextmanager
+def lock_file(
+    path: Path, *, shared: bool = False, timeout: float | None = None, existing: bool = False
+) -> Generator[BinaryIO]:
+    """Hold a native lock on a regular single-link file; never unlink its inode.
+
+    Separate opens do not provide recursion. Timeout zero makes one attempt;
+    only contention is retried. Existing-only probes never create a file.
+    """
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel = _windows_file_api()
+        # OPEN_REPARSE_POINT avoids following links; full sharing retains identity.
+        native = kernel.CreateFileW(
+            str(path), 0xC0000000, 7, None, 3 if existing else 4, 0x00200000, None
+        )
+        if native == ctypes.c_void_p(-1).value:
+            error = getattr(ctypes, "get_last_error")()  # noqa: B009
+            raise getattr(ctypes, "WinError")(error)  # noqa: B009
+        try:
+            fd = msvcrt.open_osfhandle(native, os.O_RDWR | os.O_BINARY)
+        except BaseException:
+            kernel.CloseHandle(native)
+            raise
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_size_t),
+                ("InternalHigh", ctypes.c_size_t),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        overlap = Overlapped()
+        kernel.LockFileEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(Overlapped),
+        ]
+        kernel.LockFileEx.restype = wintypes.BOOL
+        kernel.UnlockFileEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(Overlapped),
+        ]
+        kernel.UnlockFileEx.restype = wintypes.BOOL
+    else:
+        import fcntl
+
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | (0 if existing else os.O_CREAT), 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            raise OSError("lock identity must be a regular single-link file")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    if not kernel.LockFileEx(
+                        native, 1 | (0 if shared else 2), 0, 1, 0, ctypes.byref(overlap)
+                    ):
+                        error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                        if error != 33:  # ERROR_LOCK_VIOLATION
+                            raise getattr(ctypes, "WinError")(error)  # noqa: B009
+                        raise BlockingIOError(errno.EAGAIN, "lock is held")
+                else:
+                    fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EACCES) or (
+                    getattr(error, "winerror", None) is not None
+                ):
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out locking {path}") from error
+                time.sleep(
+                    0.05 if deadline is None else min(0.05, max(0, deadline - time.monotonic()))
+                )
+        try:
+            yield handle
+        finally:
+            if os.name == "nt":
+                if not kernel.UnlockFileEx(native, 0, 1, 0, ctypes.byref(overlap)):
+                    error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                    raise getattr(ctypes, "WinError")(error)  # noqa: B009
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)

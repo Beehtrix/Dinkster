@@ -317,6 +317,7 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_store.primitives import replace_file
 from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
@@ -2890,10 +2891,10 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     replacements_path = path.with_name(f"{path.name.removesuffix('.json')}.replacements.json")
     staged_replacements = replacements_path.with_name(f".{replacements_path.name}.pending")
     staged_replacements.write_text(canonical_replacements, encoding="utf-8")
-    os.replace(staged_replacements, replacements_path)
+    replace_file(staged_replacements, replacements_path, durable=False)
     staged = path.with_name(f".{path.name}.pending")
     staged.write_text(json.dumps(wire, separators=(",", ":")), encoding="utf-8")
-    os.replace(staged, path)
+    replace_file(staged, path, durable=False)
 
 
 async def handle_nodes_replacements(request: web.Request) -> web.Response:

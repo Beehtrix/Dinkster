@@ -194,6 +194,7 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
+from dinkster_store.primitives import replace_file
 from filelock import FileLock
 from yarl import URL
 
@@ -439,7 +440,7 @@ def snapshot_catalog_nodes(generation: Path) -> dict[str, object] | None:
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(f".{kept.name}.pending")
         staged.write_text(result.stdout, encoding="utf-8")
-        os.replace(staged, kept)
+        replace_file(staged, kept, durable=False)
     return catalogs
 
 

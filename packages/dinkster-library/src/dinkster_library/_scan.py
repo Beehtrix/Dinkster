@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
+from dinkster_store.primitives import replace_file
 from filelock import FileLock
 
 from ._index import index_file
@@ -47,7 +48,7 @@ def _publish(path: Path, rows: dict[str, dict[str, object]]) -> None:
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
     try:
         temporary.write_text(encoded, "utf-8")
-        os.replace(temporary, path)
+        replace_file(temporary, path, durable=False)
     finally:
         temporary.unlink(missing_ok=True)
 

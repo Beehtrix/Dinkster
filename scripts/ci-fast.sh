@@ -6,6 +6,7 @@ python scripts/develop.py run -- python tools/gen_extension_contribution_kinds.p
 python scripts/develop.py run -- python scripts/check_extension_factories.py \
   --baseline-ref "origin/${GITHUB_BASE_REF:-main}"
 python scripts/develop.py run -- python scripts/check_builtin_type_spellings.py
+python scripts/develop.py run -- python scripts/check_storage_primitives.py
 python scripts/develop.py run -- ruff format --check .
 python scripts/develop.py run -- ruff check .
 python scripts/develop.py run -- pyright

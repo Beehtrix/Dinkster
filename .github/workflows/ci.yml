@@ -21,6 +21,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  storage-primitives:
+    name: Storage primitives (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      DINKSTER_ACCELERATOR: cpu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Verify held-reader publication and cross-process native locks
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
+            --with pytest --with pytest-xdist --with pytest-timeout \
+            python -m pytest --noconftest -q -n0 tests/test_storage_primitives.py
+      - name: Attach a FAT32 publication test volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path 'V:\') { throw 'Drive V is already in use' }
+          $vhd = Join-Path $env:RUNNER_TEMP 'storage-primitives.vhd'
+          if (Test-Path $vhd) { throw 'Test VHD already exists' }
+          $script = Join-Path $env:RUNNER_TEMP 'storage-primitives-create.txt'
+          @"
+          create vdisk file="$vhd" maximum=128 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=fat32 quick label=StorageTest
+          assign letter=V
+          "@ | Set-Content $script
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart exited $LASTEXITCODE" }
+          $volume = Get-Volume -DriveLetter V -ErrorAction Stop
+          $volume | Format-List DriveLetter, FileSystem, Size
+          if ($volume.FileSystem -ne 'FAT32') { throw 'Test volume is not FAT32' }
+      - name: Verify atomic and staged publication on FAT32
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          DINKSTER_STORAGE_TEST_ROOT: 'V:\'
+        run: |
+          uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
+            --with pytest --with pytest-xdist --with pytest-timeout \
+            python -m pytest --noconftest -v -n0 tests/test_storage_primitives.py \
+              -k 'not open_reader and not native_lock'
+      - name: Detach the FAT32 test volume
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'storage-primitives.vhd'
+          if (Test-Path $vhd) {
+            $script = Join-Path $env:RUNNER_TEMP 'storage-primitives-detach.txt'
+            "select vdisk file=`"$vhd`"`ndetach vdisk" | Set-Content $script
+            diskpart /s $script
+            if ($LASTEXITCODE -ne 0) { throw "diskpart exited $LASTEXITCODE" }
+          }
+
   checks:
     name: format, lint, types
     runs-on: ubuntu-latest

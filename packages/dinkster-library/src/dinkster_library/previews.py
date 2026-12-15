@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
+from dinkster_store.primitives import replace_file
 from filelock import FileLock
 
 from .asset_identity import digest_bytes, new_hasher
@@ -289,7 +290,7 @@ def file_video_rendition(
                 try:
                     pending.write(data)
                     pending.close()
-                    os.replace(temporary, destination)
+                    replace_file(temporary, destination, durable=False)
                 finally:
                     temporary.unlink(missing_ok=True)
         return result

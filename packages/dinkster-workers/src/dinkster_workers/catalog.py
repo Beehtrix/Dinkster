@@ -18,6 +18,7 @@ from typing import Any, cast
 from dinkster_protocol.lookups import lookup_marks_to_wire
 from dinkster_protocol.pack_surfaces import pack_surfaces_to_wire
 from dinkster_schema import TypeExpr, schema_to_wire
+from dinkster_store.primitives import replace_file
 
 from .manifest import PackManifest
 from .session import PackDeclarations
@@ -216,7 +217,7 @@ def write_catalog(manifest: PackManifest, declarations: Mapping[str, Any], *, so
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, sort_keys=True)
-        os.replace(temporary, destination)
+        replace_file(Path(temporary), destination, durable=False)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

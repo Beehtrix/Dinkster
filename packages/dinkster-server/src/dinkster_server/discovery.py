@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import replace_file
+
 
 def default_runtime_dir() -> Path:
     """The well-known per-machine directory instances rendezvous in.
@@ -99,7 +101,7 @@ class InstanceRegistry:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(entry, f)
-            os.replace(tmp_name, path)
+            replace_file(Path(tmp_name), path, durable=False)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)

@@ -33,6 +33,7 @@ from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
+from dinkster_store.primitives import replace_file
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -706,7 +707,7 @@ class LocalAssetLibrary:
                     ),
                     "utf-8",
                 )
-                os.replace(tmp, sidecar)
+                replace_file(tmp, sidecar, durable=False)
         except OSError:
             pass  # a read-only root keeps its sidecar; resolution still works
 
@@ -861,7 +862,7 @@ class LocalAssetLibrary:
                         pass
                     tmp.unlink()
                 else:
-                    os.replace(tmp, self._index_path)
+                    replace_file(tmp, self._index_path, durable=False)
                 return True
             except OSError:
                 # A read-only root degrades to rehash-on-scan, not failure.

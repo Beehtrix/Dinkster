@@ -35,6 +35,7 @@ from typing import Literal, cast
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.abc import AbstractStreamWriter
+from dinkster_store.primitives import replace_file
 
 FrontendKind = Literal["installed", "folder", "dev"]
 Selection = Literal["folder", "dev", "git", "version"]
@@ -250,7 +251,7 @@ def archive_frontend_assets(source: FrontendSource, archive_root: Path) -> str |
                     os.close(fd)
                     try:
                         shutil.copyfile(src, tmp)
-                        os.replace(tmp, dst)
+                        replace_file(Path(tmp), dst, durable=False)
                     except OSError:
                         Path(tmp).unlink(missing_ok=True)
                         raise
@@ -260,7 +261,7 @@ def archive_frontend_assets(source: FrontendSource, archive_root: Path) -> str |
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(names, handle)
-        os.replace(tmp_record, record)
+        replace_file(Path(tmp_record), record, durable=False)
     except BaseException:
         Path(tmp_record).unlink(missing_ok=True)
         raise

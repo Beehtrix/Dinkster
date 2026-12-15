@@ -31,6 +31,8 @@ from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
 
+from dinkster_store.primitives import replace_file
+
 from .identity import AssetError, new_hasher, require_digest
 from .integrity import (
     AssetVerificationRecord,
@@ -279,7 +281,7 @@ def _persist_verification_record(
         record_target = _record_path(target)
         tmp = record_target.with_name(record_target.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex}")
         tmp.write_text(json.dumps(record.to_json(), sort_keys=True), "utf-8")
-        os.replace(tmp, record_target)
+        replace_file(tmp, record_target, durable=False)
     except OSError:
         if tmp is not None:
             with contextlib.suppress(OSError):

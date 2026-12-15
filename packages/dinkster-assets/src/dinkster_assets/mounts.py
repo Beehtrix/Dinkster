@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import replace_file
 from dinkster_values.asset_folders import current_asset_folders, use_asset_folders
 
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
@@ -2067,7 +2068,7 @@ class MountTable:
             )
             self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(serialized, "utf-8")
-            os.replace(tmp, self._snapshot_path)
+            replace_file(tmp, self._snapshot_path, durable=False)
 
 
 class MountSnapshotResolver:

@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from dinkster_assets import AssetError
+from dinkster_store.primitives import replace_file
 from dinkster_values import GIBIBYTE
 
 if os.name == "nt":
@@ -342,7 +343,7 @@ class DiskCacheStore:
         tmp = self._entries_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
         try:
             tmp.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, path)
+            replace_file(tmp, path, durable=False)
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()

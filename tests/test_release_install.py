@@ -195,7 +195,17 @@ def _distribution_wheels(tmp_path: Path, project: str) -> tuple[Path, Path]:
 
 @pytest.mark.parametrize(
     "project",
-    ["dinkster", "dinkster-api", "dinkster-engine", "dinkster-supervisor", "dinkster-workers"],
+    [
+        "dinkster",
+        "dinkster-api",
+        "dinkster-engine",
+        "dinkster-supervisor",
+        "dinkster-workers",
+        "dinkster-library",
+        "dinkster-assets",
+        "dinkster-caches",
+        "dinkster-server",
+    ],
 )
 def test_source_distribution_rebuilds_the_complete_direct_wheel(
     tmp_path: Path, project: str
@@ -209,6 +219,10 @@ def test_source_distribution_rebuilds_the_complete_direct_wheel(
             assert expected.read("dinkster/py.typed") == b""
             assert actual.read("dinkster/py.typed") == b""
         assert set(actual.namelist()) == set(expected.namelist())
+        if project != "dinkster-engine":
+            source = ROOT / "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
+            assert expected.read("dinkster_store/primitives.py") == source.read_bytes()
+            assert actual.read("dinkster_store/primitives.py") == source.read_bytes()
         for name in expected.namelist():
             assert actual.read(name) == expected.read(name), name
         if project in {"dinkster-api", "dinkster-supervisor"}:

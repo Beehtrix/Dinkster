@@ -129,6 +129,7 @@ from dinkster_server import (
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
 from dinkster_server.workflow_facts import is_node_number, number_write_refusal
+from dinkster_store.primitives import replace_file
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
@@ -3548,7 +3549,7 @@ def _serve(
                     }
                 )
             )
-            pending.replace(args.bound_endpoint)
+            replace_file(pending, args.bound_endpoint, durable=False)
         # Upgrade tickets travel in the query string; default aiohttp access
         # logging includes it verbatim in the request target.
         web.run_app(

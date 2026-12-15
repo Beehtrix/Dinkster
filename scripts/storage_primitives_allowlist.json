@@ -1,0 +1,168 @@
+{
+  "packages/dinkster-assets/src/dinkster_assets/library.py": {
+    "lock": 2
+  },
+  "packages/dinkster-assets/src/dinkster_assets/probe.py": {
+    "replace": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/provenance.py": {
+    "replace": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/public_acquisition.py": {
+    "lock": 4,
+    "replace": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/records.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/resolution.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/resolver_subscription.py": {
+    "replace": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/vault.py": {
+    "replace": 1
+  },
+  "packages/dinkster-assets/src/dinkster_assets/writer.py": {
+    "lock": 4
+  },
+  "packages/dinkster-caches/src/dinkster_caches/cas.py": {
+    "replace": 1
+  },
+  "packages/dinkster-caches/src/dinkster_caches/disk.py": {
+    "lock": 4
+  },
+  "packages/dinkster-collab/src/dinkster_collab/store.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-library/src/dinkster_library/_browse.py": {
+    "sqlite": 2
+  },
+  "packages/dinkster-library/src/dinkster_library/_helper_locks.py": {
+    "lock": 2
+  },
+  "packages/dinkster-library/src/dinkster_library/_index.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-library/src/dinkster_library/_journal.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-library/src/dinkster_library/_legacy_files.py": {
+    "sqlite": 2
+  },
+  "packages/dinkster-library/src/dinkster_library/_legacy_records.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-library/src/dinkster_library/_migration.py": {
+    "replace": 3,
+    "sqlite": 9
+  },
+  "packages/dinkster-library/src/dinkster_library/_records.py": {
+    "sqlite": 3
+  },
+  "packages/dinkster-library/src/dinkster_library/_settings.py": {
+    "sqlite": 4
+  },
+  "packages/dinkster-library/src/dinkster_library/_workflows.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-library/src/dinkster_library/catalog.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/auth.py": {
+    "sqlite": 2
+  },
+  "packages/dinkster-server/src/dinkster_server/history.py": {
+    "sqlite": 3
+  },
+  "packages/dinkster-server/src/dinkster_server/journal.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/library.py": {
+    "replace": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/machines.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/pack_settings.py": {
+    "replace": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/secrets.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-server/src/dinkster_server/settings.py": {
+    "replace": 1
+  },
+  "packages/dinkster-supervisor/shared/dinkster_store/__init__.py": {
+    "lock": 4,
+    "replace": 1
+  },
+  "packages/dinkster-supervisor/shared/dinkster_store/library_compatibility.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-supervisor/shared/dinkster_store/library_lock.py": {
+    "lock": 4,
+    "replace": 1
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_downloads.py": {
+    "replace": 2
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_removal.py": {
+    "sqlite": 2
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_state.py": {
+    "lock": 8
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/install_manager.py": {
+    "replace": 1
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/leases.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/security/store.py": {
+    "sqlite": 1
+  },
+  "packages/dinkster-supervisor/src/dinkster_supervisor/sqlite_runtime.py": {
+    "sqlite": 2
+  },
+  "packages/dinkster-workers/src/dinkster_workers/legacy_sources.py": {
+    "replace": 1
+  },
+  "packages/dinkster-workers/src/dinkster_workers/wheel_download.py": {
+    "replace": 1
+  },
+  "src/dinkster/account.py": {
+    "replace": 1
+  },
+  "src/dinkster/installer.py": {
+    "replace": 6
+  },
+  "src/dinkster/model_licenses.py": {
+    "sqlite": 1
+  },
+  "src/dinkster/model_settings.py": {
+    "replace": 2
+  },
+  "src/dinkster/mounts_api.py": {
+    "replace": 1
+  },
+  "src/dinkster/project_folders.py": {
+    "replace": 1
+  },
+  "src/dinkster/provider_credentials.py": {
+    "replace": 1
+  },
+  "src/dinkster/registries.py": {
+    "replace": 1
+  },
+  "src/dinkster/serve.py": {
+    "replace": 2
+  },
+  "src/dinkster/setup.py": {
+    "replace": 1
+  },
+  "src/dinkster/storelock.py": {
+    "lock": 4
+  }
+}
