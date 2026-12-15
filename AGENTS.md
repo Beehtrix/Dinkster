@@ -7,6 +7,7 @@
 
 ## Core architectural invariants
 
+- **No giant units:** `scripts/check_module_size_ceilings.py` is a backstop against multi-thousand-line modules (over 3,000 lines) and functions (over 500), not a style target. Do not split cohesive code to satisfy it. The recorded large units may not grow past their ceilings; when a unit is right at a larger size, add or raise its entry by hand and say why in the pull request, and run `--write` after a split so the gain is kept.
 - Publish files, open SQLite, and lock files through `dinkster_store.primitives`; `scripts/check_storage_primitives.py` prevents new direct implementations.
 - **Single sampling engine:** `dinkster_inference` is the sole sampling execution engine. Nodes compose it and never introduce a parallel sampler or model-family execution path.
 - **ComfyUI performance floor:** Port upstream ComfyUI optimizations alongside the surface they optimize; being slower than ComfyUI on the same operation is a product defect.
