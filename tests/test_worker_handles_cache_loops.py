@@ -575,6 +575,92 @@ def iso_registry() -> TypeRegistry:
     return registry
 
 
+def test_an_output_returned_unchanged_keeps_its_identity_without_hashing_again() -> None:
+    """A node that returns an input as it received it gets that value's
+    fingerprint back; a node that returns a new object is hashed."""
+    hashed: list[bytes] = []
+
+    def fingerprint(obj: object) -> str:
+        assert isinstance(obj, bytes)
+        hashed.append(obj)
+        return f"blob-{obj.hex()}"
+
+    class Make(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.make_blob",
+                body=(Output("blob", TypeExpr.concrete("test.BLOB")),),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(blob=b"\x01\x02")
+
+    class Forward(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.forward_blob",
+                body=(
+                    Input("blob", TypeExpr.concrete("test.BLOB")),
+                    Output("blob", TypeExpr.concrete("test.BLOB")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, blob: bytes) -> Mapping[str, object]:
+            return cls.outputs(blob=blob)
+
+    class Reverse(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.reverse_blob",
+                body=(
+                    Input("blob", TypeExpr.concrete("test.BLOB")),
+                    Output("blob", TypeExpr.concrete("test.BLOB")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, blob: bytes) -> Mapping[str, object]:
+            return cls.outputs(blob=blob[::-1])
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register(
+            "test.BLOB",
+            encode=lambda obj: cast(bytes, obj),
+            decode=lambda data: data,
+            fingerprint=fingerprint,
+        )
+        nodes: list[type[Node]] = [Make, Forward, Reverse]
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        graph = Graph(
+            nodes={
+                "make": GraphNode("test.make_blob", {}),
+                "forward": GraphNode("test.forward_blob", {"blob": Link("make", "blob")}),
+                "reverse": GraphNode("test.reverse_blob", {"blob": Link("forward", "blob")}),
+            }
+        )
+        result = await engine.run(graph, ["make", "forward", "reverse"])
+        made, forwarded, reversed_ = (
+            result.outputs[node]["blob"] for node in ("make", "forward", "reverse")
+        )
+        assert forwarded.fingerprint == made.fingerprint
+        assert reversed_.fingerprint == "blob-0201"
+        assert hashed == [b"\x01\x02", b"\x02\x01"]
+
+    run_scenario(scenario())
+
+
 def test_soft_resident_worker_handles_same_worker_and_cross_worker_materialization(
     tmp_path: Path,
 ) -> None:

@@ -62,8 +62,8 @@ def test_diagnostics_without_observer_and_without_source_metadata_mutation(
         wrapped = []
         wrap = registry.wrap
 
-        def capture_wrap(type_id, obj):
-            value = wrap(type_id, obj)
+        def capture_wrap(type_id, obj, **options):
+            value = wrap(type_id, obj, **options)
             wrapped.append(value)
             return value
 

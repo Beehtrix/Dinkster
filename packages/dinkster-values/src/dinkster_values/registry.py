@@ -1190,9 +1190,15 @@ class TypeRegistry:
                 raise
             raise UnresolvablePayload(f"{message}: {exc}") from exc
 
-    def wrap(self, type_id: TypeId, obj: object) -> Value:
+    def wrap(
+        self, type_id: TypeId, obj: object, *, unchanged: Mapping[int, Value] | None = None
+    ) -> Value:
         """Build an envelope for a raw object. Worker shims call this; node
         authors never do (hazard H9).
+
+        ``unchanged`` holds values the caller handed out, keyed by the identity
+        of their object. An object that comes back under the same type keeps
+        its fingerprint without being hashed again.
 
         Stream type ids require a matching ``MediaStream``. List type ids
         (``list<element>``) wrap structurally: each element is
@@ -1210,7 +1216,7 @@ class TypeRegistry:
                 raise TypeError(f"{type_id} expects a tuple of {len(positions)} positions")
             return make_tuple_value(
                 tuple(
-                    self.wrap(position, item)
+                    self.wrap(position, item, unchanged=unchanged)
                     for position, item in zip(positions, cast(tuple[object, ...], obj), strict=True)
                 )
             )
@@ -1252,14 +1258,22 @@ class TypeRegistry:
                 item
                 if isinstance(item, Value)
                 and list_child_matches_type(element_type, item.type_id, item.meta.entries)
-                else self.wrap(element_type, item)
+                else self.wrap(element_type, item, unchanged=unchanged)
                 for item in cast("Sequence[object]", obj)
             )
             return make_list_value(element_type, children)
         spec = self.spec(type_id)
         if spec.coerce is not None:
             obj = spec.coerce(obj)
-        if spec.fingerprint is not None:
+        source = unchanged.get(id(obj)) if unchanged else None
+        if (
+            source is not None
+            and source.type_id == type_id
+            and isinstance(source.payload, PyObjPayload)
+            and source.payload.obj is obj
+        ):
+            fp = source.fingerprint
+        elif spec.fingerprint is not None:
             fp = spec.fingerprint(obj)
         else:
             fp = stable_hash([type_id.encode("utf-8"), spec.encode(obj)])

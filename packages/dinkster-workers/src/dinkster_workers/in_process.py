@@ -115,6 +115,7 @@ from dinkster_values import (
     Value,
     ValueMeta,
     is_absent,
+    iter_value_tree,
     list_children,
     make_absent_value,
     process_instance_token,
@@ -122,6 +123,7 @@ from dinkster_values import (
     runtime_type_atoms,
     stable_hash,
 )
+from dinkster_values.model import PyObjPayload
 
 from .boundary import ValueCodec, decode_result, encode_result
 from .error_hints import hints_for, private_node_error
@@ -1626,6 +1628,7 @@ class InProcessWorker:
         outputs: dict[str, Value] = {}
         bindings: Mapping[str, TypeExpr] | None = None
         resident_base_parts: list[bytes] | None = None
+        unchanged_inputs: dict[int, Value] | None = None
         for out in schema.outputs:
             if out.id not in raw:
                 continue
@@ -1710,10 +1713,19 @@ class InProcessWorker:
                     self._stamp_deterministic_resident(
                         resident_base_parts, out.id, output, input_resident_ids
                     )
+                if unchanged_inputs is None:
+                    # A node that returns an input as it received it keeps that
+                    # value's identity; hashing the same object again buys nothing.
+                    unchanged_inputs = {
+                        id(leaf.payload.obj): leaf
+                        for value in invocation.inputs.values()
+                        for leaf in iter_value_tree(value)
+                        if isinstance(leaf.payload, PyObjPayload)
+                    }
                 outputs[out.id] = (
                     wrap_declared_value(resolved, output, self._registry)
                     if contains_records(resolved)
-                    else self._registry.wrap(expected, output)
+                    else self._registry.wrap(expected, output, unchanged=unchanged_inputs)
                 )
             except (TypeError, ValueError) as exc:
                 # Shape violations (a list<T> output returning a non-sequence)
