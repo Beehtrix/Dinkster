@@ -400,6 +400,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         assert invariant_calls == ["hello"]
         assert len(step_calls) == 5
         # Only loop-invariant "prep" persisted to disk (1 manifest, not 6)!
+        await cache.flush()
         manifests = list((tmp_path / "loop_disk" / "entries").glob("*.json"))
         assert len(manifests) == 1
 
@@ -436,6 +437,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         # 3. Direct transient write context suppresses DiskCacheStore writes.
         with use_transient_cache_writes(True):
             await cache.put("transient-key", {"v": registry.wrap("INT", 99)})
+        await cache.flush()
         assert await mem.get("transient-key") is not None
         assert await disk.get("transient-key") is None
 
