@@ -48,6 +48,7 @@ class DiskCAS:
         self._root = root
         self._root.mkdir(parents=True, exist_ok=True)
         self._publication_locks = tuple(threading.Lock() for _ in range(64))
+        self._verified_files: dict[str, tuple[int, int, int, int]] = {}
 
     @property
     def root(self) -> Path:
@@ -79,10 +80,22 @@ class DiskCAS:
         with self._publication_lock(digest):
             return self._put_locked(data, digest, path)
 
+    @staticmethod
+    def _stat_key(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
     def _put_locked(self, data: bytes, digest: str, path: Path) -> str:
-        if path.is_file():
+        current_stat = self._stat_key(path)
+        if current_stat is not None:
+            if current_stat == self._verified_files.get(digest) and current_stat[2] == len(data):
+                return digest
             try:
                 if digest_file(path) == digest:
+                    self._verified_files[digest] = current_stat
                     return digest
             except OSError:
                 pass
@@ -95,6 +108,9 @@ class DiskCAS:
                 tmp.unlink()
             raise CASError(f"could not store blob {digest}: {exc}") from exc
         self._replace_candidate(tmp, path, digest)
+        published_stat = self._stat_key(path)
+        if published_stat is not None:
+            self._verified_files[digest] = published_stat
         return digest
 
     @staticmethod
@@ -182,6 +198,7 @@ class DiskCAS:
         del owner
 
     def delete(self, digest: str) -> bool:
+        self._verified_files.pop(digest, None)
         try:
             self._path(digest).unlink()
             return True

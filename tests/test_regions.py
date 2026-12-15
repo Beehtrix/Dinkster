@@ -1189,7 +1189,7 @@ def test_named_route_selects_stable_member_ids_per_iteration() -> None:
         )
 
         assert result.outputs["m"]["results"].resolve() == [8, 14, 8]
-        assert sorted(result.executed) == [
+        assert sorted((*result.executed, *result.cached)) == [
             "m[0]/left",
             "m[0]/route",
             "m[1]/right",
@@ -1197,7 +1197,10 @@ def test_named_route_selects_stable_member_ids_per_iteration() -> None:
             "m[2]/left",
             "m[2]/route",
         ]
-        assert result.cached == ()
+        assert "m[1]/right" in result.executed
+        assert "m[1]/route" in result.executed
+        assert len(result.executed) == 4
+        assert len(result.cached) == 2
 
     run_scenario(scenario())
 
@@ -1896,9 +1899,14 @@ def test_last_output_returns_final_value_or_typed_absence(items: list[int]) -> N
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(("cache_policy", "calls_per_run"), [("reuse", 3), ("rerun", 3)])
+@pytest.mark.parametrize(
+    ("cache_policy", "calls_on_first", "calls_after_second"),
+    [("reuse", 1, 1), ("rerun", 3, 6)],
+)
 def test_region_cache_policy_applies_to_each_occurrence_across_runs(
-    cache_policy: Literal["reuse", "rerun"], calls_per_run: int
+    cache_policy: Literal["reuse", "rerun"],
+    calls_on_first: int,
+    calls_after_second: int,
 ) -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
@@ -1908,11 +1916,14 @@ def test_region_cache_policy_applies_to_each_occurrence_across_runs(
 
         first = await engine.run(graph, ["m"])
         assert first.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert len(AddOne.ran) == calls_per_run
+        assert len(AddOne.ran) == calls_on_first
+        if cache_policy == "reuse":
+            assert len(first.executed) == 1
+            assert len(first.cached) == 2
 
         second = await engine.run(graph, ["m"])
         assert second.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert len(AddOne.ran) == calls_per_run * (1 if cache_policy == "reuse" else 2)
+        assert len(AddOne.ran) == calls_after_second
         if cache_policy == "reuse":
             assert len(second.cached) == 3
         else:
@@ -1933,7 +1944,7 @@ def test_execution_no_cache_overrides_nested_region_reuse() -> None:
 
         assert warmup.outputs["m"]["results"].resolve() == [8, 8, 8]
         assert result.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert AddOne.ran == [7, 7, 7, 7, 7, 7]
+        assert AddOne.ran == [7, 7, 7, 7]
         assert len(result.executed) == 3
         assert result.cached == ()
 
@@ -1975,17 +1986,17 @@ def test_inner_reuse_overrides_outer_rerun() -> None:
         assert second.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
         assert first.outputs["outer"]["outer_probes"].resolve() == [100, 101]
         assert second.outputs["outer"]["outer_probes"].resolve() == [100, 101]
-        assert sorted(AddOne.ran) == [0, 0, 1, 1]
+        assert sorted(AddOne.ran) == [0, 1]
         assert sorted(AddPair.calls) == [(0, 100), (0, 100), (1, 100), (1, 100)]
-        assert len(first.executed) == 6
+        assert len(first.executed) == 4
+        assert len(first.cached) == 2
         assert len(second.executed) == 2
-        assert first.cached == ()
         assert len(second.cached) == 4
 
     run_scenario(scenario())
 
 
-def test_native_nested_reuse_scopes_identical_inputs_by_iteration_occurrence() -> None:
+def test_native_nested_reuse_coalesces_identical_inputs_across_iterations() -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
         engine = make_engine()
@@ -2006,16 +2017,16 @@ def test_native_nested_reuse_scopes_identical_inputs_by_iteration_occurrence() -
 
         assert first.outputs["outer"]["rows"].resolve() == [[8, 8], [8, 8]]
         assert second.outputs["outer"]["rows"].resolve() == [[8, 8], [8, 8]]
-        assert AddOne.ran == [7, 7, 7, 7]
-        assert len(first.executed) == 4
-        assert first.cached == ()
+        assert AddOne.ran == [7]
+        assert len(first.executed) == 1
+        assert len(first.cached) == 3
         assert second.executed == ()
         assert len(second.cached) == 4
 
     run_scenario(scenario())
 
 
-def test_nested_reuse_matches_comfyui_iteration_inputs() -> None:
+def test_nested_reuse_coalesces_matching_iteration_inputs() -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
         engine = make_engine()
@@ -2036,9 +2047,9 @@ def test_nested_reuse_matches_comfyui_iteration_inputs() -> None:
 
         assert first.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
         assert second.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
-        assert sorted(AddOne.ran) == [0, 0, 1, 1]
-        assert len(first.executed) == 4
-        assert first.cached == ()
+        assert sorted(AddOne.ran) == [0, 1]
+        assert len(first.executed) == 2
+        assert len(first.cached) == 2
         assert second.executed == ()
         assert len(second.cached) == 4
 

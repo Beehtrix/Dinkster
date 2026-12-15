@@ -86,13 +86,18 @@ from dinkster_schema import (
 from dinkster_schema.body import LookupMark
 from dinkster_values import (
     IMAGE_DOCUMENT_TYPE,
+    TRANSPORT_LOCAL_SHM,
+    TRANSPORT_NETWORK_COMPACT,
     EncodedPayload,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
+    TransportProfile,
     TypeRegistry,
+    UnresolvablePayload,
     Value,
     default_encode,
+    iter_value_tree,
     value_resource_ids,
 )
 
@@ -107,12 +112,14 @@ from .boundary import (
     decode_result_artifact_candidates,
     encode_invocation,
     error_from_wire,
+    open_segment,
     read_frame,
     release_segment,
     write_frame,
 )
 from .devices import DeviceMap
 from .diagnostics import BoundaryDiagnostic, DiagnosticListener, EdgeCost
+from .lease import LeaseCapabilities
 from .manifest import (
     GenerationProvider,
     VisionProvider,
@@ -472,9 +479,12 @@ class BoundarySession:
         on_schema_reload: SchemaReloadListener | None = None,
         resumable: bool = False,
         trusted_secret_channel: bool = False,
+        allow_soft_handles: bool = True,
     ) -> None:
         self._registry = registry
         self._trusted_secret_channel = trusted_secret_channel
+        self._allow_soft_handles = allow_soft_handles
+        self._lease_capabilities = LeaseCapabilities()
         self._role = role
         self._pack = pack
         self._codec = codec
@@ -537,6 +547,12 @@ class BoundarySession:
         self._machine_proof = False
         self._proof_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._proof_request_index = 0
+        self._soft_handles = False
+        self._handle_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
+        self._handle_request_index = 0
+        self._pending_handle_releases: set[str] = set()
+        self._handle_release_scheduled = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stage_event_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._asset_staging = False
         self._declared_assets: tuple[DeclaredAsset, ...] = ()
@@ -756,6 +772,10 @@ class BoundarySession:
         return self._resident_types
 
     @property
+    def lease_capabilities(self) -> LeaseCapabilities:
+        return self._lease_capabilities
+
+    @property
     def lazy_choice_ids(self) -> tuple[str, ...]:
         """Choice-list ids whose values the pack computes per fetch (see
         ``fetch_choices``), announced by the hello handshake; disjoint from
@@ -951,6 +971,25 @@ class BoundarySession:
             )
         self._pack = str(header.get("pack", self._pack))
         self._image_storage_float16 = header.get("imageStorageFloat16") is True
+        self._soft_handles = self._allow_soft_handles and (header.get("softHandles") is True)
+        raw_packs = header.get("supportedPacks")
+        supported_packs = (
+            tuple(str(p) for p in cast("list[object]", raw_packs) if isinstance(p, str) and p)
+            if isinstance(raw_packs, list)
+            else (self._pack,)
+        )
+        raw_gpus = header.get("gpuCount", 1)
+        gpu_count = int(raw_gpus) if type(raw_gpus) is int and raw_gpus >= 0 else 1
+        raw_vram = header.get("vramBytes", 0)
+        vram_bytes = int(raw_vram) if type(raw_vram) is int and raw_vram >= 0 else 0
+        raw_gpu_class = header.get("gpuClass", "")
+        gpu_class = raw_gpu_class if isinstance(raw_gpu_class, str) else ""
+        self._lease_capabilities = LeaseCapabilities(
+            gpu_count=gpu_count,
+            vram_bytes=vram_bytes,
+            supported_packs=supported_packs,
+            gpu_class=gpu_class,
+        )
         declarations = PackDeclarations(header, role=self._role, pack=self._pack)
         self._schemas = declarations.schemas
         self._combo_choices = declarations.combo_choices
@@ -1053,6 +1092,16 @@ class BoundarySession:
         # dispatch enrollment requires a real token and refuses without one.
         instance = header.get("workerInstance")
         self._instance_token = instance if isinstance(instance, str) and instance else None
+        self._loop = asyncio.get_running_loop()
+        self._codec.set_transport_profile(
+            TRANSPORT_LOCAL_SHM if self._codec.uses_shm else TRANSPORT_NETWORK_COMPACT
+        )
+        self._codec.configure_peer_handles(
+            self._instance_token,
+            supported=self._soft_handles,
+            materializer=self._materialize_owned_handle,
+            releaser=self._queue_handle_release,
+        )
         if resuming and self._instance_token != previous_instance:
             raise RuntimeError(f"{self._role} '{self._pack}' daemon identity changed during resume")
         if resuming:
@@ -1437,9 +1486,121 @@ class BoundarySession:
             raise BoundaryError("worker returned malformed rendition MIME")
         return mime
 
+    def _queue_handle_release(self, owner: str, handle_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def schedule() -> None:
+            if not self._alive or self._instance_token != owner:
+                return
+            self._pending_handle_releases.add(handle_id)
+            if not self._handle_release_scheduled:
+                self._handle_release_scheduled = True
+                task = asyncio.create_task(self._flush_handle_releases())
+                task.add_done_callback(_retrieve_future_exception)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            schedule()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(schedule)
+
+    async def _flush_handle_releases(self) -> None:
+        await asyncio.sleep(0)
+        self._handle_release_scheduled = False
+        if not self._pending_handle_releases or not self._alive:
+            self._pending_handle_releases.clear()
+            return
+        batch = sorted(self._pending_handle_releases)
+        self._pending_handle_releases.clear()
+        with contextlib.suppress(Exception):
+            await self.send({"type": "releaseHandles", "handleIds": batch}, [])
+
+    async def _materialize_owned_handle(
+        self,
+        owner: str,
+        handle_id: str,
+        profile: TransportProfile,
+    ) -> bytes:
+        if not self._alive or self._instance_token != owner:
+            raise UnresolvablePayload(
+                f"worker owning soft-resident handle {handle_id!r} is no longer running"
+            )
+        request_id = f"handle-{self._handle_request_index}"
+        self._handle_request_index += 1
+        future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._handle_pending[request_id] = future
+        effective_profile: TransportProfile = (
+            TRANSPORT_NETWORK_COMPACT
+            if not self._codec.uses_shm or profile == TRANSPORT_NETWORK_COMPACT
+            else TRANSPORT_LOCAL_SHM
+        )
+        try:
+            await self.send(
+                {
+                    "type": "materializeHandle",
+                    "requestId": request_id,
+                    "handleId": handle_id,
+                    "profile": effective_profile,
+                },
+                [],
+            )
+            reply, blobs = await future
+        except WorkerDied as exc:
+            raise UnresolvablePayload(
+                f"worker died while materializing handle {handle_id!r}"
+            ) from exc
+        finally:
+            self._handle_pending.pop(request_id, None)
+        if (err := reply.get("error")) is not None:
+            raise UnresolvablePayload(f"failed to materialize handle {handle_id!r}: {err}")
+        transport = reply.get("transport")
+        if transport == "shm":
+            seg_name = str(reply.get("segment", ""))
+            raw_size = reply.get("size")
+            if not seg_name or type(raw_size) is not int or raw_size <= 0:
+                raise BoundaryError("malformed shm handleMaterialized reply")
+            segment, view = open_segment(seg_name, raw_size)
+            try:
+                materialized = bytes(view[:raw_size])
+            finally:
+                view.release()
+                segment.close()
+                with contextlib.suppress(WorkerDied):
+                    await self.send({"type": "shmAck", "segments": [seg_name]}, [])
+            return materialized
+        if transport == "inline":
+            blob_idx = reply.get("blob")
+            if type(blob_idx) is not int or not 0 <= blob_idx < len(blobs):
+                raise BoundaryError("malformed inline handleMaterialized reply")
+            return blobs[blob_idx]
+        raise BoundaryError(f"unknown handleMaterialized transport: {transport!r}")
+
+    async def _ensure_foreign_handles_materialized(self, values: Mapping[str, Value]) -> None:
+        profile: TransportProfile = (
+            TRANSPORT_LOCAL_SHM if self._codec.uses_shm else TRANSPORT_NETWORK_COMPACT
+        )
+        for top in values.values():
+            for child in iter_value_tree(top):
+                if (
+                    isinstance(child.payload, EncodedPayload)
+                    and child.payload.is_deferred_unmaterialized
+                ):
+                    href = child.payload.handle_ref
+                    if href is None or not self._soft_handles or href[0] != self._instance_token:
+                        await child.payload.materialize_async(profile)
+
     async def render_rendition(
         self, value: Value, kind: str, parameters: Mapping[str, str]
     ) -> Rendition:
+        await self._ensure_foreign_handles_materialized({"source": value})
         blobs: list[bytes] = []
         segments: list[SharedMemory] = []
         with self._codec.suspend_persistent_cas():
@@ -1820,6 +1981,7 @@ class BoundarySession:
         started_at_ns = time.time_ns()
         started = time.perf_counter()
         try:
+            await self._ensure_foreign_handles_materialized(invocation.inputs)
             try:
                 input_stats = await self._send_invocation(invocation)
             except WorkerDied:
@@ -1844,7 +2006,7 @@ class BoundarySession:
                         or not lease_task.cancelled()
                     ):
                         raise
-        except BoundaryError as exc:
+        except (BoundaryError, UnresolvablePayload) as exc:
             self._pending.pop(invocation.invocation_id, None)
             self._forget_invocation(invocation.invocation_id)
             return InvocationResult(
@@ -2155,6 +2317,7 @@ class BoundarySession:
         self._lazy_pending[invocation.request_id] = future
         self._lazy_secret_invocations[invocation.request_id] = invocation
         try:
+            await self._ensure_foreign_handles_materialized(ordinary.inputs)
             await self._send_invocation(
                 ordinary,
                 {
@@ -2185,7 +2348,7 @@ class BoundarySession:
                     f"{self._role} '{self._pack}' is not running",
                 )
             )
-        except BoundaryError as exc:
+        except (BoundaryError, UnresolvablePayload) as exc:
             return LazyStatusResult(
                 error=NodeError(
                     invocation.node_id,
@@ -2297,6 +2460,12 @@ class BoundarySession:
             if not future.done():
                 future.set_exception(WorkerDied())
         self._proof_pending.clear()
+        for future in self._handle_pending.values():
+            if not future.done():
+                future.set_exception(WorkerDied())
+        self._handle_pending.clear()
+        self._pending_handle_releases.clear()
+        self._codec.configure_peer_handles(None, supported=False)
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
@@ -2810,6 +2979,10 @@ class BoundarySession:
                     future = self._proof_pending.pop(str(header.get("requestId")), None)
                     if future is not None and not future.done():
                         future.set_result(header)
+                elif kind == "handleMaterialized":
+                    handle_fut = self._handle_pending.pop(str(header.get("requestId")), None)
+                    if handle_fut is not None and not handle_fut.done():
+                        handle_fut.set_result((header, blobs))
                 elif kind == "stageEvent":
                     stage_sink = self._stage_event_sinks.get(str(header.get("requestId")))
                     if stage_sink is not None:
@@ -2952,6 +3125,7 @@ class BoundarySession:
             self._staging_pending,
             self._choices_pending,
             self._proof_pending,
+            self._handle_pending,
         ):
             for future in pending.values():
                 if not future.done():

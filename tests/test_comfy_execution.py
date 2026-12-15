@@ -139,7 +139,11 @@ def test_mixed_lazy_results(cache_enabled: bool) -> None:
         assert result.outputs["mixed"]["results"].resolve() == [0, 127, 255]
         assert "mixed[0]/white" not in result.executed
         assert "mixed[2]/black" not in result.executed
-        assert {"mixed[1]/black", "mixed[1]/white"}.issubset(result.executed)
+        if cache_enabled:
+            assert {"mixed[0]/black", "mixed[1]/white"}.issubset(result.executed)
+            assert {"mixed[1]/black", "mixed[2]/white"}.issubset(result.cached)
+        else:
+            assert {"mixed[1]/black", "mixed[1]/white"}.issubset(result.executed)
 
     run_scenario(scenario())
 

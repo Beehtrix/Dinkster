@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias, cast
@@ -12,6 +15,7 @@ from typing import Literal, TypeAlias, cast
 from dinkster_values import (
     CONDITIONING_HEADER_LIMIT_BYTES,
     CONDITIONING_TYPE,
+    COST_META_KEY,
     ResidencyTable,
     ResidentCodec,
     ResidentLookupError,
@@ -913,6 +917,11 @@ def _decode_conditioning(value: object) -> ConditioningSet:
     return result
 
 
+_VALIDATED_CARRIERS_LOCK = threading.Lock()
+_VALIDATED_CARRIERS: OrderedDict[bytes, ConditioningCarrier] = OrderedDict()
+_VALIDATED_CARRIERS_LIMIT = 64
+
+
 def decode_conditioning_carrier(
     data: bytes, envelope_metadata: Mapping[str, object] | None = None
 ) -> ConditioningCarrier:
@@ -923,6 +932,15 @@ def decode_conditioning_carrier(
         and envelope_metadata.get("format") != CONDITIONING_CARRIER_FORMAT
     ):
         raise ConditioningWireError("metadata-format-mismatch")
+    if type(cast("object", data)) is bytes:
+        cache_key: bytes | None = hashlib.blake2b(data, digest_size=20).digest()
+        with _VALIDATED_CARRIERS_LOCK:
+            cached = _VALIDATED_CARRIERS.get(cache_key)
+            if cached is not None and cached.canonical_bytes == data:
+                _VALIDATED_CARRIERS.move_to_end(cache_key)
+                return cached
+    else:
+        cache_key = None
     if len(data) < _PREFIX_SIZE:
         raise ConditioningWireError("truncated-prefix")
     if data[:4] != _MAGIC:
@@ -1026,6 +1044,12 @@ def decode_conditioning_carrier(
     carrier = ConditioningCarrier(conditioning, tuple(manifest), data)
     if _build_carrier_bytes(carrier) != data:
         raise ConditioningWireError("noncanonical-carrier")
+    if cache_key is not None:
+        with _VALIDATED_CARRIERS_LOCK:
+            _VALIDATED_CARRIERS[cache_key] = carrier
+            _VALIDATED_CARRIERS.move_to_end(cache_key)
+            while len(_VALIDATED_CARRIERS) > _VALIDATED_CARRIERS_LIMIT:
+                _VALIDATED_CARRIERS.popitem(last=False)
     return carrier
 
 
@@ -1119,6 +1143,21 @@ def register_conditioning_type(
             return {
                 **resident_codec.metadata(obj),
                 "format": RESIDENT_CONDITIONING_FORMAT,
+            }
+        carrier = cast("ConditioningCarrier", obj)
+        size = (
+            len(carrier.canonical_bytes)
+            if carrier.canonical_bytes is not None
+            else sum(
+                math.prod(binding.shape) * _DTYPE_WIDTHS.get(binding.dtype, 4)
+                for binding in carrier.bindings
+            )
+        )
+        if size > 0:
+            return {
+                "format": CONDITIONING_CARRIER_FORMAT,
+                "storage_bytes": size,
+                COST_META_KEY: {"ram": size},
             }
         return {"format": CONDITIONING_CARRIER_FORMAT}
 

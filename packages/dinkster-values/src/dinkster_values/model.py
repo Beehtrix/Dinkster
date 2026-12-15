@@ -8,17 +8,21 @@ accessed through a transport.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import threading
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import ClassVar, Protocol, cast, runtime_checkable
+from typing import ClassVar, Literal, Protocol, cast, runtime_checkable
 
 TypeId = str
 Fingerprint = str
+TransportProfile = Literal["local_shm", "network_compact"]
+TRANSPORT_LOCAL_SHM: TransportProfile = "local_shm"
+TRANSPORT_NETWORK_COMPACT: TransportProfile = "network_compact"
 type JsonValue = (
     None
     | bool
@@ -342,17 +346,136 @@ class _EncodedBufferStorage:
             self.close()
 
 
+class _EncodedDeferredStorage:
+    """Deferred worker-resident handle materialized lazily on demand."""
+
+    def __init__(
+        self,
+        handle_id: str,
+        owner: str,
+        size: int,
+        materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
+        release: Callable[[], None],
+    ) -> None:
+        self._handle_id = handle_id
+        self._owner = owner
+        self._size = size
+        self._materialize_async = materialize_async
+        self._release = release
+        self._materialized: bytes | None = None
+        self._released = False
+        self._lock = threading.Lock()
+        self._inflight: dict[int, asyncio.Future[bytes]] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            if self._materialized is not None:
+                return len(self._materialized)
+            return self._size
+
+    @property
+    def handle_ref(self) -> tuple[str, str] | None:
+        with self._lock:
+            if self._released and self._materialized is not None:
+                return None
+            return (self._owner, self._handle_id)
+
+    @property
+    def is_materialized(self) -> bool:
+        with self._lock:
+            return self._materialized is not None
+
+    async def ensure_materialized(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+        with self._lock:
+            if self._materialized is not None:
+                return self._materialized
+        loop = asyncio.get_running_loop()
+        loop_key = id(loop)
+        with self._lock:
+            if self._materialized is not None:
+                return self._materialized
+            existing = self._inflight.get(loop_key)
+            if existing is None:
+                fut: asyncio.Future[bytes] = loop.create_future()
+                self._inflight[loop_key] = fut
+                is_owner = True
+            else:
+                fut = existing
+                is_owner = False
+        if not is_owner:
+            return await asyncio.shield(fut)
+        try:
+            data = await self._materialize_async(profile)
+            release_now = False
+            with self._lock:
+                if self._materialized is None:
+                    self._materialized = data
+                result = self._materialized
+                if not self._released:
+                    self._released = True
+                    release_now = True
+                self._inflight.pop(loop_key, None)
+            if release_now:
+                with suppress(Exception):
+                    self._release()
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except BaseException as exc:
+            with self._lock:
+                self._inflight.pop(loop_key, None)
+            if not fut.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                else:
+                    fut.set_exception(exc)
+                    fut.exception()
+            raise
+
+    def materialize(self) -> bytes:
+        with self._lock:
+            if self._materialized is not None:
+                return self._materialized
+        raise UnresolvablePayload(
+            f"deferred worker handle {self._handle_id!r} requires async "
+            "materialization before synchronous byte access"
+        )
+
+    @contextmanager
+    def borrow(self) -> Generator[memoryview]:
+        data = self.materialize()
+        view = memoryview(data)
+        try:
+            yield view
+        finally:
+            view.release()
+
+    def close(self) -> None:
+        release_now = False
+        with self._lock:
+            if not self._released:
+                self._released = True
+                release_now = True
+        if release_now:
+            with suppress(Exception):
+                self._release()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 @dataclass(frozen=True)
 class EncodedPayload:
     """A payload carried as its type codec's bytes - arrived over a process
-    boundary or rehydrated from a persistent cache.
+    boundary, referenced as a soft-resident worker handle, or rehydrated from a
+    persistent cache.
 
-    Keeps the encoded form, either as owned bytes or as an owned read-only
-    buffer mapping. Relaying borrows that form without a copy; ``data``
-    materializes stable owned bytes only when a consumer explicitly needs
-    them. A process that cannot decode the type can still carry, cache,
-    interrogate, and forward the value - only ``load()`` needs the type
-    registered where it runs (hazard H2).
+    Keeps the encoded form, either as owned bytes, an owned read-only buffer
+    mapping, or a deferred soft-resident worker handle. Relaying borrows that
+    form without a copy; ``data`` materializes stable owned bytes only when a
+    consumer explicitly needs them. A process that cannot decode the type can
+    still carry, cache, interrogate, and forward the value - only ``load()``
+    needs the type registered where it runs (hazard H2).
     """
 
     type_id: str
@@ -361,7 +484,7 @@ class EncodedPayload:
     transport: str = "inline"
     storing: str | None = None
     """The pack whose codec wrote these bytes, when the writer recorded it."""
-    _encoded: ClassVar[bytes | _EncodedBufferStorage]
+    _encoded: ClassVar[bytes | _EncodedBufferStorage | _EncodedDeferredStorage]
 
     def __init__(
         self,
@@ -399,6 +522,47 @@ class EncodedPayload:
             _EncodedBufferStorage(view, logical_size, release),
         )
         return payload
+
+    @classmethod
+    def from_deferred(
+        cls,
+        type_id: str,
+        handle_id: str,
+        owner: str,
+        size: int,
+        decoder: Callable[[bytes], object] | None,
+        materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
+        release: Callable[[], None],
+        storing: str | None = None,
+    ) -> EncodedPayload:
+        """Create a soft-resident handle payload materialized lazily on demand."""
+        if size < 0:
+            raise ValueError("deferred handle size must be non-negative")
+        payload = cls(type_id, b"", decoder, "handle", storing)
+        object.__setattr__(
+            payload,
+            "_encoded",
+            _EncodedDeferredStorage(handle_id, owner, size, materialize_async, release),
+        )
+        return payload
+
+    @property
+    def handle_ref(self) -> tuple[str, str] | None:
+        encoded = object.__getattribute__(self, "_encoded")
+        if isinstance(encoded, _EncodedDeferredStorage):
+            return encoded.handle_ref
+        return None
+
+    @property
+    def is_deferred_unmaterialized(self) -> bool:
+        encoded = object.__getattribute__(self, "_encoded")
+        return isinstance(encoded, _EncodedDeferredStorage) and not encoded.is_materialized
+
+    async def materialize_async(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+        encoded = object.__getattribute__(self, "_encoded")
+        if isinstance(encoded, _EncodedDeferredStorage):
+            return await encoded.ensure_materialized(profile)
+        return self.data
 
     def __getattribute__(self, name: str) -> object:
         if name == "data":

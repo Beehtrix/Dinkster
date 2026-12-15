@@ -118,6 +118,9 @@ from dinkster_values import (
     list_children,
     make_absent_value,
     process_instance_token,
+    resident_owners,
+    runtime_type_atoms,
+    stable_hash,
 )
 
 from .boundary import ValueCodec, decode_result, encode_result
@@ -265,6 +268,7 @@ class InProcessWorker:
         self.resident_types = tuple(
             tid for tid in registry.type_ids() if registry.spec(tid).may_hold_resident
         )
+        self._resident_type_set = frozenset(self.resident_types)
         self._pack_context = pack_context or contextlib.nullcontext
         if attention_route_token is not None and not isinstance(
             cast("object", attention_route_token), AttentionRouteToken
@@ -899,6 +903,15 @@ class InProcessWorker:
                     started_at_ns=started_at_ns,
                     image_storage_float16=invocation.image_storage_float16,
                 )
+            input_resident_ids = (
+                self._collect_resident_object_ids(kwargs)
+                if self._resident_type_set
+                and schema.idempotent
+                and not schema.execution_context
+                and not schema.may_expand_graph
+                and not any(spec.secret for spec in schema.inputs)
+                else None
+            )
             with (
                 use_execution_context(execution),
                 use_needed_outputs(invocation.needed_outputs),
@@ -920,7 +933,14 @@ class InProcessWorker:
                     if inspect.isawaitable(raw):
                         raw = await raw
             kwargs.clear()
-            result = await self._wrap_outputs(invocation, schema, raw, media_inputs, storage_owners)
+            result = await self._wrap_outputs(
+                invocation,
+                schema,
+                raw,
+                media_inputs,
+                storage_owners,
+                input_resident_ids=input_resident_ids,
+            )
         except (AssetError, OSError):
             raise
         except Exception as exc:  # noqa: BLE001 - node failures become NodeError
@@ -1364,6 +1384,125 @@ class InProcessWorker:
                     await reserve_media_input(value, owners)
         return self._build_body_kwargs(base_schema, invocation, unwrap, wants)
 
+    @staticmethod
+    def _collect_resident_object_ids(kwargs: Mapping[str, object]) -> set[int]:
+        seen_containers: set[int] = set()
+        object_ids: set[int] = set()
+        stack: list[object] = list(kwargs.values())
+        while stack:
+            current = stack.pop()
+            if current is None or isinstance(
+                current, (bool, int, float, str, bytes, bytearray, memoryview, Value)
+            ):
+                continue
+            cid = id(current)
+            if isinstance(current, Mapping):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    stack.extend(cast("Mapping[object, object]", current).values())
+                continue
+            if isinstance(current, (list, tuple)):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    stack.extend(cast("Sequence[object]", current))
+                object_ids.add(cid)
+                continue
+            object_ids.add(cid)
+            with contextlib.suppress(AttributeError, TypeError):
+                for owner in resident_owners(current):
+                    object_ids.add(id(owner))
+        return object_ids
+
+    @staticmethod
+    def _resident_invocation_base_parts(
+        invocation: Invocation,
+        schema: NodeSchema,
+    ) -> list[bytes]:
+        parts: list[bytes] = [
+            b"resident-det-v1",
+            invocation.node_type.encode("utf-8"),
+            schema_signature(schema).encode("utf-8"),
+            (invocation.expected_execution_identity or "").encode("utf-8"),
+            (invocation.extension_snapshot_digest or "").encode("utf-8"),
+            (invocation.diffusion_dtype or "").encode("utf-8"),
+            (invocation.text_dtype or "").encode("utf-8"),
+            (invocation.vae_dtype or "").encode("utf-8"),
+            b"fp8" if invocation.fp8_matmul else b"",
+            (
+                canonical_attention_route_token_bytes(invocation.attention_route_token)
+                if invocation.attention_route_token is not None
+                else b""
+            ),
+            ",".join(invocation.connected_undemanded_inputs).encode("utf-8"),
+        ]
+        for input_id in sorted(invocation.inputs):
+            value = invocation.inputs[input_id]
+            parts.extend(
+                (
+                    input_id.encode("utf-8"),
+                    value.type_id.encode("utf-8"),
+                    value.fingerprint.encode("utf-8"),
+                )
+            )
+        return parts
+
+    @staticmethod
+    def _stamp_deterministic_resident(
+        base_parts: Sequence[bytes],
+        path: str,
+        output: object,
+        input_resident_ids: set[int],
+    ) -> None:
+        seen_containers: set[int] = set()
+        stack: list[tuple[str, object]] = [(path, output)]
+        while stack:
+            item_path, candidate = stack.pop()
+            if candidate is None or isinstance(
+                candidate, (bool, int, float, str, bytes, bytearray, memoryview, Value)
+            ):
+                continue
+            cid = id(candidate)
+            has_resident_owner = hasattr(candidate, "_dinkster_resident_owner")
+            if isinstance(candidate, Mapping):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    for key, child in sorted(
+                        cast("Mapping[object, object]", candidate).items(),
+                        key=lambda kv: str(kv[0]),
+                    ):
+                        stack.append((f"{item_path}.{key}", child))
+                continue
+            if type(candidate) is tuple or (type(candidate) is list and not has_resident_owner):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    for idx, child in enumerate(cast("Sequence[object]", candidate)):
+                        stack.append((f"{item_path}[{idx}]", child))
+                continue
+            obj = cast("object", candidate)
+            fp_attr = "_dinkster_resident_fingerprint"
+            static_fp = inspect.getattr_static(obj, fp_attr, None)
+            if not isinstance(static_fp, property) and cid not in input_resident_ids:
+                existing = getattr(obj, fp_attr, None)
+                if not (isinstance(existing, str) and existing):
+                    fp = "resident:det-" + stable_hash([*base_parts, item_path.encode("utf-8")])
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(obj, fp_attr, fp)
+            with contextlib.suppress(AttributeError, TypeError):
+                for owner_idx, owner in enumerate(resident_owners(obj)):
+                    if owner is candidate or id(owner) in input_resident_ids:
+                        continue
+                    owner_static = inspect.getattr_static(owner, fp_attr, None)
+                    if isinstance(owner_static, property):
+                        continue
+                    existing_owner = getattr(owner, fp_attr, None)
+                    if isinstance(existing_owner, str) and existing_owner:
+                        continue
+                    owner_fp = "resident:det-" + stable_hash(
+                        [*base_parts, f"{item_path}#owner:{owner_idx}".encode()]
+                    )
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(owner, fp_attr, owner_fp)
+
     async def _wrap_outputs(
         self,
         invocation: Invocation,
@@ -1371,6 +1510,8 @@ class InProcessWorker:
         raw: object,
         media_inputs: Mapping[str, Value],
         storage_owners: dict[tuple[str, int], object],
+        *,
+        input_resident_ids: set[int] | None = None,
     ) -> InvocationResult:
         # Check before wrapping can fingerprint or encode a credential-bearing return.
         check_secret_data(raw)
@@ -1484,6 +1625,7 @@ class InProcessWorker:
 
         outputs: dict[str, Value] = {}
         bindings: Mapping[str, TypeExpr] | None = None
+        resident_base_parts: list[bytes] | None = None
         for out in schema.outputs:
             if out.id not in raw:
                 continue
@@ -1554,6 +1696,20 @@ class InProcessWorker:
                         output, expected, self._registry, storage_owners
                     )
                 resolved = resolved_type_expr(out.type, bindings or {}) or out.type
+                if input_resident_ids is not None and (
+                    expected in self._resident_type_set
+                    or any(
+                        atom in self._resident_type_set
+                        for atom in (runtime_type_atoms(expected) or ())
+                    )
+                ):
+                    if resident_base_parts is None:
+                        resident_base_parts = self._resident_invocation_base_parts(
+                            invocation, schema
+                        )
+                    self._stamp_deterministic_resident(
+                        resident_base_parts, out.id, output, input_resident_ids
+                    )
                 outputs[out.id] = (
                     wrap_declared_value(resolved, output, self._registry)
                     if contains_records(resolved)

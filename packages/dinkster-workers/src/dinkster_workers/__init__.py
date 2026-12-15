@@ -25,6 +25,15 @@ from .headroom import HeadroomMirror
 from .in_process import InProcessWorker
 from .isolated import GroupIsolatedWorker, GroupMemberWorker, IsolatedWorker
 from .launch import LaunchSpec
+from .lease import (
+    ExecutionUsage,
+    LeaseCapabilities,
+    LeaseRequirements,
+    StaticEndpointProvider,
+    StaticWorkerEntry,
+    WorkerEndpointProvider,
+    WorkerLease,
+)
 from .manifest import (
     KNOWN_ACCELERATORS,
     PACK_AUTHOR_API_CONTRACT,
@@ -80,6 +89,7 @@ from .single_job_multi_gpu import (
     SingleJobMultiGpuConfig,
     SingleJobMultiGpuMode,
 )
+from .staging import AssetSinkTarget, StageAsset, StagingSource, push_asset
 from .transport import (
     BoundaryListener,
     TransportChoice,
@@ -108,6 +118,7 @@ __all__ = [
     "PACK_INFERENCE_CONTRACT",
     "PROTOCOL_VERSION",
     "AcceleratorError",
+    "AssetSinkTarget",
     "BoundaryDiagnostic",
     "BoundaryError",
     "BoundaryListener",
@@ -121,6 +132,7 @@ __all__ = [
     "EdgeCost",
     "EgressProxyError",
     "ExecutionContext",
+    "ExecutionUsage",
     "EncodedPayload",
     "Finding",
     "GenerationProvider",
@@ -132,6 +144,8 @@ __all__ = [
     "GroupMemberWorker",
     "IsolatedWorker",
     "LaunchSpec",
+    "LeaseCapabilities",
+    "LeaseRequirements",
     "ManifestError",
     "PackBlueprint",
     "PackCapability",
@@ -163,12 +177,18 @@ __all__ = [
     "SeatbeltLauncher",
     "SingleJobMultiGpuConfig",
     "SingleJobMultiGpuMode",
+    "StageAsset",
+    "StagingSource",
     "StaticDoctorReport",
+    "StaticEndpointProvider",
+    "StaticWorkerEntry",
     "TransportChoice",
     "TransportError",
     "ValueCodec",
     "ValueStore",
     "VisionProvider",
+    "WorkerEndpointProvider",
+    "WorkerLease",
     "WorkGroupCoordinator",
     "WorkGroupBoundaryWorker",
     "WorkGroupLaneCandidate",
@@ -176,6 +196,7 @@ __all__ = [
     "WorkGroupPreparationRefused",
     "WorkGroupRuntimeError",
     "bare_pin",
+    "push_asset",
     "build_bwrap_command",
     "build_probe_bwrap_command",
     "build_workgroup_configuration",

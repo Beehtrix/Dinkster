@@ -32,16 +32,18 @@ from dinkster_values import (
     image_array_meta,
     image_input,
     latent_fingerprint,
-    latent_meta,
+    latent_storage_meta,
     mask_array_meta,
     merge_image_batches,
     prepare_image_array_encoding,
+    prepare_latent_encoding,
     render_image_png,
     render_mask_png,
     svg_fingerprint,
     svg_meta,
     validate_image_encoded,
     validate_latent_encoded,
+    validate_latent_encoded_buffer,
     validate_svg_encoded,
 )
 from dinkster_values.audio_codec import audio_window, effective_audio_facts
@@ -190,9 +192,11 @@ def register_media_types(
             LATENT_TYPE,
             encode=encode_latent,
             decode=decode_latent,
+            prepare_buffer_encoding=prepare_latent_encoding,
             fingerprint=latent_fingerprint(LATENT_TYPE),
-            meta=latent_meta,
+            meta=latent_storage_meta,
             validate_encoded=validate_latent_encoded,
+            validate_encoded_buffer=validate_latent_encoded_buffer,
         )
     registered.append(registry.spec(LATENT_TYPE))
     if SVG_TYPE not in registry:

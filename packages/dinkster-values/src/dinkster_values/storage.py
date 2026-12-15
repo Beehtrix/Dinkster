@@ -48,11 +48,18 @@ def storage_dtype(array: object) -> str:
 
 
 def array_storage_meta(array: object) -> dict[str, object]:
-    """Describe host storage without copying a device tensor to the host."""
+    """Describe host or device storage without copying a device tensor to the host."""
     obj = cast(Any, array)
     device = str(getattr(obj, "device", "cpu"))
     if device != "cpu":
-        return {"storage_dtype": storage_dtype(array), COST_META_KEY: {}}
+        if hasattr(obj, "untyped_storage"):
+            size = int(obj.untyped_storage().nbytes())
+        elif hasattr(obj, "numel") and hasattr(obj, "element_size"):
+            size = int(obj.numel()) * int(obj.element_size())
+        else:
+            size = 0
+        cost = {f"vram:{device}": size} if size > 0 else {}
+        return {"storage_dtype": storage_dtype(array), COST_META_KEY: cost}
     backing = obj if hasattr(obj, "numel") or not hasattr(obj, "nbytes") else storage_array(obj)
     while getattr(backing, "base", None) is not None:
         backing = backing.base

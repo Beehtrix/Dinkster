@@ -126,11 +126,15 @@ from dinkster_schema import (
 )
 from dinkster_schema.reporting import PROGRESS_EVENT, use_private_output
 from dinkster_values import (
+    IMAGE_TYPE,
+    MASK_TYPE,
+    TRANSPORT_NETWORK_COMPACT,
     InvalidRenditionRequest,
     RenditionUnavailable,
     TypeRegistry,
     Value,
     default_decode,
+    encode_image_array_compact,
     process_instance_token,
     register_core_types,
     stamp_resource_producer_arm,
@@ -145,6 +149,9 @@ from .boundary import (
     BoundaryError,
     ValueCodec,
     ValueStore,
+    WorkerHandleStore,
+    create_segment,
+    create_segment_from_encoding,
     decode_invocation,
     encode_result,
     read_frame,
@@ -1030,6 +1037,8 @@ async def serve_many(
                 registry.inherit_types(peer_registry)
 
     connected = asyncio.Barrier(len(loaded))
+    # Handle descriptors name this process, so every pack conversation shares one store.
+    process_handle_store = WorkerHandleStore()
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1080,6 +1089,7 @@ async def serve_many(
                 process_resource_tasks=process_resource_tasks,
                 process_acknowledged_invocations=process_acknowledged_invocations,
                 process_maintenance_operations=process_maintenance_operations,
+                shared_handle_store=process_handle_store,
             )
 
     await asyncio.gather(
@@ -1124,6 +1134,8 @@ async def serve_connection(
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
     process_maintenance_operations: set[tuple[object, str]] | None = None,
     machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
+    enable_soft_handles: bool | None = None,
+    shared_handle_store: WorkerHandleStore | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
 
@@ -1144,6 +1156,12 @@ async def serve_connection(
     # honestly on every device the governor cares about.
     if source_staging is not None:
         source_staging.sweep()
+    use_soft_handles = (
+        enable_soft_handles
+        if enable_soft_handles is not None
+        else (codec.uses_shm and resume is None)
+    )
+    handle_store = codec.ensure_handle_store(shared_handle_store) if use_soft_handles else None
     declared_devices: set[str] = set()
     send_lock = asyncio.Lock()
     sent_segments: dict[str, SharedMemory] = {}
@@ -1353,6 +1371,7 @@ async def serve_connection(
         "residentTypes": list(worker.resident_types),
         "lazyStatus": True,
         "imageStorageFloat16": True,
+        **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
         # the parent can map an owner token back to a live session (and know
@@ -1907,13 +1926,19 @@ async def serve_connection(
                 else []
             )
             conversation_checkpoint = codec.conversation_checkpoint()
-            out_header, out_blobs, out_segments = encode_result(
-                codec,
-                result,
-                invocation_id,
-                execute_ms,
-                document_sources=document_sources,
-            )
+            with codec.allow_deferred_outputs(
+                invocation.allow_deferred_outputs
+                and not private
+                and not result.image_documents
+                and result.expansion is None
+            ):
+                out_header, out_blobs, out_segments = encode_result(
+                    codec,
+                    result,
+                    invocation_id,
+                    execute_ms,
+                    document_sources=document_sources,
+                )
             pending_blobs: list[tuple[str, bytes | Path]] = list(codec.take_pending_store_blobs())
             pending_blobs.extend(source_files)
             optional_files = (
@@ -3053,6 +3078,59 @@ async def serve_connection(
         if "error" in reply:
             await send({key: reply[key] for key in ("type", "requestId", "error", "message")})
 
+    async def run_materialize_handle(header: Mapping[str, Any]) -> None:
+        request_id = str(header.get("requestId", ""))
+        handle_id = str(header.get("handleId", ""))
+        profile = str(header.get("profile", "local_shm"))
+        reply: dict[str, object] = {"type": "handleMaterialized", "requestId": request_id}
+        out_blobs: list[bytes] = []
+        out_segments: list[SharedMemory] = []
+        try:
+            if handle_store is None:
+                raise BoundaryError("soft handles are not enabled on this connection")
+            entry = handle_store.get(handle_id)
+            spec = worker.registry.spec(entry.type_id)
+            if (
+                profile == TRANSPORT_NETWORK_COMPACT
+                and entry.type_id in (IMAGE_TYPE, MASK_TYPE)
+                and spec.declared_codec
+            ):
+                data = cast("bytes", await run_sync_resource(encode_image_array_compact, entry.obj))
+                reply["transport"] = "inline"
+                reply["blob"] = 0
+                out_blobs.append(data)
+            elif codec.uses_shm and resume is None:
+                if spec.prepare_buffer_encoding is not None:
+                    encoding = spec.prepare_buffer_encoding(entry.obj)
+                    seg = await run_sync_resource(create_segment_from_encoding, encoding)
+                    out_segments.append(seg)
+                    reply["transport"] = "shm"
+                    reply["segment"] = seg.name
+                    reply["size"] = encoding.size
+                else:
+                    data = cast("bytes", await run_sync_resource(spec.encode, entry.obj))
+                    seg = await run_sync_resource(create_segment, data)
+                    out_segments.append(seg)
+                    reply["transport"] = "shm"
+                    reply["segment"] = seg.name
+                    reply["size"] = len(data)
+            else:
+                data = cast("bytes", await run_sync_resource(spec.encode, entry.obj))
+                reply["transport"] = "inline"
+                reply["blob"] = 0
+                out_blobs.append(data)
+            await send(reply, out_blobs, out_segments)
+        except Exception as exc:  # noqa: BLE001
+            for seg in out_segments:
+                release_segment(seg)
+            await send(
+                {
+                    "type": "handleMaterialized",
+                    "requestId": request_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
     async def run_workgroup(command: WorkGroupMessage) -> None:
         assert workgroup_handler is not None
         for reply in await handle_workgroup_command(workgroup_handler, command):
@@ -3533,9 +3611,20 @@ async def serve_connection(
                     segment = sent_segments.pop(str(name), None)
                     if segment is not None:
                         release_segment(segment)
+            elif kind == "releaseHandles":
+                raw_ids = header.get("handleIds", ())
+                if handle_store is not None and isinstance(raw_ids, list):
+                    for raw_id in cast("list[object]", raw_ids):
+                        if isinstance(raw_id, str):
+                            handle_store.release(raw_id)
+            elif kind == "materializeHandle":
+                mat_task = asyncio.create_task(run_materialize_handle(header))
+                shed_tasks.add(mat_task)
+                mat_task.add_done_callback(shed_tasks.discard)
             elif kind == "shutdown":
                 break
     finally:
+        codec.clear_handles()
         pending = (
             list(tasks.values())
             + list(shed_tasks)

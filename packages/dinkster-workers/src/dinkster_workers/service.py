@@ -64,17 +64,38 @@ import signal
 import ssl
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
-from dinkster_assets import AssetVault, resolver_from_env, use_declared_asset_pack
+from dinkster_assets import (
+    AssetVault,
+    DeclaredAsset,
+    resolver_from_env,
+    use_declared_asset_pack,
+)
 from dinkster_assets.declared import ROOT_ENV, VAULT_ENV
 from dinkster_caches import DEFAULT_VALUE_STORE_BYTES, BudgetedDiskCAS
-from dinkster_memory import parse_size
-from dinkster_schema import build_schemas, configure_logging_from_env, install_stream_capture
-from dinkster_values import process_instance_token
+from dinkster_memory import Shedder, parse_size
+from dinkster_protocol import (
+    AdmissionInvocation,
+    AdmissionResult,
+    Invocation,
+    InvocationResult,
+    LazyStatusInvocation,
+    LazyStatusResult,
+    OnInvocationEvent,
+)
+from dinkster_schema import (
+    Node,
+    NodeSchema,
+    build_node_types,
+    build_schemas,
+    configure_logging_from_env,
+    install_stream_capture,
+)
+from dinkster_values import TypeRegistry, process_instance_token
 
 from .boundary import PROTOCOL_VERSION, BoundaryError, ValueCodec, read_frame, write_frame
 from .host import (
@@ -86,7 +107,14 @@ from .host import (
     parse_comfy_args,
     serve_connection,
 )
-from .manifest import load_manifest
+from .in_process import InProcessWorker
+from .manifest import (
+    GenerationProvider,
+    PackManifest,
+    VisionProvider,
+    add_pack_root_to_import_path,
+    load_manifest,
+)
 from .resume import DEFAULT_RESUME_GRACE_S, ResumableConversation
 from .staging import AssetStagingService
 
@@ -151,12 +179,113 @@ def _build_server_tls(cert_file: str, key_file: str) -> ssl.SSLContext:
     return context
 
 
+class _GroupedInProcessWorker(InProcessWorker):
+    """InProcessWorker hosting a group of packs in one shared remote service process."""
+
+    def __init__(
+        self,
+        node_types: Mapping[str, type[Node]],
+        registry: TypeRegistry,
+        *,
+        node_owners: Mapping[str, str],
+        sub_workers: Sequence[InProcessWorker],
+        combo_choices: Mapping[str, tuple[str, ...]],
+        lazy_choices: Mapping[str, Callable[[], Sequence[str]]],
+        memory_consumers: Mapping[str, Shedder],
+        registered_types: tuple[str, ...],
+        schemas: Mapping[str, NodeSchema],
+    ) -> None:
+        first_attn_cap = next(
+            (w.attention_capabilities for w in sub_workers if w.attention_capabilities is not None),
+            None,
+        )
+        first_attn_tok = next(
+            (w.attention_route_token for w in sub_workers if w.attention_route_token is not None),
+            None,
+        )
+        first_attn_rt = next(
+            (w.attention_runtime for w in sub_workers if w.attention_runtime is not None),
+            None,
+        )
+        super().__init__(
+            node_types,
+            registry,
+            attention_capabilities=first_attn_cap,
+            attention_route_token=first_attn_tok,
+            attention_runtime=first_attn_rt,
+            combo_choices=combo_choices,
+            lazy_choices=lazy_choices,
+            memory_consumers=memory_consumers,
+            registered_types=registered_types,
+            schemas=schemas,
+        )
+        self._node_owners = dict(node_owners)
+
+    async def invoke(
+        self,
+        invocation: Invocation,
+        on_event: OnInvocationEvent | None = None,
+    ) -> InvocationResult:
+        owner = self._node_owners.get(invocation.node_type)
+        if owner is not None:
+            with use_declared_asset_pack(owner):
+                return await super().invoke(invocation, on_event=on_event)
+        return await super().invoke(invocation, on_event=on_event)
+
+    async def check_lazy_status(
+        self,
+        invocation: LazyStatusInvocation,
+        on_event: OnInvocationEvent | None = None,
+    ) -> LazyStatusResult:
+        owner = self._node_owners.get(invocation.node_type)
+        if owner is not None:
+            with use_declared_asset_pack(owner):
+                return await super().check_lazy_status(invocation, on_event=on_event)
+        return await super().check_lazy_status(invocation, on_event=on_event)
+
+    async def validate_admission(
+        self,
+        invocation: AdmissionInvocation,
+        on_event: OnInvocationEvent | None = None,
+    ) -> AdmissionResult:
+        owner = self._node_owners.get(invocation.node_type)
+        if owner is not None:
+            with use_declared_asset_pack(owner):
+                return await super().validate_admission(invocation, on_event=on_event)
+        return await super().validate_admission(invocation, on_event=on_event)
+
+
+def _detect_gpu_capabilities() -> tuple[int, int, str]:
+    """Detect local GPU count, total VRAM bytes, and GPU class without hard-requiring torch."""
+    if (
+        os.environ.get("DINKSTER_ACCELERATOR") == "cpu"
+        or os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+    ):
+        return 0, 0, ""
+    try:
+        import torch
+
+        cuda_api = cast("Any", torch.cuda)
+        if bool(cuda_api.is_available()):
+            count = int(cuda_api.device_count())
+            if count > 0:
+                props: Any = cuda_api.get_device_properties(0)
+                total_vram = sum(
+                    int(cuda_api.get_device_properties(idx).total_memory) for idx in range(count)
+                )
+                return count, total_vram, str(getattr(props, "name", ""))
+    except Exception:  # noqa: BLE001
+        pass
+    return 1, 0, ""
+
+
 async def run_service(
     host: str,
     port: int,
-    manifest_path: str,
+    manifest_path: str | Sequence[str],
     token: bytes,
     *,
+    group_name: str | None = None,
     tls: ssl.SSLContext | None = None,
     value_store_root: Path | None = None,
     value_store_bytes: int = DEFAULT_VALUE_STORE_BYTES,
@@ -173,7 +302,10 @@ async def run_service(
         )
     if not (math.isfinite(resume_grace) and resume_grace >= 0):
         raise ServiceError(f"--resume-grace must be non-negative, got {resume_grace:g}")
-    manifest = load_manifest(Path(manifest_path))
+    manifest_paths = (manifest_path,) if isinstance(manifest_path, str) else tuple(manifest_path)
+    if not manifest_paths:
+        raise ServiceError("run_service requires at least one --manifest path")
+    manifests: list[PackManifest] = [load_manifest(Path(p)) for p in manifest_paths]
     # One store for the process lifetime, shared across conversations, so a
     # reconnecting engine finds the blobs earlier conversations landed.
     value_store = (
@@ -181,24 +313,110 @@ async def run_service(
         if value_store_root is not None
         else None
     )
-    # The staging service reads through the SAME environment-assembled
-    # chain load_pack installs for declared_asset, so "held" answers and
-    # execution-time reads can never disagree. The vault (fetch target)
-    # is the chain's verified store; without one the service still
-    # answers queries and refuses stageAssets with the reason.
     vault_root = os.environ.get(VAULT_ENV, "")
     asset_staging = AssetStagingService(
         vault=AssetVault(vault_root) if vault_root else None,
         resolver=resolver_from_env(),
     )
-    worker, registry, node_classes, arm_workers = load_pack(manifest)
-    with use_declared_asset_pack(manifest.name):
-        planner = load_planner(manifest)
+    if len(manifests) == 1 and group_name is None:
+        manifest = manifests[0]
+        add_pack_root_to_import_path(manifest, sys.path)
+        worker, registry, node_classes, arm_workers = load_pack(manifest)
+        with use_declared_asset_pack(manifest.name):
+            planner = load_planner(manifest)
+            consumers = worker.memory_consumers
+            source_staging = load_source_staging(manifest)
+            choices = load_choices(manifest)
+            static_choices = dict(choices.static)
+            lazy_choices = dict(choices.lazy)
+            extension_contributions = load_extension_contributions(manifest)
+            schemas = build_schemas(node_classes)
+        service_pack_name = manifest.name
+        supported_packs = [manifest.name]
+        body_arms = dict(manifest.arms)
+        vision_providers: tuple[VisionProvider, ...] = manifest.vision_providers
+        generation_providers: tuple[GenerationProvider, ...] = manifest.generation_providers
+        record_namespaces = list(dict.fromkeys((*manifest.namespaces, *manifest.type_namespaces)))
+        declared_assets: tuple[DeclaredAsset, ...] = manifest.assets
+    else:
+        sub_workers: list[InProcessWorker] = []
+        registries: list[TypeRegistry] = []
+        merged_node_types: dict[str, type[Node]] = {}
+        node_owners: dict[str, str] = {}
+        merged_schemas: dict[str, NodeSchema] = {}
+        merged_consumers: dict[str, Shedder] = {}
+        static_choices: dict[str, tuple[str, ...]] = {}
+        lazy_choices: dict[str, Callable[[], Sequence[str]]] = {}
+        merged_arm_workers: dict[str, InProcessWorker] = {}
+        body_arms: dict[str, tuple[str, ...]] = {}
+        vision_list: list[VisionProvider] = []
+        generation_list: list[GenerationProvider] = []
+        ns_list: list[str] = []
+        assets_list: list[DeclaredAsset] = []
+        ext_list: list[Any] = []
+        reg_types: list[str] = []
+        planner = None
+        source_staging = None
+        for m in manifests:
+            add_pack_root_to_import_path(m, sys.path)
+            w, reg, nclasses, aworkers = load_pack(m)
+            sub_workers.append(w)
+            registries.append(reg)
+            reg_types.extend(w.registered_types)
+            with use_declared_asset_pack(m.name):
+                if planner is None:
+                    planner = load_planner(m)
+                if source_staging is None:
+                    source_staging = load_source_staging(m)
+                for k, v in w.memory_consumers.items():
+                    merged_consumers[f"{m.name}:{k}" if k in merged_consumers else k] = v
+                ch = load_choices(m)
+                static_choices.update(ch.static)
+                lazy_choices.update(ch.lazy)
+                ext_list.extend(load_extension_contributions(m))
+                nt_map = build_node_types(nclasses)
+                sc_map = build_schemas(nclasses)
+                for nt, cls in nt_map.items():
+                    if nt in merged_node_types:
+                        raise ServiceError(f"duplicate node type {nt!r} across grouped manifests")
+                    merged_node_types[nt] = cls
+                    node_owners[nt] = m.name
+                merged_schemas.update(sc_map)
+            merged_arm_workers.update(aworkers)
+            for arm_k, arm_v in dict(m.arms).items():
+                body_arms[arm_k] = tuple(dict.fromkeys((*body_arms.get(arm_k, ()), *arm_v)))
+            vision_list.extend(m.vision_providers)
+            generation_list.extend(m.generation_providers)
+            ns_list.extend((*m.namespaces, *m.type_namespaces))
+            assets_list.extend(m.assets)
+        for reg in registries:
+            for peer in registries:
+                if peer is not reg:
+                    reg.inherit_types(peer)
+        registry = registries[0]
+        worker = _GroupedInProcessWorker(
+            merged_node_types,
+            registry,
+            node_owners=node_owners,
+            sub_workers=sub_workers,
+            combo_choices=static_choices,
+            lazy_choices=lazy_choices,
+            memory_consumers=merged_consumers,
+            registered_types=tuple(dict.fromkeys(reg_types)),
+            schemas=merged_schemas,
+        )
         consumers = worker.memory_consumers
-        source_staging = load_source_staging(manifest)
-        choices = load_choices(manifest)
-        extension_contributions = load_extension_contributions(manifest)
-        schemas = build_schemas(node_classes)
+        extension_contributions = tuple(ext_list)
+        schemas = merged_schemas
+        arm_workers = merged_arm_workers
+        service_pack_name = group_name or manifests[0].name
+        supported_packs = [m.name for m in manifests]
+        vision_providers = tuple(vision_list)
+        generation_providers = tuple(generation_list)
+        record_namespaces = list(dict.fromkeys(ns_list))
+        declared_assets = tuple(assets_list)
+
+    gpu_count, vram_bytes, gpu_class = _detect_gpu_capabilities()
     # One engine owns the loaded pack. Its logical conversation can outlive
     # a physical socket only while admitted invocations remain resumable.
     admission_lock = asyncio.Lock()
@@ -219,35 +437,37 @@ async def run_service(
     ) -> None:
         nonlocal active, active_transports
         try:
-            with use_declared_asset_pack(manifest.name):
+            with use_declared_asset_pack(manifests[0].name):
                 await serve_connection(
                     initial_reader,
                     initial_writer,
-                    pack_name=manifest.name,
+                    pack_name=service_pack_name,
                     worker=worker,
                     schemas=schemas,
                     planner=planner,
                     consumers=consumers,
                     source_staging=source_staging,
-                    choices=choices.static,
-                    lazy_choices=choices.lazy,
+                    choices=static_choices,
+                    lazy_choices=lazy_choices,
                     extension_contributions=extension_contributions,
                     codec=codec,
                     arm_workers=arm_workers,
-                    body_arms=dict(manifest.arms),
-                    vision_providers=manifest.vision_providers,
-                    generation_providers=manifest.generation_providers,
+                    body_arms=body_arms,
+                    vision_providers=vision_providers,
+                    generation_providers=generation_providers,
                     hello_extra={
                         "protocol": PROTOCOL_VERSION,
                         "payloadTransports": transports,
                         "leaseTtl": lease_ttl,
                         "resumeGrace": resume_grace,
-                        "recordNamespaces": list(
-                            dict.fromkeys((*manifest.namespaces, *manifest.type_namespaces))
-                        ),
+                        "recordNamespaces": record_namespaces,
+                        "supportedPacks": supported_packs,
+                        "gpuCount": gpu_count,
+                        "vramBytes": vram_bytes,
+                        **({"gpuClass": gpu_class} if gpu_class else {}),
                     },
                     asset_staging=asset_staging,
-                    declared_assets=manifest.assets,
+                    declared_assets=declared_assets,
                     value_store=value_store if persistent else None,
                     resume=conversation,
                     process_resource_tasks=process_resource_tasks,
@@ -258,6 +478,7 @@ async def run_service(
                         if machine_prover is not None
                         else None
                     ),
+                    enable_soft_handles=True,
                 )
         finally:
             await conversation.close()
@@ -494,7 +715,16 @@ def main() -> None:
         required=True,
         help="HOST:PORT to listen on (port 0 binds an ephemeral port, announced on stdout)",
     )
-    parser.add_argument("--manifest", required=True, help="path to the pack's dinkster-pack.toml")
+    parser.add_argument(
+        "--manifest",
+        required=True,
+        action="append",
+        help="path to a pack's dinkster-pack.toml (repeatable when serving a multi-pack --group)",
+    )
+    parser.add_argument(
+        "--group",
+        help="logical group name announced when hosting multiple --manifest packs in one daemon",
+    )
     parser.add_argument(
         "--comfy-args-json",
         type=parse_comfy_args,
@@ -626,8 +856,9 @@ def main() -> None:
         run_service(
             host,
             int(port_text),
-            args.manifest,
+            args.manifest[0] if len(args.manifest) == 1 and not args.group else args.manifest,
             token,
+            group_name=args.group,
             tls=tls,
             value_store_root=Path(args.value_store) if args.value_store else None,
             value_store_bytes=args.value_store_budget,

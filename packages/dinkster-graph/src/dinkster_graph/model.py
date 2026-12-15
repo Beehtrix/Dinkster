@@ -109,6 +109,30 @@ def top_level_node_id(runtime_node_id: str) -> str:
     return runtime_node_id.partition("/")[0].partition("[")[0]
 
 
+def canonical_document_path(runtime_node_id: str) -> str:
+    """Strip runtime region iteration suffixes from every segment of a node path."""
+    if "[" not in runtime_node_id:
+        return runtime_node_id
+    return "/".join(segment.partition("[")[0] for segment in runtime_node_id.split("/"))
+
+
+def normalize_execution_target(target: str | None) -> str | None:
+    """Normalize an authored execution target ('auto' | 'local' | '@machine' | 'machine').
+
+    Returns None for unpinned ('auto' or None), 'local' for local execution,
+    or the bare worker/pool identifier with any leading '@' stripped.
+    """
+    if target is None:
+        return None
+    stripped = target.strip()
+    if not stripped or stripped == "auto":
+        return None
+    if stripped.startswith("@"):
+        name = stripped[1:]
+        return name if name and name != "auto" else None
+    return stripped
+
+
 RegionKind = Literal["map", "fold", "while", "repeat"]
 
 BindingMode = Literal["zip", "cross", "broadcast"]
@@ -184,6 +208,8 @@ class RegionNode:
     """Repeat's INT input giving its number of rounds instead of element lists."""
     until_source: Link | None = None
     """Repeat's boolean body output; true stops after the completed round."""
+    execution_target: str | None = None
+    """Optional subgraph/region execution target ('auto', 'local', '@machine', '@pool')."""
 
 
 AnyNode = GraphNode | RegionNode
@@ -268,6 +294,7 @@ def snapshot_graph(graph: Graph) -> Graph:
                 continue_source=node.continue_source,
                 count_port=node.count_port,
                 until_source=node.until_source,
+                execution_target=node.execution_target,
             )
         return GraphNode(
             node_type=node.node_type,
@@ -300,3 +327,49 @@ def snapshot_graph(graph: Graph) -> Graph:
             }
         ),
     )
+
+
+def _region_at_path(graph: Graph, path_segments: tuple[str, ...]) -> RegionNode | None:
+    current = graph
+    found: RegionNode | None = None
+    for idx, seg in enumerate(path_segments):
+        node = current.nodes.get(seg)
+        if not isinstance(node, RegionNode):
+            return None
+        found = node
+        if idx + 1 < len(path_segments):
+            current = node.body
+    return found
+
+
+def resolve_hierarchical_placement(
+    hints: Mapping[str, str],
+    runtime_node_id: str,
+    graph: Graph | None = None,
+) -> str | None:
+    """Resolve the innermost execution target for ``runtime_node_id``.
+
+    Walks from the full canonical document path up through enclosing region
+    prefixes, checking explicit ``hints`` first and ``RegionNode.execution_target``
+    second at each scope. An inner ``'auto'`` explicitly clears an outer target.
+    """
+    doc_path = canonical_document_path(runtime_node_id)
+    if not doc_path:
+        return None
+    segments = tuple(seg for seg in doc_path.split("/") if seg)
+    for length in range(len(segments), 0, -1):
+        prefix_tuple = segments[:length]
+        prefix = "/".join(prefix_tuple)
+        if prefix in hints:
+            raw = hints[prefix].strip()
+            if raw == "auto":
+                return None
+            return normalize_execution_target(raw)
+        if graph is not None:
+            region = _region_at_path(graph, prefix_tuple)
+            if region is not None and region.execution_target is not None:
+                raw_target = region.execution_target.strip()
+                if raw_target == "auto":
+                    return None
+                return normalize_execution_target(raw_target)
+    return None

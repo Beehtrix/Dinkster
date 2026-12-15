@@ -1,4 +1,4 @@
-"""Focused regression tests for Track 3 execution, verification, and video fast paths."""
+"""Focused regression tests for execution, verification, and video fast paths."""
 
 from __future__ import annotations
 

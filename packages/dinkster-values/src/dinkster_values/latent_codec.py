@@ -15,9 +15,12 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from .model import stable_hash
+from .registry import BufferEncoding
+from .resources import COST_META_KEY
 
 LATENT_CODEC_MAGIC = b"DINKSTER-LATENT\x00"
 LATENT_CODEC_VERSION = 1
+LATENT_CODEC_BINARY_VERSION = 2
 _DTYPE_SIZES = {
     "bool": 1,
     "uint8": 1,
@@ -214,13 +217,13 @@ def _sparse_latent_record(value: object) -> EncodedSparseLatent | None:
     return EncodedSparseLatent(latent.support, latent.features)
 
 
-def _encode_tree(value: object) -> object:
+def _encode_tree(value: object, blobs: list[bytes] | None = None) -> object:
     sparse_latent = _sparse_latent_record(value)
     if sparse_latent is not None:
         return {
             "$": "sparse-latent",
-            "features": _encode_tree(sparse_latent.features),
-            "support": _encode_tree(sparse_latent.support),
+            "features": _encode_tree(sparse_latent.features, blobs),
+            "support": _encode_tree(sparse_latent.support, blobs),
         }
     sparse_support = _sparse_support_record(value)
     if sparse_support is not None:
@@ -238,15 +241,25 @@ def _encode_tree(value: object) -> object:
         _validate_encoded_sparse_support(authenticated)
         return {
             "$": "sparse-support",
-            "batch_counts": _encode_tree(authenticated.batch_counts),
-            "coordinates": _encode_tree(authenticated.coordinates),
-            "origin": _encode_tree(authenticated.origin),
+            "batch_counts": _encode_tree(authenticated.batch_counts, blobs),
+            "coordinates": _encode_tree(authenticated.coordinates, blobs),
+            "origin": _encode_tree(authenticated.origin, blobs),
             "resolution": authenticated.resolution,
             "support_id": authenticated.support_id,
-            "voxel_size": _encode_tree(authenticated.voxel_size),
+            "voxel_size": _encode_tree(authenticated.voxel_size, blobs),
         }
     tensor = tensor_record(value)
     if tensor is not None:
+        if blobs is not None:
+            blob_index = len(blobs)
+            blobs.append(tensor.data)
+            return {
+                "$": "tensor",
+                "blob": blob_index,
+                "byte_length": len(tensor.data),
+                "dtype": tensor.dtype,
+                "shape": list(tensor.shape),
+            }
         return {
             "$": "tensor",
             "data": base64.b64encode(tensor.data).decode("ascii"),
@@ -260,17 +273,17 @@ def _encode_tree(value: object) -> object:
             raise ValueError("multi-stream latent roles must be unique nonempty strings")
         return {
             "$": "multi",
-            "streams": [[role, _encode_tree(payload)] for role, payload in pairs],
+            "streams": [[role, _encode_tree(payload, blobs)] for role, payload in pairs],
         }
     if value is None or type(value) in (bool, int, float, str):
         return value
     if isinstance(value, tuple):
         return {
             "$": "tuple",
-            "items": [_encode_tree(item) for item in cast("tuple[object, ...]", value)],
+            "items": [_encode_tree(item, blobs) for item in cast("tuple[object, ...]", value)],
         }
     if isinstance(value, list):
-        return [_encode_tree(item) for item in cast("list[object]", value)]
+        return [_encode_tree(item, blobs) for item in cast("list[object]", value)]
     if isinstance(value, Mapping):
         mapping = cast("Mapping[object, object]", value)
         if any(type(key) is not str for key in mapping):
@@ -278,21 +291,48 @@ def _encode_tree(value: object) -> object:
         return {
             "$": "map",
             "items": {
-                key: _encode_tree(mapping[key])
+                key: _encode_tree(mapping[key], blobs)
                 for key in sorted(cast("Sequence[str]", tuple(mapping)))
             },
         }
     raise TypeError(f"unsupported latent metadata value: {type(value).__name__}")
 
 
-def encode_latent(value: object) -> bytes:
-    body = json.dumps(
-        _encode_tree(value),
+def _prepare_latent_parts(value: object) -> tuple[bytes, list[bytes]]:
+    blobs: list[bytes] = []
+    header = json.dumps(
+        _encode_tree(value, blobs),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
-    return LATENT_CODEC_MAGIC + bytes((LATENT_CODEC_VERSION,)) + body
+    prefix = (
+        LATENT_CODEC_MAGIC + bytes((LATENT_CODEC_BINARY_VERSION,)) + struct.pack(">I", len(header))
+    )
+    return prefix + header, blobs
+
+
+def prepare_latent_encoding(value: object) -> BufferEncoding:
+    head, blobs = _prepare_latent_parts(value)
+    total = len(head) + sum(len(blob) for blob in blobs)
+
+    def write(target: memoryview) -> int:
+        offset = len(head)
+        target[:offset] = head
+        for blob in blobs:
+            end = offset + len(blob)
+            target[offset:end] = blob
+            offset = end
+        return offset
+
+    return BufferEncoding(size=total, write=write)
+
+
+def encode_latent(value: object) -> bytes:
+    head, blobs = _prepare_latent_parts(value)
+    if not blobs:
+        return head
+    return b"".join((head, *blobs))
 
 
 def _decode_tree(
@@ -301,6 +341,7 @@ def _decode_tree(
     multi_stream_factory: MultiStreamFactory | None,
     sparse_support_factory: SparseSupportFactory | None,
     sparse_latent_factory: SparseLatentFactory | None,
+    binary_stream: tuple[memoryview, list[int]] | None = None,
 ) -> object:
     def decode(item: object) -> object:
         return _decode_tree(
@@ -309,6 +350,7 @@ def _decode_tree(
             multi_stream_factory,
             sparse_support_factory,
             sparse_latent_factory,
+            binary_stream,
         )
 
     if isinstance(value, list):
@@ -320,21 +362,43 @@ def _decode_tree(
     mapping = cast("Mapping[str, object]", value)
     tag = mapping.get("$")
     if tag == "tensor":
-        if set(mapping) != {"$", "data", "dtype", "shape"}:
-            raise ValueError("latent frame contains an invalid tensor record")
         dtype = mapping.get("dtype")
         shape = mapping.get("shape")
-        data = mapping.get("data")
-        if type(dtype) is not str or not isinstance(shape, list) or type(data) is not str:
+        if type(dtype) is not str or not isinstance(shape, list):
             raise ValueError("latent frame contains an invalid tensor record")
         shape_items = cast("list[object]", shape)
         if any(type(n) is not int or n < 0 for n in shape_items):
             raise ValueError("latent frame contains an invalid tensor shape")
         shape_values = cast("list[int]", shape_items)
-        try:
-            raw = base64.b64decode(data, validate=True)
-        except ValueError as exc:
-            raise ValueError("latent frame contains invalid tensor bytes") from exc
+        if binary_stream is not None:
+            if set(mapping) != {"$", "blob", "byte_length", "dtype", "shape"}:
+                raise ValueError("latent frame contains an invalid tensor record")
+            blob_idx = mapping.get("blob")
+            byte_len = mapping.get("byte_length")
+            stream_view, state = binary_stream
+            if (
+                type(blob_idx) is not int
+                or blob_idx != state[1]
+                or type(byte_len) is not int
+                or byte_len < 0
+            ):
+                raise ValueError("latent frame contains an invalid tensor record")
+            end = state[0] + byte_len
+            if end > len(stream_view):
+                raise ValueError("latent frame tensor byte length does not match dtype and shape")
+            raw = bytes(stream_view[state[0] : end])
+            state[0] = end
+            state[1] += 1
+        else:
+            if set(mapping) != {"$", "data", "dtype", "shape"}:
+                raise ValueError("latent frame contains an invalid tensor record")
+            data = mapping.get("data")
+            if type(data) is not str:
+                raise ValueError("latent frame contains an invalid tensor record")
+            try:
+                raw = base64.b64decode(data, validate=True)
+            except ValueError as exc:
+                raise ValueError("latent frame contains invalid tensor bytes") from exc
         item_size = _DTYPE_SIZES.get(dtype)
         expected_size = 1
         for dimension in shape_values:
@@ -449,7 +513,7 @@ def _decode_tree(
 
 
 def decode_latent(
-    data: bytes,
+    data: bytes | memoryview,
     *,
     tensor_decoder: TensorDecoder | None = None,
     multi_stream_factory: MultiStreamFactory | None = None,
@@ -457,29 +521,48 @@ def decode_latent(
     sparse_latent_factory: SparseLatentFactory | None = None,
     require_samples: bool = True,
 ) -> object:
+    view = memoryview(data)
     prefix_length = len(LATENT_CODEC_MAGIC)
-    if not data.startswith(LATENT_CODEC_MAGIC) or len(data) <= prefix_length:
+    if len(view) <= prefix_length or bytes(view[:prefix_length]) != LATENT_CODEC_MAGIC:
         raise ValueError("invalid latent codec framing")
-    if data[prefix_length] != LATENT_CODEC_VERSION:
+    version = view[prefix_length]
+    binary_stream: tuple[memoryview, list[int]] | None = None
+    if version == LATENT_CODEC_VERSION:
+        try:
+            tree = json.loads(bytes(view[prefix_length + 1 :]))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid latent codec payload") from exc
+    elif version == LATENT_CODEC_BINARY_VERSION:
+        if len(view) < prefix_length + 5:
+            raise ValueError("invalid latent codec framing")
+        (header_len,) = struct.unpack(">I", view[prefix_length + 1 : prefix_length + 5])
+        header_end = prefix_length + 5 + header_len
+        if header_end > len(view):
+            raise ValueError("invalid latent codec payload")
+        try:
+            tree = json.loads(bytes(view[prefix_length + 5 : header_end]))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid latent codec payload") from exc
+        binary_stream = (view, [header_end, 0])
+    else:
         raise ValueError("unsupported latent codec version")
-    try:
-        tree = json.loads(data[prefix_length + 1 :])
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("invalid latent codec payload") from exc
     value = _decode_tree(
         tree,
         tensor_decoder,
         multi_stream_factory,
         sparse_support_factory,
         sparse_latent_factory,
+        binary_stream,
     )
+    if binary_stream is not None and binary_stream[1][0] != len(view):
+        raise ValueError("invalid latent codec payload")
     if not isinstance(value, Mapping) or (require_samples and value and "samples" not in value):
         raise ValueError("latent frame must contain a samples mapping entry")
     return cast("object", value)
 
 
 def validate_latent_encoded(
-    data: bytes,
+    data: bytes | memoryview,
     meta: Mapping[str, object],
     *,
     require_samples: bool = True,
@@ -489,6 +572,13 @@ def validate_latent_encoded(
         data,
         require_samples=require_samples,
     )
+
+
+def validate_latent_encoded_buffer(
+    data: memoryview,
+    meta: Mapping[str, object],
+) -> None:
+    validate_latent_encoded(data, meta)
 
 
 def latent_meta(value: object) -> Mapping[str, object]:
@@ -505,14 +595,66 @@ def latent_meta(value: object) -> Mapping[str, object]:
     return meta
 
 
+def _accumulate_latent_costs(value: object, costs: dict[str, int], seen: set[int]) -> int:
+    if isinstance(value, EncodedLatentTensor):
+        size = len(value.data)
+        if size > 0:
+            costs["ram"] = costs.get("ram", 0) + size
+        return size
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        if id(value) in seen:
+            return 0
+        seen.add(id(value))
+        obj = cast("Any", value)
+        if hasattr(obj, "numel") and hasattr(obj, "element_size"):
+            size = int(obj.numel()) * int(obj.element_size())
+        elif hasattr(obj, "nbytes"):
+            size = int(obj.nbytes)
+        else:
+            size = 0
+        if size > 0:
+            device = str(getattr(obj, "device", "cpu"))
+            bucket = "ram" if device == "cpu" else f"vram:{device}"
+            costs[bucket] = costs.get(bucket, 0) + size
+        return size
+    pairs = _multi_stream_pairs(value)
+    if pairs is not None:
+        return sum(_accumulate_latent_costs(payload, costs, seen) for _, payload in pairs)
+    sparse_latent = _sparse_latent_record(value)
+    if sparse_latent is not None:
+        support_bytes = _accumulate_latent_costs(sparse_latent.support, costs, seen)
+        feature_bytes = _accumulate_latent_costs(sparse_latent.features, costs, seen)
+        return support_bytes + feature_bytes
+    sparse_support = _sparse_support_record(value)
+    if sparse_support is not None:
+        return _accumulate_latent_costs(sparse_support.coordinates, costs, seen)
+    if isinstance(value, Mapping):
+        return sum(
+            _accumulate_latent_costs(item, costs, seen)
+            for item in cast("Mapping[object, object]", value).values()
+        )
+    if isinstance(value, (list, tuple)):
+        return sum(
+            _accumulate_latent_costs(item, costs, seen) for item in cast("Sequence[object]", value)
+        )
+    return 0
+
+
+def latent_storage_meta(value: object) -> Mapping[str, object]:
+    """Registered LATENT metadata including device/host byte accounting without D2H copies."""
+    meta = dict(latent_meta(value))
+    costs: dict[str, int] = {}
+    total = _accumulate_latent_costs(value, costs, set())
+    if total > 0:
+        meta["storage_bytes"] = total
+        meta[COST_META_KEY] = costs
+    return meta
+
+
 def latent_fingerprint(type_id: str) -> Callable[[object], str]:
     def fingerprint(value: object) -> str:
-        return stable_hash(
-            [
-                type_id.encode("utf-8"),
-                encode_latent(value),
-            ]
-        )
+        head, blobs = _prepare_latent_parts(value)
+        return stable_hash([type_id.encode("utf-8"), head, *blobs])
 
     return fingerprint
 
@@ -522,11 +664,15 @@ __all__ = [
     "EncodedMultiStreamLatent",
     "EncodedSparseLatent",
     "EncodedSparseSupport",
+    "LATENT_CODEC_BINARY_VERSION",
     "LATENT_CODEC_MAGIC",
     "LATENT_CODEC_VERSION",
     "decode_latent",
     "encode_latent",
     "latent_fingerprint",
     "latent_meta",
+    "latent_storage_meta",
+    "prepare_latent_encoding",
     "validate_latent_encoded",
+    "validate_latent_encoded_buffer",
 ]

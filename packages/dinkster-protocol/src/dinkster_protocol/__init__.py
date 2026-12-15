@@ -507,6 +507,8 @@ class Invocation:
     """Workflow opt-in to reduced image storage, never reduced node computation."""
     saved_file_previews_enabled: bool = False
     """Host permission for lazy optional saved-file preview encoding."""
+    allow_deferred_outputs: bool = False
+    """Engine-scheduled intermediate invocation opt-in for soft-resident worker handles."""
     preview_mode: PreviewMode = "off"
     """This invocation's resolved sampling-preview spend. Execution data
     only: previews are droppable side effects, so the mode never joins
@@ -550,6 +552,8 @@ class Invocation:
             raise ValueError("Invocation.preserve_image_precision must be a boolean")
         if type(self.image_storage_float16) is not bool:
             raise ValueError("Invocation.image_storage_float16 must be a boolean")
+        if type(self.allow_deferred_outputs) is not bool:
+            raise ValueError("Invocation.allow_deferred_outputs must be a boolean")
         validate_preview_mode(self.preview_mode)
         validate_preview_animation(self.preview_animation)
         if len(set(self.connected_undemanded_inputs)) != len(self.connected_undemanded_inputs):
@@ -864,6 +868,28 @@ class CachedResult(Mapping[str, Value]):
         return len(self.outputs)
 
 
+_transient_cache_writes: ContextVar[bool] = ContextVar(
+    "dinkster_transient_cache_writes", default=False
+)
+
+
+def is_transient_cache_write() -> bool:
+    """Whether the current cache write holds transient loop-step state that
+    should remain in memory without persisting or spilling to disk."""
+    return _transient_cache_writes.get()
+
+
+@contextmanager
+def use_transient_cache_writes(transient: bool = True) -> Generator[None]:
+    """Scope transient cache writes (inheriting an outer transient scope)."""
+    effective = _transient_cache_writes.get() or transient
+    token = _transient_cache_writes.set(effective)
+    try:
+        yield
+    finally:
+        _transient_cache_writes.reset(token)
+
+
 class CacheStore(Protocol):
     async def get(self, key: CacheKey) -> CachedResult | None: ...
 
@@ -960,6 +986,8 @@ __all__ = [
     "BehaviorValue",
     "CacheKey",
     "CacheStore",
+    "is_transient_cache_write",
+    "use_transient_cache_writes",
     "CompatGateDiagnostic",
     "CompositionMode",
     "ContributionSurfaceDescriptor",

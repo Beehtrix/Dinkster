@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import importlib
 import ipaddress
@@ -132,6 +133,7 @@ from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
     PackManifest,
+    RemoteWorker,
     SandboxPolicy,
     SingleJobMultiGpuConfig,
     ensure_pack_venv,
@@ -3321,24 +3323,45 @@ def _serve(
                             total,
                             epoch,
                         )
-                    # Remote workers compose after the packs, one at a
-                    # time, with the same per-entry failure handling:
-                    # add_remote is atomic, so a dead or misconfigured
-                    # daemon is recorded and the rest keep composing.
-                    for done, (remote_spec, key) in enumerate(
+                    # Dial all static remotes concurrently in parallel outside the
+                    # publication lock so unreachable endpoints never serialize 30s * N
+                    # timeouts, then publish each survivor atomically in order.
+                    dialed_remotes: tuple[RemoteWorker | BaseException, ...] = ()
+                    if len(remote_specs) > 1:
+                        dialed_remotes = tuple(
+                            await asyncio.gather(
+                                *(composer.dial_remote(spec) for spec in remote_specs),
+                                return_exceptions=True,
+                            )
+                        )
+                    for idx, (remote_spec, key) in enumerate(
                         zip(remote_specs, remote_keys, strict=True),
-                        start=completed_before_packs + len(specs) + 1,
                     ):
+                        done = completed_before_packs + len(specs) + 1 + idx
+                        pre_dialed = dialed_remotes[idx] if dialed_remotes else None
                         try:
+                            if isinstance(pre_dialed, BaseException):
+                                raise pre_dialed
                             async with composer.publication_transaction():
-                                delta = await composer.add_remote(remote_spec)
+                                delta = await composer.add_remote(
+                                    remote_spec,
+                                    connected_worker=pre_dialed,
+                                )
                                 epoch = await composer.finish_publication(publish_delta(delta))
                         except asyncio.CancelledError:
+                            for rem in dialed_remotes[idx + 1 :]:
+                                if not isinstance(rem, BaseException):
+                                    with contextlib.suppress(Exception):
+                                        await rem.close()
                             raise
                         except BaseException as exc:
                             state.mark_pack_failed(key, str(exc))
                             log.error("remote worker %s failed to compose: %s", key, exc)
                             if args.strict_packs:
+                                for rem in dialed_remotes[idx + 1 :]:
+                                    if not isinstance(rem, BaseException):
+                                        with contextlib.suppress(Exception):
+                                            await rem.close()
                                 failure.append(exc)
                                 if main_task is not None:
                                     main_task.cancel()

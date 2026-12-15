@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import stat
@@ -244,12 +245,13 @@ class ProducedScratchLease:
     """Keep managed directories busy until their owner explicitly releases them."""
 
     def __init__(self, root: Path, *additional_roots: Path) -> None:
-        self._locks: list[FileLock] = []
+        self._locks: list[tuple[Path, Path, FileLock]] = []
         try:
             for directory in (root, *additional_roots):
                 folder = _lease_directory(directory)
-                lock = _lock(folder / f"owner-{uuid.uuid4().hex}.lock")
-                self._locks.append(lock)
+                owner_path = folder / f"owner-{uuid.uuid4().hex}.lock"
+                lock = _lock(owner_path)
+                self._locks.append((folder, owner_path, lock))
                 # Other producers briefly hold this gate while registering too.
                 # Only reconciliation attempts must be strictly nonblocking.
                 with _lock(folder / "gate.lock").acquire(timeout=5):
@@ -262,7 +264,11 @@ class ProducedScratchLease:
 
     def close(self) -> None:
         while self._locks:
-            self._locks.pop().release()
+            folder, owner_path, lock = self._locks.pop()
+            lock.release()
+            with contextlib.suppress(Timeout, OSError):
+                with _lock(folder / "gate.lock").acquire(timeout=0):
+                    owner_path.unlink(missing_ok=True)
 
 
 def hold_produced_vault(root: Path) -> ProducedScratchLease:
@@ -385,9 +391,11 @@ def claim_inactive_produced_scratch(root: Path) -> Generator[bool]:
                 ):
                     raise AssetError("produced scratch has unknown lease state")
                 # The gate excludes new owners; a released owner never reuses its
-                # UUID. Probe one at a time so historical owners consume no FDs.
+                # UUID. Probe one at a time so historical owners consume no FDs,
+                # and unlink proven-released owner files while gate.lock is held.
                 with _lock(path).acquire(timeout=0):
-                    pass
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
         except Timeout:
             yield False
         else:

@@ -21,6 +21,7 @@ from typing import BinaryIO
 
 from aiohttp import web
 from dinkster_assets import open_verified
+from dinkster_assets.integrity import AssetVerificationRecord
 from dinkster_values import MEBIBYTE
 
 CHUNK = MEBIBYTE  # streamed read size: bounded memory for any asset size
@@ -42,12 +43,23 @@ def _close_open_result(task: asyncio.Task[tuple[BinaryIO, int]]) -> None:
     handle.close()
 
 
-async def open_verified_sized(path: Path, digest: str) -> tuple[BinaryIO, int]:
+async def open_verified_sized(
+    path: Path,
+    digest: str,
+    *,
+    record: AssetVerificationRecord | None = None,
+) -> tuple[BinaryIO, int]:
     """``open_verified`` plus size, off the event loop, cancellation-safe:
     if the request dies while a multi-GB hash runs, the eventual descriptor
     is closed by a completion callback instead of leaking. Raises whatever
     ``open_verified`` raises (AssetIntegrityError, AssetError, OSError)."""
-    return await open_sized(lambda: open_verified(path, digest))
+    return await open_sized(
+        lambda: (
+            open_verified(path, digest)
+            if record is None
+            else open_verified(path, digest, record=record)
+        )
+    )
 
 
 async def open_sized(opener: Callable[[], BinaryIO]) -> tuple[BinaryIO, int]:

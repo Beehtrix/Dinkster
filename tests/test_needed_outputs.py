@@ -422,7 +422,12 @@ def test_caller_and_region_bindings_select_only_needed_outputs(dynamic: bool) ->
         nodes: dict[str, GraphNode | RegionNode] = {"region": region}
         if dynamic:
             nodes["expansion"] = GraphNode("demand.expand", {"first": 1})
-        result = await engine.run(Graph(nodes), ["region"], requested_outputs={"region": ["rates"]})
+        result = await engine.run(
+            Graph(nodes),
+            ["region"],
+            requested_outputs={"region": ["rates"]},
+            cache_enabled=False,
+        )
         assert set(result.outputs["region"]) == {"rates"}
         children = list_children(result.outputs["region"]["rates"])
         assert children is not None

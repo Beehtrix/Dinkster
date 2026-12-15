@@ -2404,9 +2404,14 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
             assert await governor.shed("ram", 300) == 300
             recomputed = await engine.run(graph, ["load"])
             assert recomputed.executed == ("load",)
+            from dinkster_values import RESOURCE_ID_META_KEY
+
+            assert recomputed.outputs["load"]["model"].meta.get(
+                RESOURCE_ID_META_KEY
+            ) != result.outputs["load"]["model"].meta.get(RESOURCE_ID_META_KEY)
             assert (
                 recomputed.outputs["load"]["model"].fingerprint
-                != result.outputs["load"]["model"].fingerprint
+                == result.outputs["load"]["model"].fingerprint
             )
         finally:
             await composer.close()

@@ -34,9 +34,11 @@ import math
 import mmap
 import os
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
@@ -67,23 +69,33 @@ from dinkster_schema import (
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     CONVERSATION_CAS_BUDGET_BYTES,
+    COST_META_KEY,
+    IMAGE_TYPE,
+    MASK_TYPE,
+    RESOURCE_ID_META_KEY,
+    TRANSPORT_LOCAL_SHM,
+    TRANSPORT_NETWORK_COMPACT,
     WORKER_FRAME_HEADER_LIMIT_BYTES,
     BufferEncoding,
     EncodedPayload,
     ListPayload,
     RecordPayload,
+    TransportProfile,
     TuplePayload,
     TypeRegistry,
     Value,
     ValueMeta,
     default_decode,
     default_encode,
+    encode_image_array_compact,
     parse_list_type_id,
     parse_tuple_type_id,
+    process_instance_token,
     stable_hash,
     value_children,
 )
 from dinkster_values.lists import list_child_matches_type
+from dinkster_values.model import PyObjPayload
 from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
 
@@ -95,6 +107,13 @@ _SHM_MAPPING_ROUNDS = os.name == "nt" or sys.platform == "darwin"
 DEFAULT_SHM_THRESHOLD = 256 * 1024
 """Encoded payloads at or above this many bytes ride shared memory instead
 of the socket frame."""
+
+DEFAULT_HANDLE_THRESHOLD = 64 * 1024
+"""Intermediate outputs at or above this many bytes stay soft-resident in the
+worker process unless materialized across workers or persisted to disk."""
+
+DEFAULT_HANDLE_STORE_MAX_BYTES = 1024 * 1024 * 1024
+DEFAULT_HANDLE_STORE_MAX_ENTRIES = 256
 
 DEFAULT_CAS_THRESHOLD = 256 * 1024
 """Encoded payloads at or above this many bytes are content-addressed over
@@ -252,7 +271,7 @@ def _create_empty_segment(size: int) -> SharedMemory:
     return SharedMemory(name="dinkster" + uuid.uuid4().hex[:16], create=True, size=size)
 
 
-def _create_segment(data: bytes | memoryview) -> SharedMemory:
+def create_segment(data: bytes | memoryview) -> SharedMemory:
     check_secret_data(data)
     segment = _create_empty_segment(len(data))
     buffer = segment.buf
@@ -266,7 +285,10 @@ def _create_segment(data: bytes | memoryview) -> SharedMemory:
     return segment
 
 
-def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
+_create_segment = create_segment
+
+
+def create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
     if secret_output_protection_active():
         # Private encoders must finish inspection before allocating shared storage.
         data = bytearray(encoding.size)
@@ -274,7 +296,7 @@ def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
             written = encoding.write(target)
             if written != encoding.size:
                 raise ValueError(f"buffer encoder wrote {written} bytes, expected {encoding.size}")
-            return _create_segment(target)
+            return create_segment(target)
     segment = _create_empty_segment(encoding.size)
     buffer = segment.buf
     assert buffer is not None  # always set on a live segment
@@ -292,6 +314,9 @@ def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
         raise
     target.release()
     return segment
+
+
+_create_segment_from_encoding = create_segment_from_encoding
 
 
 def _attach_segment(name: str) -> SharedMemory:
@@ -322,7 +347,7 @@ def release_segment(segment: SharedMemory) -> None:
         segment.unlink()
 
 
-def _open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
+def open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
     if size <= 0:
         raise BoundaryError("shared-memory payload size must be positive")
     try:
@@ -343,6 +368,89 @@ def _open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
             f"shared-memory segment '{name}' has size {actual_size}, expected {expected_size}"
         )
     return segment, buffer
+
+
+_open_segment = open_segment
+
+
+@dataclass(frozen=True)
+class WorkerHandleEntry:
+    type_id: str
+    obj: object
+    size_bytes: int
+    owner: object | None = None
+
+
+class WorkerHandleStore:
+    """Bounded soft-resident intermediate value store for one worker process.
+
+    A handle descriptor names the producing process, so every conversation that
+    process serves must resolve handles from the same store: a value one grouped
+    pack produced is then read in place by another pack in that process.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = DEFAULT_HANDLE_STORE_MAX_BYTES,
+        max_entries: int = DEFAULT_HANDLE_STORE_MAX_ENTRIES,
+    ) -> None:
+        self._max_bytes = max_bytes
+        self._max_entries = max_entries
+        self._entries: OrderedDict[str, WorkerHandleEntry] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    @property
+    def retained_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def try_put(
+        self, type_id: str, obj: object, size_bytes: int, owner: object | None = None
+    ) -> str | None:
+        if size_bytes < 0:
+            return None
+        with self._lock:
+            if (
+                len(self._entries) >= self._max_entries
+                or self._bytes + size_bytes > self._max_bytes
+            ):
+                return None
+            handle_id = "wh-" + uuid.uuid4().hex[:16]
+            self._entries[handle_id] = WorkerHandleEntry(type_id, obj, size_bytes, owner)
+            self._bytes += size_bytes
+            return handle_id
+
+    def get(self, handle_id: str) -> WorkerHandleEntry:
+        with self._lock:
+            entry = self._entries.get(handle_id)
+            if entry is None:
+                raise BoundaryError(f"unknown or released worker handle: {handle_id!r}")
+            self._entries.move_to_end(handle_id)
+            return entry
+
+    def release(self, handle_id: str) -> int:
+        with self._lock:
+            entry = self._entries.pop(handle_id, None)
+            if entry is None:
+                return 0
+            self._bytes = max(0, self._bytes - entry.size_bytes)
+            return entry.size_bytes
+
+    def clear(self, owner: object | None = None) -> None:
+        """Drop every entry, or only the entries ``owner`` put."""
+        with self._lock:
+            if owner is None:
+                self._entries.clear()
+                self._bytes = 0
+                return
+            for handle_id in [k for k, e in self._entries.items() if e.owner is owner]:
+                self._bytes = max(0, self._bytes - self._entries.pop(handle_id).size_bytes)
 
 
 class ValueCodec:
@@ -387,6 +495,9 @@ class ValueCodec:
         cas_threshold: int = DEFAULT_CAS_THRESHOLD,
         cas_budget: int = DEFAULT_CAS_BUDGET,
         value_store: ValueStore | None = None,
+        handle_threshold: int = DEFAULT_HANDLE_THRESHOLD,
+        handle_store: WorkerHandleStore | None = None,
+        transport_profile: TransportProfile = TRANSPORT_LOCAL_SHM,
     ) -> None:
         if shm_threshold < 1:
             raise ValueError("shm_threshold must be >= 1")
@@ -394,6 +505,8 @@ class ValueCodec:
             raise ValueError("cas_threshold must be >= 1")
         if cas_budget < 0:
             raise ValueError("cas_budget must be >= 0")
+        if handle_threshold < 1:
+            raise ValueError("handle_threshold must be >= 1")
         self._registry = registry
         self._shm_threshold = shm_threshold
         self._use_shm = use_shm
@@ -410,11 +523,85 @@ class ValueCodec:
         self._value_store = value_store
         self._persistent = False
         self._pending_store: list[tuple[str, bytes]] = []
+        self._handle_threshold = handle_threshold
+        self._handle_store = handle_store
+        self._allow_deferred_outputs = False
+        self._peer_instance_token: str | None = None
+        self._peer_supports_handles = False
+        self._transport_profile: TransportProfile = transport_profile
+        self._deferred_materializer: (
+            Callable[[str, str, TransportProfile], Awaitable[bytes]] | None
+        ) = None
+        self._deferred_releaser: Callable[[str, str], None] | None = None
+
+    @property
+    def uses_shm(self) -> bool:
+        return self._use_shm
+
+    @property
+    def transport_profile(self) -> TransportProfile:
+        return self._transport_profile
+
+    def set_transport_profile(self, profile: TransportProfile) -> None:
+        self._transport_profile = profile
+
+    def ensure_handle_store(self, shared: WorkerHandleStore | None = None) -> WorkerHandleStore:
+        """Use ``shared`` when the process serves several conversations."""
+        if self._handle_store is None:
+            self._handle_store = shared if shared is not None else WorkerHandleStore()
+        return self._handle_store
+
+    def clear_handles(self) -> None:
+        """Drop the handles this conversation produced; peers keep theirs."""
+        if self._handle_store is not None:
+            self._handle_store.clear(self)
+
+    def configure_peer_handles(
+        self,
+        instance_token: str | None,
+        *,
+        supported: bool,
+        materializer: Callable[[str, str, TransportProfile], Awaitable[bytes]] | None = None,
+        releaser: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._peer_instance_token = instance_token
+        self._peer_supports_handles = supported and instance_token is not None
+        self._deferred_materializer = materializer
+        self._deferred_releaser = releaser
+
+    @contextlib.contextmanager
+    def allow_deferred_outputs(self, enabled: bool = True) -> Generator[None]:
+        previous, self._allow_deferred_outputs = self._allow_deferred_outputs, enabled
+        try:
+            yield
+        finally:
+            self._allow_deferred_outputs = previous
+
+    @staticmethod
+    def _declared_value_bytes(meta: ValueMeta) -> int:
+        storage_bytes = meta.get("storage_bytes")
+        if type(storage_bytes) is int and storage_bytes > 0:
+            return storage_bytes
+        cost = meta.get(COST_META_KEY)
+        if isinstance(cost, Mapping):
+            ram = cast("Mapping[str, object]", cost).get("ram")
+            if type(ram) is int and ram > 0:
+                return ram
+            total = sum(
+                v for v in cast("Mapping[str, object]", cost).values() if type(v) is int and v > 0
+            )
+            if total > 0:
+                return total
+        return 0
 
     def _retain(self, digest: str, data: bytes) -> None:
         if digest not in self._conversation:
             self._conversation[digest] = data
             self._conversation_bytes += len(data)
+
+    @property
+    def peer_supports_handles(self) -> bool:
+        return self._peer_supports_handles
 
     def enable_cas(self) -> None:
         """Turn on the cas transport - called only after both hellos listed
@@ -517,6 +704,33 @@ class ValueCodec:
             check_secret_data(encoded.storing)
             if secret_output_protection_active() and encoded.decoder is not None:
                 check_secret_data(encoded.load())
+            href = encoded.handle_ref
+            if (
+                href is not None
+                and self._peer_supports_handles
+                and self._peer_instance_token == href[0]
+            ):
+                codec_ms = (time.perf_counter() - started) * 1000.0
+                declared = (
+                    self._registry.spec(value.type_id).declared_codec
+                    if value.type_id in self._registry
+                    else False
+                )
+                wire = {
+                    "typeId": value.type_id,
+                    "fingerprint": value.fingerprint,
+                    "metaBlob": len(blobs),
+                    "payload": {
+                        "transport": "handle",
+                        "handleId": href[1],
+                        "owner": href[0],
+                        "size": encoded.size,
+                    },
+                }
+                if encoded.storing is not None:
+                    wire["storing"] = encoded.storing
+                blobs.append(meta_data)
+                return wire, TransferStat("handle", encoded.size, codec_ms, declared, True)
             if self._use_shm and self._shm_threshold <= encoded.size:
                 codec_ms = (time.perf_counter() - started) * 1000.0
                 with encoded.borrow_data() as data:
@@ -552,6 +766,39 @@ class ValueCodec:
                 ) from exc
             obj = payload.load()
             check_secret_data(obj)
+            if (
+                self._allow_deferred_outputs
+                and self._handle_store is not None
+                and not secret_output_protection_active()
+                and RESOURCE_ID_META_KEY not in value.meta.entries
+                and not value.meta.get("asset_refs")
+            ):
+                est_bytes = self._declared_value_bytes(value.meta)
+                prepared_encoding: BufferEncoding | None = None
+                if est_bytes <= 0 and spec.prepare_buffer_encoding is not None:
+                    prepared_encoding = spec.prepare_buffer_encoding(obj)
+                    est_bytes = prepared_encoding.size
+                if est_bytes >= self._handle_threshold:
+                    handle_id = self._handle_store.try_put(value.type_id, obj, est_bytes, self)
+                    if handle_id is not None:
+                        codec_ms = (time.perf_counter() - started) * 1000.0
+                        wire = {
+                            "typeId": value.type_id,
+                            "fingerprint": value.fingerprint,
+                            "metaBlob": len(blobs),
+                            "payload": {
+                                "transport": "handle",
+                                "handleId": handle_id,
+                                "owner": process_instance_token(),
+                                "size": est_bytes,
+                            },
+                        }
+                        if (stored_by := self._stored_by(value.type_id)) is not None:
+                            wire["storing"] = stored_by
+                        blobs.append(meta_data)
+                        return wire, TransferStat(
+                            "handle", est_bytes, codec_ms, spec.declared_codec, False
+                        )
             if self._use_shm and spec.prepare_buffer_encoding is not None:
                 encoding = spec.prepare_buffer_encoding(obj)
                 if self._shm_threshold <= encoding.size:
@@ -574,7 +821,14 @@ class ValueCodec:
                     return wire, TransferStat(
                         "shm", encoding.size, codec_ms, spec.declared_codec, False
                     )
-            data = spec.encode(obj)
+            if (
+                self._transport_profile == TRANSPORT_NETWORK_COMPACT
+                and value.type_id in (IMAGE_TYPE, MASK_TYPE)
+                and spec.declared_codec
+            ):
+                data = encode_image_array_compact(obj)
+            else:
+                data = spec.encode(obj)
         check_secret_data(data)
         codec_ms = (time.perf_counter() - started) * 1000.0
         declared = (
@@ -704,6 +958,98 @@ class ValueCodec:
         segment: SharedMemory | None = None
         segment_view: memoryview | None = None
         size_bytes: int
+        if transport == "handle":
+            handle_id = payload_wire.get("handleId")
+            owner = payload_wire.get("owner")
+            raw_size = payload_wire.get("size")
+            if (
+                type(handle_id) is not str
+                or not handle_id
+                or type(owner) is not str
+                or not owner
+                or type(raw_size) is not int
+                or raw_size < 0
+            ):
+                raise BoundaryError("malformed worker handle descriptor")
+            spec_for_handle = self._registry.spec(type_id) if type_id in self._registry else None
+            declared_handle = (
+                spec_for_handle.declared_codec if spec_for_handle is not None else False
+            )
+            if self._handle_store is not None and owner == process_instance_token():
+                entry = self._handle_store.get(handle_id)
+                if entry.type_id != type_id:
+                    raise BoundaryError(
+                        f"worker handle {handle_id!r} has type {entry.type_id!r}, "
+                        f"expected {type_id!r}"
+                    )
+                codec_ms = (time.perf_counter() - started) * 1000.0
+                return (
+                    Value(
+                        type_id=type_id,
+                        fingerprint=fingerprint,
+                        meta=meta,
+                        payload=PyObjPayload(entry.obj),
+                    ),
+                    TransferStat("handle", raw_size, codec_ms, declared_handle, True),
+                )
+            if self._deferred_materializer is None:
+                raise BoundaryError("handle payloads were not negotiated over this boundary")
+            materializer = self._deferred_materializer
+            releaser = self._deferred_releaser
+            storing_raw = wire.get("storing")
+            storing_str = storing_raw if isinstance(storing_raw, str) else None
+            mismatch_handle = self._registry.storing_mismatch(type_id, storing_str)
+            if spec_for_handle is not None and mismatch_handle is not None:
+                message = self._registry.unreadable_value_message(
+                    type_id, meta.get("producer.pack")
+                )
+                raise EncodedPayloadValidationError(
+                    f"{message}: {mismatch_handle}"
+                    if message is not None
+                    else (
+                        f"encoded payload validation failed for type '{type_id}': {mismatch_handle}"
+                    )
+                )
+            decoder_handle = spec_for_handle.decode if spec_for_handle is not None else None
+
+            async def materialize_handle(
+                prof: TransportProfile,
+                _owner: str = owner,
+                _hid: str = handle_id,
+            ) -> bytes:
+                raw_bytes = await materializer(_owner, _hid, prof)
+                if spec_for_handle is not None:
+                    if spec_for_handle.validate_encoded_buffer is not None:
+                        with memoryview(raw_bytes) as view:
+                            spec_for_handle.validate_encoded_buffer(view, meta.codec_entries)
+                    elif spec_for_handle.validate_encoded is not None:
+                        spec_for_handle.validate_encoded(raw_bytes, meta.codec_entries)
+                return raw_bytes
+
+            release_cb = (
+                (lambda _owner=owner, _hid=handle_id: releaser(_owner, _hid))
+                if releaser is not None
+                else (lambda: None)
+            )
+            codec_ms = (time.perf_counter() - started) * 1000.0
+            return (
+                Value(
+                    type_id=type_id,
+                    fingerprint=fingerprint,
+                    meta=ValueMeta(encoded_storage_meta(meta.entries, raw_size)),
+                    payload=EncodedPayload.from_deferred(
+                        type_id,
+                        handle_id,
+                        owner,
+                        raw_size,
+                        decoder_handle,
+                        materialize_handle,
+                        release_cb,
+                        storing=storing_str,
+                    ),
+                ),
+                TransferStat("handle", raw_size, codec_ms, declared_handle, False),
+            )
         if transport == "shm":
             if not self._accept_shm:
                 raise BoundaryError(
@@ -942,6 +1288,8 @@ def encode_invocation(
         header["imageStorageFloat16"] = True
     if invocation.saved_file_previews_enabled:
         header["savedFilePreviewsEnabled"] = True
+    if invocation.allow_deferred_outputs and codec.peer_supports_handles:
+        header["allowDeferredOutputs"] = True
     if invocation.preview_mode != "off":
         header["previewMode"] = invocation.preview_mode
         if invocation.preview_animation != "ring":
@@ -1132,6 +1480,9 @@ def decode_invocation(
     saved_file_previews_enabled = header.get("savedFilePreviewsEnabled", False)
     if type(saved_file_previews_enabled) is not bool:
         raise BoundaryError("savedFilePreviewsEnabled must be boolean")
+    allow_deferred_outputs = header.get("allowDeferredOutputs", False)
+    if type(allow_deferred_outputs) is not bool:
+        raise BoundaryError("allowDeferredOutputs must be boolean")
     if (
         not isinstance(undemanded_raw, (list, tuple))
         or not all(isinstance(item, str) for item in cast("Sequence[object]", undemanded_raw))
@@ -1206,6 +1557,7 @@ def decode_invocation(
             preserve_image_precision=preserve_image_precision,
             image_storage_float16=image_storage_float16,
             saved_file_previews_enabled=saved_file_previews_enabled,
+            allow_deferred_outputs=allow_deferred_outputs,
             preview_mode=preview_mode,
             preview_animation=preview_animation,
         )

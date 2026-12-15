@@ -91,7 +91,15 @@ from dinkster_engine import (
     ProviderResolutionError,
     Worker,
 )
-from dinkster_graph import Graph, GraphNode, Link, RegionNode, TypedLiteral, top_level_node_id
+from dinkster_graph import (
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    TypedLiteral,
+    resolve_hierarchical_placement,
+    top_level_node_id,
+)
 from dinkster_graph.residency import ResidentRoute, ResidentTopology
 from dinkster_image_document.compositor import register_compositor_type
 from dinkster_inference_wire import register_inference_types
@@ -4398,7 +4406,7 @@ class ServingComposer:
 
     @staticmethod
     def _hinted_worker(hints: Mapping[str, str], node_id: str) -> str | None:
-        return hints.get(top_level_node_id(node_id))
+        return resolve_hierarchical_placement(hints, node_id)
 
     def place_execution(
         self,
@@ -6289,33 +6297,9 @@ class ServingComposer:
         self._rebuild_asset_catalog()
         return delta
 
-    async def add_remote(self, spec: RemoteSpec) -> PackDelta:
-        """Connect one configured remote worker daemon and merge its
-        announced surface into the composition.
-
-        The same atomicity contract as :meth:`add_pack`: any startup or
-        validation failure closes the connection (never the daemon) and
-        merges nothing, so a continue-on-failure host serves the survivors
-        from an unpolluted composition. The remote's facts come from the
-        daemon's hello - there is no manifest on this side."""
-        async with self._mutate:
-            return await self._add_remote_locked(spec)
-
-    async def _add_remote_locked(self, spec: RemoteSpec) -> PackDelta:
-        composition = self.composition
+    async def dial_remote(self, spec: RemoteSpec) -> RemoteWorker:
+        """Dial and handshake one RemoteWorker without holding the composition lock."""
         source = f"remote:{spec.host}:{spec.port}"
-        if spec.name == CORE_PACK_ID or canonical_name(spec.name) == "local":
-            raise CompositionError(f"{source}: remote worker name {spec.name!r} is reserved")
-        canonical = canonical_name(spec.name)
-        other_spelling = self._seen_names.get(canonical)
-        if other_spelling is not None:
-            same = (
-                "duplicate pack name"
-                if other_spelling == spec.name
-                else f"remote worker name collides with {other_spelling!r} - "
-                f"separators '-', '_' and '.' are one identity"
-            )
-            raise CompositionError(f"{source}: {same} {spec.name!r}")
         try:
             token = spec.token_file.read_text("utf-8").strip()
         except OSError as exc:
@@ -6323,22 +6307,17 @@ class ServingComposer:
                 f"{source}: cannot read token file {spec.token_file}: {exc}"
             ) from exc
         if spec.tls_ca_file is not None:
-            # Checked before dialing so a misconfigured path fails with the
-            # file named, not a handshake error.
             try:
                 spec.tls_ca_file.read_bytes()
             except OSError as exc:
                 raise CompositionError(
                     f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
                 ) from exc
-        # One pack-table entry per remote. No version/digest - omission
-        # means unpinned, which is honest for a remote surface this side
-        # never installed; the source field carries where it runs.
         worker = RemoteWorker(
             spec.host,
             spec.port,
             token,
-            composition._registry,
+            self.composition._registry,
             name=spec.name,
             on_diagnostic=self._diagnostic_listener,
             governor=self._governor,
@@ -6352,11 +6331,86 @@ class ServingComposer:
             engine_instance_id=self._engine_instance_id,
             machine_issuer=self._machine_issuer,
         )
+        await worker.start()
+        return worker
+
+    async def add_remote(
+        self, spec: RemoteSpec, *, connected_worker: RemoteWorker | None = None
+    ) -> PackDelta:
+        """Connect one configured remote worker daemon and merge its
+        announced surface into the composition.
+
+        The same atomicity contract as :meth:`add_pack`: any startup or
+        validation failure closes the connection (never the daemon) and
+        merges nothing, so a continue-on-failure host serves the survivors
+        from an unpolluted composition. The remote's facts come from the
+        daemon's hello - there is no manifest on this side."""
+        async with self._mutate:
+            return await self._add_remote_locked(spec, connected_worker=connected_worker)
+
+    async def _add_remote_locked(
+        self, spec: RemoteSpec, *, connected_worker: RemoteWorker | None = None
+    ) -> PackDelta:
+        composition = self.composition
+        source = f"remote:{spec.host}:{spec.port}"
+        if spec.name == CORE_PACK_ID or canonical_name(spec.name) == "local":
+            if connected_worker is not None:
+                await connected_worker.close()
+            raise CompositionError(f"{source}: remote worker name {spec.name!r} is reserved")
+        canonical = canonical_name(spec.name)
+        other_spelling = self._seen_names.get(canonical)
+        if other_spelling is not None:
+            if connected_worker is not None:
+                await connected_worker.close()
+            same = (
+                "duplicate pack name"
+                if other_spelling == spec.name
+                else f"remote worker name collides with {other_spelling!r} - "
+                f"separators '-', '_' and '.' are one identity"
+            )
+            raise CompositionError(f"{source}: {same} {spec.name!r}")
+        if connected_worker is None:
+            try:
+                token = spec.token_file.read_text("utf-8").strip()
+            except OSError as exc:
+                raise CompositionError(
+                    f"{source}: cannot read token file {spec.token_file}: {exc}"
+                ) from exc
+            if spec.tls_ca_file is not None:
+                # Checked before dialing so a misconfigured path fails with the
+                # file named, not a handshake error.
+                try:
+                    spec.tls_ca_file.read_bytes()
+                except OSError as exc:
+                    raise CompositionError(
+                        f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
+                    ) from exc
+            worker = RemoteWorker(
+                spec.host,
+                spec.port,
+                token,
+                composition._registry,
+                name=spec.name,
+                on_diagnostic=self._diagnostic_listener,
+                governor=self._governor,
+                release_guard=self._release_guard(),
+                reservations=self._reservations,
+                telemetry=self._telemetry,
+                asset_endpoint=self._remote_asset_endpoint,
+                asset_endpoint_token=self._remote_asset_token,
+                value_store=self._remote_value_store,
+                tls_ca_file=spec.tls_ca_file,
+                engine_instance_id=self._engine_instance_id,
+                machine_issuer=self._machine_issuer,
+            )
+        else:
+            worker = connected_worker
         composition._isolated.append(worker)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
-            await worker.start()
+            if connected_worker is None:
+                await worker.start()
             surface = self._validated_remote_surface(spec, worker)
             info = PackInfo(
                 display_name=spec.name,

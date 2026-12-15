@@ -264,7 +264,7 @@ from dinkster_graph import (
     graph_from_wire,
     lower_selectors,
     migrate_node_replacements,
-    top_level_node_id,
+    resolve_hierarchical_placement,
 )
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
 from dinkster_library import LibraryClient, LibraryError
@@ -1158,7 +1158,7 @@ class _JobReplay:
 
 
 def _placement_worker_for_node(hints: Mapping[str, str], node_id: str) -> str | None:
-    return hints.get(top_level_node_id(node_id))
+    return resolve_hierarchical_placement(hints, node_id)
 
 
 def _region_node_types(region: RegionNode) -> set[str]:
@@ -5239,14 +5239,22 @@ async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
         )
     await require_asset_read(request, digest)
     export = request.app[ASSET_EXPORT_KEY]
-    path = await asyncio.to_thread(export.resolve, digest)
+    from dinkster_assets.model import RecordedAssetResolver
+
+    record = None
+    if isinstance(export, RecordedAssetResolver):
+        resolution = await asyncio.to_thread(export.resolve_asset, digest)
+        path = None if resolution is None else resolution.path
+        record = None if resolution is None else resolution.verification
+    else:
+        path = await asyncio.to_thread(export.resolve, digest)
     if path is None:
         return web.json_response({"error": "asset not held here"}, status=404)
 
     # The response streams from the SAME descriptor the digest was verified
     # on - see asset_stream.py for the invariant and cancellation story.
     try:
-        handle, size = await open_verified_sized(path, digest)
+        handle, size = await open_verified_sized(path, digest, record=record)
     except AssetIntegrityError:
         # Deliberately no filesystem path in the public body.
         return web.json_response(

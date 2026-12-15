@@ -228,6 +228,8 @@ def _region_to_wire(node: RegionNode) -> JsonObject:
         region["countPort"] = node.count_port
     if node.until_source is not None:
         region["untilSource"] = _link_to_wire(node.until_source)
+    if node.execution_target is not None:
+        region["executionTarget"] = node.execution_target
     return {"region": region}
 
 
@@ -332,6 +334,16 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
     count_port = wire.get("countPort")
     if count_port is not None and not isinstance(count_port, str):
         raise GraphWireError(f"{where}: countPort must be a string")
+    execution_target = wire.get("executionTarget")
+    if execution_target is not None:
+        if (
+            not isinstance(execution_target, str)
+            or not execution_target.strip()
+            or any(ch.isspace() for ch in execution_target)
+        ):
+            raise GraphWireError(
+                f"{where}: executionTarget must be a non-empty string without whitespace"
+            )
     return RegionNode(
         kind=cast(RegionKind, kind),
         body=graph_from_wire(wire.get("body")),
@@ -352,6 +364,7 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
         until_source=(
             None if until_wire is None else _link_from_wire(until_wire, f"{where}: 'untilSource'")
         ),
+        execution_target=execution_target,
     )
 
 

@@ -20,7 +20,12 @@ from itertools import pairwise
 from typing import cast
 from weakref import WeakValueDictionary
 
-from dinkster_protocol import CachedResult, CacheKey, CacheStore
+from dinkster_protocol import (
+    CachedResult,
+    CacheKey,
+    CacheStore,
+    is_transient_cache_write,
+)
 from dinkster_values import MEBIBYTE, Value
 
 from .disk import DiskCacheStore
@@ -114,6 +119,7 @@ class LayeredCache:
 
     async def put(self, key: CacheKey, outputs: Mapping[str, Value]) -> None:
         entry = CachedResult(outputs)
+        transient = is_transient_cache_write()
         generation = self._generation
         async with self._key_locks.setdefault(key, asyncio.Lock()):
             if generation != self._generation:
@@ -121,7 +127,14 @@ class LayeredCache:
             for layer in self._layers:
                 if generation != self._generation:
                     return
-                if layer not in self._spill_disks.values():
+                if transient:
+                    if isinstance(layer, MemoryLRUCache):
+                        await layer.promote(key, entry)
+                    elif isinstance(layer, DiskCacheStore):
+                        continue
+                    elif layer not in self._spill_disks.values():
+                        await layer.put(key, entry)
+                elif layer not in self._spill_disks.values():
                     await layer.put(key, entry)
 
     def drop_referencing(self, resource_id: str) -> int:

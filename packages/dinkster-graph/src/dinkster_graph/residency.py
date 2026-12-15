@@ -3,13 +3,41 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Literal
 
 from dinkster_schema import NodeSchema, TypeExpr
 
-from .model import PORTS_NODE_ID, Graph, GraphNode, Link, RegionNode, TypedLiteral
+from .model import (
+    PORTS_NODE_ID,
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    TypedLiteral,
+    normalize_execution_target,
+    resolve_hierarchical_placement,
+)
 from .validate import Diagnostic, graph_output_types
+
+BoundaryCrossing = Literal["transferable", "machine-resident"]
+
+
+def _expr_holds_resident(expr: TypeExpr, resident_types: AbstractSet[str]) -> bool:
+    if expr.kind == "asset":
+        return False
+    return (
+        bool(set(expr.types) & resident_types)
+        or (expr.element is not None and _expr_holds_resident(expr.element, resident_types))
+        or any(_expr_holds_resident(element, resident_types) for element in expr.elements)
+    )
+
+
+def type_boundary_crossing(expr: TypeExpr, resident_types: AbstractSet[str]) -> BoundaryCrossing:
+    """Classify whether ``expr`` can cross a multi-machine execution boundary."""
+    return "machine-resident" if _expr_holds_resident(expr, resident_types) else "transferable"
 
 
 @dataclass(frozen=True)
@@ -100,16 +128,20 @@ class ResidentTopology:
             return {source[0]} if source[0] in nodes else set()
 
         edges = [
-            (producer, consumer, input_id)
+            (producer, consumer, input_id, expr)
             for consumer, input_id, source in inputs
             if (expr := outputs.get(source)) is not None and self._resident(expr)
             for producer in sorted(producers(source))
         ]
-        consumers = {consumer for _, consumer, _ in edges}
+        targets: dict[str, str | None] = {}
         candidates: dict[str, tuple[ResidentRoute, ...]] = {}
         for path, node in nodes.items():
             routes = self.routes.get(node.node_type, ())
-            preferred = None if placement is None else placement(path)
+            hinted = None if placement is None else normalize_execution_target(placement(path))
+            preferred = (
+                hinted if hinted is not None else resolve_hierarchical_placement({}, path, graph)
+            )
+            targets[path] = preferred
             routes = tuple(
                 route
                 for route in routes
@@ -122,10 +154,31 @@ class ResidentTopology:
                 routes = tuple(route for route in routes if route.provider == provider)
             elif provider is None and any(route.provider == "builtin" for route in routes):
                 routes = tuple(route for route in routes if route.provider == "builtin")
-            candidates[path] = routes if path in consumers else routes[:1]
+            candidates[path] = routes
         components = {path: {path} for path in nodes}
         problems: list[Diagnostic] = []
-        for producer, consumer, input_id in edges:
+        for producer, consumer, input_id, expr in edges:
+            producer_target = targets.get(producer)
+            consumer_target = targets.get(consumer)
+            if (
+                producer_target is not None
+                and consumer_target is not None
+                and producer_target != consumer_target
+            ):
+                type_names = ", ".join(expr.types) if expr.types else expr.kind
+                problems.append(
+                    Diagnostic(
+                        "error",
+                        "cross-machine-resident-boundary",
+                        f"Machine-resident value of type '{type_names}' cannot cross execution "
+                        f"boundary from '{producer_target}' to '{consumer_target}'; pass "
+                        "transferable media, latents, conditioning, or asset references across "
+                        "machine boundaries.",
+                        consumer,
+                        input_id,
+                    )
+                )
+                continue
             left = components[producer]
             right = components[consumer]
             if left is right or not candidates[producer] or not candidates[consumer]:
@@ -155,10 +208,4 @@ class ResidentTopology:
         return problems
 
     def _resident(self, expr: TypeExpr) -> bool:
-        if expr.kind == "asset":
-            return False
-        return (
-            bool(self.types.intersection(expr.types))
-            or (expr.element is not None and self._resident(expr.element))
-            or any(self._resident(element) for element in expr.elements)
-        )
+        return _expr_holds_resident(expr, self.types)

@@ -49,6 +49,7 @@ from .storage import array_storage_meta, image_input, storage_array, storage_dty
 
 __all__ = [
     "IMAGE_BATCH_MERGER_ID",
+    "IMAGE_COMPACT_MAGIC",
     "IMAGE_EDIT_MAGIC",
     "IMAGE_FILE_DECODER_ID",
     "MASK_EDIT_MAGIC",
@@ -61,6 +62,7 @@ __all__ = [
     "decode_mask_array",
     "encode_canonical_png",
     "encode_image_array",
+    "encode_image_array_compact",
     "image_array_fingerprint",
     "image_array_meta",
     "image_encoded_meta",
@@ -74,6 +76,8 @@ __all__ = [
 ]
 
 PNG_CONTAINER_VERSION = "stored-v1"
+IMAGE_COMPACT_MAGIC = b"DINKSTER-IMGZ\x01"
+_COMPACT_MAX_BYTES = 1024 * 1024 * 1024
 IMAGE_EDIT_MAGIC = b"DINKSTER-IMAGE\x02"
 MASK_EDIT_MAGIC = b"DINKSTER-MASK\x02"
 _IMAGE_EDIT_PREFIX = b"DINKSTER-IMAGE"
@@ -648,6 +652,38 @@ def encode_image_array(obj: object) -> bytes:
     return buffer.getvalue()
 
 
+def encode_image_array_compact(obj: object) -> bytes:
+    """Compact network-profile wire bytes for IMAGE/MASK arrays (fast zlib level 1)."""
+    from .image_edits import EditedMedia
+
+    raw = encode_image_array(obj)
+    if isinstance(obj, EditedMedia) or len(raw) < 4096:
+        return raw
+    compressed = zlib.compress(raw, level=1)
+    framed = IMAGE_COMPACT_MAGIC + struct.pack("<Q", len(raw)) + compressed
+    return framed if len(framed) < len(raw) else raw
+
+
+def _unwrap_compact_image_bytes(data: bytes | memoryview) -> bytes | memoryview:
+    header_len = len(IMAGE_COMPACT_MAGIC) + 8
+    if len(data) < len(IMAGE_COMPACT_MAGIC):
+        return data
+    prefix = bytes(data[: len(IMAGE_COMPACT_MAGIC)])
+    if prefix != IMAGE_COMPACT_MAGIC:
+        return data
+    if len(data) < header_len:
+        raise ValueError("truncated compact media payload header")
+    expected_len = struct.unpack("<Q", bytes(data[len(IMAGE_COMPACT_MAGIC) : header_len]))[0]
+    if expected_len > _COMPACT_MAX_BYTES:
+        raise ValueError("compact media payload exceeds decompression limit")
+    decompressor = zlib.decompressobj()
+    out = decompressor.decompress(data[header_len:], max_length=expected_len + 1)
+    out += decompressor.flush(1)
+    if decompressor.unconsumed_tail or not decompressor.eof or len(out) != expected_len:
+        raise ValueError("compact media payload length mismatch")
+    return out
+
+
 class _HeaderCapture:
     def __init__(self) -> None:
         self.header: bytes | None = None
@@ -787,19 +823,23 @@ def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict
 
 def decode_image_array(data: bytes) -> object:
     """Validate header and semantics before allocating the array or recipe."""
-    if _is_v2_recipe_bytes(data):
-        return _decode_edited_media(data)
-    _, _, metadata = _encoded_parts(data)
-    array = _numpy().load(io.BytesIO(data), allow_pickle=False)
+    unwrapped = _unwrap_compact_image_bytes(data)
+    raw = bytes(unwrapped) if isinstance(unwrapped, memoryview) else unwrapped
+    if _is_v2_recipe_bytes(raw):
+        return _decode_edited_media(raw)
+    _, _, metadata = _encoded_parts(raw)
+    array = _numpy().load(io.BytesIO(raw), allow_pickle=False)
     return _annotate(array, metadata) if metadata else array
 
 
 def decode_mask_array(data: bytes) -> object:
     """Validate and decode a MASK payload, enforcing mask kind on v2 recipes."""
-    if _is_v2_recipe_bytes(data):
-        return _decode_edited_media(data, expected_kind="mask")
-    _, _, metadata = _encoded_parts(data)
-    array = _numpy().load(io.BytesIO(data), allow_pickle=False)
+    unwrapped = _unwrap_compact_image_bytes(data)
+    raw = bytes(unwrapped) if isinstance(unwrapped, memoryview) else unwrapped
+    if _is_v2_recipe_bytes(raw):
+        return _decode_edited_media(raw, expected_kind="mask")
+    _, _, metadata = _encoded_parts(raw)
+    array = _numpy().load(io.BytesIO(raw), allow_pickle=False)
     return _annotate(array, metadata) if metadata else array
 
 
@@ -1049,6 +1089,7 @@ def mask_array_meta(obj: object) -> Mapping[str, object]:
 
 
 def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[str, object]:
+    data = _unwrap_compact_image_bytes(data)
     if _is_v2_recipe_bytes(data):
         edited = _decode_edited_media(data, expected_kind="mask" if mask else "image")
         meta = _edited_media_meta(edited, mask=mask)
@@ -1068,6 +1109,7 @@ def validate_image_encoded(
     *,
     expected_kind: str | None = None,
 ) -> None:
+    data = _unwrap_compact_image_bytes(data)
     is_mask = "polarity" in meta or "semantic" in meta or "interpretation" in meta
     if _is_v2_recipe_bytes(data):
         _, magic_kind = _v2_magic_and_kind(data)

@@ -1763,13 +1763,15 @@ async def handle_asset_get(request: web.Request) -> web.StreamResponse:
     await require_asset_read(request, digest)
     library = request.app[LIBRARY_KEY]
     etag = f'"{digest}"'
-    path = await asyncio.to_thread(library.locate, digest)
-    if path is None:
+    resolution = await asyncio.to_thread(library.locate_resolution, digest)
+    if resolution is None:
         return _json_error(404, "asset not held here")
     if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})
     try:
-        handle, size = await open_verified_sized(path, digest)
+        handle, size = await open_verified_sized(
+            resolution.path, digest, record=resolution.verification
+        )
     except AssetIntegrityError:
         # Deliberately no filesystem path in the public body.
         return web.json_response(
