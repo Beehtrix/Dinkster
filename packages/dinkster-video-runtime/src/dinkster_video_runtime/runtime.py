@@ -7,6 +7,7 @@ import io
 import itertools
 import logging
 import math
+import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
@@ -557,6 +558,64 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+def _video_thread_count() -> int:
+    return min(max(2, os.cpu_count() or 4), 16)
+
+
+def _try_crop_planar_frame(frame: Any, box: tuple[int, int, int, int]) -> Any | None:
+    """Slice true-planar VideoFrame planes directly without YUV->float32 RGB round-trips."""
+    import av
+    import numpy as np
+
+    x, y, w, h = box
+    if (x, y, w, h) == (0, 0, frame.width, frame.height):
+        return frame
+    fmt = frame.format
+    if (
+        not fmt.is_planar
+        or fmt.name.endswith("be")
+        or len(fmt.components) != len(frame.planes)
+        or any(
+            comp.plane != idx or comp.bits not in (8, 10, 12, 16)
+            for idx, comp in enumerate(fmt.components)
+        )
+    ):
+        return None
+    plane_specs: list[tuple[Any, int, int, Any]] = []
+    for idx, src_plane in enumerate(frame.planes):
+        if src_plane.width <= 0 or src_plane.height <= 0:
+            return None
+        if frame.width % src_plane.width != 0 or frame.height % src_plane.height != 0:
+            return None
+        sub_x = frame.width // src_plane.width
+        sub_y = frame.height // src_plane.height
+        if x % sub_x != 0 or y % sub_y != 0 or w % sub_x != 0 or h % sub_y != 0:
+            return None
+        dtype = np.uint8 if fmt.components[idx].bits <= 8 else np.dtype("<u2")
+        plane_specs.append((src_plane, sub_x, sub_y, dtype))
+    cropped = av.VideoFrame(w, h, fmt.name)
+    cropped.colorspace = frame.colorspace
+    cropped.color_range = frame.color_range
+    cropped.pts = frame.pts
+    cropped.time_base = frame.time_base
+    for dst_plane, (src_plane, sub_x, sub_y, dtype) in zip(
+        cropped.planes, plane_specs, strict=True
+    ):
+        itemsize = int(np.dtype(dtype).itemsize)
+        src_2d = np.frombuffer(src_plane, dtype=dtype).reshape(
+            src_plane.height, src_plane.line_size // itemsize
+        )
+        dst_2d = np.frombuffer(dst_plane, dtype=dtype).reshape(
+            dst_plane.height, dst_plane.line_size // itemsize
+        )
+        cw = w // sub_x
+        ch = h // sub_y
+        cx = x // sub_x
+        cy = y // sub_y
+        dst_2d[:ch, :cw] = src_2d[cy : cy + ch, cx : cx + cw]
+    return cropped
+
+
 class _FrameTransform:
     def __init__(self, segment: _Segment, depth: int) -> None:
         self._segment = segment
@@ -564,6 +623,25 @@ class _FrameTransform:
         probe = mapping(segment.value["probe"], "probe")
         self._alpha = bool(probe["alpha"])
         rotation = int(cast(float, probe["rotation"]))
+        self._pure_crop_box: tuple[int, int, int, int] | None = None
+        if rotation == 0 and segment.spatial and all("crop" in edit for edit in segment.spatial):
+            cur_x, cur_y = 0, 0
+            cur_w, cur_h = int(cast(int, probe["width"])), int(cast(int, probe["height"]))
+            valid_crop = True
+            for edit in segment.spatial:
+                params = mapping(edit["crop"], "crop")
+                cx = int(cast(int, params.get("x", 0))) // 2 * 2
+                cy = int(cast(int, params.get("y", 0))) // 2 * 2
+                cw = min(int(cast(int, params["width"])), cur_w - cx) // 2 * 2
+                ch = min(int(cast(int, params["height"])), cur_h - cy) // 2 * 2
+                if cw <= 0 or ch <= 0 or cx < 0 or cy < 0 or cx + cw > cur_w or cy + ch > cur_h:
+                    valid_crop = False
+                    break
+                cur_x += cx
+                cur_y += cy
+                cur_w, cur_h = cw, ch
+            if valid_crop:
+                self._pure_crop_box = (cur_x, cur_y, cur_w, cur_h)
         self._resizers: list[FFmpegFrameResize] = []
         for edit in segment.spatial:
             if "resize" not in edit:
@@ -579,10 +657,14 @@ class _FrameTransform:
             spatial=segment.spatial[len(self._resizers) :],
         )
 
-    def apply(self, frame: Any) -> np.ndarray:
+    def apply(self, frame: Any) -> Any:
         import numpy as np
 
         is_array = isinstance(frame, np.ndarray)
+        if not is_array and self._pure_crop_box is not None:
+            planar_cropped = _try_crop_planar_frame(frame, self._pure_crop_box)
+            if planar_cropped is not None:
+                return planar_cropped
         if not self._resizers:
             pixels = (
                 cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
@@ -601,7 +683,8 @@ class _FrameTransform:
 def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
-    stream.codec_context.thread_count = 1
+    threads = _video_thread_count()
+    stream.codec_context.thread_count = threads
     if (
         stream.codec_context.codec.canonical_name != "vp9"
         or stream.metadata.get("alpha_mode") != "1"
@@ -609,7 +692,7 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
         yield from container.decode(stream)
         return
     decoder = cast(Any, av.CodecContext.create("libvpx-vp9", "r"))
-    decoder.thread_count = 1
+    decoder.thread_count = threads
     decoder.extradata = stream.codec_context.extradata
     for packet in container.demux(stream):
         if packet.dts is not None:
@@ -822,7 +905,7 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
                 stream = container.streams.audio[index]
-                stream.codec_context.thread_count = 1
+                stream.codec_context.thread_count = _video_thread_count()
                 origin = cast(Fraction, mapping(value["probe"], "probe")["start_time"])
                 resampler = av.AudioResampler(
                     format="fltp", layout=stream.layout.name, rate=stream.rate
@@ -2108,7 +2191,7 @@ def save_video_stream(
             video.width, video.height = facts["width"], facts["height"]
             video.pix_fmt = pixel_format
             if not source_components:
-                video.codec_context.thread_count = 1
+                video.codec_context.thread_count = _video_thread_count()
                 video.codec_context.max_b_frames = 0
                 video.codec_context.time_base = Fraction(1, 1_000_000)
             for key, attr in zip(
@@ -2136,7 +2219,7 @@ def save_video_stream(
                     {
                         "preset": "medium",
                         "tune": "zerolatency",
-                        "x265-params": "pools=none:frame-threads=1:log-level=error",
+                        "x265-params": "log-level=error",
                     }
                 )
             elif name == "prores":
@@ -2153,8 +2236,10 @@ def save_video_stream(
             elif name in ("vp8", "vp9"):
                 video.options["lag-in-frames"] = "0"
             elif name == "av1":
-                parameters = "lp=1" + (":crf=0" if crf == 0 else "")
-                video.options.update({"preset": "8", "svtav1-params": parameters})
+                parameters = "crf=0" if crf == 0 else ""
+                video.options.update(
+                    {"preset": "8", **({"svtav1-params": parameters} if parameters else {})}
+                )
             video_items = readers.enter_context(
                 closing(
                     timeline_stream[1]
@@ -2276,7 +2361,7 @@ def save_video_stream(
             )
             audio.layout = layout
             if not source_components:
-                audio.codec_context.thread_count = 1
+                audio.codec_context.thread_count = _video_thread_count()
             streams.append(audio)
             iterators.append(itertools.chain([first], iterator))
             resamplers.append(

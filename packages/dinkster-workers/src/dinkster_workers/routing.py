@@ -8,6 +8,7 @@ where a node runs is configuration, never node code (hazard H9).
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from typing import cast
 
@@ -90,8 +91,11 @@ class RoutingWorker:
         for node_type in node_types:
             worker = self._worker_for(node_type)
             groups.setdefault(id(worker), (worker, []))[1].append(node_type)
-        for worker, types in groups.values():
+        if len(groups) == 1:
+            worker, types = next(iter(groups.values()))
             await worker.prepare(types)
+        elif groups:
+            await asyncio.gather(*(worker.prepare(types) for worker, types in groups.values()))
 
     async def invoke(
         self,

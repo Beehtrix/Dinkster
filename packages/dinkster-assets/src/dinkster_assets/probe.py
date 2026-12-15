@@ -36,7 +36,7 @@ from typing import BinaryIO, cast
 from filelock import FileLock
 
 from .identity import AssetError, require_digest
-from .integrity import open_verified
+from .integrity import AssetVerificationRecord, open_verified
 from .latent_format import parse_latent_asset, valid_vae_hint
 from .media import classify_media_handle
 
@@ -104,7 +104,12 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
     return result
 
 
-def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]:
+def probe_cached(
+    path: Path,
+    digest: str,
+    cache_root: Path,
+    record: AssetVerificationRecord | None = None,
+) -> dict[str, object]:
     """Retain verified source facts across concurrent reads and engine restarts.
 
     This is not an authorization boundary. Callers must authorize the exact
@@ -115,7 +120,8 @@ def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]
     root.mkdir(parents=True, exist_ok=True)
     target = root / f"{hex_digest}.json"
     with FileLock(root / f"{hex_digest}.lock"):
-        with open_verified(path, digest) as handle:
+        effective_record = record if record is not None and record.matches(path) else None
+        with open_verified(path, digest, effective_record) as handle:
             try:
                 stored: object = json.loads(target.read_text("utf-8"))
             except FileNotFoundError:

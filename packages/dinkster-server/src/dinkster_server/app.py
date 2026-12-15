@@ -3707,9 +3707,14 @@ async def handle_submit(request: web.Request) -> web.Response:
         raise _bad_request(parsed)
     consented, hinted_sources = parsed
 
+    observations_recovered = False
+    verified_local_digests: set[str] = set()
+    acquired_any_assets = False
+
     async def preflight_assets(
         referenced: Mapping[str, str], graph: Graph
     ) -> list[dict[str, object]]:
+        nonlocal observations_recovered, acquired_any_assets
         # Selectable model inputs and defaults are never downloaded during submission.
         models = (
             graph_model_assets(graph, execution.schemas) if execution.schemas is not None else {}
@@ -3717,27 +3722,43 @@ async def handle_submit(request: web.Request) -> web.Response:
         referenced = {**{digest: name for digest, (name, _kind) in models.items()}, **referenced}
         if not referenced:
             return []
+        unchecked = {
+            digest: name
+            for digest, name in referenced.items()
+            if digest not in verified_local_digests
+        }
+        if not unchecked:
+            return []
         resolve_scope(principal, "assets:read", scope)
         if library is None:
-            for digest in referenced:
+            for digest in unchecked:
                 await require_asset_read(request, digest, scope=scope)
+            verified_local_digests.update(unchecked)
             return []
-        await run_media_publication(
-            library, lambda library=library: recover_asset_observations(library)
-        )
+        if not observations_recovered:
+            await run_media_publication(
+                library, lambda library=library: recover_asset_observations(library)
+            )
+            observations_recovered = True
         acquired_kinds: set[str] = set()
         plan = await asyncio.to_thread(
             asset_preflight,
             library,
-            referenced,
+            unchecked,
             consented,
             hinted_sources,
             scope=scope,
             project=project,
             acquired_kinds=acquired_kinds,
-            model_kinds={digest: kind for digest, (_name, kind) in models.items()},
+            model_kinds={
+                digest: kind for digest, (_name, kind) in models.items() if digest in unchecked
+            },
         )
+        if acquired_kinds:
+            acquired_any_assets = True
         announce_asset_kinds(request.app, acquired_kinds)
+        if not plan:
+            verified_local_digests.update(unchecked)
         return plan
 
     fingerprint_payload: dict[str, object] = {
@@ -4104,7 +4125,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
-        if library is not None:
+        if library is not None and (acquired_any_assets or consented):
             with use_asset_folders(asset_folders):
                 license_problems = await asyncio.to_thread(
                     model_license_problems,

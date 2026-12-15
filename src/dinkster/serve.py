@@ -141,6 +141,7 @@ from dinkster_workers import (
 )
 from dinkster_workers.catalog import read_catalog
 from dinkster_workers.doctor import prepare_catalog
+from dinkster_workers.manifest import add_pack_root_to_import_path
 from dinkster_workers.provision import workspace_packages_for
 
 from .account import AccountSession
@@ -2306,6 +2307,7 @@ def _serve(
                 args.generation,
                 selection=pack_selection,
                 staging_root=scratch_root / "staging" if scratch_root else None,
+                sandbox_packs=bool(args.sandbox_packs),
             )
             if args.engine_variant is not None and args.engine_variant != selected_variant:
                 raise CompositionError("--engine-variant differs from selected snapshot variant")
@@ -2574,6 +2576,64 @@ def _serve(
             if pack_selection is not None
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
+        if (
+            args.generation is None
+            and not args.sandbox_packs
+            and not args.multi_gpu_devices
+            and single_job_multi_gpu is None
+        ):
+            group_candidates: list[int] = []
+            for idx in range(resolved_default_pack_count):
+                candidate = specs[idx]
+                if (
+                    not isinstance(candidate, PackSpec)
+                    or candidate.worker_group is not None
+                    or not candidate.trust_reserved
+                    or candidate.in_process
+                    or candidate.asset_vault_write
+                    or candidate.part is not None
+                    or _is_standard_vision_pack(candidate)
+                    or candidate.replica_cuda_indices
+                    or candidate.single_job_cuda_indices
+                ):
+                    continue
+                manifest = load_manifest(resolve_manifest_path(candidate.manifest))
+                if manifest.parts or manifest.sandbox.network:
+                    continue
+                group_candidates.append(idx)
+            if len(group_candidates) >= 2:
+                first = cast(PackSpec, specs[group_candidates[0]])
+                group_manifests = tuple(
+                    resolve_manifest_path(cast(PackSpec, specs[i]).manifest)
+                    for i in group_candidates
+                )
+                merged_paths: list[str] = []
+                for i in group_candidates:
+                    member_spec = cast(PackSpec, specs[i])
+                    raw_pp = member_spec.env.get("PYTHONPATH", "")
+                    for p in raw_pp.split(os.pathsep):
+                        if p and p not in merged_paths:
+                            merged_paths.append(p)
+                    add_pack_root_to_import_path(
+                        load_manifest(resolve_manifest_path(member_spec.manifest)),
+                        merged_paths,
+                    )
+                merged_env = dict(first.env)
+                if merged_paths:
+                    merged_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(merged_paths))
+                require_cat = all(
+                    cast(PackSpec, specs[i]).require_catalog for i in group_candidates
+                )
+                for i in group_candidates:
+                    specs[i] = replace(
+                        cast(PackSpec, specs[i]),
+                        python=first.python,
+                        env=merged_env,
+                        worker_group="dinkster-first-party",
+                        group_manifests=group_manifests,
+                        group_parts=(None,) * len(group_candidates),
+                        require_catalog=require_cat,
+                    )
         composer.validate_specs(specs)
         composer.plan_pack_entries(specs)
         if args.prepare_stale_catalogs or (
@@ -3387,6 +3447,13 @@ def _serve(
                     await supervisor.run()
 
                 drive_tasks.append(asyncio.create_task(supervise()))
+            if os.environ.get("DINKSTER_DISABLE_PREWARM") != "1":
+
+                async def prewarm_groups() -> None:
+                    await startup_composed.wait()
+                    await composer.prewarm_worker_groups()
+
+                drive_tasks.append(asyncio.create_task(prewarm_groups()))
             if mount_service is not None:
                 # Mount scans ride their own task, parallel to pack
                 # composition: hashing a model library must not delay
@@ -3420,7 +3487,7 @@ def _serve(
                 except Exception as error:
                     errors.append(error)
             try:
-                await composition.close()
+                await composer.close()
             except Exception as error:
                 errors.append(error)
             if errors:

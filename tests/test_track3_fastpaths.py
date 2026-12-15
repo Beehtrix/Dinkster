@@ -1,0 +1,207 @@
+"""Focused regression tests for Track 3 execution, verification, and video fast paths."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, BinaryIO, cast
+
+import av
+import numpy as np
+import pytest
+from dinkster_assets import AssetError, AssetWriter
+from dinkster_assets import integrity as asset_integrity
+from dinkster_assets.identity import digest_bytes
+from dinkster_assets.library import load_write_records
+from dinkster_library import previews as library_previews
+from dinkster_library.asset_identity import new_hasher as original_new_hasher
+from dinkster_library.previews import ContentMismatch, file_thumbnail, file_video_rendition
+from dinkster_values import coerce_video, edit_video, video_from_source
+from dinkster_video_runtime.runtime import iter_video_pixels, save_video_stream
+from PIL import Image
+
+from dinkster import lazy_worker as lazy_worker_mod
+from dinkster.lazy_worker import LazyWorker
+
+
+class _SimpleWriteAuthority:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    def writable_root(self, mount_id: str) -> Path:
+        if mount_id != "outputs":
+            raise AssetError(f"unknown mount {mount_id}")
+        return self._root
+
+
+def _make_sample_mp4() -> bytes:
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="mp4") as container:
+        mux = cast(Any, container)
+        stream = mux.add_stream("libx264", rate=8)
+        stream.width, stream.height = 64, 48
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"crf": "18"}
+        for idx in range(4):
+            arr = np.zeros((48, 64, 3), dtype=np.uint8)
+            arr[:24, :32, 0] = 220
+            arr[24:, 32:, 1] = 200
+            arr[:, :, 2] = idx * 40
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            frame.pts = idx
+            frame.time_base = Fraction(1, 8)
+            for packet in stream.encode(frame):
+                mux.mux(packet)
+        for packet in stream.encode():
+            mux.mux(packet)
+    return buf.getvalue()
+
+
+def test_save_direct_and_recover_named_asset_preserve_verification_without_rehash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mount_root = tmp_path / "outputs"
+    mount_root.mkdir()
+    writer = AssetWriter(_SimpleWriteAuthority(mount_root))
+    payload = _make_sample_mp4()
+
+    def encode_fn(stream: BinaryIO) -> tuple[str, str]:
+        stream.write(payload)
+        return ".mp4", "video/mp4"
+
+    ref = writer.save_direct(
+        {"mount": "outputs", "prefix": "video/Clip"},
+        encode_fn,
+        limit=10 * 1024 * 1024,
+    )
+    assert ref.size == len(payload)
+    assert ref.digest == digest_bytes(payload)
+    relative = ref.virtual_path.split("/", 2)[2]
+    initial_row = load_write_records(mount_root)[relative]
+    assert isinstance(initial_row.get("verification"), dict)
+
+    asset_integrity.clear_verified_cache()
+    hash_calls = 0
+    original_hash = asset_integrity._hash_handle
+
+    def counting_hash(handle: BinaryIO) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_hash(handle)
+
+    monkeypatch.setattr(asset_integrity, "_hash_handle", counting_hash)
+    recovered = writer.recover_named_asset(ref)
+    assert recovered == mount_root / relative
+    assert hash_calls == 0
+
+    after_row = load_write_records(mount_root)[relative]
+    assert after_row.get("verification") == initial_row.get("verification")
+
+
+def test_preview_and_thumbnail_cache_hits_skip_rehash_and_detect_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    img_path = tmp_path / "sample.png"
+    Image.new("RGB", (40, 30), "teal").save(img_path, format="PNG")
+    img_digest = digest_bytes(img_path.read_bytes())
+
+    hash_calls = 0
+
+    def counting_hasher() -> Any:
+        nonlocal hash_calls
+        hash_calls += 1
+        return original_new_hasher()
+
+    monkeypatch.setattr(library_previews, "new_hasher", counting_hasher)
+    library_previews._verified_stats.clear()
+    library_previews._cache.clear()
+
+    first_thumb = file_thumbnail(img_path, img_digest, 128)
+    assert hash_calls == 1
+    second_thumb = file_thumbnail(img_path, img_digest, 128)
+    assert second_thumb == first_thumb
+    assert hash_calls == 1
+
+    vid_path = tmp_path / "sample.mp4"
+    vid_bytes = _make_sample_mp4()
+    vid_path.write_bytes(vid_bytes)
+    vid_digest = digest_bytes(vid_bytes)
+    rendition_cache = tmp_path / "renditions"
+
+    hash_calls = 0
+    first_rendition = file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
+    assert hash_calls == 1
+    second_rendition = file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
+    assert second_rendition.data == first_rendition.data
+    assert hash_calls == 1
+
+    vid_path.write_bytes(b"corrupted video payload")
+    with pytest.raises(ContentMismatch):
+        file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
+
+
+def test_planar_yuv_crop_and_verified_probe_cache_preserve_pixels() -> None:
+    mp4_bytes = _make_sample_mp4()
+    video = video_from_source(mp4_bytes)
+    cropped = edit_video(video, {"crop": {"x": 8, "y": 8, "width": 32, "height": 24}})
+    re_coerced = coerce_video(
+        {
+            "source": mp4_bytes,
+            "probe": dict(cast(dict[str, object], video["probe"])),
+            "edits": cropped["edits"],
+        }
+    )
+    frames = [arr for _t, arr in iter_video_pixels(re_coerced)]
+    assert len(frames) == 4
+    assert frames[0].shape == (24, 32, 3)
+
+    out_buf = io.BytesIO()
+    suffix, mime = save_video_stream(re_coerced, out_buf, container="mp4", codec="h264", crf=18)
+    assert (suffix, mime) == (".mp4", "video/mp4")
+    saved = video_from_source(out_buf.getvalue())
+    saved_frames = [arr for _t, arr in iter_video_pixels(saved)]
+    assert len(saved_frames) == 4
+    assert saved_frames[0].shape == (24, 32, 3)
+
+
+def test_lazy_worker_close_cancels_inflight_prewarm_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lazy_worker_mod, "source_digest", lambda _manifest: "sha256:fixed")
+    started = asyncio.Event()
+    cancelled = False
+    closed_calls = 0
+
+    async def slow_start() -> Any:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def fast_close() -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+
+    worker = LazyWorker(
+        cast(Any, SimpleNamespace(name="demo-pack")),
+        cast(Any, SimpleNamespace(source="sha256:fixed", schemas={})),
+        slow_start,
+        fast_close,
+    )
+
+    async def scenario() -> None:
+        prewarm = asyncio.create_task(worker.ensure_started())
+        await started.wait()
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+        prewarm.cancel()
+        await asyncio.gather(prewarm, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert cancelled is True
+    assert closed_calls >= 1

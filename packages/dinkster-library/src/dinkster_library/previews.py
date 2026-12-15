@@ -67,9 +67,18 @@ class _VerifiedSource:
     path: Path
     digest: str
     size: int
+    fingerprint: tuple[int, int, int, int, int] | None = None
 
     def open(self) -> BinaryIO:
-        return self.path.open("rb")
+        handle = self.path.open("rb")
+        if self.fingerprint is not None:
+            try:
+                if _stat_fingerprint(os.fstat(handle.fileno())) != self.fingerprint:
+                    raise ContentMismatch(self.digest)
+            except BaseException:
+                handle.close()
+                raise
+        return handle
 
     def to_wire(self) -> dict[str, object]:
         return {"digest": self.digest, "size": self.size}
@@ -77,6 +86,57 @@ class _VerifiedSource:
 
 _cache: OrderedDict[tuple[str, int, str], Thumbnail] = OrderedDict()
 _cache_lock = Lock()
+_verified_stats: OrderedDict[tuple[int, int, int, int, int], str] = OrderedDict()
+_verified_stats_lock = Lock()
+_VERIFIED_STATS_LIMIT = 4096
+
+
+def _reset_verified_stats_after_fork() -> None:
+    global _verified_stats_lock
+    _verified_stats_lock = Lock()
+    _verified_stats.clear()
+
+
+_register_at_fork = getattr(os, "register_at_fork", None)
+if _register_at_fork is not None:
+    _register_at_fork(after_in_child=_reset_verified_stats_after_fork)
+
+
+def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _verify_file_identity(
+    path: Path, digest: str
+) -> tuple[int, tuple[int, int, int, int, int] | None]:
+    """Verify path holds digest, reusing POSIX descriptor fingerprints without /tmp copies."""
+    with path.open("rb") as handle:
+        st = os.fstat(handle.fileno())
+        fp = _stat_fingerprint(st)
+        can_cache = os.name == "posix" and st.st_dev != 0 and st.st_ino != 0
+        actual: str | None = None
+        if can_cache:
+            with _verified_stats_lock:
+                actual = _verified_stats.get(fp)
+                if actual is not None:
+                    _verified_stats.move_to_end(fp)
+        if actual is None:
+            hasher = new_hasher()
+            while chunk := handle.read(1024 * 1024):
+                hasher.update(chunk)
+            after_fp = _stat_fingerprint(os.fstat(handle.fileno()))
+            if after_fp != fp:
+                raise ContentMismatch(digest)
+            actual = "blake3:" + hasher.hexdigest()
+            if can_cache:
+                with _verified_stats_lock:
+                    _verified_stats[after_fp] = actual
+                    _verified_stats.move_to_end(after_fp)
+                    while len(_verified_stats) > _VERIFIED_STATS_LIMIT:
+                        _verified_stats.popitem(last=False)
+        if actual != digest:
+            raise ContentMismatch(digest)
+        return st.st_size, (fp if can_cache else None)
 
 
 def thumbnail_etag(digest: str, size: int, *, preview: bool = False) -> str:
@@ -160,6 +220,10 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 
 @contextmanager
 def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
+    size, fp = _verify_file_identity(path, digest)
+    if fp is not None:
+        yield _VerifiedSource(path, digest, size, fp)
+        return
     with tempfile.TemporaryDirectory(prefix="dinkster-thumbnail-") as directory:
         snapshot = Path(directory) / "asset"
         hasher = new_hasher()
@@ -194,24 +258,26 @@ def file_video_rendition(
     root.mkdir(parents=True, exist_ok=True)
     target = root / key
     timing_path = root / f"{key}.json"
-    with FileLock(root / f"{key}.lock"), _verified_snapshot(path, digest) as source:
+    with FileLock(root / f"{key}.lock"):
         if target.exists() and (frame is None or timing_path.exists()):
+            _verify_file_identity(path, digest)
             if frame is None:
                 return Rendition("preview", "video/mp4", target.read_bytes())
             timing = json.loads(timing_path.read_bytes())
             return Rendition(
                 "frame", "image/png", target.read_bytes(), timing["index"], timing["time"]
             )
-        value = video_from_source(source)
-        for edit in edits:
-            value = edit_video(value, edit)
-        if frame is None:
-            # Playback uses the existing bounded rendition; frame navigation
-            # remains independent and can inspect the entire source.
-            value = edit_video(value, {"trim": {"duration": PREVIEW_SECONDS}})
-            result = Rendition("preview", "video/mp4", render_preview(value))
-        else:
-            result = render_frame(value, {"frame": frame})
+        with _verified_snapshot(path, digest) as source:
+            value = video_from_source(source)
+            for edit in edits:
+                value = edit_video(value, edit)
+            if frame is None:
+                # Playback uses the existing bounded rendition; frame navigation
+                # remains independent and can inspect the entire source.
+                value = edit_video(value, {"trim": {"duration": PREVIEW_SECONDS}})
+                result = Rendition("preview", "video/mp4", render_preview(value))
+            else:
+                result = render_frame(value, {"frame": frame})
         files = {target: result.data}
         if frame is not None:
             files[timing_path] = json.dumps(
@@ -234,6 +300,13 @@ def file_thumbnail(path: Path, digest: str, size: int = 256) -> Thumbnail:
     if size not in THUMBNAIL_SIZES:
         raise ValueError("thumbnail size must be 128, 256 or 512")
     key = (digest, size, THUMBNAIL_VERSION)
+    with _cache_lock:
+        cached = _cache.get(key)
+        if cached is not None:
+            _cache.move_to_end(key)
+    if cached is not None:
+        _verify_file_identity(path, digest)
+        return cached
     # Decode the verified snapshot, not a reopened pathname that could have changed.
     with _verified_snapshot(path, digest) as source:
         with _cache_lock:

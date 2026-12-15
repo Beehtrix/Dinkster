@@ -8614,7 +8614,27 @@ class ServingComposer:
             targets[name] = manifest_path.parent
         return targets
 
+    async def prewarm_worker_groups(self) -> None:
+        """Warm shared worker groups in the background after composition settles."""
+        seen_groups: set[str] = set()
+        targets: list[LazyWorker] = []
+        for record in tuple(self._records.values()):
+            group = record.spec.worker_group
+            if group is None or group in seen_groups:
+                continue
+            if isinstance(record.worker, LazyWorker) and record.worker.cold:
+                seen_groups.add(group)
+                targets.append(record.worker)
+        if targets:
+            await asyncio.gather(
+                *(worker.ensure_started() for worker in targets),
+                return_exceptions=True,
+            )
+
     async def close(self) -> None:
+        for task in tuple(self._group_activations.values()):
+            if not task.done():
+                task.cancel()
         for record in self._records.values():
             if record.tenant_registrations is not None and record.owns_tenant_registrations:
                 await record.tenant_registrations.close()

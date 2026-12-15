@@ -6,6 +6,7 @@ import inspect
 import io
 import json
 import logging
+import os
 import struct
 import zlib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -306,7 +307,7 @@ def _png(
     encoder.pix_fmt = (
         ("rgba64be" if alpha else "rgb48be") if depth == 16 else "rgba" if alpha else "rgb24"
     )
-    encoder.thread_count = 1
+    encoder.thread_count = min(max(2, os.cpu_count() or 4), 16)
     encoder.options = {"compression_level": str(compression)}
     frame = frame.reformat(format=encoder.pix_fmt, src_color_range=2, dst_color_range=2)
     data = b"".join(bytes(p) for p in (*encoder.encode(frame), *encoder.encode(None)))
@@ -607,7 +608,7 @@ def save_frame_records(
                 output = cast(Any, opened)
                 stream = output.add_stream("gif", rate=rate)
                 stream.width, stream.height, stream.pix_fmt = width, height, "pal8"
-                stream.codec_context.thread_count = 1
+                stream.codec_context.thread_count = min(max(2, os.cpu_count() or 4), 16)
                 stream.codec_context.time_base = Fraction(1, 100)
                 output.metadata["comment"] = tags
                 for timestamp, duration, frame in frames:

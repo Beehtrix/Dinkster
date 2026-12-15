@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import struct
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from fractions import Fraction
 from typing import Any, Protocol, cast, runtime_checkable
@@ -123,6 +125,19 @@ def source_video(reference: Mapping[str, object]) -> dict[str, object]:
     return coerce_video(_unpack_video(reference["video"], [], set(), [0, 0]))
 
 
+_VERIFIED_PROBES: OrderedDict[str, bytes] = OrderedDict()
+_VERIFIED_PROBES_LOCK = threading.Lock()
+_VERIFIED_PROBES_LIMIT = 512
+
+
+def _remember_verified_probe(identity: str, facts_json: bytes) -> None:
+    with _VERIFIED_PROBES_LOCK:
+        _VERIFIED_PROBES[identity] = facts_json
+        _VERIFIED_PROBES.move_to_end(identity)
+        while len(_VERIFIED_PROBES) > _VERIFIED_PROBES_LIMIT:
+            _VERIFIED_PROBES.popitem(last=False)
+
+
 def video_from_source(source: bytes | VideoAssetSource) -> dict[str, object]:
     """Admit media once; descendants retain this probe without reopening the source."""
     if not isinstance(source, bytes):
@@ -139,6 +154,8 @@ class _SourceProbe(dict[str, object]):
         super().__init__(facts)
         self._identity = self._source_identity(source) if source is not None else None
         self._facts = _json(facts)
+        if self._identity is not None:
+            _remember_verified_probe(self._identity, self._facts)
 
     @staticmethod
     def _source_identity(source: bytes | VideoAssetSource) -> str:
@@ -149,7 +166,18 @@ class _SourceProbe(dict[str, object]):
         facts = _json(self)
         if self._identity == identity and self._facts == facts:
             return
-        if _json(probe_video(source)) != facts:
+        with _VERIFIED_PROBES_LOCK:
+            cached_facts = _VERIFIED_PROBES.get(identity)
+            if cached_facts is not None:
+                _VERIFIED_PROBES.move_to_end(identity)
+        if cached_facts is not None:
+            if cached_facts != facts:
+                raise ValueError("VIDEO probe does not match source bytes")
+            self._identity, self._facts = identity, facts
+            return
+        actual_facts = _json(probe_video(source))
+        _remember_verified_probe(identity, actual_facts)
+        if actual_facts != facts:
             raise ValueError("VIDEO probe does not match source bytes")
         self._identity, self._facts = identity, facts
 

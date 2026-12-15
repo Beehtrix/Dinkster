@@ -244,8 +244,10 @@ class LazyWorker:
     async def _finish_close(self) -> None:
         self._closed = True
         if self._activation is not None:
+            if not self._activation.done():
+                self._activation.cancel()
             try:
-                await asyncio.shield(self._activation)
+                await self._activation
             except BaseException:
                 pass
         if self._owns_worker:

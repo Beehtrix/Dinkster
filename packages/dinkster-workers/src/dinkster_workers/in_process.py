@@ -255,6 +255,7 @@ class InProcessWorker:
         registered_types: tuple[str, ...] = (),
         saved_preview_vault: AssetVault | None = None,
         reservations: ReservationService | None = None,
+        schemas: Mapping[str, NodeSchema] | None = None,
     ) -> None:
         self._node_types = dict(node_types)
         self._reservations = reservations
@@ -294,10 +295,13 @@ class InProcessWorker:
             if name in self._memory_consumers:
                 raise ValueError(f"reserved resident consumer name: {name}")
             self._memory_consumers[name] = table
-        with self._pack_context():
-            self._schemas: dict[str, NodeSchema] = {
-                node_type: cls.schema() for node_type, cls in self._node_types.items()
-            }
+        if schemas is not None:
+            self._schemas: dict[str, NodeSchema] = dict(schemas)
+        else:
+            with self._pack_context():
+                self._schemas = {
+                    node_type: cls.schema() for node_type, cls in self._node_types.items()
+                }
 
     @property
     def schemas(self) -> Mapping[str, NodeSchema]:
@@ -310,6 +314,10 @@ class InProcessWorker:
     @property
     def lazy_choice_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._lazy_choices))
+
+    @property
+    def lazy_choices(self) -> Mapping[str, Callable[[], Sequence[str]]]:
+        return MappingProxyType(self._lazy_choices)
 
     async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
         """Run the pack's lazy choice provider for ``choice_id`` and return

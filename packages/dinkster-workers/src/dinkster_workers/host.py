@@ -618,6 +618,7 @@ def load_pack(
                     for dependency in manifest.dependencies
                 )
             ),
+            schemas=default_schemas,
         )
         arm_workers: dict[str, InProcessWorker] = {}
         declared_arms = dict(manifest.arms)
@@ -642,6 +643,7 @@ def load_pack(
                         f"entry '{manifest.arm_nodes_entry}' arm {arm!r} node types "
                         "must exactly match [pack.arms]"
                     )
+                arm_schemas: dict[str, NodeSchema] = {}
                 for node_type, cls in node_types.items():
                     default_schema = default_schemas.get(node_type)
                     if default_schema is None:
@@ -649,12 +651,14 @@ def load_pack(
                             f"arm {arm!r} node type {node_type!r} is absent from "
                             f"the default nodes entry '{manifest.nodes_entry}'"
                         )
-                    arm_signature = schema_signature(cls.schema())
+                    built_arm_schema = cls.schema()
+                    arm_signature = schema_signature(built_arm_schema)
                     if arm_signature != schema_signature(default_schema):
                         raise ManifestError(
                             f"arm {arm!r} node type {node_type!r} does not match "
                             "the default body's schema signature"
                         )
+                    arm_schemas[node_type] = built_arm_schema
                 arm_workers[arm] = InProcessWorker(
                     node_types,
                     registry,
@@ -664,6 +668,7 @@ def load_pack(
                     attention_capabilities=attention_capabilities,
                     attention_route_token=attention_route_token,
                     attention_runtime=attention_runtime,
+                    schemas=arm_schemas,
                 )
     return worker, registry, node_classes, arm_workers
 
@@ -938,7 +943,7 @@ async def serve(
 ) -> None:
     manifest = load_manifest(Path(manifest_path), part=part)
     add_pack_root_to_import_path(manifest, sys.path)
-    worker, registry, node_classes, arm_workers = load_pack(
+    worker, registry, _node_classes, arm_workers = load_pack(
         manifest, type_providers=type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
     )
     with use_declared_asset_pack(manifest.name):
@@ -947,11 +952,11 @@ async def serve(
         telemetry = load_telemetry(manifest)
         schema_reload = load_schema_reload(manifest)
         source_staging = load_source_staging(manifest)
-        choices = load_choices(manifest)
+        choices = LoadedChoices(dict(worker.combo_choices), dict(worker.lazy_choices))
         skips = load_skips(manifest)
         extension_contributions = load_extension_contributions(manifest)
         workgroup_handler = load_workgroup_handler(manifest)
-        schemas = build_schemas(node_classes)
+        schemas = dict(worker.schemas)
     codec = ValueCodec(registry, shm_threshold=shm_threshold, use_shm=use_shm)
     reader, writer = await connect_endpoint(endpoint)
     with use_declared_asset_pack(manifest.name):
@@ -1008,11 +1013,13 @@ async def serve_many(
                     load_telemetry(manifest),
                     load_schema_reload(manifest),
                     load_source_staging(manifest),
-                    load_choices(manifest),
+                    LoadedChoices(
+                        dict(pack_load[0].combo_choices), dict(pack_load[0].lazy_choices)
+                    ),
                     load_skips(manifest),
                     load_extension_contributions(manifest),
                     load_workgroup_handler(manifest),
-                    build_schemas(pack_load[2]),
+                    dict(pack_load[0].schemas),
                 )
             )
 

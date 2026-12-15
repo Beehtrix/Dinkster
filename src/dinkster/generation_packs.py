@@ -225,6 +225,7 @@ def load_generation_packs(
     *,
     selection: Mapping[str, object] | None = None,
     staging_root: Path | None = None,
+    sandbox_packs: bool = True,
 ) -> tuple[str, tuple[PackSpec, ...]]:
     """Read the selected variant and admitted sources from this generation only."""
     if not generation.is_absolute():
@@ -251,6 +252,7 @@ def load_generation_packs(
         local_build=record.get("source") == "local",
         selection=selection,
         staging_root=staging_root,
+        sandbox_packs=sandbox_packs,
     )
     return variant, specs
 
@@ -262,6 +264,7 @@ def generation_pack_specs(
     local_build: bool = False,
     selection: Mapping[str, object] | None = None,
     staging_root: Path | None = None,
+    sandbox_packs: bool = True,
 ) -> tuple[PackSpec, ...]:
     """Select verified admitted sources and their already-provisioned interpreters."""
     if not generation.is_absolute():
@@ -519,7 +522,7 @@ def generation_pack_specs(
                     python=None if spec.in_process else str(python),
                 )
             )
-    grouped = _group_first_party_packs(generation, expanded.copy())
+    grouped = _group_first_party_packs(generation, expanded.copy(), sandbox_packs=sandbox_packs)
     if selection is None:
         return grouped
     from dinkster_supervisor.environment_packs import read_pack_selection
@@ -863,6 +866,7 @@ def _group_first_party_packs(
     *,
     isolated: tuple[str, ...] | None = None,
     resolve_dependencies: bool = False,
+    sandbox_packs: bool = True,
 ) -> tuple[PackSpec, ...]:
     recorded = generation / "inference-process.json"
     record = generation / "build.json"
@@ -943,8 +947,8 @@ def _group_first_party_packs(
             raise CompositionError("recorded inference environment must name a member")
         else:
             python = specs[names[environment]].python
-        indices = tuple(names[name] for name in members)
-        for index in indices:
+        indices_list = [names[name] for name in members]
+        for index in indices_list:
             spec = specs[index]
             manifest = load_manifest(spec.manifest, part=spec.part)
             if (
@@ -952,12 +956,78 @@ def _group_first_party_packs(
                 or manifest.name in excluded
                 or spec.asset_vault_write
                 or manifest.sandbox.network
-                or manifest.sandbox.writable_mounts
+                or (sandbox_packs and manifest.sandbox.writable_mounts)
             ):
                 raise CompositionError(
                     f"recorded inference member {manifest.execution_id!r} requires isolated hosting"
                 )
-        return _group_members(specs, indices, python)
+        if not sandbox_packs and python is not None:
+            shared_packages: dict[str, tuple[str, frozenset[str]]] | None = None
+            shared_lock_path = (
+                generation / "inference/shared-inference/pack-lock.json"
+                if dedicated
+                else (
+                    generation / "packs" / str(environment) / "pack-lock.json"
+                    if isinstance(environment, str)
+                    else None
+                )
+            )
+            if shared_lock_path is not None and shared_lock_path.is_file():
+                shared_packages = {
+                    pkg.name: (pkg.version, frozenset(w.sha256 for w in pkg.wheels))
+                    for pkg in PackLock.read(shared_lock_path).packages
+                }
+                base_wheels = generation / "installed-wheels.json"
+                if base_wheels.is_file():
+                    for row in json.loads(base_wheels.read_text(encoding="utf-8")).get(
+                        "wheels", ()
+                    ):
+                        if isinstance(row, dict) and isinstance(row.get("name"), str):
+                            pkg_name = canonical_name(row["name"])
+                            if pkg_name not in shared_packages and isinstance(
+                                row.get("version"), str
+                            ):
+                                shared_packages[pkg_name] = (
+                                    row["version"],
+                                    frozenset([row["sha256"]])
+                                    if isinstance(row.get("sha256"), str)
+                                    else frozenset(),
+                                )
+            if shared_packages is not None:
+                for index, spec in enumerate(specs):
+                    if index in indices_list or not spec.trust_reserved or spec.part is not None:
+                        continue
+                    manifest = load_manifest(spec.manifest, part=spec.part)
+                    if (
+                        manifest.parts
+                        or spec.in_process
+                        or spec.asset_vault_write
+                        or manifest.name in excluded
+                        or manifest.sandbox.network
+                        or not manifest.sandbox.writable_mounts
+                    ):
+                        continue
+                    candidate_lock_path = generation / "packs" / manifest.name / "pack-lock.json"
+                    if not candidate_lock_path.is_file():
+                        continue
+                    candidate_packages = {
+                        pkg.name: (pkg.version, frozenset(w.sha256 for w in pkg.wheels))
+                        for pkg in PackLock.read(candidate_lock_path).packages
+                    }
+                    if all(
+                        pkg_name in shared_packages
+                        and (
+                            shared_packages[pkg_name] == pkg_meta
+                            or (
+                                not shared_packages[pkg_name][1]
+                                and shared_packages[pkg_name][0] == pkg_meta[0]
+                            )
+                        )
+                        for pkg_name, pkg_meta in candidate_packages.items()
+                    ):
+                        specs[index] = replace(specs[index], node_unavailability={})
+                        indices_list.append(index)
+        return _group_members(specs, tuple(indices_list), python)
     # A shared worker must use one real, already-provisioned environment,
     # not a PYTHONPATH overlay of incompatible private site-packages.
     candidates = [
@@ -970,7 +1040,10 @@ def _group_first_party_packs(
         and not spec.asset_vault_write
         and load_manifest(spec.manifest, part=spec.part).name not in excluded
         and not load_manifest(spec.manifest, part=spec.part).sandbox.network
-        and not load_manifest(spec.manifest, part=spec.part).sandbox.writable_mounts
+        and (
+            not sandbox_packs
+            or not load_manifest(spec.manifest, part=spec.part).sandbox.writable_mounts
+        )
     ]
     if resolve_dependencies and candidates:
         return _group_members(specs, tuple(candidates), specs[candidates[0]].python)

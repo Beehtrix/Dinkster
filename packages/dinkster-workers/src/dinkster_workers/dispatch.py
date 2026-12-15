@@ -23,6 +23,7 @@ resolver must answer from the CURRENT session, never a remembered one.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import cast
@@ -164,10 +165,13 @@ class DispatchWorker:
     async def prepare(self, node_types: Sequence[str]) -> None:
         # Every arm must be ready: prepare() runs before any per-node
         # selection exists, and residency can pin an invocation to any arm.
-        for name, worker in self._arms.items():
-            if self._check_arm is not None:
+        if self._check_arm is not None:
+            for name in self._arms:
                 self._check_arm(name)
-            await worker.prepare(node_types)
+        if len(self._arms) == 1:
+            await next(iter(self._arms.values())).prepare(node_types)
+        else:
+            await asyncio.gather(*(worker.prepare(node_types) for worker in self._arms.values()))
 
     def _error(self, invocation: Invocation, message: str) -> InvocationResult:
         return InvocationResult(

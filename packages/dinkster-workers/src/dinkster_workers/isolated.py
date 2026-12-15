@@ -498,13 +498,18 @@ class IsolatedWorker:
 
     async def _close(self) -> None:
         if self._proc is not None:
-            if self._session.alive:
+            was_alive = self._session.alive
+            if was_alive:
                 with contextlib.suppress(Exception):
                     await self._session.send({"type": "shutdown"}, [])
             if self._proc.returncode is None:
-                try:
-                    await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
-                except TimeoutError:
+                if was_alive:
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
+                    except TimeoutError:
+                        self._proc.kill()
+                        await self._proc.wait()
+                else:
                     self._proc.kill()
                     await self._proc.wait()
             self._session.process_died()
@@ -941,10 +946,13 @@ class GroupIsolatedWorker:
                 with contextlib.suppress(Exception):
                     await session.send({"type": "shutdown"}, [])
 
-        await asyncio.gather(*(shutdown(session) for session in self._sessions))
+        any_alive = any(session.alive for session in self._sessions)
+        if any_alive:
+            await asyncio.gather(*(shutdown(session) for session in self._sessions))
         if self._proc is not None and self._proc.returncode is None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
+            if any_alive:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
             if self._proc.returncode is None:
                 self._proc.kill()
                 await self._proc.wait()

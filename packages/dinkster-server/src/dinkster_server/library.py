@@ -116,7 +116,7 @@ from dinkster_assets import (
     open_verified,
     parse_latent_asset,
 )
-from dinkster_assets.model import LocalAssetResolver
+from dinkster_assets.model import AssetResolution, LocalAssetResolver, RecordedAssetResolver
 from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
@@ -329,22 +329,36 @@ class ServerLibrary:
     def import_mount_for(self, project: str) -> str:
         return self.import_mount(project) if callable(self.import_mount) else self.import_mount
 
+    def locate_resolution(self, digest: str) -> AssetResolution | None:
+        resolution = self.stored_assets.resolve_asset(digest)
+        if resolution is not None:
+            return resolution
+        if self.resolver is not None:
+            if isinstance(self.resolver, RecordedAssetResolver):
+                return self.resolver.resolve_asset(digest)
+            if (resolved_path := self.resolver.resolve(digest)) is not None:
+                return AssetResolution(resolved_path)
+        return None
+
     def locate(self, digest: str) -> Path | None:
         """Locate byte GETs and metadata through the host's read fallback.
 
         Preflight and availability use asset_available to exclude acquisition.
         """
-        path = self.stored_assets.resolve(digest)
-        if path is None and self.resolver is not None:
-            path = self.resolver.resolve(digest)
-        return path
+        resolution = self.locate_resolution(digest)
+        return resolution.path if resolution is not None else None
 
     def metadata(self, digest: str) -> dict[str, object] | None:
         """Read retained source facts after the caller has authorized the digest."""
-        path = self.locate(digest)
-        if path is None:
+        resolution = self.locate_resolution(digest)
+        if resolution is None:
             return None
-        return probe_cached(path, digest, self.vault.root / "metadata")
+        return probe_cached(
+            resolution.path,
+            digest,
+            self.vault.root / "metadata",
+            record=resolution.verification,
+        )
 
     def asset_need(self, digest: str) -> AssetNeed | None:
         """Look up distribution metadata without making it an execution requirement."""
