@@ -15,6 +15,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import weakref
 from collections.abc import Mapping
 from dataclasses import replace
@@ -1927,6 +1928,110 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
                 assert set(composer.composition.packs) == {"multipart"}
                 assert "multipart.main_value" in composer.composition._registry.type_owners()
                 assert "multipart.plain_value" not in composer.composition._registry.type_owners()
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("hosting", ["isolated", "group"])
+def test_killed_catalog_worker_starts_again_for_the_next_run(tmp_path: Path, hosting: str) -> None:
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    broken = tmp_path / "broken"
+    module = "respawn_" + hosting
+    (pack / f"{module}.py").write_text(
+        "import os\n"
+        "from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr\n"
+        "if os.path.exists(os.environ['RESPAWN_BROKEN']):\n"
+        "    raise RuntimeError('respawn pack refuses to import')\n"
+        "INT = TypeExpr.concrete('INT')\n"
+        "class Main(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.main',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "    @classmethod\n"
+        "    def execute(cls, run): return cls.outputs(pid=os.getpid())\n"
+        "class Plain(Main):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.plain',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "MAIN = (Main,)\nPLAIN = (Plain,)\n",
+        encoding="ascii",
+    )
+    manifest = pack / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname="respawn"\npublisher="example"\nnamespaces=["respawn"]\n'
+        f'[pack.entry]\nnodes="{module}:MAIN"\n'
+        f'[[pack.parts]]\nname="plain"\n[pack.parts.entry]\nnodes="{module}:PLAIN"\n',
+        encoding="ascii",
+    )
+    environment = {"PYTHONPATH": str(pack), "RESPAWN_BROKEN": str(broken)}
+    for part in (None, "plain"):
+        assert prepare_catalog(manifest, part=part, environment=environment).ok
+    grouped = hosting == "group"
+    specs = tuple(
+        PackSpec(
+            manifest,
+            part=part,
+            env=environment,
+            require_catalog=True,
+            worker_group="respawn" if grouped else None,
+            group_manifests=(manifest, manifest) if grouped else (),
+            group_parts=(None, "plain") if grouped else (),
+        )
+        for part in (None, "plain")
+    )
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        try:
+            for spec in composer.order_pack_entries(specs):
+                await composer.add_pack(spec)
+            engine = composer.composition.make_engine(lambda _event: None)
+
+            async def run(number: int) -> tuple[int, int]:
+                result = await engine.run(
+                    Graph(
+                        nodes={
+                            "main": GraphNode("respawn.main", {"run": number}),
+                            "plain": GraphNode("respawn.plain", {"run": number}),
+                        }
+                    ),
+                    ["main", "plain"],
+                )
+                return (
+                    cast("int", result.outputs["main"]["pid"].resolve()),
+                    cast("int", result.outputs["plain"]["pid"].resolve()),
+                )
+
+            async def kill(pid: int) -> None:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                dead = composer._records["respawn"].worker
+                async with asyncio.timeout(10):
+                    while dead.alive:
+                        await asyncio.sleep(0.01)
+
+            main_pid, plain_pid = await run(1)
+            assert (main_pid == plain_pid) == grouped
+            await kill(main_pid)
+            restarted_main, restarted_plain = await run(2)
+            assert restarted_main not in (main_pid, os.getpid())
+            # One replacement process for the group; an unrelated pack keeps its process.
+            assert restarted_plain == (restarted_main if grouped else plain_pid)
+
+            broken.touch()
+            await kill(restarted_main)
+            with pytest.raises(
+                ExecutionError, match="'respawn' failed to start: exited with code 1"
+            ):
+                await run(3)
+            broken.unlink()
+            recovered_main, recovered_plain = await run(4)
+            assert recovered_main not in (main_pid, restarted_main)
+            assert recovered_plain == (recovered_main if grouped else plain_pid)
         finally:
             await composer.close()
 

@@ -3056,6 +3056,34 @@ class ServingComposer:
             self._sandbox_capability = detect_bubblewrap()
         return BubblewrapLauncher(policy, capability=self._sandbox_capability)
 
+    def _group_worker(self, spec: PackSpec) -> GroupIsolatedWorker:
+        assert spec.worker_group is not None
+        manifests = _group_manifests(spec)
+        env = self._worker_environment(spec, manifests)
+        return GroupIsolatedWorker(
+            spec.worker_group,
+            spec.group_manifests,
+            self.composition._registry,
+            parts=spec.group_parts,
+            python=spec.python,
+            extra_env=env,
+            scratch_root=self._worker_temporary_root,
+            saved_preview_vault=self._saved_preview_vault,
+            launcher=self._sandbox_launcher(spec, manifests, env),
+            aimdo_arm=spec.aimdo,
+            vram_budgets=spec.vram_budgets,
+            reserve_vram=spec.reserve_vram,
+            comfy_args=spec.comfy_args,
+            start_timeout=spec.start_timeout,
+            on_diagnostic=self._diagnostic_listener,
+            governor=self._governor,
+            release_guard=self._release_guard(),
+            reservations=self._reservations,
+            telemetry=self._telemetry,
+            headroom_mirror=self._headroom_mirror,
+            on_schema_reload=self._schema_reload_requested,
+        )
+
     def _catalog_group_worker(
         self,
         group_name: str,
@@ -3063,9 +3091,20 @@ class ServingComposer:
         manifest: PackManifest,
         catalog: PackCatalog,
     ) -> LazyWorker:
-        worker = owner.members[manifest.execution_id]
+        def current_owner() -> GroupIsolatedWorker:
+            # A replaced group is current only for members this composer still serves.
+            record = self._records.get(manifest.execution_id)
+            if record is not None and record.worker is lazy:
+                return self._group_owners.get(group_name, owner)
+            return owner
 
-        async def activate_group() -> None:
+        def check_replaceable(current: GroupIsolatedWorker) -> None:
+            if self.composition._close_task is not None or current._close_task is not None:
+                raise CompositionError(f"worker group {group_name!r} is closed")
+            if self._group_owners.get(group_name) is not current:
+                raise CompositionError(f"worker group {group_name!r} was replaced")
+
+        async def activate_group(current: GroupIsolatedWorker, replace_dead: bool) -> None:
             members = [
                 record
                 for record in self._records.values()
@@ -3074,25 +3113,46 @@ class ServingComposer:
             for member in members:
                 self._check_worker_execution(member.worker)
                 member.worker.validate_source()
+            # Group processes are single-use: a group that died after starting
+            # is replaced by a fresh one whose sessions every member adopts.
+            target = self._group_worker(members[0].spec) if replace_dead else current
             try:
-                await owner.start()
+                await target.start()
+                if replace_dead:
+                    check_replaceable(current)
                 for member in members:
-                    live = owner.members[member.manifest.execution_id]
+                    live = target.members[member.manifest.execution_id]
                     self._validate_body_arms(member.manifest, live)
                     member.worker.adopt(live)
             except BaseException:
-                await owner.close()
+                await target.close()
                 raise
+            if not replace_dead:
+                return
+            for member in members:
+                self._track_security_worker(member.spec, member.worker, target)
+            self._group_owners[group_name] = target
+            self.composition._isolated.append(target)
+            self.composition._isolated.remove(current)
+            self._group_activations[target] = self._group_activations.pop(current)
+            await current.close()
 
         async def start_execution() -> Any:
+            current = current_owner()
+            worker = current.members[manifest.execution_id]
             if not worker.alive:
-                if owner._close_task is not None:
+                if current._close_task is not None:
                     raise CompositionError(f"worker group {group_name!r} is closed")
-                task = self._group_activations.get(owner)
-                if task is None:
-                    task = asyncio.create_task(activate_group())
-                    self._group_activations[owner] = task
+                task = self._group_activations.get(current)
+                if task is None or task.done():
+                    # A finished activation means this group already started once.
+                    replace_dead = task is not None
+                    if replace_dead:
+                        check_replaceable(current)
+                    task = asyncio.create_task(activate_group(current, replace_dead))
+                    self._group_activations[current] = task
                 await asyncio.shield(task)
+                worker = current_owner().members[manifest.execution_id]
             self._validate_body_arms(manifest, worker)
             return worker
 
@@ -3109,22 +3169,38 @@ class ServingComposer:
         return lazy
 
     def _catalog_worker(
-        self, worker: Any, manifest: PackManifest, catalog: PackCatalog | None, spec: PackSpec
+        self,
+        make_worker: Callable[[], IsolatedWorker],
+        manifest: PackManifest,
+        catalog: PackCatalog | None,
+        spec: PackSpec,
     ) -> Any:
+        worker = make_worker()
         if catalog is None or (
             manifest.node_source == "remote-gateway-catalog" and not self._runtime_offline
         ):
             return worker
+        started = False
 
         async def activate() -> Any:
+            nonlocal worker, started
             if self._runtime_offline and manifest.node_source == "remote-gateway-catalog":
                 raise CompositionError(
                     "Partner execution is disabled by offline runtime policy; "
                     "stop the engine and select network online to enable it"
                 )
+            if started:
+                # Workers are single-use: replace the one whose process died.
+                await worker.close()
+                worker = make_worker()
+                self._track_security_worker(spec, lazy, worker)
+            started = True
             await worker.start()
             self._validate_body_arms(manifest, worker)
             return worker
+
+        async def close() -> None:
+            await worker.close()
 
         def declarations_changed() -> None:
             assert self._on_schema_reload is not None
@@ -3134,7 +3210,7 @@ class ServingComposer:
             manifest,
             catalog,
             activate,
-            worker.close,
+            close,
             declarations_changed
             if manifest.schema_reload_entry is not None and self._on_schema_reload is not None
             else None,
@@ -3189,14 +3265,15 @@ class ServingComposer:
         )
         if not selected_cuda_indices:
             worker_env = self._worker_environment(spec, (manifest,))
-            worker = IsolatedWorker(
+            make_worker = partial(
+                IsolatedWorker,
                 manifest.path,
                 registry,
                 extra_env=worker_env,
                 launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
                 **worker_kwargs,
             )
-            worker = self._catalog_worker(worker, manifest, catalog, spec)
+            worker = self._catalog_worker(make_worker, manifest, catalog, spec)
             self._track_security_worker(spec, worker)
             return worker
 
@@ -3234,7 +3311,8 @@ class ServingComposer:
                 }
                 if spec.single_job_cuda_indices:
                     lane_env["DINKSTER_SINGLE_JOB_RANK"] = str(rank)
-                lane = IsolatedWorker(
+                make_lane = partial(
+                    IsolatedWorker,
                     manifest.path,
                     registry,
                     extra_env=lane_env,
@@ -3243,7 +3321,9 @@ class ServingComposer:
                     **worker_kwargs,
                 )
                 lanes.append(
-                    _ReplicaLane(cuda_index, self._catalog_worker(lane, manifest, catalog, spec))
+                    _ReplicaLane(
+                        cuda_index, self._catalog_worker(make_lane, manifest, catalog, spec)
+                    )
                 )
             return tuple(lanes)
 
@@ -3919,6 +3999,7 @@ class ServingComposer:
         vision_provider_nodes: Collection[str] | None = None,
         generation_provider_routes: Mapping[tuple[str, str], str] | None = None,
         generation_provider_nodes: Collection[str] | None = None,
+        started: bool = False,
     ) -> ExecutionSelection | None:
         all_arms = (self._topology if topology is None else topology).get(node_type)
         if all_arms is None:
@@ -4146,7 +4227,12 @@ class ServingComposer:
                 f"execution policy selected unknown arm {target!r} for {node_type!r}"
             )
         self._check_worker_execution(arm.execution_worker)
-        if arm.name in cold_arms:
+        live = isinstance(arm.domain.worker, GroupMemberWorker) or (
+            arm.domain.worker.alive and arm.instance_token() is not None
+        )
+        died = isinstance(arm.execution_worker, LazyWorker) and arm.execution_worker.died
+        if arm.name in cold_arms or (died and not live and not started):
+            # A worker whose process died starts again here, once per planning call.
             await arm.execution_worker.ensure_started()
             # Re-select with live capability evidence so policy cache identities
             # and fallback decisions never use a catalog as runtime authority.
@@ -4166,12 +4252,11 @@ class ServingComposer:
                 vision_provider_nodes=vision_provider_nodes,
                 generation_provider_routes=generation_provider_routes,
                 generation_provider_nodes=generation_provider_nodes,
+                started=True,
             )
         if isinstance(arm.execution_worker, (LazyWorker, _ReplicaWorkerPool)):
             arm.execution_worker.validate_schema(node_type)
-        if not isinstance(arm.domain.worker, GroupMemberWorker) and (
-            not arm.domain.worker.alive or arm.instance_token() is None
-        ):
+        if not live:
             raise RuntimeError(f"dispatch arm {arm.name!r} for {node_type!r} is not live")
         resolved_single_job: SingleJobMultiGpuConfig | None = None
         if isinstance(arm.execution_worker, _SingleJobWorkerPool):
@@ -6001,31 +6086,7 @@ class ServingComposer:
         if group_owner is not None:
             worker = group_owner.members[manifest.execution_id]
         elif spec.worker_group is not None:
-            group_manifests = _group_manifests(spec)
-            group_env = self._worker_environment(spec, group_manifests)
-            group_owner = GroupIsolatedWorker(
-                spec.worker_group,
-                spec.group_manifests,
-                composition._registry,
-                parts=spec.group_parts,
-                python=spec.python,
-                extra_env=group_env,
-                scratch_root=self._worker_temporary_root,
-                saved_preview_vault=self._saved_preview_vault,
-                launcher=self._sandbox_launcher(spec, group_manifests, group_env),
-                aimdo_arm=spec.aimdo,
-                vram_budgets=spec.vram_budgets,
-                reserve_vram=spec.reserve_vram,
-                comfy_args=spec.comfy_args,
-                start_timeout=spec.start_timeout,
-                on_diagnostic=self._diagnostic_listener,
-                governor=self._governor,
-                release_guard=self._release_guard(),
-                reservations=self._reservations,
-                telemetry=self._telemetry,
-                headroom_mirror=self._headroom_mirror,
-                on_schema_reload=self._schema_reload_requested,
-            )
+            group_owner = self._group_worker(spec)
             worker = group_owner.members[manifest.execution_id]
             group_new = True
             composition._isolated.append(group_owner)  # type: ignore[arg-type]
@@ -7446,7 +7507,6 @@ class ServingComposer:
             raise CompositionError(
                 f"worker group {group_name!r} members have incompatible launch contracts"
             )
-        manifest_paths = replacement.group_manifests
         manifests = _group_manifests(replacement)
         manifest_by_name = {manifest.execution_id: manifest for manifest in manifests}
         selected_ids = {manifest.execution_id for manifest in manifests}
@@ -7478,30 +7538,7 @@ class ServingComposer:
                         f"{manifest.name}: schema catalog is missing or stale; rerun doctor"
                     )
                 catalogs[manifest.execution_id] = catalog
-        group_env = self._worker_environment(replacement, manifests)
-        owner = GroupIsolatedWorker(
-            group_name,
-            manifest_paths,
-            self.composition._registry,
-            parts=replacement.group_parts,
-            python=replacement.python,
-            extra_env=group_env,
-            scratch_root=self._worker_temporary_root,
-            saved_preview_vault=self._saved_preview_vault,
-            launcher=self._sandbox_launcher(replacement, manifests, group_env),
-            aimdo_arm=replacement.aimdo,
-            vram_budgets=replacement.vram_budgets,
-            reserve_vram=replacement.reserve_vram,
-            comfy_args=replacement.comfy_args,
-            start_timeout=replacement.start_timeout,
-            on_diagnostic=self._diagnostic_listener,
-            governor=self._governor,
-            release_guard=self._release_guard(),
-            reservations=self._reservations,
-            telemetry=self._telemetry,
-            headroom_mirror=self._headroom_mirror,
-            on_schema_reload=self._schema_reload_requested,
-        )
+        owner = self._group_worker(replacement)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
@@ -7801,6 +7838,8 @@ class ServingComposer:
         self.composition._registry.replace_from(staged_registry)
         self.composition.generation = staged_generation
         self._topology = topology
+        # Planning may have replaced a dead group while this reload started.
+        old_owner = self._group_owners[group_name]
         self._group_owners[group_name] = owner
         self._group_contracts[group_name] = next(iter(contract_values))
         self.composition._isolated.append(owner)

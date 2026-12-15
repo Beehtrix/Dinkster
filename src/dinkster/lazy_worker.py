@@ -103,6 +103,17 @@ class LazyWorker:
         return not self._closed and self._worker is not None and self._worker.alive
 
     @property
+    def died(self) -> bool:
+        """Whether the adopted worker this wrapper owns stopped serving;
+        the next ensure_started() starts a replacement."""
+        return (
+            not self._closed
+            and self._owns_worker
+            and self._worker is not None
+            and not self._worker.alive
+        )
+
+    @property
     def secret_execution_available(self) -> bool | None:
         if self._worker is None:
             return self._secret_execution_available
@@ -187,9 +198,11 @@ class LazyWorker:
             self._check_execution()
         if self._closed:
             raise RuntimeError(f"pack {self.pack!r} is closed")
-        if self._worker is not None:
+        if self._worker is not None and not self.died:
             return self._worker
-        if self._activation is None:
+        # A failed first start stays failed. A worker that died after adoption
+        # gets one replacement attempt per call; concurrent callers share it.
+        if self._activation is None or (self.died and self._activation.done()):
             self._activation = asyncio.create_task(self._activate())
         return await asyncio.shield(self._activation)
 

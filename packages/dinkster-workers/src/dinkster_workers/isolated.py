@@ -903,8 +903,26 @@ class GroupIsolatedWorker:
                     on_network_denied=self._report_network_denied,
                 )
             )
-            connected = [listener.connected for listener in self._listeners]
-            pairs = await asyncio.wait_for(asyncio.gather(*connected), self._start_timeout)
+            connecting = asyncio.gather(*(listener.connected for listener in self._listeners))
+            exited = asyncio.ensure_future(self._proc.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {connecting, exited},
+                    timeout=self._start_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for waiter in (connecting, exited):
+                    if not waiter.done():
+                        waiter.cancel()
+            if connecting not in done:
+                detail = (
+                    f"exited with code {self._proc.returncode}"
+                    if exited in done
+                    else f"did not connect within {self._start_timeout}s"
+                )
+                raise RuntimeError(f"worker group {self.name!r} failed to start: {detail}")
+            pairs = connecting.result()
             await asyncio.wait_for(
                 asyncio.gather(
                     *(

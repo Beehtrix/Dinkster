@@ -671,7 +671,9 @@ are transport-neutral; sandboxing is a launcher ladder:
 
 - **Plain subprocess** (all platforms, the default): dependency isolation and
   crash containment. This is what most users need - pack A's numpy cannot break
-  pack B's.
+  pack B's. A catalog-backed worker (or process group) whose process dies is
+  started again when the next run plans one of its nodes; the catalog keeps the
+  replacement's declarations identical, so nothing is republished.
 - **bwrap on Linux**: deny-by-default read-only binds, GPU/network/env grants
   only by policy, private tmpfs. Two Dinkster choices: a requested sandbox never
   silently degrades to a plain subprocess (unavailable raises with
