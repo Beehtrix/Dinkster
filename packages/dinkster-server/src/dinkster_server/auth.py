@@ -31,6 +31,7 @@ from dinkster_library import LibraryClient, LibraryError
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
 from .federated_assets_v1 import ErrorResponseV1, ErrorV1, encode_error_response
+from .http_endpoints import endpoint_for
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -1022,7 +1023,8 @@ _CATALOG_PREFIXES = ("/api/nodes/replacements/", "/api/choices/", "/api/packs/",
 
 
 def required_capability(method: str, path: str) -> str | object | None:
-    """Map the existing HTTP route matrix onto the frozen vocabulary."""
+    """Map routes not yet declared through http_endpoints onto the frozen
+    vocabulary; a declared endpoint carries its own capability."""
     read = method in {"GET", "HEAD"}
     if read and (
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
@@ -1074,10 +1076,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "sessions:read" if read else "sessions:write"
     if path.startswith("/api/queue"):
         return "queue:control"
-    if path.startswith("/memory"):
-        return "memory:read"
-    if path.startswith("/cache"):
-        return "cache:read"
     if path.startswith("/api/install/activation"):
         return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
@@ -1248,9 +1246,13 @@ def install_auth(
         ):
             return web.json_response({"error": "delegation-session-required"}, status=403)
 
-        capability = (route_capabilities or {}).get(
-            (request.method, cast(str, canonical))
-        ) or required_capability(request.method, request.path)
+        endpoint = endpoint_for(request)
+        capability = (
+            endpoint.capability
+            if endpoint is not None
+            else (route_capabilities or {}).get((request.method, cast(str, canonical)))
+            or required_capability(request.method, request.path)
+        )
         principal = principal_for(request)
         if principal.authorization_error is not None:
             error: dict[str, object] = {"error": principal.authorization_error}

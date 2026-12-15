@@ -630,7 +630,7 @@ def test_missing_capability_is_403_for_every_route_family() -> None:
         ("GET", "/api/queue", "queue:control"),
         ("GET", "/api/queue/idle", "queue:control"),
         ("GET", "/memory/status", "memory:read"),
-        ("GET", "/cache/entry/key", "cache:read"),
+        ("POST", "/cache/trim", "cache:read"),
     )
 
     async def scenario() -> None:
@@ -3077,6 +3077,62 @@ def test_reserve_maps_governor_verdicts_to_507_and_503() -> None:
             await client.delete(f"/memory/reserve/{first['reservationId']}")
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_declared_routes_decode_requests_and_answer_one_error_shape() -> None:
+    async def scenario() -> None:
+        client = await make_governed_client(MemoryGovernor({"ram": 100}))
+        ungoverned = TestClient(TestServer(create_app(make_engine, SCHEMAS)))
+        await ungoverned.start_server()
+        try:
+            # Unknown fields from a newer peer are ignored, not rejected.
+            resp = await client.post(
+                "/memory/reserve", json={"device": "ram", "bytes": 10, "laterField": [1]}
+            )
+            assert resp.status == 201
+            lease_id = (await resp.json())["reservationId"]
+            resp = await client.get("/memory/status?details=1&laterField=x")
+            assert resp.status == 200
+            assert "consumerDetails" in await resp.json()
+
+            invalid = "invalid-request"
+            answers = (
+                (client.post("/memory/reserve", data="{"), 400, invalid),
+                (client.post("/memory/reserve", json=[]), 400, invalid),
+                (
+                    client.post("/memory/reserve", json={"device": "ram", "bytes": True}),
+                    400,
+                    invalid,
+                ),
+                (client.post("/memory/reserve", json={"device": "ram"}), 400, invalid),
+                (client.post("/memory/reserve", json={"device": "", "bytes": 1}), 400, invalid),
+                (client.get("/memory/status?details=yes"), 400, invalid),
+                (
+                    client.post("/memory/reset-peak", json={"device": "vram:cuda:9"}),
+                    404,
+                    "unknown-device",
+                ),
+                (client.post("/memory/reserve/missing/renew", json={}), 404, "unknown-reservation"),
+                (
+                    ungoverned.post("/memory/shed", json={"device": "ram", "bytes": 1}),
+                    409,
+                    "ungoverned",
+                ),
+            )
+            for request, status, code in answers:
+                resp = await request
+                assert resp.status == status, await resp.text()
+                body = await resp.json()
+                assert body["error"] == code and set(body) == {"error", "message"}, body
+                assert isinstance(body["message"], str) and body["message"]
+
+            # The path parameter reaches the handler decoded from the declared template.
+            assert (await client.delete(f"/memory/reserve/{lease_id}")).status == 204
+        finally:
+            await client.close()
+            await ungoverned.close()
 
     run_scenario(scenario())
 

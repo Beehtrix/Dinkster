@@ -1,0 +1,14 @@
+"""The engine's declared HTTP routes, one module per area.
+
+``ENGINE_ROUTES`` is the route catalog's source: tools/gen_http_routes.py
+writes it to dinkster_protocol/http_routes.json, which the frontend's
+client check reads. A group declared here but installed only under a
+condition (such as cache export) is still listed.
+"""
+
+from __future__ import annotations
+
+from ..http_endpoints import Routes
+from . import memory
+
+ENGINE_ROUTES: tuple[Routes, ...] = (memory.routes, memory.cache_exchange)

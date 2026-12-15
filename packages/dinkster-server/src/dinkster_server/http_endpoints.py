@@ -1,0 +1,330 @@
+"""Declared HTTP endpoints: the one way to add a route to the engine.
+
+An area module declares its routes on a ``Routes`` group; ``install_routes``
+registers them. A declaration owns the method and path template, the
+audience that calls it, the capability the auth middleware enforces, and
+dataclass models for path parameters, query, and JSON body. The seam decodes
+those models before the handler runs, so handlers never read
+``match_info``, ``request.query``, or the body themselves.
+
+Decoding rules, shared by path, query, and body:
+
+- Wire names are the camelCase form of the dataclass field names, and a path
+  template's ``{placeholders}`` are exactly the path model's wire names.
+- Field types are ``str``, ``int`` (never bool), ``float`` (int accepted),
+  ``bool``, ``list[str]``, or one of those ``| None``. Query values are
+  strings; a query bool is ``1``/``true`` or ``0``/``false``.
+- Unknown body and query fields are ignored, never rejected: peers and
+  clients on different versions talk to each other, and an added optional
+  field must not break an older server.
+- Absent or null optional fields take their default. Domain rules belong in
+  the model's ``__post_init__``; a ``ValueError`` there answers 400.
+
+Every error the seam or a handler produces has one shape::
+
+    {"error": "<kebab-code>", "message": "<sentence>", ...code-specific fields}
+
+which is also the shape the auth middleware answers in. Handlers raise
+``EndpointError``; a handler may still return any response for a successful
+or domain answer.
+
+``endpoint_for(request)`` gives any middleware the declaration behind the
+matched route, so per-principal access, quotas, and metering hook every
+declared route in one place; the auth middleware is the first such hook.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import types
+import typing
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from typing import Any, Literal, cast, get_args, get_origin
+
+from aiohttp import web
+from aiohttp.web_urldispatcher import ResourceRoute
+
+Audience = Literal["frontend", "peer", "operator", "supervisor", "worker", "external"]
+"""Who calls a route: the Dinkster frontend client, another engine, a person
+or script operating this engine, the supervisor process, a remote worker, or
+a third-party API client. Only ``frontend`` routes need a frontend client
+method; the cross-repository check enforces that."""
+
+Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+Handler = Callable[..., Awaitable[web.StreamResponse]]
+
+_PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
+_CAMEL = re.compile(r"_([a-z0-9])")
+
+
+class EndpointError(Exception):
+    """An error answer in the engine's one error shape."""
+
+    def __init__(self, status: int, code: str, message: str, **fields: object) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.fields = fields
+
+    def response(self) -> web.Response:
+        return web.json_response(
+            {"error": self.code, "message": self.message, **self.fields}, status=self.status
+        )
+
+
+def invalid_request(message: str) -> EndpointError:
+    return EndpointError(400, "invalid-request", message)
+
+
+@dataclasses.dataclass(frozen=True)
+class Endpoint:
+    area: str
+    name: str
+    method: Method
+    path: str
+    audience: frozenset[Audience]
+    capability: str
+    params: type | None
+    query: type | None
+    body: type | None
+    handler: Handler
+
+    def catalog_entry(self) -> dict[str, object]:
+        return {
+            "area": self.area,
+            "name": _wire(self.name),
+            "method": self.method,
+            "path": self.path,
+            "params": _PLACEHOLDER.findall(self.path),
+            "audience": sorted(self.audience),
+            "capability": self.capability,
+        }
+
+
+class Routes:
+    """One area's declared routes, registered together by ``install_routes``."""
+
+    def __init__(self, area: str) -> None:
+        self.area = area
+        self._endpoints: list[Endpoint] = []
+
+    def __iter__(self) -> Iterator[Endpoint]:
+        return iter(self._endpoints)
+
+    def route(
+        self,
+        method: Method,
+        path: str,
+        *,
+        audience: Iterable[Audience],
+        capability: str,
+        params: type | None = None,
+        query: type | None = None,
+        body: type | None = None,
+    ) -> Callable[[Handler], Handler]:
+        def declare(handler: Handler) -> Handler:
+            placeholders = _PLACEHOLDER.findall(path)
+            declared = [_wire(f.name) for f in _fields(params)] if params is not None else []
+            if sorted(placeholders) != sorted(declared):
+                raise TypeError(
+                    f"{method} {path}: path placeholders {placeholders} "
+                    f"must match the params model fields {declared}"
+                )
+            if body is not None and method in ("GET", "DELETE"):
+                raise TypeError(f"{method} {path}: {method} routes take no body")
+            for model in (params, query, body):
+                if model is not None:
+                    _fields(model)
+            endpoint = Endpoint(
+                area=self.area,
+                name=handler.__name__,
+                method=method,
+                path=path,
+                audience=frozenset(audience),
+                capability=capability,
+                params=params,
+                query=query,
+                body=body,
+                handler=handler,
+            )
+            if not endpoint.audience:
+                raise TypeError(f"{method} {path}: declare at least one audience")
+            self._endpoints.append(endpoint)
+            return handler
+
+        return declare
+
+    def get(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("GET", path, **kwargs)
+
+    def post(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("POST", path, **kwargs)
+
+    def put(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("PUT", path, **kwargs)
+
+    def patch(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("PATCH", path, **kwargs)
+
+    def delete(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("DELETE", path, **kwargs)
+
+
+ENDPOINTS_KEY: web.AppKey[dict[tuple[str, str], Endpoint]] = web.AppKey("dinkster_endpoints")
+
+
+def install_routes(app: web.Application, routes: Routes) -> None:
+    """Register every declared route of one group on ``app``."""
+    endpoints = app.setdefault(ENDPOINTS_KEY, {})
+    for endpoint in routes:
+        key = (endpoint.method, endpoint.path)
+        if key in endpoints:
+            raise ValueError(f"{endpoint.method} {endpoint.path} is declared twice")
+        endpoints[key] = endpoint
+        app.router.add_route(endpoint.method, endpoint.path, _dispatch(endpoint))
+        if endpoint.method == "GET":
+            app.router.add_route("HEAD", endpoint.path, _dispatch(endpoint))
+
+
+def endpoint_for(request: web.Request) -> Endpoint | None:
+    """The declaration behind the request's matched route, if it has one."""
+    route = request.match_info.route
+    endpoints = request.app.get(ENDPOINTS_KEY)
+    if endpoints is None or not isinstance(route, ResourceRoute) or route.resource is None:
+        return None
+    method = "GET" if route.method == "HEAD" else route.method
+    return endpoints.get((method, route.resource.canonical))
+
+
+def catalog(groups: Iterable[Routes]) -> list[dict[str, object]]:
+    """The route catalog entries for ``groups``, sorted by area and name."""
+    entries = [endpoint.catalog_entry() for group in groups for endpoint in group]
+    seen: set[tuple[object, object]] = set()
+    for entry in entries:
+        key = (entry["area"], entry["name"])
+        if key in seen:
+            raise ValueError(f"route {key[0]}.{key[1]} is declared twice")
+        seen.add(key)
+    return sorted(entries, key=lambda entry: (str(entry["area"]), str(entry["name"])))
+
+
+def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
+    async def dispatch(request: web.Request) -> web.StreamResponse:
+        try:
+            arguments: dict[str, object] = {}
+            if endpoint.params is not None:
+                arguments["params"] = _decode(endpoint.params, request.match_info, strings=True)
+            if endpoint.query is not None:
+                arguments["query"] = _decode(endpoint.query, request.query, strings=True)
+            if endpoint.body is not None:
+                arguments["body"] = _decode(endpoint.body, await _json_object(request))
+            return await endpoint.handler(request, **arguments)
+        except EndpointError as error:
+            return error.response()
+
+    return dispatch
+
+
+async def _json_object(request: web.Request) -> Mapping[str, object]:
+    try:
+        raw = cast(object, await request.json())
+    except json.JSONDecodeError as exc:
+        raise invalid_request(f"invalid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise invalid_request("request body must be an object")
+    return cast(dict[str, object], raw)
+
+
+def _wire(name: str) -> str:
+    return _CAMEL.sub(lambda match: match.group(1).upper(), name)
+
+
+def _fields(model: type) -> tuple[dataclasses.Field[Any], ...]:
+    if not dataclasses.is_dataclass(model):
+        raise TypeError(f"{model!r} must be a dataclass")
+    hints = typing.get_type_hints(model)
+    for field in dataclasses.fields(model):
+        _field_kind(hints[field.name], f"{model.__name__}.{field.name}")
+    return dataclasses.fields(model)
+
+
+def _field_kind(hint: object, where: str) -> tuple[type, bool]:
+    """The scalar or list type a field decodes to, and whether it is optional."""
+    optional = False
+    if isinstance(hint, types.UnionType) or get_origin(hint) is typing.Union:
+        options = [arg for arg in get_args(hint) if arg is not type(None)]
+        if len(options) != 1 or len(get_args(hint)) != 2:
+            raise TypeError(f"{where}: only 'T | None' unions are supported")
+        hint, optional = options[0], True
+    if any(hint is scalar for scalar in (str, int, float, bool)) or (
+        get_origin(hint) is list and get_args(hint) == (str,)
+    ):
+        return cast(type, hint), optional
+    raise TypeError(f"{where}: unsupported field type {hint!r}")
+
+
+def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) -> object:
+    hints = typing.get_type_hints(model)
+    values: dict[str, object] = {}
+    for field in dataclasses.fields(model):
+        wire = _wire(field.name)
+        kind, optional = _field_kind(hints[field.name], field.name)
+        value = raw.get(wire)
+        if value is None:
+            has_default = (
+                field.default is not dataclasses.MISSING
+                or field.default_factory is not dataclasses.MISSING
+            )
+            if has_default:
+                continue
+            if optional:
+                values[field.name] = None
+                continue
+            raise invalid_request(f"'{wire}' is required")
+        values[field.name] = _value(kind, value, wire, strings=strings)
+    try:
+        return model(**values)
+    except ValueError as exc:
+        raise invalid_request(str(exc)) from exc
+
+
+def _value(kind: type, value: object, wire: str, *, strings: bool) -> object:
+    if strings and isinstance(value, str):
+        if kind is bool:
+            if value in ("1", "true"):
+                return True
+            if value in ("0", "false"):
+                return False
+            raise invalid_request(f"'{wire}' must be 1, true, 0, or false")
+        if kind is int:
+            try:
+                return int(value)
+            except ValueError:
+                raise invalid_request(f"'{wire}' must be an integer") from None
+        if kind is float:
+            try:
+                return float(value)
+            except ValueError:
+                raise invalid_request(f"'{wire}' must be a number") from None
+    if kind is str:
+        if isinstance(value, str):
+            return value
+        raise invalid_request(f"'{wire}' must be a string")
+    if kind is bool:
+        if isinstance(value, bool):
+            return value
+        raise invalid_request(f"'{wire}' must be a boolean")
+    if kind is int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        raise invalid_request(f"'{wire}' must be an integer")
+    if kind is float:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        raise invalid_request(f"'{wire}' must be a number")
+    if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
+        return list(cast(list[str], value))
+    raise invalid_request(f"'{wire}' must be a list of strings")

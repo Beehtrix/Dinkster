@@ -15,6 +15,7 @@
 - **Cached mount listings:** Keep project- and operator-scoped revision caching on `handle_mounts_list` (`src/dinkster/mounts_api.py`), preserving watch/scan/settings invalidation and uncached fallback when safe filesystem watching is unavailable.
 - **Negotiated HTTP compression:** Use `dinkster_store.http_policy.install_response_compression` in the server and supervisor, preserving size, method, media, range, and streaming exclusions.
 - **Supervisor startup and proxy safety:** Follow [packages/dinkster-supervisor/AGENTS.md](packages/dinkster-supervisor/AGENTS.md).
+- **Declared HTTP endpoints:** Add or change an engine route only as a declaration on its area's `Routes` in `packages/dinkster-server/src/dinkster_server/routes/<area>.py` (listed in `routes.ENGINE_ROUTES`, installed with `install_routes`), with its audience, capability, and dataclass models for path, query, and body; handlers raise `EndpointError` and never read `match_info`, the query, or the body by hand. Regenerate the catalog with `python scripts/develop.py run -- python tools/gen_http_routes.py`. Raw `router.add_*` registrations only go down (`scripts/check_route_registrations.py`); when the seam does not fit a route, extend `dinkster_server/http_endpoints.py` in the same pull request instead of registering around it.
 
 ## Numerical parity invariants
 

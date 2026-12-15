@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "routes": [
+    {
+      "area": "memory",
+      "name": "cacheBlob",
+      "method": "GET",
+      "path": "/cache/cas/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "cache:read"
+    },
+    {
+      "area": "memory",
+      "name": "cacheEntry",
+      "method": "GET",
+      "path": "/cache/entry/{key}",
+      "params": [
+        "key"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "cache:read"
+    },
+    {
+      "area": "memory",
+      "name": "free",
+      "method": "POST",
+      "path": "/memory/free",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "release",
+      "method": "DELETE",
+      "path": "/memory/reserve/{leaseId}",
+      "params": [
+        "leaseId"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "renew",
+      "method": "POST",
+      "path": "/memory/reserve/{leaseId}/renew",
+      "params": [
+        "leaseId"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "reserve",
+      "method": "POST",
+      "path": "/memory/reserve",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "resetPeak",
+      "method": "POST",
+      "path": "/memory/reset-peak",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "shed",
+      "method": "POST",
+      "path": "/memory/shed",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "status",
+      "method": "GET",
+      "path": "/memory/status",
+      "params": [],
+      "audience": [
+        "frontend",
+        "peer"
+      ],
+      "capability": "memory:read"
+    },
+    {
+      "area": "memory",
+      "name": "trim",
+      "method": "POST",
+      "path": "/cache/trim",
+      "params": [],
+      "audience": [
+        "frontend",
+        "peer"
+      ],
+      "capability": "cache:read"
+    }
+  ]
+}

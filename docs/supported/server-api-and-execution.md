@@ -639,6 +639,12 @@
   fit, RAM pressure and `POST /cache/trim` evict its least recently used
   results before worker consumers release anything, and a configured disk cache
   receives each evicted result first.
+- Routes listed in the engine route catalog
+  (`dinkster_protocol/http_routes.json`, with each route's audience and
+  capability) answer every error as `{"error": code, "message": sentence}`;
+  a malformed path parameter, query value, or JSON body answers 400
+  `invalid-request`, and unknown query and body fields are ignored so
+  clients and peers on other versions keep working.
 - Memory status HTTP and live events include worker torch allocated/reserved,
   process RSS and registered pinned-host bytes when available, plus GPU name
   and optional UUID-matched NVML utilization, temperature and power. Device

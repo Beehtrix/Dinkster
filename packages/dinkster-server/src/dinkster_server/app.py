@@ -269,12 +269,9 @@ from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, 
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_memory import (
     AcceleratorMemoryPolicy,
-    BudgetExceeded,
-    ConsumerItem,
     Lease,
     LeaseBroker,
     MemoryGovernor,
-    ReservationTimeout,
     Shedder,
 )
 from dinkster_protocol import (
@@ -370,6 +367,7 @@ from .events import (
 )
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
+from .http_endpoints import install_routes
 from .library import (
     ASSET_GRANTS_KEY,
     LIBRARY_KEY,
@@ -4703,24 +4701,13 @@ async def handle_events(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-def _lease_wire(lease: Lease) -> dict[str, object]:
+def lease_wire(lease: Lease) -> dict[str, object]:
     return {
         "reservationId": lease.lease_id,
         "device": lease.device,
         "bytes": lease.nbytes,
         "expiresInSeconds": round(lease.ttl_remaining(), 3),
     }
-
-
-def _governed(state: ServerState) -> tuple[MemoryGovernor, LeaseBroker]:
-    """The coordination endpoints exist only on governed instances; a peer
-    probing an ungoverned one gets a clean 409, never a pretend-yes."""
-    if state.governor is None or state.leases is None:
-        raise web.HTTPConflict(
-            text=json.dumps({"error": "this instance runs ungoverned"}),
-            content_type="application/json",
-        )
-    return state.governor, state.leases
 
 
 async def _json_body(request: web.Request) -> dict[str, Any]:
@@ -4733,48 +4720,7 @@ async def _json_body(request: web.Request) -> dict[str, Any]:
     return cast(dict[str, Any], raw)
 
 
-def _require_device(body: Mapping[str, Any]) -> str:
-    device = body.get("device")
-    if not isinstance(device, str) or not device:
-        raise _bad_request("'device' must be a non-empty string")
-    return device
-
-
-def _require_bytes(body: Mapping[str, Any], key: str = "bytes") -> int:
-    nbytes = body.get(key)
-    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
-        raise _bad_request(f"'{key}' must be a non-negative integer")
-    return nbytes
-
-
-def _optional_seconds(body: Mapping[str, Any], key: str) -> float | None:
-    value = body.get(key)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise _bad_request(f"'{key}' must be a positive number of seconds")
-    return float(value)
-
-
-def _item_wire(item: ConsumerItem) -> dict[str, object]:
-    wire: dict[str, object] = {
-        "itemId": item.item_id,
-        "displayName": item.display_name,
-        "bytesByResidency": dict(item.bytes_by_residency),
-    }
-    if item.in_use is not None:
-        wire["inUse"] = item.in_use
-    if item.pages is not None:
-        # Geometry travels with the data: no client hardcodes a page size.
-        wire["pages"] = {
-            "pageBytes": item.pages.page_bytes,
-            "pageCount": item.pages.page_count,
-            "flags": list(item.pages.flags),
-        }
-    return wire
-
-
-def _memory_status_payload(state: ServerState) -> dict[str, object]:
+def memory_status_payload(state: ServerState) -> dict[str, object]:
     """The instance's memory picture: one shape for the HTTP endpoint and
     the pushed memory_status event, so a memory panel (live allocation
     visualization, DESIGN 3.10 telemetry) renders either without caring
@@ -4791,7 +4737,7 @@ def _memory_status_payload(state: ServerState) -> dict[str, object]:
         # Live cross-instance leases, TTLs included: a peer reading
         # status sees exactly what is pinned and for how long.
         "leases": (
-            [_lease_wire(lease) for lease in state.leases.leases()]
+            [lease_wire(lease) for lease in state.leases.leases()]
             if state.leases is not None
             else None
         ),
@@ -4881,190 +4827,6 @@ def _accelerator_policy_payload(
         "aimdoSimpleHeadroomBaseBytes": policy.physical_headroom_bytes,
         "devices": device_status,
     }
-
-
-async def handle_memory_status(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    payload = _memory_status_payload(state)
-    # Item-level contents are opt-in (?details=1): peers polling for
-    # admission stay cheap; a memory panel asks for the full picture.
-    if request.query.get("details") in ("1", "true") and state.governor is not None:
-        payload["consumerDetails"] = {
-            name: [_item_wire(item) for item in items]
-            for name, items in state.governor.details().items()
-        }
-    return web.json_response(payload)
-
-
-async def handle_memory_reset_peak(request: web.Request) -> web.Response:
-    governor, _ = _governed(request.app[STATE_KEY])
-    device = _require_device(await _json_body(request))
-    if device not in governor.status():
-        raise web.HTTPNotFound(text="Device is not reported")
-    return web.json_response({"device": device, "peakUsedBytes": governor.reset_peak(device)})
-
-
-async def handle_memory_shed(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    governor, _ = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    nbytes = _require_bytes(body)
-    freed = await governor.shed(device, nbytes)
-    # Freed is what consumers actually gave back - possibly short. The
-    # caller decides what short means; this endpoint never inflates.
-    return web.json_response({"device": device, "requestedBytes": nbytes, "freedBytes": freed})
-
-
-def _full_free_worker_complete(worker: Mapping[str, object]) -> bool:
-    consumers = worker.get("consumers")
-    if worker.get("status") != "complete" or not isinstance(consumers, list):
-        return False
-    for consumer in cast("list[object]", consumers):
-        if not isinstance(consumer, Mapping):
-            return False
-        if cast("Mapping[str, object]", consumer).get("status") != "complete":
-            return False
-    return True
-
-
-async def handle_memory_free(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    body = await _json_body(request)
-    request_id = body.get("requestId")
-    if not isinstance(request_id, str) or not request_id:
-        raise _bad_request("'requestId' must be a non-empty string")
-    refusal = state.queue.begin_maintenance()
-    if refusal is not None:
-        return web.json_response(
-            {
-                "requestId": request_id,
-                "completed": False,
-                "queuePaused": state.queue.paused,
-                "workers": [],
-            },
-            status=409,
-            reason=refusal,
-        )
-    try:
-        if state.full_free is None:
-            workers: list[dict[str, object]] = []
-        else:
-            workers = list(await state.full_free(request_id))
-        completed = bool(workers) and all(_full_free_worker_complete(worker) for worker in workers)
-        return web.json_response(
-            {
-                "requestId": request_id,
-                "completed": completed,
-                "queuePaused": state.queue.paused,
-                "workers": workers,
-            }
-        )
-    finally:
-        state.queue.end_maintenance()
-
-
-DEFAULT_LEASE_TTL = 60.0
-
-
-async def handle_memory_reserve(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    nbytes = _require_bytes(body)
-    ttl = _optional_seconds(body, "ttlSeconds") or DEFAULT_LEASE_TTL
-    timeout = _optional_seconds(body, "timeoutSeconds")
-    try:
-        lease = await broker.acquire(device, nbytes, ttl=ttl, timeout=timeout)
-    except BudgetExceeded as exc:
-        # It can never fit: no amount of waiting or shedding helps.
-        return web.json_response({"error": str(exc)}, status=507)
-    except ReservationTimeout as exc:
-        # It did not fit in time: try later, or shed and retry.
-        return web.json_response({"error": str(exc)}, status=503)
-    return web.json_response(_lease_wire(lease), status=201)
-
-
-async def handle_memory_reserve_renew(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    body = await _json_body(request)
-    ttl = _optional_seconds(body, "ttlSeconds") or DEFAULT_LEASE_TTL
-    lease = broker.renew(request.match_info["lease_id"], ttl=ttl)
-    if lease is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such reservation (expired or released)"}),
-            content_type="application/json",
-        )
-    return web.json_response(_lease_wire(lease))
-
-
-async def handle_memory_release(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    if not await broker.release(request.match_info["lease_id"]):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such reservation (expired or released)"}),
-            content_type="application/json",
-        )
-    return web.Response(status=204)
-
-
-async def handle_cache_trim(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    governor, _ = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    # Bytes omitted means full maintenance: everything sheddable goes.
-    nbytes = _require_bytes(body) if "bytes" in body else governor.footprint(device)
-    consumers = body.get("consumers")
-    if consumers is not None and (
-        not isinstance(consumers, list)
-        or not all(isinstance(c, str) for c in cast(list[Any], consumers))
-    ):
-        raise _bad_request("'consumers' must be a list of shedder names")
-    # Item IDs come from the detail contract (?details=1 on /memory/status);
-    # "unload this model" is a trim naming its consumer and its item.
-    items = body.get("items")
-    if items is not None:
-        if not isinstance(items, list) or not all(
-            isinstance(i, str) for i in cast(list[Any], items)
-        ):
-            raise _bad_request("'items' must be a list of item IDs")
-        if not isinstance(consumers, list) or len(cast(list[Any], consumers)) != 1:
-            raise _bad_request(
-                "'items' requires exactly one consumer: item IDs are meaningful only "
-                "within one consumer's namespace"
-            )
-    freed = await governor.shed(
-        device,
-        nbytes,
-        consumers=cast("list[str] | None", consumers),
-        items=cast("list[str] | None", items),
-    )
-    return web.json_response({"device": device, "requestedBytes": nbytes, "freedBytes": freed})
-
-
-async def handle_cache_entry(request: web.Request) -> web.Response:
-    export = request.app[CACHE_EXPORT_KEY]
-    manifest = await export.entry_wire(request.match_info["key"])
-    if manifest is None:
-        return web.json_response({"error": "cache miss"}, status=404)
-    return web.json_response(dict(manifest))
-
-
-async def handle_cache_blob(request: web.Request) -> web.Response:
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return web.json_response(
-            {"error": "malformed digest (expected 'blake3:<64 hex>')"}, status=400
-        )
-    export = request.app[CACHE_EXPORT_KEY]
-    data = await export.blob(digest)
-    if data is None:
-        return web.json_response({"error": "unknown blob"}, status=404)
-    return web.Response(body=data, content_type="application/octet-stream")
 
 
 async def handle_assets_list(request: web.Request) -> web.Response:
@@ -5675,6 +5437,8 @@ def create_app(
         publish_image_documents=publish_image_documents if has_library else None,
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
+    from .routes import memory as memory_routes
+
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
     if (
         os.environ.get("DINKSTER_MOVE_HEALTH") is not None
@@ -5803,18 +5567,10 @@ def create_app(
     )
     add_machine_routes(app, machine_trust, state.workers)
     add_settings_routes(app, state.settings)
-    app.router.add_get("/memory/status", handle_memory_status)
-    app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)
-    app.router.add_post("/memory/shed", handle_memory_shed)
-    app.router.add_post("/memory/free", handle_memory_free)
-    app.router.add_post("/memory/reserve", handle_memory_reserve)
-    app.router.add_post("/memory/reserve/{lease_id}/renew", handle_memory_reserve_renew)
-    app.router.add_delete("/memory/reserve/{lease_id}", handle_memory_release)
-    app.router.add_post("/cache/trim", handle_cache_trim)
+    install_routes(app, memory_routes.routes)
     if cache_export is not None:
         app[CACHE_EXPORT_KEY] = cache_export
-        app.router.add_get("/cache/entry/{key}", handle_cache_entry)
-        app.router.add_get("/cache/cas/{digest}", handle_cache_blob)
+        install_routes(app, memory_routes.cache_exchange)
     if asset_export is not None:
         app[ASSET_EXPORT_KEY] = asset_export
         app.router.add_get("/assets", handle_assets_list)
@@ -5842,7 +5598,7 @@ def create_app(
         while True:
             await asyncio.sleep(interval)
             wire: dict[str, object] = {"type": "memory_status"}
-            wire.update(_memory_status_payload(state))
+            wire.update(memory_status_payload(state))
             state.hub.publish(wire, client_id=None, droppable=True)
 
     async def on_startup(app: web.Application) -> None:

@@ -295,9 +295,10 @@ class PeerClient:
         except Exception:
             return await resp.text()
         if isinstance(data, dict):
-            error = cast("dict[str, Any]", data).get("error")
-            if isinstance(error, str):
-                return error
+            body = cast("dict[str, Any]", data)
+            for key in ("message", "error"):
+                if isinstance(body.get(key), str):
+                    return body[key]
         return repr(cast(object, data))
 
     @staticmethod
