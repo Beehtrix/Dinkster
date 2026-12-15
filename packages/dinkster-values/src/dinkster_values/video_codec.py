@@ -1067,7 +1067,6 @@ def validate_video_encoded(data: bytes | memoryview, metadata: Mapping[str, obje
             if len(typed_cost) != 1:
                 raise ValueError("VIDEO metadata cost must contain one RAM residency")
             residency, amount = next(iter(typed_cost.items()))
-            expected_cost = cast("Mapping[str, int]", value)
             if (
                 not isinstance(residency, str)
                 or (residency != "ram" and not residency.startswith("ram@"))
@@ -1077,8 +1076,10 @@ def validate_video_encoded(data: bytes | memoryview, metadata: Mapping[str, obje
                 or amount < 0
             ):
                 raise ValueError("VIDEO metadata cost must contain one RAM residency")
-            if amount not in (next(iter(expected_cost.values())), len(raw)):
-                raise ValueError("VIDEO metadata cost does not match encoded payload")
+            # The amount is what the sender holds, which the bytes cannot
+            # state: frames that share storage with another array cost less
+            # or more than their decoded copy. The receiver charges what it
+            # holds itself.
             continue
         if key == "storage_dtype" and key not in metadata:
             continue

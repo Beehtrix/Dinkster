@@ -2491,3 +2491,22 @@ def test_timeline_video_flip_and_rotate_90_canonicalize_and_validate(tmp_path: P
         edit_video(tl, {"rotate_90": {"clockwise": 4}})
     with pytest.raises(ValueError):
         edit_video(tl, {"flip": {"unknown": True}})
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        np.zeros((4, 16, 24, 3), np.float32)[1:2],
+        np.broadcast_to(np.zeros((1, 16, 24, 1), np.float32), (1, 16, 24, 3)),
+    ],
+    ids=["slice of a batch", "broadcast gray"],
+)
+def test_component_video_with_shared_frame_storage_is_readable_after_transport(
+    frames: np.ndarray,
+) -> None:
+    # Frames kept in place share storage with the array they were taken from,
+    # so the sender's cost is neither the decoded size nor the encoded length.
+    video = assemble_video(frames, fps=24)
+    encoded = encode_video(video)
+    validate_video_encoded(encoded, video_meta(video))
+    np.testing.assert_array_equal(disassemble_video(decode_video(encoded))["images"], frames)
