@@ -455,6 +455,70 @@ class PackDeclarations:
         self.resident_types = tuple(cast("list[str]", resident_types))
 
 
+class SessionWorker:
+    """Transport-independent worker surfaces backed by a boundary session."""
+
+    _session: BoundarySession
+
+    @property
+    def pack(self) -> str:
+        return self._session.pack
+
+    @property
+    def alive(self) -> bool:
+        return self._session.alive
+
+    @property
+    def secret_execution_available(self) -> bool | None:
+        return self._session.secret_execution_available
+
+    async def resolve_rendition(
+        self,
+        type_id: str,
+        kind: str,
+        metadata: Mapping[str, object],
+        parameters: Mapping[str, str],
+    ) -> tuple[str, Mapping[str, str]]:
+        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
+
+    async def resolve_rendition_mime(
+        self, type_id: str, kind: str, metadata: Mapping[str, object]
+    ) -> str:
+        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
+
+    async def render_rendition(
+        self, value: Value, kind: str, parameters: Mapping[str, str]
+    ) -> Rendition:
+        return await self._session.render_rendition(value, kind, parameters)
+
+    @property
+    def lazy_choice_ids(self) -> tuple[str, ...]:
+        return self._session.lazy_choice_ids
+
+    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
+        return await self._session.fetch_choices(choice_id)
+
+    async def call_pack_route(
+        self, route: PackRoute, data: Mapping[str, object]
+    ) -> dict[str, object]:
+        return await self._session.call_pack_route(route, data)
+
+    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
+        return await self._session.call_lookup(function, args)
+
+    @property
+    def lookup_marks(self) -> Mapping[str, LookupMark]:
+        return self._session.lookup_marks
+
+    @property
+    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
+        return self._session.compat_skips
+
+    @property
+    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
+        return self._session.body_arms
+
+
 class BoundarySession:
     """One protocol conversation with a worker peer, engine side."""
 

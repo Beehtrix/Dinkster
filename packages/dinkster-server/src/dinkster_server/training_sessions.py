@@ -64,6 +64,7 @@ from dinkster_protocol.training import (
 
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .journal import JournalPage, JournalStore, JournalTransaction
+from .paging import journal_page_parameters
 
 __all__ = [
     "TRAINING_SESSIONS_KEY",
@@ -1145,15 +1146,9 @@ async def handle_training_session_events(request: web.Request) -> web.Response:
         return _json_error(404, "no such training session")
     store = request.app[TRAINING_SESSIONS_KEY]
     try:
-        after = int(request.query.get("after", "0"))
-    except ValueError:
-        return _json_error(400, "after must be an integer")
-    if after < 0:
-        return _json_error(400, "after must be non-negative")
-    try:
-        limit = min(1000, max(1, int(request.query.get("limit", "500"))))
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
+        after, limit = journal_page_parameters(request.query)
+    except ValueError as error:
+        return _json_error(400, str(error))
     page = await asyncio.to_thread(
         lambda: store.read_events(record.session_id, after=after, limit=limit)
     )

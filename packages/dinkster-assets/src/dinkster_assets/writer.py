@@ -41,6 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 
+from dinkster_store.primitives import lock_open_file
 from dinkster_values import MEBIBYTE
 from dinkster_values.asset_folders import current_asset_folders
 
@@ -95,13 +96,6 @@ class _BoundedWriteStream:
 
     def seekable(self) -> bool:
         return True
-
-
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
-
-    def flock(self, fd: int, operation: int, /) -> None: ...
 
 
 class _Msvcrt(Protocol):
@@ -1038,33 +1032,8 @@ class AssetWriter:
     def _directory_claim(self, folder: Path) -> Generator[None]:
         lock_path = folder / ".dinkster-asset-writer.lock"
         with self._path_lock(lock_path), self._open_lock_file(lock_path) as handle:
-            handle.seek(0)
-            if os.name == "nt":  # pragma: no cover - exercised on Windows CI
-                msvcrt = cast("_Msvcrt", importlib.import_module("msvcrt"))
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    except OSError as exc:
-                        if (
-                            exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-                            and getattr(exc, "winerror", None) != 33
-                        ):
-                            raise
-                        time.sleep(0.05)
-                    else:
-                        break
-                try:
-                    yield
-                finally:
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with lock_open_file(handle):
+                yield
 
     @staticmethod
     def _open_lock_file(lock_path: Path) -> BinaryIO:

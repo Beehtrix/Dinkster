@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import Literal, cast
 
 from dinkster_graph import (
-    PORTS_NODE_ID,
     Graph,
     GraphNode,
     Link,
@@ -17,11 +16,11 @@ from dinkster_graph import (
     TypedLiteral,
     canonical_document_path,
     elaborate_graph,
-    graph_output_types,
     normalize_execution_target,
     resolve_hierarchical_placement,
     type_boundary_crossing,
 )
+from dinkster_graph.residency import boundary_output_types, region_boundary_aliases
 from dinkster_schema import NodeSchema, TypeExpr
 
 ComputeAffinity = Literal["requires_gpu", "cpu_or_io", "data_local"]
@@ -278,14 +277,8 @@ def resolve_placement_plan(
         def path(node_id: str) -> str:
             return f"{prefix}/{node_id}" if prefix else node_id
 
-        declared = graph_output_types(current, schemas, {} if region is None else region.ports)
         local_effective, _ = elaborate_graph(current, schemas)
-        for node_id, ports in declared.items():
-            for output_id, expr in ports.items():
-                outputs[path(node_id), output_id] = expr
-        if region is not None:
-            for port, expr in region.ports.items():
-                outputs[path(PORTS_NODE_ID), port] = expr
+        outputs.update(boundary_output_types(current, schemas, prefix, region))
         for node_id, node in current.nodes.items():
             node_path = path(node_id)
             if isinstance(node, GraphNode):
@@ -305,21 +298,7 @@ def resolve_placement_plan(
                             (node_path, input_id, (path(source.node_id), source.output_id))
                         )
                 continue
-            for port in node.ports:
-                sources: list[tuple[str, str]] = []
-                source = node.inputs.get(port)
-                if isinstance(source, Link):
-                    sources.append((path(source.node_id), source.output_id))
-                if port in node.state_ports and (state := node.outputs.get(port)) is not None:
-                    sources.append((f"{node_path}/{state.source.node_id}", state.source.output_id))
-                aliases[f"{node_path}/{PORTS_NODE_ID}", port] = sources
-            for output_id, output in node.outputs.items():
-                sources = [(f"{node_path}/{output.source.node_id}", output.source.output_id)]
-                if output.mode == "state":
-                    source = node.inputs.get(output_id)
-                    if isinstance(source, Link):
-                        sources.append((path(source.node_id), source.output_id))
-                aliases[node_path, output_id] = sources
+            aliases.update(region_boundary_aliases(node, node_path, prefix))
             collect(node.body, node_path, node)
 
     collect(graph)

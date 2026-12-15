@@ -160,6 +160,40 @@ def open_sqlite(
 
 
 @contextmanager
+def lock_open_file(handle: BinaryIO) -> Generator[None]:
+    """Hold an exclusive byte-zero lock without choosing or opening its inode."""
+    handle.seek(0)
+    if os.name == "nt":
+        import msvcrt
+
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if (
+                    exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+                    and getattr(exc, "winerror", None) != 33
+                ):
+                    raise
+                time.sleep(0.05)
+            else:
+                break
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
 def lock_file(
     path: Path, *, shared: bool = False, timeout: float | None = None, existing: bool = False
 ) -> Generator[BinaryIO]:

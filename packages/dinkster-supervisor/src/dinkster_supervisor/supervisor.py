@@ -101,6 +101,11 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
+from dinkster_store.http_policy import authority_hostname as _authority_hostname
+from dinkster_store.http_policy import install_cors as install_http_cors
+from dinkster_store.http_policy import (
+    install_runtime_network_policy as install_runtime_network_policy,
+)
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
@@ -148,34 +153,7 @@ _HOP_BY_HOP = frozenset(
 _RESPONSE_DROP = _HOP_BY_HOP | {"content-length"}
 
 
-def _authority_hostname(authority: str) -> str | None:
-    if not authority or authority != authority.strip():
-        return None
-    if authority.startswith("["):
-        closing = authority.find("]")
-        if closing < 0:
-            return None
-        hostname = authority[1:closing]
-        suffix = authority[closing + 1 :]
-        if suffix and (not suffix.startswith(":") or not suffix[1:].isdigit()):
-            return None
-    else:
-        if authority.count(":") > 1:
-            return None
-        hostname, separator, port = authority.partition(":")
-        if separator and not port.isdigit():
-            return None
-    if not hostname or any(character.isspace() or character in "/\\@?#" for character in hostname):
-        return None
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return str(ipaddress.ip_address(hostname))
-    except ValueError:
-        return hostname
-
-
 def install_host_validation(app: web.Application, hosts: Sequence[str]) -> None:
-    # Match engine authority parsing without importing it into this independent environment.
     allowed: set[str] = set()
     for host in hosts:
         hostname = _authority_hostname(host)
@@ -210,86 +188,12 @@ def install_host_validation(app: web.Application, hosts: Sequence[str]) -> None:
     app.middlewares.append(validate_host)
 
 
-def _cors_origin(request: web.Request, allowed: frozenset[str]) -> str | None:
-    """The Access-Control-Allow-Origin value for this request, or None for
-    no CORS response headers (no Origin, or an origin not allowed).
-
-    Duplicated (not shared) with dinkster_server on purpose: the supervisor
-    imports no dinkster packages, and ~40 lines of CORS is far cheaper than
-    breaking that rule or minting a shared package for it.
-    """
-    origin = request.headers.get("Origin")
-    if origin is None or not allowed:
-        return None
-    if "*" in allowed:
-        return "*"
-    return origin if origin in allowed else None
-
-
-def install_runtime_network_policy(app: web.Application, *, offline: bool) -> None:
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        response.headers["X-Dinkster-Runtime-Network"] = "offline" if offline else "online"
-        if offline:
-            # The public origin differs from the private engine proxy origin.
-            websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
-                "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
-                "style-src 'self' 'unsafe-inline'; "
-                "worker-src 'self' blob:; frame-src 'self'; "
-                "object-src 'none'; base-uri 'self'; form-action 'self'"
-            )
-
-    app.on_response_prepare.append(stamp)
-
-
 def install_cors(app: web.Application, allowed: frozenset[str]) -> None:
     """Opt-in CORS for the public port. Preflights are answered before
     routing (they never reach the engine proxy); actual responses - local
     and proxied alike - are stamped in on_response_prepare, which fires
     for streamed proxy responses too."""
-    if not allowed:
-        return
-
-    @web.middleware
-    async def preflight(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        if request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers:
-            origin = _cors_origin(request, allowed)
-            if origin is not None:
-                headers = {
-                    "Access-Control-Allow-Origin": origin,
-                    "Access-Control-Allow-Methods": request.headers[
-                        "Access-Control-Request-Method"
-                    ],
-                    "Access-Control-Max-Age": "600",
-                }
-                requested = request.headers.get("Access-Control-Request-Headers")
-                if requested:
-                    headers["Access-Control-Allow-Headers"] = requested
-                if origin != "*":
-                    headers["Vary"] = "Origin"
-                return web.Response(status=204, headers=headers)
-        return await handler(request)
-
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        origin = _cors_origin(request, allowed)
-        if origin is None:
-            return
-        response.headers["Access-Control-Allow-Origin"] = origin
-        # ETag drives the immutable icon/blueprint/value caching contract;
-        # cross-origin scripts must be able to read it through the proxy.
-        response.headers["Access-Control-Expose-Headers"] = "ETag"
-        if origin != "*" and not any(
-            "origin" in value.lower() for value in response.headers.getall("Vary", [])
-        ):
-            response.headers.add("Vary", "Origin")
-
-    app.middlewares.append(preflight)
-    app.on_response_prepare.append(stamp)
+    install_http_cors(app, allowed, expose_headers="ETag")
 
 
 @dataclass

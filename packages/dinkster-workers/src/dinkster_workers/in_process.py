@@ -146,6 +146,11 @@ from .saved_artifacts import SavedArtifactAuthority
 
 async def _run_sync(call: Callable[..., object], /, *args: object, **kwargs: object) -> object:
     task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
+    return await await_task_settlement(task)
+
+
+async def await_task_settlement[T](task: asyncio.Future[T]) -> T:
+    """Settle an owned task before delivering cancellation to its caller."""
     cancelled = False
     while not task.done():
         try:

@@ -48,7 +48,6 @@ from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationServic
 from dinkster_protocol import (
     AdmissionInvocation,
     AdmissionResult,
-    CompatGateDiagnostic,
     Invocation,
     InvocationResult,
     LazyStatusInvocation,
@@ -59,10 +58,8 @@ from dinkster_protocol import (
     WorkGroupDefinition,
 )
 from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
-from dinkster_protocol.pack_surfaces import PackRoute
 from dinkster_schema import NodeSchema
-from dinkster_schema.body import LookupMark
-from dinkster_values import Rendition, TypeRegistry, Value
+from dinkster_values import TypeRegistry
 
 from .boundary import DEFAULT_SHM_THRESHOLD, ValueCodec
 from .devices import DeviceMap
@@ -73,9 +70,10 @@ from .launch import Launcher, LaunchSpec, SubprocessLauncher
 from .manifest import load_manifest
 from .relay import ReleaseGuard, WorkerFullReleaseResult
 from .saved_artifacts import SavedArtifactAuthority
-from .session import BoundarySession, RenditionDeclaration
+from .session import BoundarySession, RenditionDeclaration, SessionWorker
 from .transport import BoundaryListener, TransportChoice
 from .workgroup import ReplicaEndpoint
+from .workgroup import await_owned as _await_close
 
 log = logging.getLogger("dinkster.workers.isolated")
 
@@ -85,20 +83,6 @@ _CHILD_SHUTDOWN_GRACE = 5.0
 def _artifact_authority(env: Mapping[str, str]):
     snapshot = env.get("DINKSTER_MOUNTS_SNAPSHOT") or os.environ.get("DINKSTER_MOUNTS_SNAPSHOT")
     return SavedArtifactAuthority(snapshot).capture if snapshot else None
-
-
-async def _await_close(task: asyncio.Task[None]) -> None:
-    """Finish owned process cleanup before delivering caller cancellation."""
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError as cancelled:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-        await task
-        raise cancelled
 
 
 def _worker_vram_budgets(
@@ -114,7 +98,7 @@ def _worker_vram_budgets(
     return worker_vram_bytes(budgets, device_map)
 
 
-class IsolatedWorker:
+class IsolatedWorker(SessionWorker):
     def __init__(
         self,
         manifest_path: Path | str,
@@ -198,19 +182,6 @@ class IsolatedWorker:
         return f" (exit code {code})" if code is not None else ""
 
     @property
-    def pack(self) -> str:
-        return self._session.pack
-
-    @property
-    def alive(self) -> bool:
-        """Whether the child's session is currently serving."""
-        return self._session.alive
-
-    @property
-    def secret_execution_available(self) -> bool | None:
-        return self._session.secret_execution_available
-
-    @property
     def instance_token(self) -> str | None:
         """The child process's lifetime token (hello ``workerInstance``);
         the owner identity its resident envelopes carry. None before
@@ -265,62 +236,10 @@ class IsolatedWorker:
     def registered_types(self) -> tuple[str, ...]:
         return self._session.registered_types
 
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._session.render_rendition(value, kind, parameters)
-
-    @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        """Choice-list ids the pack computes per fetch (see
-        ``fetch_choices``), as announced by the hello handshake."""
-        return self._session.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        """Run the pack's lazy choice provider for ``choice_id`` in the
-        subprocess and return its values; one invocation per call."""
-        return await self._session.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._session.call_pack_route(route, data)
-
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
     ) -> PackFunctionAnswer:
         return await self._session.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._session.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._session.lookup_marks
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        """Classified compat translation skips announced by the worker."""
-        return self._session.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        """The child's registered same-session body capabilities."""
-        return self._session.body_arms
 
     @property
     def can_convert_legacy_checkpoint(self) -> bool:
@@ -538,24 +457,12 @@ class IsolatedWorker:
             self._scratch_directory = None
 
 
-class GroupMemberWorker:
+class GroupMemberWorker(SessionWorker):
     """One pack/session facade owned by a GroupIsolatedWorker."""
 
     def __init__(self, group: GroupIsolatedWorker, session: BoundarySession) -> None:
         self._group = group
         self._session = session
-
-    @property
-    def pack(self) -> str:
-        return self._session.pack
-
-    @property
-    def alive(self) -> bool:
-        return self._session.alive
-
-    @property
-    def secret_execution_available(self) -> bool | None:
-        return self._session.secret_execution_available
 
     @property
     def instance_token(self) -> str | None:
@@ -604,56 +511,10 @@ class GroupMemberWorker:
     def registered_types(self):
         return self._session.registered_types
 
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._session.render_rendition(value, kind, parameters)
-
-    @property
-    def lazy_choice_ids(self):
-        return self._session.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        return await self._session.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._session.call_pack_route(route, data)
-
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
     ) -> PackFunctionAnswer:
         return await self._session.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._session.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._session.lookup_marks
-
-    @property
-    def compat_skips(self):
-        return self._session.compat_skips
-
-    @property
-    def body_arms(self):
-        return self._session.body_arms
 
     @property
     def can_convert_legacy_checkpoint(self) -> bool:

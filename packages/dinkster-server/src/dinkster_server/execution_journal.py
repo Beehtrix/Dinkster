@@ -43,6 +43,7 @@ from dinkster_schema import LOG_EVENT, PROGRESS_EVENT
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .events import BINARY_BLOB_KEY
 from .journal import JournalPage, JournalStore, JournalTransaction
+from .paging import journal_page_parameters
 from .queue import TERMINAL_STATES
 
 __all__ = [
@@ -418,15 +419,9 @@ async def handle_run_journal(request: web.Request) -> web.Response:
     scope = _run_scope(request)
     run_id = request.match_info["run_id"]
     try:
-        after = int(request.query.get("after", "0"))
-    except ValueError:
-        return _json_error(400, "after must be an integer")
-    if after < 0:
-        return _json_error(400, "after must be non-negative")
-    try:
-        limit = min(1000, max(1, int(request.query.get("limit", "500"))))
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
+        after, limit = journal_page_parameters(request.query)
+    except ValueError as error:
+        return _json_error(400, str(error))
     page = (
         await asyncio.to_thread(journal.read_scoped, run_id, scope, after=after, limit=limit)
         if _run_scope_allowed(request, scope)

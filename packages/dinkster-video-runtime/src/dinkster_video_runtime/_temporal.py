@@ -218,11 +218,11 @@ def _base_timed_frames(
     import numpy as np
 
     from .runtime import (
-        _decoded_video,  # pyright: ignore[reportPrivateUsage]
         _FrameTransform,  # pyright: ignore[reportPrivateUsage]
         _pixels,  # pyright: ignore[reportPrivateUsage]
         _plan,  # pyright: ignore[reportPrivateUsage]
         _video_frames,  # pyright: ignore[reportPrivateUsage]
+        decoded_segment_frames,
     )
 
     plan = _plan(value)
@@ -239,29 +239,7 @@ def _base_timed_frames(
             transform = _FrameTransform(segment, depth)
             end = segment.start + segment.duration if segment.duration is not None else None
             with open_video_source(video_source(seg_val)) as handle, av.open(handle) as opened:
-                container = cast(Any, opened)
-                stream = container.streams.video[0]
-                origin = cast(Fraction, probe["start_time"])
-                start_pts = int((origin + segment.start) / stream.time_base)
-                end_pts = int((origin + end) / stream.time_base) if end is not None else None
-                if segment.start:
-                    container.seek(start_pts, stream=stream)
-                for frame in _decoded_video(container, stream):
-                    if stream.codec_context.codec.canonical_name == "vp8" and probe[
-                        "matrix"
-                    ] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    elif frame.colorspace in (0, 2) and probe["matrix"] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    if frame.color_range == 0 and probe["range"]:
-                        frame.color_range = probe["range"]
-                    if frame.pts is None:
-                        raise ValueError("video frame has no timestamp")
-                    if frame.pts < start_pts:
-                        continue
-                    if end_pts is not None and frame.pts >= end_pts:
-                        break
-                    t = Fraction(frame.pts) * frame.time_base - origin
+                for t, frame in decoded_segment_frames(opened, probe, segment.start, end):
                     pkt_dur = (
                         Fraction(frame.duration) * frame.time_base
                         if frame.duration and frame.time_base

@@ -255,12 +255,12 @@ class WorkGroupCoordinator:
                 return lifecycle
             except asyncio.CancelledError:
                 cleanup = asyncio.create_task(runtime.emergency_cleanup("caller cancelled"))
-                await _await_owned(cleanup)
+                await await_owned(cleanup)
                 raise
             except _EndpointFailure as exc:
                 notify_failure()
                 cleanup = asyncio.create_task(runtime.emergency_cleanup(str(exc)))
-                await _await_owned(cleanup)
+                await await_owned(cleanup)
                 message = (
                     "endpoint reply rejected"
                     if isinstance(exc.cause, (ValueError, WorkGroupProtocolError))
@@ -270,7 +270,7 @@ class WorkGroupCoordinator:
             except WorkGroupRuntimeError as exc:
                 notify_failure()
                 cleanup = asyncio.create_task(runtime.emergency_cleanup("runtime failed"))
-                await _await_owned(cleanup)
+                await await_owned(cleanup)
                 exc.lifecycle = runtime.lifecycle
                 raise
             except Exception as exc:
@@ -278,13 +278,14 @@ class WorkGroupCoordinator:
                 cleanup = asyncio.create_task(
                     runtime.emergency_cleanup(str(exc) or "runtime failed")
                 )
-                await _await_owned(cleanup)
+                await await_owned(cleanup)
                 raise WorkGroupRuntimeError("workgroup runtime failed", runtime.lifecycle) from exc
             finally:
                 await runtime.stop_pumps()
 
 
-async def _await_owned(task: asyncio.Task[None]) -> None:
+async def await_owned(task: asyncio.Task[None]) -> None:
+    """Finish owned cleanup before delivering caller cancellation."""
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:

@@ -228,7 +228,6 @@ from types import MappingProxyType
 from typing import Any, Protocol, cast
 
 from aiohttp import WSMsgType, web
-from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
@@ -318,6 +317,13 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_store.http_policy import authority_hostname as _authority_hostname
+from dinkster_store.http_policy import cors_origin as cors_origin
+from dinkster_store.http_policy import install_cors as install_http_cors
+from dinkster_store.http_policy import (
+    install_response_compression,
+    install_runtime_network_policy,
+)
 from dinkster_store.primitives import replace_file
 from dinkster_values import (
     CORE_COMBO,
@@ -2348,43 +2354,6 @@ def _provider_resolution_response(error: ProviderResolutionError) -> web.Respons
     )
 
 
-def cors_origin(request: web.Request, allowed: frozenset[str]) -> str | None:
-    """The Access-Control-Allow-Origin value for this request, or None for
-    no CORS response headers (no Origin, or an origin not allowed)."""
-    origin = request.headers.get("Origin")
-    if origin is None or not allowed:
-        return None
-    if "*" in allowed:
-        return "*"
-    return origin if origin in allowed else None
-
-
-def _authority_hostname(authority: str) -> str | None:
-    if not authority or authority != authority.strip():
-        return None
-    if authority.startswith("["):
-        closing = authority.find("]")
-        if closing < 0:
-            return None
-        hostname = authority[1:closing]
-        suffix = authority[closing + 1 :]
-        if suffix and (not suffix.startswith(":") or not suffix[1:].isdigit()):
-            return None
-    else:
-        if authority.count(":") > 1:
-            return None
-        hostname, separator, port = authority.partition(":")
-        if separator and not port.isdigit():
-            return None
-    if not hostname or any(character.isspace() or character in "/\\@?#" for character in hostname):
-        return None
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return str(ipaddress.ip_address(hostname))
-    except ValueError:
-        return hostname
-
-
 def _configured_hostname(host: str) -> str | None:
     hostname = _authority_hostname(host)
     if hostname is not None:
@@ -2450,101 +2419,6 @@ def install_browser_request_security(
     app.middlewares.append(validate_browser_boundary)
 
 
-def install_runtime_network_policy(app: web.Application, *, offline: bool) -> None:
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        response.headers["X-Dinkster-Runtime-Network"] = "offline" if offline else "online"
-        if offline:
-            websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
-                "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
-                "style-src 'self' 'unsafe-inline'; "
-                "worker-src 'self' blob:; frame-src 'self'; "
-                "object-src 'none'; base-uri 'self'; form-action 'self'"
-            )
-
-    app.on_response_prepare.append(stamp)
-
-
-def install_response_compression(app: web.Application) -> None:
-    """Negotiate gzip for ordinary text responses without changing streaming protocols."""
-
-    @web.middleware
-    async def compress(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        response = await handler(request)
-        if (
-            response.prepared
-            or not isinstance(response, (web.Response, web.FileResponse))
-            or request.method not in {"GET", "HEAD"}
-            or response.status != 200
-            or "Range" in request.headers
-            or "Content-Encoding" in response.headers
-            or "no-transform" in response.headers.get("Cache-Control", "").lower()
-            or response.content_type == "text/event-stream"
-        ):
-            return response
-        media_type = response.content_type
-        if not (
-            media_type.startswith("text/")
-            or media_type in {"application/json", "application/javascript", "application/xml"}
-            or media_type.endswith(("+json", "+xml"))
-        ):
-            return response
-        if isinstance(response, web.FileResponse):
-            try:
-                # aiohttp exposes no public path or size until FileResponse prepares.
-                size = (await asyncio.to_thread(response._path.stat)).st_size  # pyright: ignore[reportPrivateUsage]
-            except OSError:
-                return response
-            if size < 1024:
-                return response
-        elif not isinstance(response.body, bytes) or len(response.body) < 1024:
-            return response
-        if not any(
-            item.strip().lower() in {"accept-encoding", "*"}
-            for value in response.headers.getall("Vary", [])
-            for item in value.split(",")
-        ):
-            response.headers.add("Vary", "Accept-Encoding")
-        qualities: dict[str, float] = {}
-        for value in request.headers.getall("Accept-Encoding", []):
-            for item in value.split(","):
-                coding, *parameters = item.lower().strip().split(";")
-                quality = 1.0
-                for parameter in parameters:
-                    name, _, weight = parameter.strip().partition("=")
-                    if name == "q":
-                        try:
-                            quality = float(weight)
-                        except ValueError:
-                            quality = 0.0
-                qualities[coding.strip()] = quality if 0 <= quality <= 1 else 0.0
-        gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
-        if gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0):
-            if request.method == "HEAD":
-                response.headers["Content-Encoding"] = "gzip"
-            else:
-                response.enable_compression(force=ContentCoding.gzip)
-        return response
-
-    async def weaken_etag(request: web.Request, response: web.StreamResponse) -> None:
-        if response.headers.get("Content-Encoding") == "gzip":
-            # HEAD advertises GET's encoding without flushing a gzip body or claiming
-            # the uncompressed file length is its encoded length.
-            if request.method == "HEAD":
-                response.headers.popall("Content-Length", None)
-            etag = response.headers.get("ETag")
-            if etag and not etag.startswith("W/"):
-                response.headers["ETag"] = "W/" + etag
-
-    app.middlewares.append(compress)
-    app.on_response_prepare.append(weaken_etag)
-
-
 def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
     """Opt-in CORS (DESIGN: owned by whoever owns the public port). Off by
     default - a local instance must not be reachable from any website the
@@ -2552,49 +2426,14 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
     deployment decision. Preflights are answered before routing (so they
     work on every path, including 404s), and actual responses are stamped
     in on_response_prepare so streamed responses are covered too."""
-    allowed = frozenset(allow_origins)
-    if not allowed:
-        return
-
-    @web.middleware
-    async def preflight(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        if request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers:
-            origin = cors_origin(request, allowed)
-            if origin is not None:
-                headers = {
-                    "Access-Control-Allow-Origin": origin,
-                    "Access-Control-Allow-Methods": request.headers[
-                        "Access-Control-Request-Method"
-                    ],
-                    "Access-Control-Max-Age": "600",
-                }
-                requested = request.headers.get("Access-Control-Request-Headers")
-                if requested:
-                    headers["Access-Control-Allow-Headers"] = requested
-                if origin != "*":
-                    headers["Vary"] = "Origin"
-                return web.Response(status=204, headers=headers)
-        return await handler(request)
-
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        origin = cors_origin(request, allowed)
-        if origin is None:
-            return
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Expose-Headers"] = (
+    install_http_cors(
+        app,
+        frozenset(allow_origins),
+        expose_headers=(
             "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
             "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time"
-        )
-        if origin != "*" and not any(
-            "origin" in value.lower() for value in response.headers.getall("Vary", [])
-        ):
-            response.headers.add("Vary", "Origin")
-
-    app.middlewares.append(preflight)
-    app.on_response_prepare.append(stamp)
+        ),
+    )
 
 
 async def handle_health(request: web.Request) -> web.Response:

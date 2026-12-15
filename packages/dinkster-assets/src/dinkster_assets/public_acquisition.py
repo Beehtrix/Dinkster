@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
-import importlib
 import json
 import math
 import os
@@ -14,10 +12,11 @@ import uuid
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import lock_open_file
 from dinkster_values import MEBIBYTE
 
 from .fetch import FetchResult
@@ -51,20 +50,6 @@ _RECEIPT_PATH_LOCKS_GUARD = threading.Lock()
 _RECEIPT_PATH_LOCKS: dict[str, threading.RLock] = {}
 
 
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
-
-    def flock(self, fd: int, operation: int, /) -> None: ...
-
-
-class _Msvcrt(Protocol):
-    LK_NBLCK: int
-    LK_UNLCK: int
-
-    def locking(self, fd: int, mode: int, nbytes: int, /) -> None: ...
-
-
 def _receipt_thread_lock(path: Path) -> threading.RLock:
     key = str(path.resolve())
     with _RECEIPT_PATH_LOCKS_GUARD:
@@ -80,33 +65,8 @@ def _receipt_file_lock(path: Path) -> Generator[None]:
         if handle.seek(0, os.SEEK_END) == 0:
             handle.write(b"\0")
             handle.flush()
-        handle.seek(0)
-        if os.name == "nt":  # pragma: no cover - exercised on Windows CI
-            msvcrt = cast("_Msvcrt", importlib.import_module("msvcrt"))
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError as exc:
-                    if (
-                        exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-                        and getattr(exc, "winerror", None) != 33
-                    ):
-                        raise
-                    time.sleep(0.05)
-                else:
-                    break
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        with lock_open_file(handle):
+            yield
 
 
 def _opaque(value: object, field: str) -> str:

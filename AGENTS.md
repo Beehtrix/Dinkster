@@ -9,10 +9,11 @@
 
 - **No giant units:** `scripts/check_module_size_ceilings.py` is a backstop against multi-thousand-line modules (over 3,000 lines) and functions (over 500), not a style target. Do not split cohesive code to satisfy it. The recorded large units may not grow past their ceilings; when a unit is right at a larger size, add or raise its entry by hand and say why in the pull request, and run `--write` after a split so the gain is kept.
 - Publish files, open SQLite, and lock files through `dinkster_store.primitives`; `scripts/check_storage_primitives.py` prevents new direct implementations.
+- Shared code gets one home; extend that home in the same change when it does not fit. `scripts/check_duplicate_code.py` rejects new cross-file copies of 10 logical lines.
 - **Single sampling engine:** `dinkster_inference` is the sole sampling execution engine. Nodes compose it and never introduce a parallel sampler or model-family execution path.
 - **ComfyUI performance floor:** Port upstream ComfyUI optimizations alongside the surface they optimize; being slower than ComfyUI on the same operation is a product defect.
 - **Cached mount listings:** Keep project- and operator-scoped revision caching on `handle_mounts_list` (`src/dinkster/mounts_api.py`), preserving watch/scan/settings invalidation and uncached fallback when safe filesystem watching is unavailable.
-- **Negotiated HTTP compression:** Keep response compression enabled at both `install_response_compression` sites (`packages/dinkster-server/src/dinkster_server/app.py` and `packages/dinkster-supervisor/src/dinkster_supervisor/compression.py`), preserving size, method, media, range, and streaming exclusions.
+- **Negotiated HTTP compression:** Use `dinkster_store.http_policy.install_response_compression` in the server and supervisor, preserving size, method, media, range, and streaming exclusions.
 - **Supervisor startup and proxy safety:** Follow [packages/dinkster-supervisor/AGENTS.md](packages/dinkster-supervisor/AGENTS.md).
 
 ## Numerical parity invariants

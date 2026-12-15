@@ -178,20 +178,7 @@ async def _verify_dependencies_bounded(
             raise VerificationBusy
         library.image_document_decode_reserved_bytes[0] += required
         reserved = required
-        task = asyncio.create_task(
-            asyncio.to_thread(_verify_dependencies, library, scope, dependencies)
-        )
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        if cancelled:
-            if not task.cancelled():
-                task.exception()
-            raise asyncio.CancelledError
-        task.result()
+        await run_owned_thread(lambda: _verify_dependencies(library, scope, dependencies))
     finally:
         library.image_document_decode_reserved_bytes[0] -= reserved
         library.image_document_decode_slots.release()

@@ -25,6 +25,50 @@ from .validate import Diagnostic, graph_output_types
 BoundaryCrossing = Literal["transferable", "machine-resident"]
 
 
+def boundary_output_types(
+    graph: Graph, schemas: Mapping[str, NodeSchema], prefix: str, region: RegionNode | None
+) -> dict[tuple[str, str], TypeExpr]:
+    """Qualify body outputs and synthetic region ports for boundary analysis."""
+    declared = graph_output_types(graph, schemas, {} if region is None else region.ports)
+    outputs = {
+        (f"{prefix}/{node_id}" if prefix else node_id, output_id): expr
+        for node_id, ports in declared.items()
+        for output_id, expr in ports.items()
+    }
+    if region is not None:
+        outputs.update(
+            ((f"{prefix}/{PORTS_NODE_ID}", port), expr) for port, expr in region.ports.items()
+        )
+    return outputs
+
+
+def region_boundary_aliases(
+    node: RegionNode, node_path: str, prefix: str
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Resolve region interfaces to external inputs and body producers."""
+
+    def path(node_id: str) -> str:
+        return f"{prefix}/{node_id}" if prefix else node_id
+
+    aliases: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for port in node.ports:
+        sources: list[tuple[str, str]] = []
+        source = node.inputs.get(port)
+        if isinstance(source, Link):
+            sources.append((path(source.node_id), source.output_id))
+        if port in node.state_ports and (state := node.outputs.get(port)) is not None:
+            sources.append((f"{node_path}/{state.source.node_id}", state.source.output_id))
+        aliases[f"{node_path}/{PORTS_NODE_ID}", port] = sources
+    for output_id, output in node.outputs.items():
+        sources = [(f"{node_path}/{output.source.node_id}", output.source.output_id)]
+        if output.mode == "state":
+            source = node.inputs.get(output_id)
+            if isinstance(source, Link):
+                sources.append((path(source.node_id), source.output_id))
+        aliases[node_path, output_id] = sources
+    return aliases
+
+
 def _expr_holds_resident(expr: TypeExpr, resident_types: AbstractSet[str]) -> bool:
     if expr.kind == "asset":
         return False
@@ -76,13 +120,7 @@ class ResidentTopology:
             def path(node_id: str) -> str:
                 return f"{prefix}/{node_id}" if prefix else node_id
 
-            declared = graph_output_types(current, schemas, {} if region is None else region.ports)
-            for node_id, ports in declared.items():
-                for output_id, expr in ports.items():
-                    outputs[path(node_id), output_id] = expr
-            if region is not None:
-                for port, expr in region.ports.items():
-                    outputs[path(PORTS_NODE_ID), port] = expr
+            outputs.update(boundary_output_types(current, schemas, prefix, region))
             for node_id, node in current.nodes.items():
                 node_path = path(node_id)
                 if isinstance(node, GraphNode):
@@ -93,23 +131,7 @@ class ResidentTopology:
                         if isinstance(source, Link)
                     )
                     continue
-                for port in node.ports:
-                    sources: list[tuple[str, str]] = []
-                    source = node.inputs.get(port)
-                    if isinstance(source, Link):
-                        sources.append((path(source.node_id), source.output_id))
-                    if port in node.state_ports and (state := node.outputs.get(port)) is not None:
-                        sources.append(
-                            (f"{node_path}/{state.source.node_id}", state.source.output_id)
-                        )
-                    aliases[f"{node_path}/{PORTS_NODE_ID}", port] = sources
-                for output_id, output in node.outputs.items():
-                    sources = [(f"{node_path}/{output.source.node_id}", output.source.output_id)]
-                    if output.mode == "state":
-                        source = node.inputs.get(output_id)
-                        if isinstance(source, Link):
-                            sources.append((path(source.node_id), source.output_id))
-                    aliases[node_path, output_id] = sources
+                aliases.update(region_boundary_aliases(node, node_path, prefix))
                 collect(node.body, node_path, node)
 
         collect(graph)

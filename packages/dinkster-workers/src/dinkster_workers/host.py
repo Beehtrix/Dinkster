@@ -169,6 +169,7 @@ from .governed import ReservationPlanner
 from .in_process import (
     InProcessWorker,
     attention_route_token_matches_capabilities,
+    await_task_settlement,
     validated_choice_values,
 )
 from .manifest import (
@@ -1203,21 +1204,6 @@ async def serve_connection(
         resource_tasks.add(task)
         task.add_done_callback(resource_tasks.discard)
         return task
-
-    async def await_task_settlement(task: asyncio.Future[Any]) -> Any:
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-            except Exception:
-                pass
-        if cancelled:
-            if not task.cancelled():
-                task.exception()
-            raise asyncio.CancelledError
-        return task.result()
 
     async def run_sync_resource(
         call: Callable[..., object], /, *args: object, **kwargs: object
