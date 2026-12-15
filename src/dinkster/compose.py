@@ -1462,11 +1462,20 @@ class Composition:
             await self._close_task
             raise cancelled
 
+    async def flush_caches(self) -> None:
+        """Wait for the disk cache writes its engines have admitted so far."""
+        await asyncio.gather(
+            *(cache.flush() for cache in self._engine_caches if isinstance(cache, LayeredCache)),
+            return_exceptions=True,
+        )
+
     async def _close(self) -> None:
         registries = tuple(self._tenant_registries)
         workers = tuple(self._isolated)
         self._tenant_registries.clear()
         self._isolated.clear()
+        # Pending cache writes read values that still live in the workers.
+        await self.flush_caches()
         lazy_results = await asyncio.gather(
             *(worker.close() for worker in workers if isinstance(worker, LazyWorker)),
             return_exceptions=True,

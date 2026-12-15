@@ -155,36 +155,55 @@ def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded
     run_scenario(scenario())
 
 
-def test_failed_eager_replacement_keeps_previous_ram_copy_retryable(
+def test_admission_does_not_wait_for_disk_and_keeps_worker_values_resident(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
         memory = MemoryLRUCache(max_bytes=100)
         disk = disk_store(tmp_path)
         cache = LayeredCache(memory, disk, disk_spill_min_bytes=50)
-        await cache.put("key", entry(10, text="old"))
-        assert await disk.get("key") is not None
-        original = disk._write_entry
+        data = default_encode("resident")
+        reads = 0
+        released: list[str] = []
+        writing = asyncio.Event()
+        resume = asyncio.Event()
 
-        def fail(*_args: object) -> None:
-            raise OSError("disk full")
+        async def read(_profile: object) -> bytes:
+            nonlocal reads
+            reads += 1
+            writing.set()
+            await resume.wait()
+            return data
 
-        monkeypatch.setattr(disk, "_write_entry", fail)
-        with pytest.raises(OSError, match="disk full"):
-            await cache.put("key", entry(20, text="new"))
-        assert await memory.get("key") == entry(10, text="old")
-        with pytest.raises(OSError, match="disk full"):
-            await memory.shed(PressureSignal("ram", 10))
-        assert memory.footprint("ram") == 10
-        monkeypatch.setattr(disk, "_write_entry", original)
-        assert await memory.shed(PressureSignal("ram", 10)) == 10
+        payload = EncodedPayload.from_deferred(
+            "STRING", "wh-1", "worker-1", len(data), None, read, lambda: released.append("wh-1")
+        )
+        value = Value("STRING", "resident", ValueMeta({COST_META_KEY: {"ram": 10}}), payload)
+
+        # Admission returns while the disk write is still reading the value.
+        await cache.put("key", {"out": value})
+        await writing.wait()
+        assert await memory.get("key") is not None
+        assert await disk.get("key") is None
+        resume.set()
+        await cache.flush()
+
         replay = await disk_store(tmp_path).get("key")
-        assert replay is not None and replay["out"].fingerprint == "old"
+        assert replay is not None
+        stored = replay["out"].payload
+        assert isinstance(stored, EncodedPayload) and stored.data == data
+        # The write read the value once and left it in its worker.
+        assert reads == 1 and released == []
+        assert payload.handle_ref == ("worker-1", "wh-1")
+        assert payload.is_deferred_unmaterialized
+        # Persisted entries leave RAM without another write.
+        monkeypatch.setattr(disk, "put", None)
+        assert await memory.shed(PressureSignal("ram", 10)) == 10
 
     run_scenario(scenario())
 
 
-def test_pressure_cannot_overwrite_an_eager_replacement(
+def test_pressure_cannot_overwrite_a_replacement_being_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
@@ -192,6 +211,7 @@ def test_pressure_cannot_overwrite_an_eager_replacement(
         disk = disk_store(tmp_path)
         cache = LayeredCache(memory, disk, disk_spill_min_bytes=50)
         await cache.put("key", entry(10, text="old"))
+        await cache.flush()
         published = asyncio.Event()
         resume = asyncio.Event()
         original = disk.put
@@ -203,18 +223,44 @@ def test_pressure_cannot_overwrite_an_eager_replacement(
                 await resume.wait()
 
         monkeypatch.setattr(disk, "put", pause_after_publish)
-        replacing = asyncio.create_task(cache.put("key", entry(20, text="new")))
+        await cache.put("key", entry(20, text="new"))
         await published.wait()
         shedding = asyncio.create_task(memory.shed(PressureSignal("ram", 10)))
         try:
             await asyncio.sleep(0)
         finally:
             resume.set()
-        await replacing
         assert await shedding == 20
         assert len(memory) == 0
         replay = await disk_store(tmp_path).get("key")
         assert replay is not None and replay["out"].fingerprint == "new"
+
+    run_scenario(scenario())
+
+
+def test_failed_background_write_is_retried_and_reported_at_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        memory = MemoryLRUCache(max_bytes=100)
+        disk = disk_store(tmp_path)
+        cache = LayeredCache(memory, disk, disk_spill_min_bytes=50)
+        original = disk._write_entry
+
+        def fail(*_args: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(disk, "_write_entry", fail)
+        # A full disk does not fail the node that produced the value.
+        await cache.put("key", entry(10))
+        await cache.flush()
+        assert await memory.get("key") == entry(10)
+        with pytest.raises(OSError, match="disk full"):
+            await memory.shed(PressureSignal("ram", 10))
+        assert memory.footprint("ram") == 10
+        monkeypatch.setattr(disk, "_write_entry", original)
+        assert await memory.shed(PressureSignal("ram", 10)) == 10
+        assert await disk_store(tmp_path).get("key") is not None
 
     run_scenario(scenario())
 
@@ -260,6 +306,7 @@ def test_replacing_persisted_value_cannot_resurrect_old_result(tmp_path: Path) -
         await memory.shed(PressureSignal("ram", 50))
         assert await disk.get("key") is not None
         await cache.put("key", entry(1, text="new"))
+        await cache.flush()
         persisted = await disk.get("key")
         assert persisted is not None and persisted["out"].fingerprint == "new"
         await memory.shed(PressureSignal("ram", 1))

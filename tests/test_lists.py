@@ -337,6 +337,7 @@ def test_heterogeneous_lists_cross_ordinary_hosts_and_persistent_cache(
                 if run:
                     assert result.executed == ()
                     assert set(result.cached) == set(graph.nodes)
+                await composition.flush_caches()
         finally:
             await composition.close()
 
@@ -1037,6 +1038,7 @@ def test_tuple_nodes_preserve_position_types_through_production_hosts(
             )
             for run in range(2):
                 if run and cache_mode == "layered":
+                    await composition.flush_caches()
                     engine = composition.make_engine(lambda _event: None)
                 result = await engine.run(graph, ["pair", "selected"])
                 pair = result.outputs["pair"]["tuple"]

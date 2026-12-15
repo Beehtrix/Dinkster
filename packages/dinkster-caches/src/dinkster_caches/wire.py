@@ -92,19 +92,22 @@ class EncodedEntry:
     warnings: tuple[Mapping[str, object], ...] = ()
 
 
-def _encode_value(value: Value, registry: TypeRegistry) -> EncodedValue | None:
+def _encode_value(
+    value: Value, registry: TypeRegistry, resident: Mapping[int, bytes]
+) -> EncodedValue | None:
     children = value_children(value)
     if children is not None:
         encoded_children: list[EncodedValue] = []
         for child in children:
-            encoded = _encode_value(child, registry)
+            encoded = _encode_value(child, registry, resident)
             if encoded is None:
                 return None
             encoded_children.append(encoded)
         return EncodedValue(value, None, tuple(encoded_children))
     payload = value.payload
     if isinstance(payload, EncodedPayload) and payload.type_id == value.type_id:
-        data = payload.data
+        read = resident.get(id(payload))
+        data = payload.data if read is None else read
         storing = payload.storing
     elif value.type_id in registry:
         try:
@@ -118,8 +121,15 @@ def _encode_value(value: Value, registry: TypeRegistry) -> EncodedValue | None:
     return EncodedValue(value, data, storing=storing)
 
 
-def encode_entry(outputs: Mapping[str, Value], registry: TypeRegistry) -> EncodedEntry | None:
+def encode_entry(
+    outputs: Mapping[str, Value],
+    registry: TypeRegistry,
+    resident: Mapping[int, bytes] | None = None,
+) -> EncodedEntry | None:
     """Each output encoded for persistence, or None if the entry cannot be.
+
+    ``resident`` supplies bytes already read for payloads that still live in
+    a worker, keyed by ``id(payload)``.
 
     Persistence is refused when:
 
@@ -138,7 +148,7 @@ def encode_entry(outputs: Mapping[str, Value], registry: TypeRegistry) -> Encode
     for output_id, value in outputs.items():
         if value_resource_ids(value):
             return None
-        encoded_value = _encode_value(value, registry)
+        encoded_value = _encode_value(value, registry, resident or {})
         if encoded_value is None:
             return None
         encoded[output_id] = encoded_value

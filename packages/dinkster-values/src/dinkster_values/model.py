@@ -432,6 +432,17 @@ class _EncodedDeferredStorage:
                     fut.exception()
             raise
 
+    async def read_resident(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+        """The value's bytes for a reader that leaves it where it lives.
+
+        Unlike ``ensure_materialized`` this keeps the worker handle and holds
+        no copy here, so later consumers in the owning process still receive
+        the handle."""
+        with self._lock:
+            if self._materialized is not None:
+                return self._materialized
+        return await self._materialize_async(profile)
+
     def materialize(self) -> bytes:
         with self._lock:
             if self._materialized is not None:
@@ -563,6 +574,31 @@ class EncodedPayload:
         if isinstance(encoded, _EncodedDeferredStorage):
             return await encoded.ensure_materialized(profile)
         return self.data
+
+    async def read_resident_async(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+        """Encoded bytes without retiring a worker handle or keeping a copy.
+
+        For readers such as cache persistence that run beside the graph: the
+        value stays resident in its worker, so the next consumer there still
+        gets it by handle."""
+        encoded = object.__getattribute__(self, "_encoded")
+        if isinstance(encoded, _EncodedDeferredStorage):
+            return await encoded.read_resident(profile)
+        return self.data
+
+    async def readable_here_async(
+        self, profile: TransportProfile = TRANSPORT_LOCAL_SHM
+    ) -> EncodedPayload:
+        """A payload whose bytes are readable in this process.
+
+        A value still resident in a worker is read for the caller alone: the
+        worker keeps it, and the returned payload is the only owner of the
+        bytes read. Raises UnresolvablePayload when the worker no longer
+        holds the value."""
+        if not self.is_deferred_unmaterialized:
+            return self
+        data = await self.read_resident_async(profile)
+        return EncodedPayload(self.type_id, data, self.decoder, storing=self.storing)
 
     def __getattribute__(self, name: str) -> object:
         if name == "data":

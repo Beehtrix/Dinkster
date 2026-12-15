@@ -59,6 +59,7 @@ from dinkster_values import (
     Value,
     iter_value_tree,
     stable_hash,
+    value_resource_ids,
 )
 
 from .cas import DiskCAS
@@ -154,6 +155,10 @@ class DiskCacheStore:
     def root(self) -> Path:
         return self._entries_dir.parent
 
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
     def _entry_path(self, key: CacheKey) -> Path:
         return self._entries_dir / (stable_hash([key.encode("utf-8")]) + ".json")
 
@@ -170,30 +175,38 @@ class DiskCacheStore:
     async def put(self, key: CacheKey, outputs: Mapping[str, Value]) -> None:
         if is_transient_cache_write():
             return
+        if any(value_resource_ids(value) for value in outputs.values()):
+            return  # references live process state; never persisted
+        # Values still resident in a worker are read for this write only: the
+        # handle stays live and no copy is kept, so the owning process keeps
+        # receiving the value by handle.
+        resident: dict[int, bytes] = {}
         try:
             for top in outputs.values():
                 for child in iter_value_tree(top):
-                    if (
-                        isinstance(child.payload, EncodedPayload)
-                        and child.payload.is_deferred_unmaterialized
-                    ):
-                        await child.payload.materialize_async()
+                    payload = child.payload
+                    if isinstance(payload, EncodedPayload) and payload.is_deferred_unmaterialized:
+                        resident[id(payload)] = await payload.read_resident_async()
         except (UnresolvablePayload, OSError, RuntimeError):
             return
         token = object()
         self._pending_writes[key] = token
         try:
-            await asyncio.to_thread(self._encode_and_put_pending, key, outputs, token)
+            await asyncio.to_thread(self._encode_and_put_pending, key, outputs, token, resident)
         finally:
             if self._pending_writes.get(key) is token:
                 del self._pending_writes[key]
 
     def _encode_and_put_pending(
-        self, key: CacheKey, outputs: Mapping[str, Value], token: object
+        self,
+        key: CacheKey,
+        outputs: Mapping[str, Value],
+        token: object,
+        resident: Mapping[int, bytes],
     ) -> None:
         if self._pending_writes.get(key) is not token:
             return
-        encoded = encode_entry(outputs, self._registry)
+        encoded = encode_entry(outputs, self._registry, resident)
         if encoded is None:
             return  # structurally unpersistable (stubs / no bytes); not an error
         self._with_lock(self._put_pending, key, encoded, token)

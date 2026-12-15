@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
-from typing import cast
+from typing import Protocol, cast
 
 from dinkster_assets.value import value_asset_references
 from dinkster_memory import PressureSignal, system_memory_snapshot
@@ -68,6 +68,22 @@ def _references(entry: Mapping[str, Value], resource_id: str) -> bool:
     return any(resource_id in value_resource_ids(value) for value in entry.values())
 
 
+class SpillPolicy(Protocol):
+    """Where a memory layer's entries go when they must outlive RAM."""
+
+    def admitted(self, key: CacheKey, entry: CachedResult) -> None:
+        """A new entry entered RAM. Returns at once; any write happens later."""
+        ...
+
+    def withdrawn(self, key: CacheKey, entry: CachedResult) -> None:
+        """An admission was undone; nothing may be written for it."""
+        ...
+
+    async def evicting(self, key: CacheKey, entry: CachedResult) -> None:
+        """Persist an unwritten entry before RAM drops it; raise to keep it."""
+        ...
+
+
 class MemoryLRUCache:
     cache_layer = "memory"
 
@@ -82,9 +98,7 @@ class MemoryLRUCache:
         self._max_bytes = max_bytes
         self._entries: OrderedDict[CacheKey, CachedResult] = OrderedDict()
         self._clean: set[CacheKey] = set()
-        self._persist: Callable[[CacheKey, Mapping[str, Value], bool], Awaitable[bool]] | None = (
-            None
-        )
+        self._spill: SpillPolicy | None = None
         self._mutation_lock = asyncio.Lock()
         self._invalidate_asset_references: Callable[[], None] | None = None
         self._generation = 0
@@ -117,17 +131,20 @@ class MemoryLRUCache:
             raise ValueError("memory cache already has an asset reference publisher")
         self._invalidate_asset_references = invalidate
 
-    def set_persistence_handler(
-        self, handler: Callable[[CacheKey, Mapping[str, Value], bool], Awaitable[bool]]
-    ) -> None:
-        """Serialize admission/eviction writes with RAM mutation.
+    def set_spill_policy(self, policy: SpillPolicy) -> None:
+        """Bind the one policy that persists this layer's entries.
 
-        The handler receives whether this is eviction and returns whether it
-        wrote eagerly. Exceptions retain the previous entry or dirty victim.
-        """
-        if self._persist is not None:
+        Admission tells the policy and returns; only eviction of an entry the
+        policy has not written yet waits for the write, and a failed write
+        there keeps the victim."""
+        if self._spill is not None:
             raise ValueError("memory cache already belongs to a spill policy")
-        self._persist = handler
+        self._spill = policy
+
+    def mark_clean(self, key: CacheKey, entry: CachedResult) -> None:
+        """Record that ``entry`` is persisted, if it is still the held entry."""
+        if self._entries.get(key) is entry:
+            self._clean.add(key)
 
     async def get(self, key: CacheKey) -> CachedResult | None:
         entry = self._entries.get(key)
@@ -155,17 +172,15 @@ class MemoryLRUCache:
                 await asyncio.to_thread(self._invalidate_asset_references)
                 if generation != self._generation:
                     return
-            if not persisted and self._persist is not None:
-                self._clean.discard(key)
-                persisted = await self._persist(key, entry, False)
-                if generation != self._generation:
-                    return
             previous = self._entries.get(key)
             self._entries[key] = entry
             self._entries.move_to_end(key)
             self._clean.discard(key)
-            if persisted:
-                self._clean.add(key)
+            if persisted or self._spill is None:
+                if persisted:
+                    self._clean.add(key)
+            else:
+                self._spill.admitted(key, entry)
             try:
                 while self.footprint("ram") > self._max_bytes:
                     victim = next(k for k, v in self._entries.items() if entry_cost(v, "ram") > 0)
@@ -177,6 +192,8 @@ class MemoryLRUCache:
                 # the caller still owns the rejected outputs.
                 if self._entries.get(key) is entry:
                     self._remove(key)
+                    if self._spill is not None:
+                        self._spill.withdrawn(key, entry)
                     if previous is not None and generation == self._generation:
                         self._entries[key] = previous
                 raise
@@ -187,8 +204,8 @@ class MemoryLRUCache:
 
     async def _evict(self, key: CacheKey, device: str = "ram") -> int:
         entry = self._entries[key]
-        if key not in self._clean and self._persist is not None:
-            await self._persist(key, entry, True)
+        if key not in self._clean and self._spill is not None:
+            await self._spill.evicting(key, entry)
         if self._entries.get(key) is not entry:
             return 0  # explicit invalidation already removed it
         before = self.footprint(device)

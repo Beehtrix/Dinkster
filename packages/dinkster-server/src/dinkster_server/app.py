@@ -324,6 +324,7 @@ from dinkster_values import (
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     VIDEO_TYPE,
+    EncodedPayload,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
@@ -4254,6 +4255,10 @@ async def handle_job_events(request: web.Request) -> web.Response:
     return web.json_response({"events": events, "latestSeq": state.latest_seq(job.run_id)})
 
 
+class _ResidentValueGone(Exception):
+    """The worker that held a value no longer has it."""
+
+
 def _value_unavailable(status: int, reason: str, message: str) -> web.Response:
     """The peek contract's safety half (DESIGN 3.5): a value that cannot be
     served resolves to a structured refusal - never silently to a
@@ -4487,10 +4492,20 @@ async def handle_value(request: web.Request) -> web.Response:
     cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
 
     async def _render_value() -> Rendition:
+        # A value still resident in a worker is read for this request only,
+        # so the worker keeps it and its next consumer there takes no copy.
+        readable = value
+        if isinstance(value.payload, EncodedPayload):
+            try:
+                payload = await value.payload.readable_here_async()
+            except UnresolvablePayload as error:
+                raise _ResidentValueGone(str(error)) from error
+            if payload is not value.payload:
+                readable = replace(value, payload=payload)
         if spec.render_async is not None:
-            return await registry.render_async(value, spec.kind, normalized_parameters or None)
+            return await registry.render_async(readable, spec.kind, normalized_parameters or None)
         return await asyncio.to_thread(
-            registry.render, value, spec.kind, normalized_parameters or None
+            registry.render, readable, spec.kind, normalized_parameters or None
         )
 
     try:
@@ -4573,6 +4588,8 @@ async def handle_value(request: web.Request) -> web.Response:
         return unavailable(error)
     except (AssetError, InvalidDocument):
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
+    except _ResidentValueGone:
+        return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
     except UnresolvablePayload:
         return web.json_response(
             {

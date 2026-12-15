@@ -1,8 +1,10 @@
 """LayeredCache: cache stores composed fastest-first (DESIGN 3.4).
 
 memory -> disk -> peer, or any subset: get() promotes slower hits. A memory
-layer immediately followed by disk defers large costed entries until
-eviction. Small and uncosted entries retain write-through persistence.
+layer immediately followed by disk admits to RAM and returns; the disk copy
+is written beside the run by one background writer, so a node never waits
+for the disk and a value resident in a worker is read without leaving it.
+Entries too large to write eagerly reach disk only when RAM evicts them.
 Other layers retain write-through behavior. Disk refuses unpersistable entries.
 
 Invalidation fans out: drop_referencing reaches every layer that supports
@@ -14,6 +16,8 @@ mutable layer so a code reload cannot leave stale persistent entries behind.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextvars import ContextVar
 from itertools import pairwise
@@ -26,38 +30,121 @@ from dinkster_protocol import (
     CacheStore,
     is_transient_cache_write,
 )
-from dinkster_values import MEBIBYTE, Value
+from dinkster_values import Value
 
 from .disk import DiskCacheStore
 from .memory import MemoryLRUCache, entry_cost
 
-DEFAULT_DISK_SPILL_MIN_BYTES = MEBIBYTE
+EAGER_WRITE_BUDGET_SHARE = 64
+"""An entry is written beside the run only while it costs less than this
+fraction of the disk budget, so one large value cannot turn over the disk
+cache; larger entries are written when RAM evicts them."""
+
+
+class _DiskWriter:
+    """Writes one memory layer's admitted entries to its disk layer.
+
+    One task writes pending entries in admission order, newest value per key.
+    Eviction of an entry that is not on disk yet writes it in the evictor's
+    path and reports failure there, which keeps the victim in RAM.
+    """
+
+    def __init__(self, memory: MemoryLRUCache, disk: DiskCacheStore, defer_min_bytes: int) -> None:
+        self._memory = memory
+        self._disk = disk
+        self._defer_min_bytes = defer_min_bytes
+        # key -> (entry, write it now); a deferred entry only retires the
+        # copy it replaced.
+        self._pending: OrderedDict[CacheKey, tuple[CachedResult, bool]] = OrderedDict()
+        self._active: tuple[CacheKey, CachedResult, asyncio.Future[bool]] | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def admitted(self, key: CacheKey, entry: CachedResult) -> None:
+        cost = entry_cost(entry, "ram")
+        self._pending.pop(key, None)
+        # Entries that declare no cost are small bookkeeping values.
+        self._pending[key] = (entry, cost == 0 or cost < self._defer_min_bytes)
+        loop = asyncio.get_running_loop()
+        task = self._task
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._task = loop.create_task(self._write_pending())
+
+    def withdrawn(self, key: CacheKey, entry: CachedResult) -> None:
+        pending = self._pending.get(key)
+        if pending is not None and pending[0] is entry:
+            del self._pending[key]
+
+    async def evicting(self, key: CacheKey, entry: CachedResult) -> None:
+        self.withdrawn(key, entry)
+        active = self._active
+        if active is not None and active[0] == key:
+            # Never overlap a write or a retirement of the same key.
+            written = await asyncio.shield(active[2])
+            if written and active[1] is entry:
+                return
+        await self._disk.put(key, entry)
+
+    async def _write_pending(self) -> None:
+        while self._pending:
+            key, (entry, write) = self._pending.popitem(last=False)
+            done: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+            active = (key, entry, done)
+            self._active = active
+            written = False
+            try:
+                await asyncio.to_thread(self._disk.discard, key)
+                if write:
+                    await self._disk.put(key, entry)
+                    written = True
+            except Exception:
+                # The entry stays unwritten in RAM; eviction retries the write
+                # and reports a failure to the evictor.
+                pass
+            finally:
+                if self._active is active:
+                    self._active = None
+                done.set_result(written)
+            if written:
+                self._memory.mark_clean(key, entry)
+
+    def cancel(self) -> None:
+        """Forget every pending write; invalidation already owns the disk copy."""
+        self._pending.clear()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+
+    async def flush(self) -> None:
+        """Wait until every write pending on this loop has been attempted."""
+        while (task := self._task) is not None and not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(task)
 
 
 class LayeredCache:
-    def __init__(
-        self, *layers: CacheStore, disk_spill_min_bytes: int = DEFAULT_DISK_SPILL_MIN_BYTES
-    ) -> None:
+    def __init__(self, *layers: CacheStore, disk_spill_min_bytes: int | None = None) -> None:
+        """``disk_spill_min_bytes`` is the RAM cost from which an entry waits
+        for eviction before it is written; by default a fixed share of the
+        disk layer's budget."""
         if not layers:
             raise ValueError("LayeredCache requires at least one layer")
-        if disk_spill_min_bytes < 0:
+        if disk_spill_min_bytes is not None and disk_spill_min_bytes < 0:
             raise ValueError("disk_spill_min_bytes must be >= 0")
         self._layers = layers
-        self._disk_spill_min_bytes = disk_spill_min_bytes
         self._spill_disks: dict[MemoryLRUCache, DiskCacheStore] = {}
+        self._writers: list[_DiskWriter] = []
         for faster, slower in pairwise(layers):
             if isinstance(faster, MemoryLRUCache) and isinstance(slower, DiskCacheStore):
                 self._spill_disks[faster] = slower
-
-                async def persist(
-                    key: CacheKey,
-                    outputs: Mapping[str, Value],
-                    evicted: bool,
-                    disk: DiskCacheStore = slower,
-                ) -> bool:
-                    return await self._write_disk(disk, key, outputs, evicted=evicted)
-
-                faster.set_persistence_handler(persist)
+                writer = _DiskWriter(
+                    faster,
+                    slower,
+                    slower.max_bytes // EAGER_WRITE_BUDGET_SHARE
+                    if disk_spill_min_bytes is None
+                    else disk_spill_min_bytes,
+                )
+                self._writers.append(writer)
+                faster.set_spill_policy(writer)
         self._key_locks: WeakValueDictionary[CacheKey, asyncio.Lock] = WeakValueDictionary()
         self._generation = 0
         self.hits = 0
@@ -71,22 +158,10 @@ class LayeredCache:
     def layers(self) -> tuple[CacheStore, ...]:
         return self._layers
 
-    async def _write_disk(
-        self,
-        disk: DiskCacheStore,
-        key: CacheKey,
-        outputs: Mapping[str, Value],
-        *,
-        evicted: bool,
-    ) -> bool:
-        """Write through small outputs and flush deferred outputs on eviction."""
-        if not evicted:
-            disk.discard(key)
-        cost = entry_cost(outputs, "ram")
-        if cost > 0 and cost >= self._disk_spill_min_bytes and not evicted:
-            return False
-        await disk.put(key, outputs)
-        return True
+    async def flush(self) -> None:
+        """Wait for the disk writes admitted so far, for shutdown and tests."""
+        for writer in self._writers:
+            await writer.flush()
 
     async def get(self, key: CacheKey) -> CachedResult | None:
         generation = self._generation
@@ -148,6 +223,8 @@ class LayeredCache:
 
     def clear(self) -> int:
         self._generation += 1
+        for writer in self._writers:
+            writer.cancel()
         dropped = 0
         for layer in self._layers:
             clearer = getattr(layer, "clear", None)

@@ -266,6 +266,7 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
             cache=cache,
         )
         res = await engine.run(graph, ["sample"])
+        await cache.flush()
         return (
             cast("str", res.outputs["sample"]["out"].resolve()),
             res.executed,
@@ -591,7 +592,9 @@ def test_soft_resident_worker_handles_same_worker_and_cross_worker_materializati
         await worker.start()
         await worker2.start()
         try:
-            cache = MemoryLRUCache()
+            # The served configuration: RAM in front of a disk cache.
+            memory = MemoryLRUCache()
+            cache = LayeredCache(memory, DiskCacheStore(tmp_path / "disk", registry))
             engine = Engine(
                 schemas=dict(worker.schemas),
                 registry=registry,
@@ -607,6 +610,10 @@ def test_soft_resident_worker_handles_same_worker_and_cross_worker_materializati
             )
             result = await engine.run(graph, ["mean"])
             assert result.outputs["mean"]["mean"].resolve() == pytest.approx(0.75)
+            # Writing the cache to disk reads each image without taking it
+            # out of the worker.
+            await cache.flush()
+            assert len(list((tmp_path / "disk" / "entries").glob("*.json"))) == 3
 
             by_node = {d.node_id: d for d in diagnostics}
             # Intermediate 110 KiB float32 images (>= 64 KiB handle threshold) stay soft-resident
@@ -618,7 +625,7 @@ def test_soft_resident_worker_handles_same_worker_and_cross_worker_materializati
 
             # Cached intermediate entry is still an EncodedPayload soft handle;
             # sending it to worker2 lazily materializes it via materializeHandle!
-            cached_entries = list(cache._entries.values())
+            cached_entries = list(memory._entries.values())
             handle_values = [
                 entry["image"]
                 for entry in cached_entries

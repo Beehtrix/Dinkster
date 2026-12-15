@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -35,6 +35,8 @@ from dinkster_memory import (
 )
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
+    CachedResult,
+    CacheKey,
     GraphCompilerRegistrySnapshot,
     KeyedContribution,
     MachineIdentity,
@@ -77,7 +79,10 @@ from dinkster_values import (
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
     Curve,
+    EncodedPayload,
     TypeRegistry,
+    UnresolvablePayload,
+    Value,
     register_core_types,
     register_curve_type,
 )
@@ -3364,7 +3369,49 @@ VALUES_NODES: list[type[Node]] = NODES + SCAFFOLD_NODES + [CurveOutput]
 VALUES_SCHEMAS = build_schemas(VALUES_NODES)
 
 
-async def make_values_client(cache_entries: int = 1024) -> TestClient:
+class WorkerResidentCache(MemoryLRUCache):
+    """Retains STRING outputs the way a served engine does: held by a worker
+    and reachable only through a handle."""
+
+    def __init__(self, registry: TypeRegistry) -> None:
+        super().__init__()
+        self._registry = registry
+        self.worker_alive = True
+        self.reads = 0
+
+    async def get(self, key: CacheKey) -> CachedResult | None:
+        hit = await super().get(key)
+        if hit is None:
+            return None
+        spec = self._registry.spec("STRING")
+
+        def resident(value: Value) -> Value:
+            data = spec.encode(value.resolve())
+
+            async def read(_profile: object) -> bytes:
+                if not self.worker_alive:
+                    raise UnresolvablePayload("worker is no longer running")
+                self.reads += 1
+                return data
+
+            payload = EncodedPayload.from_deferred(
+                "STRING", "wh-1", "worker-1", len(data), spec.decode, read, lambda: None
+            )
+            return replace(value, payload=payload)
+
+        return replace(
+            hit,
+            outputs={
+                name: resident(value) if value.type_id == "STRING" else value
+                for name, value in hit.items()
+            },
+        )
+
+
+async def make_values_client(
+    cache_entries: int = 1024,
+    cache: Callable[[TypeRegistry], MemoryLRUCache] | None = None,
+) -> TestClient:
     def factory(on_event: EventListener) -> Engine:
         registry = TypeRegistry()
         register_core_types(registry)
@@ -3374,7 +3421,7 @@ async def make_values_client(cache_entries: int = 1024) -> TestClient:
             schemas=VALUES_SCHEMAS,
             registry=registry,
             worker=InProcessWorker(build_node_types(VALUES_NODES), registry),
-            cache=MemoryLRUCache(max_entries=cache_entries),
+            cache=(MemoryLRUCache(max_entries=cache_entries) if cache is None else cache(registry)),
             on_event=on_event,
         )
 
@@ -3445,6 +3492,35 @@ def test_values_endpoint_serves_target_and_intermediate() -> None:
             text = await client.get(values_url("e", rendition="default"))
             assert text.status == 200
             assert await text.text() == "hello"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_values_endpoint_reads_an_intermediate_still_held_by_a_worker() -> None:
+    """A retained value that lives in a worker renders for the viewer and
+    stays there; once the worker is gone it is an eviction, not a type error."""
+
+    async def scenario() -> None:
+        caches: list[WorkerResidentCache] = []
+
+        def resident_cache(registry: TypeRegistry) -> WorkerResidentCache:
+            caches.append(WorkerResidentCache(registry))
+            return caches[-1]
+
+        client = await make_values_client(cache=resident_cache)
+        try:
+            await finish_job(client, echo_graph(), ["s"])
+            text = await client.get(values_url("e", rendition="text"))
+            assert text.status == 200
+            assert await text.text() == "hello"
+            assert caches[-1].reads == 1
+
+            caches[-1].worker_alive = False
+            gone = await client.get(values_url("e", rendition="text"))
+            data = await gone.json()
+            assert (gone.status, data["available"], data["reason"]) == (410, False, "evicted")
         finally:
             await client.close()
 
