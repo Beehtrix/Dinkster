@@ -738,6 +738,7 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
                     "b": frozenset({"history:read"}),
                 },
             ),
+            "canceller": Principal("canceller", {"a": frozenset({"jobs:cancel"})}),
         }
 
         async def authenticate(self, token: str) -> Principal | None:
@@ -766,6 +767,17 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
             hidden_get = await client.get("/api/history/run-c?scope=c", headers=multi)
             assert hidden_get.status == 404
             assert await hidden_get.json() == {"error": "unknown-run", "message": "no such run"}
+
+            # Reading history does not let a principal delete it.
+            for path in ("/api/history/run-a?scope=a", "/api/history?scope=a"):
+                refused = await client.delete(path, headers=single)
+                assert refused.status == 403
+                assert (await refused.json())["error"] == "capability-required"
+            assert store.get("a", "run-a") is not None
+            canceller = {"Authorization": "Bearer canceller"}
+            deleted = await client.delete("/api/history/run-a?scope=a", headers=canceller)
+            assert deleted.status == 204
+            assert store.get("a", "run-a") is None
         finally:
             await client.close()
 

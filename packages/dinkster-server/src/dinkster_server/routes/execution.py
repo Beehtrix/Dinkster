@@ -322,17 +322,17 @@ async def history_record(
 @history_routes.delete(
     "/api/history/{runId}",
     audience={"frontend"},
-    capability="history:read",
+    capability="jobs:cancel",
     params=RunParams,
     query=ScopeQuery,
 )
 async def delete_history_record(
     request: web.Request, *, params: RunParams, query: ScopeQuery
 ) -> web.Response:
-    scope = _scope(request, query.scope, "history:read")
+    scope = _scope(request, query.scope, "jobs:cancel")
     deleted = (
         await asyncio.to_thread(request.app[HISTORY_KEY].delete, scope, params.run_id)
-        if _scope_allowed(request, scope, "history:read")
+        if _scope_allowed(request, scope, "jobs:cancel")
         else False
     )
     if not deleted:
@@ -349,11 +349,11 @@ class ClearHistoryQuery(ScopeQuery):
 
 
 @history_routes.delete(
-    "/api/history", audience={"frontend"}, capability="history:read", query=ClearHistoryQuery
+    "/api/history", audience={"frontend"}, capability="jobs:cancel", query=ClearHistoryQuery
 )
 async def clear_history(request: web.Request, *, query: ClearHistoryQuery) -> web.Response:
     store = request.app[HISTORY_KEY]
-    scope = _scope(request, query.scope, "history:read")
+    scope = _scope(request, query.scope, "jobs:cancel")
     deleted = (
         await asyncio.to_thread(
             lambda: store.delete_where(
@@ -364,7 +364,7 @@ async def clear_history(request: web.Request, *, query: ClearHistoryQuery) -> we
                 before=query.before,
             )
         )
-        if _scope_allowed(request, scope, "history:read")
+        if _scope_allowed(request, scope, "jobs:cancel")
         else 0
     )
     return web.json_response({"deleted": deleted})
