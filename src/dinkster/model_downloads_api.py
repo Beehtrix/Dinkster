@@ -22,7 +22,7 @@ from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.model import hidden_model_identities, hidden_model_ref_identities
 from dinkster_assets.mounts import MountsError
 from dinkster_server import STATE_KEY
-from dinkster_server.auth import principal_for, resolve_scope
+from dinkster_server.auth import principal_for, require_operator, resolve_scope
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.routes.models import (
     MODEL_DOWNLOAD_KEY,
@@ -245,9 +245,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 del jobs[job_id]
 
     def authority(request: web.Request, capability: str, scope: object) -> tuple[str, str]:
-        principal = principal_for(request)
-        if not principal.is_operator:
-            raise EndpointError(403, "operator-required", "A local operator is required.")
+        principal = require_operator(request)
         return principal.principal_id, resolve_scope(principal, capability, scope)
 
     def local_status(
@@ -413,8 +411,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         return web.json_response({"models": models_wire}, headers={"Cache-Control": "no-store"})
 
     async def handle_plan(request: web.Request, body: ModelDownloadPlanBody) -> web.Response:
-        if not principal_for(request).is_operator:
-            raise EndpointError(403, "operator-required", "A local operator is required.")
+        require_operator(request)
         try:
             name, kind, project = body.name, body.kind, body.project
             if not plannable(name) or not kind.startswith("model/") or not is_asset_kind(kind):

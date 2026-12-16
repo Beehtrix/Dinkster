@@ -121,6 +121,7 @@ from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_store.http_endpoints import EndpointError
 from dinkster_store.primitives import replace_file
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
@@ -141,6 +142,7 @@ from .paging import decode_cursor, encode_cursor
 if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
     from .queue import Job
+    from .routes.mounts import ImportFileQuery
 
 __all__ = [
     "LIBRARY_KEY",
@@ -531,9 +533,20 @@ def _json_error(status: int, message: str) -> web.Response:
 
 def _media_error(status: int, code: str, message: str) -> web.Response:
     return web.json_response(
-        {"error": {"code": f"asset.media.{code}", "message": message}},
+        {"error": {"code": f"asset.media.{code.replace('-', '_')}", "message": message}},
         status=status,
     )
+
+
+def _import_error(status: int, code: str, message: str) -> web.Response:
+    raise EndpointError(status, code, message)
+
+
+@dataclass(frozen=True)
+class UploadDestination:
+    project: str | None
+    mount: str | None
+    folder: str | None
 
 
 def _safe_asset_name(name: str) -> bool:
@@ -649,7 +662,17 @@ async def handle_upload(request: web.Request) -> web.Response:
         if isinstance(query, web.Response):
             return query
         scope, _kind, name = query
-        return await _ingest_file_upload(request, scope, None, name)
+        return await _ingest_file_upload(
+            request,
+            scope,
+            None,
+            name,
+            destination=UploadDestination(
+                request.query.get("project"),
+                request.query.get("mount"),
+                request.query.get("folder"),
+            ),
+        )
     if len(request.query.getall("scope", [])) > 1:
         return _json_error(400, "upload accepts at most one scope")
     scope = resolve_scope(principal_for(request), "assets:write", request.query.get("scope"))
@@ -783,10 +806,11 @@ async def _ingest_latent_upload(
     source: BinaryIO | None = None,
     source_media_type: str | None = None,
     progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+    error: Callable[[int, str, str], web.Response] = _media_error,
 ) -> web.Response:
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
-        return _media_error(403, "scope_forbidden", f"scope {scope} does not grant assets:write")
+        return error(403, "scope-forbidden", f"scope {scope} does not grant assets:write")
     media_type = (
         (source_media_type or request.headers.get("Content-Type", ""))
         .split(";", 1)[0]
@@ -794,10 +818,10 @@ async def _ingest_latent_upload(
         .lower()
     )
     if media_type not in {LATENT_MEDIA_TYPE, "application/octet-stream"}:
-        return _media_error(415, "unsupported_content_type", "unsupported latent Content-Type")
+        return error(415, "unsupported-content-type", "unsupported latent Content-Type")
     declared = request.headers.get(DIGEST_HEADER)
     if declared is not None and not is_digest(declared):
-        return _media_error(400, "invalid_digest", "X-Dinkster-Digest is not canonical")
+        return error(400, "invalid-digest", "X-Dinkster-Digest is not canonical")
     library = request.app[LIBRARY_KEY]
     limits = effective_upload_limits(request, native=source is not None)
     limit = limits.get(LATENT_ASSET_KIND) if limits is not None else None
@@ -805,11 +829,11 @@ async def _ingest_latent_upload(
         os.fstat(source.fileno()).st_size if source is not None else request.content_length
     )
     if limit is not None and content_length is not None and content_length > limit:
-        return _media_error(413, "too_large", f"latent upload exceeds {limit} bytes")
+        return error(413, "too-large", f"latent upload exceeds {limit} bytes")
     try:
         await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=0.001)
     except TimeoutError:
-        return _media_error(429, "busy", "at most two latent uploads may run concurrently")
+        return error(429, "busy", "at most two latent uploads may run concurrently")
     handle: BinaryIO | None = None
     temp_name: str | None = None
     reserved = 0
@@ -843,7 +867,7 @@ async def _ingest_latent_upload(
                     break
                 size += len(chunk)
                 if limit is not None and size > limit:
-                    return _media_error(413, "too_large", f"latent upload exceeds {limit} bytes")
+                    return error(413, "too-large", f"latent upload exceeds {limit} bytes")
                 async with library.latent_reservation_lock:
                     free = await asyncio.to_thread(
                         lambda: min(
@@ -859,8 +883,8 @@ async def _ingest_latent_upload(
                         library.latent_reserved_bytes[0] + 2 * len(chunk) + _LATENT_UPLOAD_HEADROOM
                     )
                     if free < required:
-                        return _media_error(
-                            507, "disk_reserve", "latent upload would consume disk headroom"
+                        return error(
+                            507, "disk-reserve", "latent upload would consume disk headroom"
                         )
                     library.latent_reserved_bytes[0] += len(chunk)
                     reserved += len(chunk)
@@ -868,19 +892,19 @@ async def _ingest_latent_upload(
                 if progress is not None:
                     await progress("copying", size, content_length)
         except TimeoutError:
-            return _media_error(408, "idle_timeout", "latent upload body became idle")
+            return error(408, "idle-timeout", "latent upload body became idle")
         except (ConnectionError, OSError, web.RequestPayloadError):
-            return _media_error(400, "interrupted", "latent upload was interrupted")
+            return error(400, "interrupted", "latent upload was interrupted")
         if size == 0:
-            return _media_error(400, "empty", "latent upload is empty")
+            return error(400, "empty", "latent upload is empty")
         await run_owned_thread(lambda: _finish_upload_spool(handle))
         try:
             await run_owned_thread(lambda: _parse_latent_path(temporary_path))
         except AssetError:
-            return _media_error(415, "invalid_latent", "uploaded bytes are not a supported latent")
+            return error(415, "invalid-latent", "uploaded bytes are not a supported latent")
         digest = "blake3:" + hasher.hexdigest()
         if declared is not None and declared != digest:
-            return _media_error(409, "digest_mismatch", "declared digest does not match bytes")
+            return error(409, "digest-mismatch", "declared digest does not match bytes")
         grant = MediaGrant(
             scope=scope,
             digest=digest,
@@ -928,7 +952,7 @@ async def _ingest_latent_upload(
         }
         return web.json_response(body, status=201 if bytes_created or grant_created else 200)
     except (AssetError, OSError, sqlite3.Error):
-        return _media_error(503, "storage_unavailable", "latent storage is unavailable")
+        return error(503, "storage-unavailable", "latent storage is unavailable")
     finally:
         if handle is not None:
             handle.close()
@@ -945,7 +969,15 @@ async def handle_media_upload(request: web.Request) -> web.Response:
         return query
     scope, claimed_kind, name = query
     assert claimed_kind is not None
-    return await _ingest_file_upload(request, scope, claimed_kind, name)
+    return await _ingest_file_upload(
+        request,
+        scope,
+        claimed_kind,
+        name,
+        destination=UploadDestination(
+            request.query.get("project"), request.query.get("mount"), request.query.get("folder")
+        ),
+    )
 
 
 async def handle_transfer_upload(request: web.Request) -> web.Response:
@@ -965,15 +997,22 @@ async def handle_transfer_upload(request: web.Request) -> web.Response:
     if not is_digest(request.headers.get(DIGEST_HEADER, "")):
         return _json_error(400, "digest transfers require a canonical X-Dinkster-Digest")
     scope, _kind, name = query
-    return await _ingest_file_upload(request, scope, None, name, transfer_from=machine)
+    return await _ingest_file_upload(
+        request,
+        scope,
+        None,
+        name,
+        transfer_from=machine,
+        destination=UploadDestination(request.query.get("project"), None, None),
+    )
 
 
 async def import_file(
-    request: web.Request, source: BinaryIO, media_type: str
+    request: web.Request, source: BinaryIO, media_type: str, query: ImportFileQuery
 ) -> web.StreamResponse:
     """Ingest a host-authorized open file using the upload publication contract."""
     if request.headers.get("Accept") != "application/x-ndjson":
-        return await _import_file(request, source, media_type)
+        return await _import_file(request, source, media_type, query)
     response = web.StreamResponse(
         headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"}
     )
@@ -993,9 +1032,11 @@ async def import_file(
 
     try:
         try:
-            result = await _import_file(request, source, media_type, progress=progress)
+            result = await _import_file(request, source, media_type, query, progress=progress)
+        except EndpointError as exc:
+            result = exc.response()
         except web.HTTPException as exc:
-            result = web.json_response({"error": exc.reason}, status=exc.status)
+            result = EndpointError(exc.status, "file-import-failed", exc.reason).response()
         assert result.text is not None
         await response.write(
             (
@@ -1016,25 +1057,39 @@ async def _import_file(
     request: web.Request,
     source: BinaryIO,
     media_type: str,
+    query: ImportFileQuery,
     *,
     progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
 ) -> web.Response:
-    query = _file_upload_query(
-        request, classified="kind" in request.query, kinds=_MEDIA_KINDS | {LATENT_ASSET_KIND}
-    )
-    if isinstance(query, web.Response):
-        return query
-    scope, claimed_kind, name = query
+    scope, claimed_kind, name = query.scope, query.kind, query.name
+    project = query.project if query.project is not None else "default"
+    if (
+        not scope
+        or any(character.isspace() for character in scope)
+        or not _safe_asset_name(name)
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None
+        or claimed_kind is not None
+        and claimed_kind not in _MEDIA_KINDS | {LATENT_ASSET_KIND}
+    ):
+        raise EndpointError(
+            400, "invalid-request", "Invalid file import scope, name, project or kind."
+        )
     if claimed_kind == LATENT_ASSET_KIND:
-        if {"mount", "folder"}.intersection(request.query):
-            return _media_error(
-                400, "invalid_destination", "latent imports do not accept a folder destination"
+        if query.mount is not None or query.folder is not None:
+            raise EndpointError(
+                400, "invalid-destination", "latent imports do not accept a folder destination"
             )
         from .projects import validate_project
 
-        await validate_project(request, request.query.get("project", "default"))
+        await validate_project(request, project)
         return await _ingest_latent_upload(
-            request, scope, name, source=source, source_media_type=media_type, progress=progress
+            request,
+            scope,
+            name,
+            source=source,
+            source_media_type=media_type,
+            progress=progress,
+            error=_import_error,
         )
     return await _ingest_file_upload(
         request,
@@ -1044,6 +1099,8 @@ async def _import_file(
         source=source,
         source_media_type=media_type,
         progress=progress,
+        destination=UploadDestination(query.project, query.mount, query.folder),
+        error=_import_error,
     )
 
 
@@ -1053,22 +1110,25 @@ async def _ingest_file_upload(
     claimed_kind: str | None,
     name: str,
     *,
+    destination: UploadDestination,
     transfer_from: str | None = None,
     source: BinaryIO | None = None,
     source_media_type: str | None = None,
     progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+    error: Callable[[int, str, str], web.Response] | None = None,
 ) -> web.Response:
-    error: Callable[[int, str, str], web.Response] = (
-        _media_error
-        if claimed_kind is not None
-        else lambda status, _code, message: _json_error(status, message)
-    )
+    if error is None:
+        error = (
+            _media_error
+            if claimed_kind is not None
+            else lambda status, _code, message: _json_error(status, message)
+        )
     upload_label = "media upload" if claimed_kind is not None else "upload"
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
         return error(
             403,
-            "scope_forbidden",
+            "scope-forbidden",
             f"scope {scope} does not grant assets:write",
         )
 
@@ -1082,16 +1142,16 @@ async def _ingest_file_upload(
     if claimed_kind is not None and media_type not in _MEDIA_TYPES:
         return error(
             415,
-            "unsupported_content_type",
+            "unsupported-content-type",
             "Content-Type is not a supported media type",
         )
 
     declared = request.headers.get(DIGEST_HEADER)
     if declared is not None and not is_digest(declared):
-        return error(400, "invalid_digest", "X-Dinkster-Digest must be a canonical asset digest")
+        return error(400, "invalid-digest", "X-Dinkster-Digest must be a canonical asset digest")
 
     library = request.app[LIBRARY_KEY]
-    project = request.query.get("project", "default")
+    project = destination.project if destination.project is not None else "default"
     from .projects import validate_project
 
     await validate_project(request, project)
@@ -1099,21 +1159,24 @@ async def _ingest_file_upload(
     if transfer_from is None and (
         claimed_kind is None
         or library.upload_writer is not None
-        or {"mount", "folder", "project"}.intersection(request.query)
+        or destination.mount is not None
+        or destination.folder is not None
+        or destination.project is not None
     ):
         if library.upload_writer is None or library.project_folders_for is None:
-            return error(503, "destination_unavailable", "upload folders are not configured")
-        folder = request.query.get("folder", "")
+            return error(503, "destination-unavailable", "upload folders are not configured")
+        folder = destination.folder or ""
         try:
+            mount = destination.mount
             target = SaveTarget(
-                request.query.get("mount", library.import_mount_for(project)),
+                mount if mount is not None else library.import_mount_for(project),
                 f"{folder}/{name}" if folder else name,
             )
             context = library.project_folders_for(project)
         except (AssetError, ValueError):
-            return error(400, "invalid_destination", "invalid project or upload folder")
+            return error(400, "invalid-destination", "invalid project or upload folder")
         if target.mount not in context.mounts:
-            return error(403, "destination_forbidden", "upload folder is not in this project")
+            return error(403, "destination-forbidden", "upload folder is not in this project")
     # The claimed kind is binding: classification later rejects any body
     # whose actual kind differs (kind_mismatch), so an oversized image
     # cannot ride in under a roomier video claim.
@@ -1123,7 +1186,7 @@ async def _ingest_file_upload(
         os.fstat(source.fileno()).st_size if source is not None else request.content_length
     )
     if limit is not None and content_length is not None and content_length > limit:
-        return error(413, "too_large", f"{upload_label} exceeds {limit} bytes")
+        return error(413, "too-large", f"{upload_label} exceeds {limit} bytes")
     temporary = tempfile.NamedTemporaryFile(
         mode="w+b",
         prefix=".media-upload-",
@@ -1148,7 +1211,7 @@ async def _ingest_file_upload(
                 if limit is not None and received > limit:
                     return error(
                         413,
-                        "too_large",
+                        "too-large",
                         f"{upload_label} exceeds {limit} bytes",
                     )
                 await _write_media_upload_chunk(temporary, hasher, chunk)
@@ -1164,7 +1227,7 @@ async def _ingest_file_upload(
         digest = "blake3:" + hasher.hexdigest()
         if declared is not None and declared != digest:
             return error(
-                409, "digest_mismatch", "X-Dinkster-Digest does not match the uploaded bytes"
+                409, "digest-mismatch", "X-Dinkster-Digest does not match the uploaded bytes"
             )
         grant: MediaGrant | None = None
         if claimed_kind is not None:
@@ -1172,14 +1235,14 @@ async def _ingest_file_upload(
                 classification = await asyncio.to_thread(classify_media_file, temporary_path)
             except AssetError:
                 return error(
-                    415, "unsupported_media", "uploaded bytes are malformed or unsupported"
+                    415, "unsupported-media", "uploaded bytes are malformed or unsupported"
                 )
             if claimed_kind != classification.kind:
-                return error(409, "kind_mismatch", "kind does not match the uploaded bytes")
+                return error(409, "kind-mismatch", "kind does not match the uploaded bytes")
             if media_type != classification.media_type:
                 return error(
                     409,
-                    "content_type_mismatch",
+                    "content-type-mismatch",
                     "Content-Type does not match the uploaded bytes",
                 )
 
@@ -1302,7 +1365,7 @@ async def _ingest_file_upload(
             logging.getLogger(__name__).exception("Media upload storage publication failed")
             return error(
                 503,
-                "storage_unavailable",
+                "storage-unavailable",
                 "media storage is unavailable"
                 if claimed_kind is not None
                 else "upload storage is unavailable",

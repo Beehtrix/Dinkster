@@ -328,6 +328,14 @@ def test_http_license_authority_follows_current_policy(
 
             initial = await review("alice")
             assert initial["permitted"] is True
+            settings = await client.get(
+                "/api/models/licenses", headers={"Authorization": "Bearer agent"}
+            )
+            assert settings.status == 403
+            assert await settings.json() == {
+                "error": "operator-required",
+                "message": "A local operator is required.",
+            }
             for payload in ("{", "{}", '{"rules": {}, "revision": true}'):
                 invalid = await client.put(
                     "/api/models/licenses",

@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
-from dinkster_server.auth import principal_for, resolve_scope
+from dinkster_server.auth import require_operator, resolve_scope
 from dinkster_server.routes.models import (
     PROVIDER_SIGN_IN_KEY,
     ModelScopeQuery,
@@ -76,9 +76,7 @@ def add_provider_sign_in_routes(
             raise
 
     def authority(request: web.Request, query: ModelScopeQuery) -> tuple[str, str]:
-        principal = principal_for(request)
-        if not principal.is_operator:
-            raise EndpointError(403, "operator-required", "A local operator is required.")
+        principal = require_operator(request)
         return principal.principal_id, resolve_scope(principal, "settings:write", query.scope)
 
     def reply(value: dict[str, object], status: int = 200) -> web.Response:
@@ -131,8 +129,11 @@ def add_provider_sign_in_routes(
             task = asyncio.create_task(begin(request, query, body))
             try:
                 return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                result = await task
+            except asyncio.CancelledError as cancellation:
+                try:
+                    result = await task
+                except EndpointError:
+                    raise cancellation from None
                 if result.status == 201:
                     for flow_id in tuple(pending):
                         if (pending[flow_id].owner, pending[flow_id].scope) == authority(

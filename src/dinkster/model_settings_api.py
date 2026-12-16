@@ -44,7 +44,7 @@ from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
-from dinkster_server.auth import principal_for
+from dinkster_server.auth import require_operator
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_server.routes.models import (
@@ -91,9 +91,8 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         }[status]
         return EndpointError(status, code, str(error))
 
-    def require_operator(request: web.Request, *, write: bool = False) -> None:
-        if not principal_for(request).is_operator:
-            raise EndpointError(403, "operator-required", "A local operator is required.")
+    def require_settings_access(request: web.Request, *, write: bool = False) -> None:
+        require_operator(request)
         if not service.shared_models or write and not service.allow_changes:
             raise EndpointError(403, "model-settings-disabled", "Model settings are disabled.")
 
@@ -153,7 +152,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         )
 
     async def handle_get(request: web.Request, query: ModelProjectQuery) -> web.Response:
-        require_operator(request)
+        require_settings_access(request)
         project = query.project
         await validate_project(request, project)
         try:
@@ -164,7 +163,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def handle_children(
         request: web.Request, params: ModelLocationParams, query: ModelChildrenQuery
     ) -> web.Response:
-        require_operator(request)
+        require_settings_access(request)
         project = query.project[0]
         await validate_project(request, project)
         settings = service.model_settings(settings=True)
@@ -185,7 +184,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 )
         except MountsError as exc:
             raise endpoint_error(exc) from exc
-        require_operator(request)
+        require_settings_access(request)
         await validate_project(request, project)
         current = service.model_settings(settings=True)
         if current is None or current.revision != settings.revision:
@@ -201,13 +200,13 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         )
 
     async def handle_inspect(request: web.Request, body: ModelInspectBody) -> web.Response:
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         try:
             path = location_path(body.path)
             children = await run_owned_thread(lambda: folder_children(path))
         except ValueError as exc:
             raise endpoint_error(exc) from exc
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         return web.json_response(
             {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
             headers={"Cache-Control": "no-store"},
@@ -216,7 +215,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def handle_put(
         request: web.Request, query: ModelProjectQuery, body: ModelSettingsBody
     ) -> web.Response:
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         try:
             project = query.project
             ProjectFolders.validate_project(project)
@@ -262,7 +261,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def handle_project(
         request: web.Request, params: ModelLocationProjectParams, body: ModelProjectBody
     ) -> web.Response:
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         try:
             project = params.project
             ProjectFolders.validate_project(project)
@@ -309,7 +308,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def handle_unhide(
         request: web.Request, params: ModelProjectParams, query: ModelUnhideQuery
     ) -> web.Response:
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         try:
             project = params.project
             await validate_project(request, project)
@@ -341,7 +340,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     async def handle_hide(
         request: web.Request, params: ModelProjectParams, body: ModelHiddenBody
     ) -> web.Response:
-        require_operator(request, write=True)
+        require_settings_access(request, write=True)
         try:
             project = params.project
             await validate_project(request, project)

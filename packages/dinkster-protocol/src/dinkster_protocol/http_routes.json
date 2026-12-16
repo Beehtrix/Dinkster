@@ -1420,6 +1420,247 @@
     },
     {
       "listener": "engine",
+      "area": "mounts",
+      "name": "access",
+      "method": "PUT",
+      "path": "/api/mounts/{mountId}/access",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "add",
+      "method": "POST",
+      "path": "/api/mounts",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "batchLocations",
+      "method": "POST",
+      "path": "/api/mounts/locations",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "deleteFolder",
+      "method": "DELETE",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "entries",
+      "method": "GET",
+      "path": "/api/mounts/entries",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "folder",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/list",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "forgetFolder",
+      "method": "POST",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "importFile",
+      "method": "POST",
+      "path": "/api/mounts/import-file",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "listMounts",
+      "method": "GET",
+      "path": "/api/mounts",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "locations",
+      "method": "GET",
+      "path": "/api/mounts/locations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "mountEntries",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/entries",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "output",
+      "method": "PUT",
+      "path": "/api/mounts/output",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "project",
+      "method": "PUT",
+      "path": "/api/mounts/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "removal",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "removals",
+      "method": "GET",
+      "path": "/api/mounts/removal",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "remove",
+      "method": "DELETE",
+      "path": "/api/mounts/{mountId}",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "resolvePath",
+      "method": "POST",
+      "path": "/api/mounts/resolve-path",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "retry",
+      "method": "POST",
+      "path": "/api/mounts/{mountId}/retry",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "answerSecurity",
       "method": "POST",

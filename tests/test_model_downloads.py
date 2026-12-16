@@ -2226,13 +2226,13 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
                 "/api/mounts/projects/first", json={"mounts": list(common), "outputMount": None}
             )
             assert response.status == 400
-            assert "always-on" in (await response.json())["error"]
+            assert "always-on" in (await response.json())["message"]
             response = await client.put(
                 "/api/mounts/projects/first",
                 json={"mounts": list(required + optional[:1]), "outputMount": None},
             )
             assert response.status == 400
-            assert "complete model location" in (await response.json())["error"]
+            assert "complete model location" in (await response.json())["message"]
             chosen = list(required + optional)
             response = await client.put(
                 "/api/mounts/projects/first", json={"mounts": chosen, "outputMount": None}

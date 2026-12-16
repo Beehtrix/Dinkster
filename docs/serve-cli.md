@@ -929,6 +929,11 @@ Existing selections, read-only grants and deliberately removed defaults are
 not replaced. A deliberately unconfigured library can report `outputMount: null`.
 Initialization does not enable runtime mount editing.
 
+Mount route errors use `{"error": "<code>", "message": "<explanation>"}`.
+`DELETE /api/mounts/<id>/removal` takes the required integer `revision` and
+optional `confirmation` in the query, with no request body. Forgetting a known
+folder uses `POST` on the same URL with JSON `revision` and optional `location`.
+
 `POST /api/mounts` accepts `project` (default `default`)
 and `shared` (default `false`): a new grant belongs only to that project unless
 Shared is explicitly requested. `PUT /api/mounts/projects/<project-id>` accepts
@@ -962,8 +967,9 @@ without copying it. HTTP 200 returns either `{"status":"resolved","asset":...}`
 with the five-field mounted AssetRef, or
 `{"status":"refused","reason":"not-resolvable"}` for an outside, excluded,
 revoked, missing, unavailable, unsafe or unstable file. An absolute path for
-another operating system is refused. Malformed requests, empty/NUL/relative
-paths and invalid project IDs return HTTP 400 `invalid-path-request`;
+another operating system is refused. Malformed request shapes return HTTP 400
+`invalid-request`; empty/NUL/relative paths and invalid project IDs return
+HTTP 400 `invalid-path-request`;
 authentication/scope failures remain 401/403; unexpected catalog/storage
 failures return HTTP 500 `mount-resolution-failed`. Responses are no-store and
 never echo the host path. Only an explicit refusal permits the client to fall
