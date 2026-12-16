@@ -281,14 +281,16 @@ jobs:
     needs: checks
     # Reusable calls retain the caller's workflow name and existing job selection.
     if: ${{ !cancelled() && needs.checks.outputs.docs != 'true' && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    name: tests (${{ matrix.shard }}/4)
+    name: ${{ matrix.shard == 'catalog' && 'default catalog' || format('tests ({0}/4)', matrix.shard) }}
     runs-on: ubuntu-latest
     # One runner took 21 to 31 minutes for the whole suite; a shard holds a quarter of it.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # The catalog export needs the same prepared runner as a shard and none
+        # of its tests, so it runs beside the shards when the change selects it.
+        shard: ${{ fromJSON(needs.checks.outputs.catalog == 'true' && '[1, 2, 3, 4, "catalog"]' || '[1, 2, 3, 4]') }}
     env:
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
@@ -347,7 +349,7 @@ jobs:
         if: needs.checks.outputs.engine == 'true'
         run: python scripts/develop.py run -- python tools/verify_pinned_inference.py
       - name: Create a disposable XFS clone-test volume
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.engine == 'true' && matrix.shard != 'catalog'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -369,13 +371,13 @@ jobs:
           bash scripts/ci-fast.sh tests
           -p tools.pytest_file_shard --file-shard ${{ matrix.shard }}/4
           --case-shard-file tests/test_environment_cli.py
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.engine == 'true' && matrix.shard != 'catalog'
         env:
           CUDA_VISIBLE_DEVICES: ""
           DINKSTER_ACCELERATOR: cpu
           DINKSTER_TEST_FULL_PROBE: "1"
       - name: Read the pinned catalog revisions
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         id: frontend
         run: |
           python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"
@@ -387,36 +389,36 @@ jobs:
           print(f"packs={workflow['env']['DEFAULT_PACKS_REF']}")
           PY
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/dinkster-nodes
           ref: ${{ steps.frontend.outputs.packs }}
           path: .run/catalog-packs
           persist-credentials: false
       - name: Export the checkout's source default pack catalog
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           CUDA_VISIBLE_DEVICES: ""
           GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/Dinkster-Frontend
           ref: ${{ steps.frontend.outputs.ref }}
           path: .frontend-validation
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         with:
           node-version: 26.12.1
       - uses: pnpm/action-setup@v4
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         with:
           package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
       - name: Decode the default catalog with the pinned frontend
-        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
+        if: matrix.shard == 'catalog'
         working-directory: .frontend-validation
         run: |
           pnpm install --frozen-lockfile --filter @dinkster/core... --filter .

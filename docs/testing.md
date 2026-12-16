@@ -112,8 +112,10 @@ Pyright checks with `bash scripts/ci-fast.sh checks`. Draft pull requests run
 only these checks. Ready pull requests run the whole configured kept Linux
 suite with CPU torch through `bash scripts/ci-fast.sh tests`, including
 pack-only changes. The suite runs as four `tests (N/4)` jobs, each taking the
-files `tools/pytest_file_shard.py` assigns to it, and `tests` passes when all
-four do. Frontend decoding reads the live catalog of an isolated
+files `tools/pytest_file_shard.py` assigns to it. A change that can alter the
+default pack catalog adds a `default catalog` job beside them, which exports
+the catalog and decodes it with the pinned frontend. `tests` passes when every
+one of these jobs does. Frontend decoding reads the live catalog of an isolated
 CPU snapshot acquired from the published Stable channel, so schema decoding
 does not require a development channel publication. Setup and shutdown use
 the hash-verified supervisor wheel from that same engine release in an isolated
