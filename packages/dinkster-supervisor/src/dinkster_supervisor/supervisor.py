@@ -117,8 +117,9 @@ from dinkster_store.http_policy import (
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
 from .routes.supervisor import (
-    CONTROLS_KEY,
+    RESTART_ENGINE_KEY,
     SHUTDOWN_KEY,
+    STATUS_KEY,
     engine_routes,
     shutdown_routes,
     status_routes,
@@ -587,25 +588,23 @@ class EngineProcess:
         self.link.progress = None
 
 
-class _EngineControls:
-    """The plain supervisor's answers to the shared protocol routes."""
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
+    status = request.app[LINK_KEY].status_wire()
+    status["supervisor"] = {"pid": os.getpid()}
+    instance = request.app[INSTANCE_KEY]
+    if instance is not None:
+        status["instance"] = instance
+    return status
 
-    async def status(self, request: web.Request, project: str | None) -> dict[str, object]:
-        status = request.app[LINK_KEY].status_wire()
-        status["supervisor"] = {"pid": os.getpid()}
-        instance = request.app[INSTANCE_KEY]
-        if instance is not None:
-            status["instance"] = instance
-        return status
 
-    async def restart_engine(self, request: web.Request) -> dict[str, object]:
-        restart = request.app[RESTART_KEY]
-        if restart is None:
-            raise EndpointError(
-                409, "restart-unavailable", "This supervisor has no engine process to restart."
-            )
-        await restart()
-        return request.app[LINK_KEY].status_wire()
+async def _restart_engine(request: web.Request) -> dict[str, object]:
+    restart = request.app[RESTART_KEY]
+    if restart is None:
+        raise EndpointError(
+            409, "restart-unavailable", "This supervisor has no engine process to restart."
+        )
+    await restart()
+    return request.app[LINK_KEY].status_wire()
 
 
 async def _handle_supervisor_unknown(request: web.Request) -> web.Response:
@@ -857,7 +856,8 @@ def create_supervisor_app(
     app.on_shutdown.append(close_websockets)
     app.on_shutdown.append(close_http_requests)
     app.on_cleanup.append(close_session)
-    app[CONTROLS_KEY] = _EngineControls()
+    app[STATUS_KEY] = _status
+    app[RESTART_ENGINE_KEY] = _restart_engine
     for routes in (status_routes, engine_routes, shutdown_routes):
         install_routes(app, routes)
     install_gates(app)
