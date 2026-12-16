@@ -18,7 +18,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import cast
 
 import pytest
-from aiohttp import web
+from aiohttp import StreamReader, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dinkster_assets import (
     AssetError,
@@ -45,6 +45,8 @@ from dinkster_server.library import (
     handle_media_upload,
     require_asset_read,
 )
+from dinkster_server.routes.assets import UploadQuery
+from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 from multidict import MultiDict, MultiDictProxy
@@ -962,7 +964,14 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
             real_spool(temporary, hasher, chunk)
 
         monkeypatch.setattr(library_module, "_spool_media_upload_chunk", blocked_spool)
-        task = asyncio.create_task(handle_media_upload(cast(web.Request, Request(library))))
+        request = Request(library)
+        task = asyncio.create_task(
+            handle_media_upload(
+                cast(web.Request, request),
+                UploadQuery(scope="local", kind="media/image", name="cancel.png"),
+                StreamBody(cast(StreamReader, request.content), request.content_length),
+            )
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             task.cancel()
@@ -1350,16 +1359,14 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             missing = await client.post(path, data=_png(), headers=_media_headers("image/png"))
             assert missing.status == 401
             assert await missing.json() == {
-                "error": {
-                    "code": "asset.media.authentication_required",
-                    "message": "a valid Bearer credential is required",
-                }
+                "error": "authentication-required",
+                "message": "a valid Bearer credential is required",
             }
             denied = await client.post(
                 path, data=_png(), headers=_media_headers("image/png", "none")
             )
             assert denied.status == 403
-            assert (await denied.json())["error"]["code"] == "asset.media.capability_required"
+            assert (await denied.json())["error"] == "capability-required"
             wrong_scope = await client.post(
                 _media_path("b", "media/image", "portrait.png"),
                 data=_png(),
@@ -1367,10 +1374,8 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             )
             assert wrong_scope.status == 403
             assert await wrong_scope.json() == {
-                "error": {
-                    "code": "asset.media.scope_forbidden",
-                    "message": "scope b does not grant assets:write",
-                }
+                "error": "asset-media-scope-forbidden",
+                "message": "scope b does not grant assets:write",
             }
             generic_wrong_scope = await client.post(
                 "/api/assets",
@@ -1380,7 +1385,8 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             )
             assert generic_wrong_scope.status == 403
             assert await generic_wrong_scope.json() == {
-                "error": "scope b does not grant assets:write"
+                "error": "forbidden",
+                "message": "scope b does not grant assets:write",
             }
             assert library.vault.digests() == []
             catalog_wrong_scope = await client.get(
@@ -1550,7 +1556,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
                             headers={**denied_headers, **extra},
                         )
                         assert denied.status == 404, (kind, actor, suffix, await denied.read())
-                        assert await denied.json() == {"error": "asset not held here"}
+                        assert await denied.json() == {
+                            "error": "not-found",
+                            "message": "asset not held here",
+                        }
                         assert "ETag" not in denied.headers
                     missing = await client.get(
                         "/api/assets/availability",
@@ -1570,11 +1579,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
                         headers=denied_headers,
                     )
                     assert profile.status == 404
-                    assert await profile.json() == {"error": "asset not held here"}
-                    listing = await client.get(
-                        "/assets", params={"scope": "b"}, headers=denied_headers
-                    )
-                    assert digest not in (await listing.json())["digests"]
+                    assert await profile.json() == {
+                        "error": "not-found",
+                        "message": "asset not held here",
+                    }
 
                 queue_request = make_mocked_request(
                     "POST", "/api/jobs?scope=a&scope=a", app=client.app
@@ -2141,7 +2149,7 @@ def test_latent_ingest_normalizes_integer_digit_limit_to_invalid_input(tmp_path:
                 headers={"Content-Type": "application/x-comfy-latent"},
             )
             assert response.status == 415
-            assert (await response.json())["error"]["code"] == "asset.media.invalid_latent"
+            assert (await response.json())["error"] == "asset-media-invalid-latent"
             assert library.vault.digests() == []
             assert library.latent_reserved_bytes == [0]
             assert not list(library.vault.root.glob(".latent-upload-*"))
@@ -2498,7 +2506,7 @@ def test_audio_m4a_upload_rejects_descriptor_free_track(tmp_path: Path) -> None:
                 headers=_media_headers("audio/mp4"),
             )
             assert response.status == 415, await response.text()
-            assert (await response.json())["error"]["code"] == "asset.media.unsupported_media"
+            assert (await response.json())["error"] == "asset-media-unsupported-media"
             assert library.vault.digests() == []
         finally:
             await client.close()
@@ -2533,8 +2541,8 @@ def test_media_ingest_validation_refuses_without_publication(tmp_path: Path) -> 
                 response = await client.post(path, data=data, headers=_media_headers(media_type))
                 assert response.status == status, (path, await response.text())
                 body = await response.json()
-                assert set(body) == {"error"}
-                assert body["error"]["code"].startswith("asset.media.")
+                assert set(body) == {"error", "message"}
+                assert body["error"].startswith("asset-media-")
             assert library.vault.digests() == []
             assert library.store.media_grant("local", digest_bytes(_png()), "media/image") is None
         finally:
@@ -2693,8 +2701,14 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             upload_limits={},
         )
         try:
-            response = await handle_media_upload(cast(web.Request, OversizedRequest(library)))
-            assert response.status == 413
+            request = OversizedRequest(library)
+            with pytest.raises(EndpointError) as refused:
+                await handle_media_upload(
+                    cast(web.Request, request),
+                    UploadQuery(scope="local", kind="media/image", name="big.png"),
+                    StreamBody(cast(StreamReader, request.content), request.content_length),
+                )
+            assert refused.value.status == 413
             assert library.vault.digests() == []
         finally:
             library.store.close()
@@ -2745,17 +2759,21 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             store=LibraryStore(tmp_path / "library.sqlite"),
         )
         request = cast(web.Request, BrokenRequest(library, BrokenContent(), 1))
-        interrupted = await handle_media_upload(request)
-        assert interrupted.status == 400
-        assert isinstance(interrupted.body, bytes)
-        assert b"private/host/path" not in interrupted.body
+        query = UploadQuery(scope="local", kind="media/image", name="x.png")
+        with pytest.raises(EndpointError) as interrupted:
+            await handle_media_upload(request, query, StreamBody(request.content, 1))
+        assert interrupted.value.status == 400
+        assert "private/host/path" not in interrupted.value.message
         assert library.vault.digests() == []
 
-        malformed = await handle_media_upload(
-            cast(web.Request, BrokenRequest(library, MalformedContent(), None))
-        )
-        assert malformed.status == 400
-        assert malformed.body == interrupted.body
+        malformed_request = cast(web.Request, BrokenRequest(library, MalformedContent(), None))
+        with pytest.raises(EndpointError) as malformed:
+            await handle_media_upload(
+                malformed_request, query, StreamBody(malformed_request.content, None)
+            )
+        assert malformed.value.status == 400
+        assert malformed.value.message == interrupted.value.message
+        assert malformed.value.code == interrupted.value.code
         assert library.vault.digests() == []
 
         limited = ServerLibrary(
@@ -2769,8 +2787,9 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             web.Request,
             BrokenRequest(limited, FixedContent(_png()), 1),
         )
-        too_large = await handle_media_upload(misleading)
-        assert too_large.status == 413
+        with pytest.raises(EndpointError) as too_large:
+            await handle_media_upload(misleading, query, StreamBody(misleading.content, 1))
+        assert too_large.value.status == 413
         assert limited.vault.digests() == []
         limited.store.close()
 
@@ -2790,10 +2809,8 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             )
             assert failed.status == 503
             assert await failed.json() == {
-                "error": {
-                    "code": "asset.media.storage_unavailable",
-                    "message": "media storage is unavailable",
-                }
+                "error": "asset-media-storage-unavailable",
+                "message": "media storage is unavailable",
             }
             digest = digest_bytes(_png())
             assert library.vault.resolve(digest) is not None

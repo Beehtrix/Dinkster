@@ -3,6 +3,264 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "assetExport",
+      "name": "export",
+      "method": "GET",
+      "path": "/assets/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "worker"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assetGuess",
+      "name": "guess",
+      "method": "POST",
+      "path": "/api/assets/guess",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "availability",
+      "method": "GET",
+      "path": "/api/assets/availability",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "bytes",
+      "method": "GET",
+      "path": "/api/assets/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "catalog",
+      "method": "GET",
+      "path": "/api/assets/catalog",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "dependencies",
+      "method": "GET",
+      "path": "/api/assets/{digest}/dependencies",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "local",
+      "method": "GET",
+      "path": "/api/assets/local/{binding}",
+      "params": [
+        "binding"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "metadata",
+      "method": "GET",
+      "path": "/api/assets/{digest}/metadata",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "modelOutputProfile",
+      "method": "GET",
+      "path": "/api/output-profiles/model",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "preview",
+      "method": "GET",
+      "path": "/api/assets/{digest}/preview",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "render",
+      "method": "POST",
+      "path": "/api/assets/{digest}/render",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "selections",
+      "method": "GET",
+      "path": "/api/assets/selections",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "thumbnail",
+      "method": "GET",
+      "path": "/api/assets/{digest}/thumbnail",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "transfer",
+      "method": "POST",
+      "path": "/api/assets/transfers",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "upload",
+      "method": "POST",
+      "path": "/api/assets",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
       "area": "assets",
       "name": "uploadImageDocument",
       "method": "POST",
@@ -17,6 +275,94 @@
       "personOnly": false,
       "bodyLimit": null,
       "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadLatent",
+      "method": "POST",
+      "path": "/api/assets/latent",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadLimits",
+      "method": "GET",
+      "path": "/api/assets/upload-limits",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadMedia",
+      "method": "POST",
+      "path": "/api/assets/media",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "video",
+      "method": "GET",
+      "path": "/api/assets/{digest}/video",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "blueprint",
+      "method": "GET",
+      "path": "/api/packs/{packId}/blueprints/{blueprintId}",
+      "params": [
+        "packId",
+        "blueprintId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
     },
     {
       "listener": "engine",
@@ -40,6 +386,130 @@
     {
       "listener": "engine",
       "area": "catalog",
+      "name": "composition",
+      "method": "GET",
+      "path": "/api/composition",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "diagnostics",
+      "method": "GET",
+      "path": "/api/diagnostics",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docAsset",
+      "method": "GET",
+      "path": "/api/packs/{packId}/docs/assets/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docPage",
+      "method": "GET",
+      "path": "/api/packs/{packId}/docs/pages/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docs",
+      "method": "GET",
+      "path": "/api/docs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "extensionSnapshot",
+      "method": "GET",
+      "path": "/api/extensions/snapshot",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "locale",
+      "method": "GET",
+      "path": "/api/packs/{packId}/locales/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
       "name": "nodes",
       "method": "GET",
       "path": "/api/nodes",
@@ -47,6 +517,43 @@
       "audience": [
         "frontend",
         "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "packIcon",
+      "method": "GET",
+      "path": "/api/packs/{packId}/icon",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "packStatic",
+      "method": "GET",
+      "path": "/packs/{packId}/static/{path:.*}",
+      "params": [
+        "packId",
+        "path"
+      ],
+      "audience": [
+        "frontend"
       ],
       "capability": null,
       "operator": false,
@@ -76,9 +583,64 @@
     {
       "listener": "engine",
       "area": "catalog",
+      "name": "template",
+      "method": "GET",
+      "path": "/api/packs/{packId}/templates/{templateId}",
+      "params": [
+        "packId",
+        "templateId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "templateThumbnail",
+      "method": "GET",
+      "path": "/api/packs/{packId}/templates/{templateId}/thumbnail",
+      "params": [
+        "packId",
+        "templateId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
       "name": "templates",
       "method": "GET",
       "path": "/api/templates",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "workers",
+      "method": "GET",
+      "path": "/api/workers",
       "params": [],
       "audience": [
         "frontend",
@@ -613,6 +1175,40 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "federatedAssets",
+      "name": "candidates",
+      "method": "POST",
+      "path": "/api/catalog/candidates",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "pathConfig": "candidates"
+    },
+    {
+      "listener": "engine",
+      "area": "federatedAssets",
+      "name": "catalog",
+      "method": "POST",
+      "path": "/api/catalog",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "pathConfig": "catalog"
     },
     {
       "listener": "supervisor",
@@ -1597,6 +2193,112 @@
       ]
     },
     {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "create",
+      "method": "POST",
+      "path": "/api/library",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "delete",
+      "method": "DELETE",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "get",
+      "method": "GET",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "resultOffer",
+      "method": "GET",
+      "path": "/api/library/result-offers/{token}",
+      "params": [
+        "token"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "terminalResult",
+      "method": "GET",
+      "path": "/api/library/terminal-results/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "update",
+      "method": "PATCH",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
       "listener": "local-upload",
       "area": "localUploadProof",
       "name": "preflight",
@@ -1604,7 +2306,7 @@
       "path": "/prove",
       "params": [],
       "audience": [
-        "frontend"
+        "external"
       ],
       "capability": null,
       "operator": false,
@@ -1618,6 +2320,38 @@
       "name": "prove",
       "method": "POST",
       "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
+      "listener": "engine",
+      "area": "localUploads",
+      "name": "challenge",
+      "method": "POST",
+      "path": "/api/assets/local-upload-challenge",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
+      "listener": "engine",
+      "area": "localUploads",
+      "name": "redeem",
+      "method": "POST",
+      "path": "/api/assets/local-upload-redeem",
       "params": [],
       "audience": [
         "frontend"
@@ -2890,6 +3624,72 @@
     },
     {
       "listener": "engine",
+      "area": "resolver",
+      "name": "listSubscriptions",
+      "method": "GET",
+      "path": "/api/assets/resolver-indexes",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "refresh",
+      "method": "POST",
+      "path": "/api/assets/resolver-indexes/refresh",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "subscribe",
+      "method": "POST",
+      "path": "/api/assets/resolver-indexes",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "unsubscribe",
+      "method": "DELETE",
+      "path": "/api/assets/resolver-indexes/{subscriptionId}",
+      "params": [
+        "subscriptionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "answerSecurity",
       "method": "POST",
@@ -3318,6 +4118,22 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "standaloneFolders",
+      "name": "places",
+      "method": "GET",
+      "path": "/supervisor/folders/places",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
     },
     {
       "listener": "supervisor",

@@ -203,9 +203,6 @@ def test_asset_endpoints_and_http_fetch(tmp_path: Path) -> None:
         await server.start_server()
         try:
             async with aiohttp.ClientSession() as http:
-                listing = await http.get(server.make_url("/assets"))
-                assert listing.status == 200
-                assert (await listing.json())["digests"] == [MODEL_DIGEST]
                 bad = await http.get(server.make_url("/assets/not-a-digest"))
                 assert bad.status == 400
                 missing = await http.get(server.make_url(f"/assets/blake3:{'0' * 64}"))
@@ -221,20 +218,6 @@ def test_asset_endpoints_and_http_fetch(tmp_path: Path) -> None:
             await server.close()
         # The peer is gone; B still resolves from its own vault.
         assert vault_b.resolve(MODEL_DIGEST) is not None
-
-    run_scenario(scenario())
-
-
-def test_asset_endpoints_absent_without_export(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        server = TestServer(create_app(make_engine, SCHEMAS))
-        await server.start_server()
-        try:
-            async with aiohttp.ClientSession() as http:
-                resp = await http.get(server.make_url("/assets"))
-                assert resp.status == 404
-        finally:
-            await server.close()
 
     run_scenario(scenario())
 

@@ -425,6 +425,15 @@ from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, ad
 from .training_sessions import TRAINING_SESSIONS_KEY, TrainingSessionStore
 
 if TYPE_CHECKING:
+    from .routes.assets import DigestParams, ScopeQuery, SelectionQuery
+    from .routes.catalog import (
+        BlueprintParams,
+        DocsQuery,
+        PackDigestParams,
+        PackParams,
+        PackStaticParams,
+        TemplateParams,
+    )
     from .routes.execution import EventsQuery, ValueQuery
 
 _log = core_logger("server")
@@ -2801,7 +2810,7 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_icon(request: web.Request) -> web.Response:
+async def handle_pack_icon(request: web.Request, params: PackParams) -> web.Response:
     """Raster badge bytes for one packs-table entry. Exists exactly for
     packs whose /api/nodes entry declares an icon - the descriptor's
     presence is the client's only signal, so unknown packs and packs
@@ -2809,12 +2818,9 @@ async def handle_pack_icon(request: web.Request) -> web.Response:
     digest are immutable, hence the rendition-style caching: quoted digest
     ETag, If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     if info is None or info.icon is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack icon"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack icon")
     icon = info.icon
     etag = f'"{icon.digest}"'
     if any(tag.value in (icon.digest, "*") for tag in (request.if_none_match or ())):
@@ -2829,20 +2835,17 @@ async def handle_pack_icon(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_static(request: web.Request) -> web.Response:
+async def handle_pack_static(request: web.Request, params: PackStaticParams) -> web.Response:
     """Serve one exact immutable file from a pack's validated asset tree."""
-    info = request.app[STATE_KEY].packs.get(request.match_info["pack_id"])
-    relative = request.match_info["path"]
+    info = request.app[STATE_KEY].packs.get(params.pack_id)
+    relative = params.path
     parts = relative.replace("\\", "/").split("/")
     asset = None
     if info is not None and relative and all(part not in ("", ".", "..") for part in parts):
         normalized = "/".join(parts)
         asset = next((item for item in info.frontend_assets if item.path == normalized), None)
     if asset is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack static asset"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack static asset")
     return web.Response(
         body=asset.data,
         content_type=asset.media_type,
@@ -2850,7 +2853,7 @@ async def handle_pack_static(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_blueprint(request: web.Request) -> web.Response:
+async def handle_pack_blueprint(request: web.Request, params: BlueprintParams) -> web.Response:
     """Blueprint document bytes for one packs-table descriptor. Copies the
     icon endpoint's contract verbatim: the descriptor's presence in
     /api/nodes is the client's only signal, so unknown packs and unknown
@@ -2859,16 +2862,13 @@ async def handle_pack_blueprint(request: web.Request) -> web.Response:
     table - hence the rendition-style caching: quoted digest ETag,
     If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     blueprint = None
     if info is not None:
-        blueprint_id = request.match_info["blueprint_id"]
+        blueprint_id = params.blueprint_id
         blueprint = next((bp for bp in info.blueprints if bp.id == blueprint_id), None)
     if blueprint is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack blueprint"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack blueprint")
     etag = f'"{blueprint.digest}"'
     if any(tag.value in (blueprint.digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag})
@@ -2882,7 +2882,7 @@ async def handle_pack_blueprint(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_template(request: web.Request) -> web.Response:
+async def handle_pack_template(request: web.Request, params: TemplateParams) -> web.Response:
     """Template document bytes for one /api/templates descriptor. Copies
     the blueprint endpoint's contract verbatim: unknown packs and unknown
     template ids are both plain 404s (no probing contract), and bytes for
@@ -2890,16 +2890,13 @@ async def handle_pack_template(request: web.Request) -> web.Response:
     index - hence the rendition-style caching: quoted digest ETag,
     If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     template = None
     if info is not None:
-        template_id = request.match_info["template_id"]
+        template_id = params.template_id
         template = next((tp for tp in info.templates if tp.id == template_id), None)
     if template is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack template"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack template")
     etag = f'"{template.digest}"'
     if any(tag.value in (template.digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag})
@@ -2913,19 +2910,18 @@ async def handle_pack_template(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_template_thumbnail(request: web.Request) -> web.Response:
+async def handle_pack_template_thumbnail(
+    request: web.Request, params: TemplateParams
+) -> web.Response:
     """Immutable thumbnail bytes for one template descriptor."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     template = None
     if info is not None:
-        template_id = request.match_info["template_id"]
+        template_id = params.template_id
         template = next((tp for tp in info.templates if tp.id == template_id), None)
     if template is None or template.thumbnail is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such template thumbnail"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such template thumbnail")
     return _immutable_pack_response(
         request,
         template.thumbnail.digest,
@@ -2999,22 +2995,19 @@ def _doc_matches(
     return any(needle in value.lower() for value in values)
 
 
-async def handle_docs_list(request: web.Request) -> web.Response:
+async def handle_docs_list(request: web.Request, query: DocsQuery) -> web.Response:
     """Paged descriptors for pack-shipped node pages and guides."""
     state = request.app[STATE_KEY]
-    text = request.query.get("q", "")
-    kind = request.query.get("kind", "")
-    pack_filter = request.query.get("pack", "")
-    content_id = request.query.get("id", "")
+    text = query.q
+    kind = query.kind
+    pack_filter = query.pack
+    content_id = query.id
     if kind not in ("", "node", "guide"):
         raise _bad_request("'kind' must be 'node' or 'guide'")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        raise _bad_request("'limit' must be an integer") from None
+    limit = min(200, max(1, query.limit))
     bound = {"q": text, "k": kind, "p": pack_filter, "i": content_id}
     after_id = ""
-    cursor = request.query.get("cursor")
+    cursor = query.cursor
     if cursor:
         after_id = decode_cursor(cursor, bound)[1]
 
@@ -3064,33 +3057,27 @@ def _immutable_pack_response(
     )
 
 
-async def handle_pack_doc_page(request: web.Request) -> web.Response:
+async def handle_pack_doc_page(request: web.Request, params: PackDigestParams) -> web.Response:
     page = _doc_by_digest(
         request.app[STATE_KEY],
-        request.match_info["pack_id"],
-        request.match_info["digest"],
+        params.pack_id,
+        params.digest,
         asset=False,
     )
     if not isinstance(page, PackDocPageAsset):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack doc page"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack doc page")
     return _immutable_pack_response(request, page.digest, page.data, "text/markdown")
 
 
-async def handle_pack_doc_asset(request: web.Request) -> web.Response:
+async def handle_pack_doc_asset(request: web.Request, params: PackDigestParams) -> web.Response:
     asset = _doc_by_digest(
         request.app[STATE_KEY],
-        request.match_info["pack_id"],
-        request.match_info["digest"],
+        params.pack_id,
+        params.digest,
         asset=True,
     )
     if not isinstance(asset, PackDocAsset):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack doc asset"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack doc asset")
     return _immutable_pack_response(request, asset.digest, asset.data, asset.media_type)
 
 
@@ -3108,23 +3095,20 @@ def _valid_locale_catalogs(state: ServerState, pack_id: str) -> tuple[PackLocale
     )
 
 
-async def handle_pack_locale_catalog(request: web.Request) -> web.Response:
-    digest = request.match_info["digest"]
+async def handle_pack_locale_catalog(
+    request: web.Request, params: PackDigestParams
+) -> web.Response:
+    digest = params.digest
     catalog = next(
         (
             item
-            for item in _valid_locale_catalogs(
-                request.app[STATE_KEY], request.match_info["pack_id"]
-            )
+            for item in _valid_locale_catalogs(request.app[STATE_KEY], params.pack_id)
             if item.digest == digest
         ),
         None,
     )
     if catalog is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack locale catalog"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack locale catalog")
     return _immutable_pack_response(request, catalog.digest, catalog.data, "application/json")
 
 
@@ -4418,34 +4402,20 @@ def _accelerator_policy_payload(
     }
 
 
-async def handle_assets_list(request: web.Request) -> web.Response:
-    if len(request.query.getall("scope", [])) > 1:
-        return web.json_response({"error": "at most one scope is allowed"}, status=400)
-    scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
-    export = request.app[ASSET_EXPORT_KEY]
-    store = request.app.get(ASSET_GRANTS_KEY)
-
-    def available() -> list[str]:
-        if store is None:
-            return []
-        return [digest for digest in export.digests() if store.has_asset_grant(scope, digest)]
-
-    digests = await asyncio.to_thread(available)
-    return web.json_response({"digests": sorted(digests)}, headers={"Cache-Control": "no-store"})
-
-
-async def handle_asset_selections(request: web.Request) -> web.Response:
+async def handle_asset_selections(request: web.Request, query: SelectionQuery) -> web.Response:
     from .projects import validate_project
 
-    kind = request.query.get("kind", "")
-    project = request.query.get("project", "default")
+    kind = query.kind
+    project = query.project
     await validate_project(request, project)
     folders = _project_asset_folders(request.app.get(LIBRARY_KEY), project)
     try:
         with use_asset_folders(folders):
             options = await asyncio.to_thread(asset_selection_options, kind)
     except AssetError:
-        return web.json_response({"error": "unsupported-selection-kind"}, status=400)
+        raise EndpointError(
+            400, "unsupported-selection-kind", "Unsupported selection kind."
+        ) from None
     return web.json_response({"kind": kind, "options": list(options)})
 
 
@@ -4462,13 +4432,13 @@ def _project_asset_folders(
         raise _bad_request(str(exc)) from exc
 
 
-async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
-    digest = request.match_info["digest"]
+async def handle_asset_bytes(
+    request: web.Request, params: DigestParams, query: ScopeQuery
+) -> web.StreamResponse:
+    digest = params.digest
     if not is_digest(digest):
-        return web.json_response(
-            {"error": "malformed digest (expected 'blake3:<64 hex>')"}, status=400
-        )
-    await require_asset_read(request, digest)
+        raise invalid_request("malformed digest (expected 'blake3:<64 hex>')")
+    await require_asset_read(request, digest, scope=query.scope)
     export = request.app[ASSET_EXPORT_KEY]
     from dinkster_assets.model import RecordedAssetResolver
 
@@ -4480,7 +4450,7 @@ async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
     else:
         path = await asyncio.to_thread(export.resolve, digest)
     if path is None:
-        return web.json_response({"error": "asset not held here"}, status=404)
+        raise EndpointError(404, "asset-not-held", "Asset not held here.")
 
     # The response streams from the SAME descriptor the digest was verified
     # on - see asset_stream.py for the invariant and cancellation story.
@@ -4488,15 +4458,17 @@ async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
         handle, size = await open_verified_sized(path, digest, record=record)
     except AssetIntegrityError:
         # Deliberately no filesystem path in the public body.
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
-            headers={"Cache-Control": "no-store"},
+        failure = EndpointError(
+            409,
+            "asset-integrity-error",
+            f"asset content on disk no longer matches {digest}",
         )
+        failure.headers = {"Cache-Control": "no-store"}
+        raise failure from None
     except AssetError as error:
-        return web.json_response({"error": str(error)}, status=500)
+        raise EndpointError(500, "asset-read-error", str(error)) from error
     except OSError:
-        return web.json_response({"error": "asset not held here"}, status=404)
+        raise EndpointError(404, "asset-not-held", "Asset not held here.") from None
     return await stream_verified(request, handle, size)
 
 
@@ -5026,6 +4998,7 @@ def create_app(
         publish_image_documents=publish_image_documents if has_library else None,
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
+    from .routes import assets as asset_routes
     from .routes import catalog as catalog_routes
     from .routes import execution as execution_routes
     from .routes import health as health_routes
@@ -5089,16 +5062,14 @@ def create_app(
     if federated_asset_paths is not None:
         if federated_asset_store is None or federated_asset_provider_policy is None:
             raise ValueError("federated asset routes require a store and provider policy")
-        route_capabilities.update(
-            add_federated_asset_routes(
-                app,
-                paths=federated_asset_paths,
-                store=federated_asset_store,
-                sources=federated_asset_sources,
-                provider_policy=federated_asset_provider_policy,
-                cursor_key=_federated_asset_cursor_key,
-                clock=_federated_asset_clock,
-            )
+        add_federated_asset_routes(
+            app,
+            paths=federated_asset_paths,
+            store=federated_asset_store,
+            sources=federated_asset_sources,
+            provider_policy=federated_asset_provider_policy,
+            cursor_key=_federated_asset_cursor_key,
+            clock=_federated_asset_clock,
         )
         federated_paths = frozenset(federated_asset_paths.values())
     install_auth(
@@ -5114,25 +5085,9 @@ def create_app(
     add_principal_routes(app, authenticator, permission_store)
     install_routes(app, catalog_routes.routes)
     install_routes(app, catalog_routes.choice_routes)
-    app.router.add_get("/api/workers", handle_workers)
-    app.router.add_get("/api/extensions/snapshot", handle_extension_snapshot)
-    app.router.add_get("/api/composition", handle_composition)
-    app.router.add_get("/api/diagnostics", handle_diagnostics)
-    app.router.add_get("/api/packs/{pack_id}/icon", handle_pack_icon)
-    app.router.add_get("/packs/{pack_id}/static/{path:.*}", handle_pack_static)
     install_routes(app, pack_routes.routes)
-    app.router.add_get("/api/packs/{pack_id}/blueprints/{blueprint_id}", handle_pack_blueprint)
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)
-        app.router.add_get("/api/packs/{pack_id}/templates/{template_id}", handle_pack_template)
-        app.router.add_get(
-            "/api/packs/{pack_id}/templates/{template_id}/thumbnail",
-            handle_pack_template_thumbnail,
-        )
-    app.router.add_get("/api/docs", handle_docs_list)
-    app.router.add_get("/api/packs/{pack_id}/docs/pages/{digest}", handle_pack_doc_page)
-    app.router.add_get("/api/packs/{pack_id}/docs/assets/{digest}", handle_pack_doc_asset)
-    app.router.add_get("/api/packs/{pack_id}/locales/{digest}", handle_pack_locale_catalog)
     install_routes(app, execution_routes.routes)
     machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
@@ -5152,9 +5107,8 @@ def create_app(
         install_routes(app, memory_routes.cache_exchange)
     if asset_export is not None:
         app[ASSET_EXPORT_KEY] = asset_export
-        app.router.add_get("/assets", handle_assets_list)
-        app.router.add_get("/assets/{digest}", handle_asset_bytes)
-    app.router.add_get("/api/assets/selections", handle_asset_selections)
+        install_routes(app, asset_routes.export_routes)
+    install_routes(app, asset_routes.selection_routes)
     if library is not None:
         add_library_routes(app, library, trusted_origins=trusted_upload_origins)
     elif export_grants is not None:

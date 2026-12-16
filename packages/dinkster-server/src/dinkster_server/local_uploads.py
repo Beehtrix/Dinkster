@@ -8,7 +8,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -18,7 +18,7 @@ from yarl import URL
 from .auth import principal_for
 
 if TYPE_CHECKING:
-    from .routes.local_uploads import ProofBody
+    from .routes.local_uploads import ChallengeBody, ProofBody, RedeemBody
 
 SESSION_HEADER = "X-Dinkster-Upload-Session"
 PROOF_HEADER = "X-Dinkster-Local-Upload"
@@ -27,17 +27,6 @@ _TTL = 60
 _LEASE_TTL = 300
 _MAX_PENDING = 256
 _MAX_LEASES = 256
-
-
-async def _body(request: web.Request) -> dict[str, object]:
-    try:
-        async with asyncio.timeout(3):
-            value: object = await request.clone(client_max_size=4096).json()
-    except (ValueError, TimeoutError) as error:
-        raise web.HTTPBadRequest() from error
-    if not isinstance(value, dict):
-        raise web.HTTPBadRequest()
-    return cast("dict[str, object]", value)
 
 
 @dataclass
@@ -91,14 +80,25 @@ class LocalUploads:
             and lease[0][-1] in self.trusted_origins()
         )
 
-    async def challenge(self, request: web.Request) -> web.Response:
+    async def exchange_guard(self, request: web.Request, handler: Handler) -> web.StreamResponse:
+        self._prune()
+        if request.path.endswith("local-upload-challenge") and (
+            self.port is None or self._binding(request) is None
+        ):
+            raise EndpointError(403, "forbidden", "An upload session is required.")
+        try:
+            async with asyncio.timeout(3):
+                return await handler(request)
+        except TimeoutError as error:
+            raise invalid_request("Local upload exchange body timed out.") from error
+
+    async def challenge(self, request: web.Request, body: ChallengeBody) -> web.Response:
         self._prune()
         binding = self._binding(request)
         if self.port is None or binding is None:
             raise web.HTTPForbidden()
-        body = await _body(request)
-        origin = body.get("origin")
-        if not isinstance(origin, str) or len(origin) > 2048:
+        origin = body.origin
+        if len(origin) > 2048:
             raise web.HTTPBadRequest()
         try:
             parsed = urlsplit(origin)
@@ -191,12 +191,10 @@ class LocalUploads:
         challenge.proof = secrets.token_urlsafe(32)
         return web.json_response({"proof": challenge.proof}, headers=self._cors(request))
 
-    async def redeem(self, request: web.Request) -> web.Response:
+    async def redeem(self, request: web.Request, body: RedeemBody) -> web.Response:
         self._prune()
-        body = await _body(request)
-        self._prune()
-        token = body.get("challenge")
-        proof = body.get("proof")
+        token = body.challenge.value
+        proof = body.proof.value
         challenge = self.pending.get(token) if isinstance(token, str) else None
         if (
             not isinstance(token, str)
@@ -262,5 +260,6 @@ def install_local_uploads(
     uploads = LocalUploads(trusted_origins)
     app[LOCAL_UPLOADS_KEY] = uploads
     app.cleanup_ctx.append(uploads.listener)
-    app.router.add_post("/api/assets/local-upload-challenge", uploads.challenge)
-    app.router.add_post("/api/assets/local-upload-redeem", uploads.redeem)
+    from .routes.local_uploads import routes
+
+    install_routes(app, routes, guard=uploads.exchange_guard)

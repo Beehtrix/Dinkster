@@ -1403,51 +1403,6 @@ def test_asset_metadata_endpoint(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_asset_sources_endpoints(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        client, library = await make_asset_client(tmp_path)
-        try:
-            # Unknown identity: an empty record, not a 404 - "no leads"
-            # is a useful planning answer.
-            resp = await client.get(f"/api/assets/{MODEL_DIGEST}/sources")
-            assert resp.status == 200
-            assert (await resp.json())["sources"] == []
-
-            resp = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={
-                    "urls": ["https://hub.example/m", "https://mirror.example/m"],
-                    "license": "apache-2.0",
-                },
-            )
-            assert resp.status == 200
-            # Additive merge: re-posting unions, never replaces.
-            resp = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={"urls": ["https://third.example/m"]},
-            )
-            record = await resp.json()
-            assert record["sources"] == [
-                "https://hub.example/m",
-                "https://mirror.example/m",
-                "https://third.example/m",
-            ]
-            assert record["license"] == "apache-2.0"
-            # Persisted: the store on disk agrees.
-            assert library.provenance is not None
-            assert len(library.provenance.sources(MODEL_DIGEST)) == 3
-
-            bad = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={"urls": ["file:///etc/passwd"]},
-            )
-            assert bad.status == 400
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
-
-
 def test_output_nodes_see_the_source_document_only_when_the_submitter_can_read_it(
     tmp_path: Path,
 ) -> None:

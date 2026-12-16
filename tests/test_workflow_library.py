@@ -364,6 +364,17 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
                         "name": "Original",
                         "digest": digest,
                         "mediaType": WORKFLOW_MEDIA_TYPE,
+                        "labels": None,
+                    },
+                )
+                assert response.status == 400, await response.text()
+                response = await client.post(
+                    "/api/library",
+                    json={
+                        "scope": "local",
+                        "name": "Original",
+                        "digest": digest,
+                        "mediaType": WORKFLOW_MEDIA_TYPE,
                     },
                 )
                 assert response.status == 201, await response.text()

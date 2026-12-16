@@ -3057,13 +3057,11 @@ def _serve(
         if resolution_store is not None:
             app.on_cleanup.append(close_federated_assets)
 
+        from dinkster_server.routes.catalog import standalone_folder_routes
         from dinkster_server.routes.runtime_settings import add_security_routes
+        from dinkster_store.http_endpoints import install_routes
 
-        async def folder_places(_request: web.Request) -> web.Response:
-            # Only Home browses the host filesystem; standalone forms accept typed paths.
-            return web.json_response({"places": []})
-
-        app.router.add_get("/supervisor/folders/places", folder_places)
+        install_routes(app, standalone_folder_routes)
         add_account_routes(app, account)
         add_security_routes(app, composer.security_status, security.store if security else None)
         _add_collaboration_routes(

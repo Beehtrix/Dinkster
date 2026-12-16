@@ -57,7 +57,7 @@ from .library import (
 )
 
 if TYPE_CHECKING:
-    from .routes.assets import ImageScopeQuery
+    from .routes.assets import DigestParams, ImageScopeQuery, RenderBody, ScopeQuery
 
 MEDIA_TYPE = IMAGE_DOCUMENT_MEDIA_TYPE
 _MAX_DOCUMENT_BYTES = MAX_DOCUMENT_BYTES
@@ -87,21 +87,7 @@ class VerificationBusy(Exception):
 
 
 def _error(status: int, code: str, message: str) -> web.Response:
-    return web.json_response(
-        {"error": {"code": f"asset.image_document.{code}", "message": message}}, status=status
-    )
-
-
-def _valid_scope(request: web.Request) -> str | None:
-    if (
-        set(request.query) != {"scope"}
-        or len(request.query.getall("scope", [])) != 1
-        or not request.query["scope"]
-        or request.query["scope"] != request.query["scope"].strip()
-        or any(character.isspace() for character in request.query["scope"])
-    ):
-        return None
-    return request.query["scope"]
+    raise EndpointError(status, f"asset-image-document-{code.replace('_', '-')}", message)
 
 
 def _verify_dependencies(
@@ -389,11 +375,13 @@ async def handle_image_document(
     )
 
 
-async def handle_dependencies(request: web.Request) -> web.Response:
-    digest = request.match_info["digest"]
+async def handle_dependencies(
+    request: web.Request, params: DigestParams, query: ScopeQuery
+) -> web.Response:
+    digest = params.digest
     if not is_digest(digest):
         return _error(400, "invalid_digest", "digest is not canonical")
-    await require_asset_read(request, digest)
+    await require_asset_read(request, digest, scope=query.scope)
     library = request.app[LIBRARY_KEY]
     if await asyncio.to_thread(library.locate, digest) is None:
         return _error(404, "not_held", "image document is not held")
@@ -508,34 +496,22 @@ def _render_sync(
     return rendered.png, rendered.width, rendered.height
 
 
-async def handle_render(request: web.Request) -> web.Response:
-    scope = _valid_scope(request)
-    if scope is None:
-        return _error(
-            400, "invalid_scope", "exactly one non-empty whitespace-free scope is required"
-        )
+async def handle_render(
+    request: web.Request, params: DigestParams, query: ImageScopeQuery, body: RenderBody
+) -> web.Response:
+    scope = query.scope
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
         return _error(403, "scope_forbidden", "scope does not grant assets:write")
-    document_digest = request.match_info["digest"]
+    document_digest = params.digest
     if not is_digest(document_digest):
         return _error(400, "invalid_digest", "digest is not canonical")
     await require_asset_read(request, document_digest, scope=scope)
     library = request.app[LIBRARY_KEY]
     if await asyncio.to_thread(library.locate, document_digest) is None:
         return _error(404, "not_held", "image document is not held")
-    try:
-        body: object = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return _error(400, "invalid_render_request", "render request must be valid JSON")
-    if not isinstance(body, dict):
-        return _error(400, "invalid_render_request", "render request has unsupported fields")
-    body = cast(dict[str, object], body)
-    if set(body) - {"selector", "profile"}:
-        return _error(400, "invalid_render_request", "render request has unsupported fields")
-    selector_text = body.get("selector", "composite")
-    profile = body.get("profile", RENDER_PROFILE)
-    if not isinstance(selector_text, str) or profile != RENDER_PROFILE:
+    selector_text = body.selector
+    if body.profile != RENDER_PROFILE:
         return _error(400, "unsupported_profile", f"profile must be {RENDER_PROFILE}")
     try:
         parse_selector(selector_text)

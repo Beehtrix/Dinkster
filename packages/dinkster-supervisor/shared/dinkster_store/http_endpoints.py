@@ -28,6 +28,10 @@ Decoding rules, shared by path, query, and body:
   so domain handlers can validate cardinality without reading the request.
 - ``field(metadata={"required": True})`` requires a key to be present even
   when its value may be null, such as a secret's explicit delete value.
+- ``field(metadata={"reject_null": True})`` distinguishes an omitted default
+  from an explicit null that the route's contract refuses.
+- ``field(metadata={"single": True})`` refuses a repeated scalar query field
+  even when other query fields remain tolerant.
 - A query-only ``dict[str, list[str]]`` field marked ``query_extra`` captures
   undeclared selectors, including repeated values. Registry-defined rendition
   parameters use this field so their domain decoder can reject ambiguous input.
@@ -42,6 +46,11 @@ Decoding rules, shared by path, query, and body:
   and ``bodyLimit: null``; a JSON body policy cannot be attached to a stream.
 - ``Routes.options`` declares a preflight on its actual listener, with the
   same decoding, guard, and error rules as other methods.
+- ``body_decoder`` reuses a versioned domain codec to construct the declared
+  dataclass after the seam parses bounded JSON. Codec ValueErrors answer 400.
+- ``path_config`` names a host-configured fixed path. ``install_routes(paths=...)``
+  binds it without changing its declaration's capability or decoding rules.
+  The catalog records both the default path and its configuration key.
 - A WebSocket route that a browser opens with a single-use ticket in its
   ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
   ``socketTicket``, and only those routes redeem a ticket.
@@ -111,7 +120,7 @@ Handler = Callable[..., Awaitable[web.StreamResponse]]
 RouteGuard = Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]
 ErrorEnvelope = Literal["dinkster", "openai"]
 
-_PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
+_PLACEHOLDER = re.compile(r"\{([^}:]+)(?::[^}]+)?\}")
 _CAMEL = re.compile(r"_([a-z0-9])")
 
 
@@ -237,12 +246,14 @@ class Endpoint:
     query: type | None
     body: type | None
     body_optional: bool
-    strict: bool
+    strict: bool | Literal["query", "body"]
     body_limit: BodyLimit
     handler: Handler
     operator: bool = False
     socket_ticket: bool = False
     person_only: bool = False
+    body_decoder: Callable[[object], object] | None = None
+    path_config: str | None = None
     error_envelope: ErrorEnvelope = "dinkster"
 
     def path_value(self, request: web.Request, field: str) -> str | None:
@@ -268,6 +279,7 @@ class Endpoint:
             "bodyLimit": None if self.body in (None, StreamBody) else self.body_limit.size,
             **({"bodyFormat": "stream"} if self.body is StreamBody else {}),
             **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
+            **({"pathConfig": self.path_config} if self.path_config else {}),
             **({"errorEnvelope": self.error_envelope} if self.error_envelope != "dinkster" else {}),
         }
 
@@ -280,6 +292,7 @@ class Routes:
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
     ``strict`` rejects undeclared fields and repeated scalar query fields.
+    Set it to ``"query"`` or ``"body"`` to restrict only that input.
     ``operator`` requires the engine's nondelegated human settings authority,
     or an agent its operator owner switched on to operate, after capability
     checks and before decoding. ``person_only`` refuses every agent.
@@ -311,8 +324,10 @@ class Routes:
         query: type | None = None,
         body: type | None = None,
         body_optional: bool = False,
-        strict: bool = False,
+        strict: bool | Literal["query", "body"] = False,
         body_limit: BodyLimit = DEFAULT_BODY_LIMIT,
+        body_decoder: Callable[[object], object] | None = None,
+        path_config: str | None = None,
         error_envelope: ErrorEnvelope = "dinkster",
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
@@ -329,10 +344,18 @@ class Routes:
                 raise TypeError(f"{method} {path}: body_limit needs a body model")
             if body is StreamBody and (body_optional or body_limit is not DEFAULT_BODY_LIMIT):
                 raise TypeError(f"{method} {path}: a streaming consumer owns its body policy")
+            if body_decoder is not None and (
+                body in (None, JsonBody, StreamBody) or not dataclasses.is_dataclass(body)
+            ):
+                raise TypeError("body_decoder requires a dataclass body model")
+            if path_config is not None and (params is not None or placeholders):
+                raise TypeError("configured paths must be fixed paths without params")
             if socket_ticket and method != "GET":
                 raise TypeError(f"{method} {path}: only a GET WebSocket route takes a ticket")
             for model in (params, query, body):
                 if model is not None:
+                    if model is body and body_decoder is not None:
+                        continue
                     _fields(model)
                     if model is not query and any(
                         field.metadata.get("query_extra") for field in _fields(model)
@@ -358,6 +381,8 @@ class Routes:
                 operator=operator,
                 socket_ticket=socket_ticket,
                 person_only=person_only,
+                body_decoder=body_decoder,
+                path_config=path_config,
                 error_envelope=error_envelope,
             )
             if not endpoint.audience:
@@ -402,7 +427,11 @@ def set_body_limits(app: web.Application, limits: Mapping[str, int]) -> None:
 
 
 def install_routes(
-    app: web.Application, routes: Routes, *, guard: RouteGuard | None = None
+    app: web.Application,
+    routes: Routes,
+    *,
+    guard: RouteGuard | None = None,
+    paths: Mapping[str, str] | None = None,
 ) -> None:
     """Register a group; a host guard runs before decoding on the limited request.
 
@@ -411,6 +440,11 @@ def install_routes(
     """
     endpoints = app.setdefault(ENDPOINTS_KEY, {})
     for endpoint in routes:
+        if paths is not None and endpoint.path_config is not None:
+            path = paths[endpoint.path_config]
+            if not path.startswith("/") or "{" in path or "}" in path:
+                raise ValueError("configured endpoint paths must be fixed absolute paths")
+            endpoint = dataclasses.replace(endpoint, path=path)
         key = (endpoint.method, endpoint.path)
         if key in endpoints:
             raise ValueError(f"{endpoint.method} {endpoint.path} is declared twice")
@@ -512,9 +546,12 @@ def _dispatch(
                 arguments["params"] = _decode(endpoint.params, request.match_info, strings=True)
             if endpoint.query is not None:
                 arguments["query"] = _decode(
-                    endpoint.query, request.query, strings=True, strict=endpoint.strict
+                    endpoint.query,
+                    request.query,
+                    strings=True,
+                    strict=endpoint.strict in (True, "query"),
                 )
-            elif endpoint.strict and request.query:
+            elif endpoint.strict in (True, "query") and request.query:
                 raise invalid_request("query fields are not accepted")
             if endpoint.body is StreamBody:
                 arguments["body"] = StreamBody(request.content, request.content_length)
@@ -524,15 +561,22 @@ def _dispatch(
                     if endpoint.body_optional and not request.can_read_body
                     else await _json_value(request, endpoint.body_limit)
                 )
-                if endpoint.body is JsonBody:
+                if endpoint.body_decoder is not None:
+                    try:
+                        arguments["body"] = endpoint.body_decoder(raw)
+                    except ValueError as error:
+                        raise invalid_request(str(error)) from error
+                elif endpoint.body is JsonBody:
                     arguments["body"] = JsonBody(raw)
                 else:
                     if not isinstance(raw, dict):
                         raise invalid_request("request body must be an object")
                     arguments["body"] = _decode(
-                        endpoint.body, cast(dict[str, object], raw), strict=endpoint.strict
+                        endpoint.body,
+                        cast(dict[str, object], raw),
+                        strict=endpoint.strict in (True, "body"),
                     )
-            elif endpoint.strict and await request.content.read(1):
+            elif endpoint.strict in (True, "body") and await request.content.read(1):
                 raise invalid_request("request body is not accepted")
             return await endpoint.handler(request, **arguments)
         except web.HTTPException as error:
@@ -662,7 +706,7 @@ def _decode(
             raise invalid_request(f"'{wire}' is required")
         kind, optional = _field_kind(hints[field.name], field.name)
         if (
-            strict
+            (strict or field.metadata.get("single"))
             and strings
             and isinstance(raw, MultiMapping)
             and get_origin(kind) is not list
@@ -676,6 +720,8 @@ def _decode(
             values[field.name] = JsonBody(value)
             continue
         if value is None:
+            if wire in raw and field.metadata.get("reject_null"):
+                raise invalid_request(f"'{wire}' must not be null")
             has_default = (
                 field.default is not dataclasses.MISSING
                 or field.default_factory is not dataclasses.MISSING

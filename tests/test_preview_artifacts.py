@@ -447,7 +447,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         writer.commit_with_result()
                     ungranted = await client.get(f"/assets/{digest_bytes(mp4)}")
                     assert ungranted.status == 404
-                    assert await (await client.get("/assets")).json() == {"digests": []}
                 graph = Graph(
                     nodes={
                         "preview": GraphNode(
@@ -564,9 +563,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         f"/assets/{artifact['digest']}?scope=other", headers=other_headers
                     )
                     assert denied.status == 404
-                    assert await (
-                        await client.get("/assets?scope=other", headers=other_headers)
-                    ).json() == {"digests": []}
                     for job_id, cache_enabled, granted in (
                         ("cached-before-publication", True, False),
                         ("fresh-publication", False, True),
@@ -609,9 +605,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         assert asset.status == (200 if granted else 404)
                         if granted:
                             assert await asset.read() == mp4
-                        assert await (
-                            await client.get("/assets?scope=other", headers=other_headers)
-                        ).json() == {"digests": [artifact["digest"]] if granted else []}
 
                 engine = composer.composition.make_engine(lambda _event: None)
                 with pytest.raises(ExecutionError, match="fixture failure"):

@@ -621,12 +621,6 @@ def test_resolver_management_and_filename_guess_api(
             assert response.status == 200
             assert (await response.json())["subscriptions"][0]["entryCount"] == 1
 
-            response = await client.get(f"/api/assets/{MODEL_DIGEST}/sources")
-            assert response.status == 200
-            provenance_wire = await response.json()
-            assert provenance_wire["sources"] == ["https://models.example/default.safetensors"]
-            assert provenance_wire["metadata"]["components"] == components
-
             response = await client.post(
                 "/api/assets/guess",
                 json={"names": ["foo/bar/Model.safetensors", "model.safetensors"]},
@@ -659,10 +653,16 @@ def test_resolver_management_and_filename_guess_api(
                 helper.close()
                 response = await client.get("/api/assets/resolver-indexes")
                 assert response.status == 503
-                assert (await response.json())["error"] == "library helper pipe closed"
+                assert await response.json() == {
+                    "error": "service-unavailable",
+                    "message": "library helper pipe closed",
+                }
                 response = await client.delete(f"/api/assets/resolver-indexes/{active['id']}")
                 assert response.status == 503
-                assert (await response.json())["error"] == "library helper pipe closed"
+                assert await response.json() == {
+                    "error": "service-unavailable",
+                    "message": "library helper pipe closed",
+                }
                 response = await client.post(
                     "/api/assets/guess", json={"names": ["Model.safetensors"]}
                 )

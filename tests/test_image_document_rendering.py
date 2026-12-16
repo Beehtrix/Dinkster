@@ -22,6 +22,7 @@ from dinkster_image_document import (
 from dinkster_server.auth import LOCAL_PRINCIPAL, PRINCIPAL_KEY
 from dinkster_server.library import ServerLibrary, add_library_routes
 from dinkster_server.preflight import asset_preflight
+from dinkster_server.routes.assets import DigestParams, ImageScopeQuery, RenderBody
 from PIL import Image
 
 from tests.async_scenarios import run_scenario
@@ -487,12 +488,14 @@ def test_http_render_retains_produced_vault_until_work_settles(
         handlers: list[asyncio.Task[object]] = []
         original_handler = endpoint.handle_render
 
-        async def handler(request: web.Request) -> web.Response:
+        async def handler(
+            request: web.Request, params: DigestParams, query: ImageScopeQuery, body: RenderBody
+        ) -> web.Response:
             task = asyncio.current_task()
             assert task is not None
             handlers.append(task)
             try:
-                return await original_handler(request)
+                return await original_handler(request, params, query, body)
             finally:
                 finished.set()
 

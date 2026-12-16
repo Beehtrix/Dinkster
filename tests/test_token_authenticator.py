@@ -233,7 +233,6 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_server.auth import DelegationStore, PrincipalPermissionStore, install_auth
-    from dinkster_server.federated_assets_v1 import decode_error_response
 
     async def scenario() -> None:
         key = OKPKey.generate_key("Ed25519")
@@ -288,19 +287,19 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                         "/api/assets/probe", headers={"Authorization": "Bearer invalid"}
                     )
                     assert response.status == 401
-                    assert (
-                        decode_error_response(await response.json(), status=401).error.code
-                        == "authentication-required"
-                    )
+                    assert await response.json() == {
+                        "error": "authentication-required",
+                        "message": "a valid Bearer credential is required",
+                    }
                     for token in ("agent", delegated["token"]):
                         response = await client.get(
                             "/api/assets/probe", headers={"Authorization": f"Bearer {token}"}
                         )
                         assert response.status == 503
-                        assert (
-                            decode_error_response(await response.json(), status=503).error.code
-                            == "service-unavailable"
-                        )
+                        assert await response.json() == {
+                            "error": "service-unavailable",
+                            "message": "the service is temporarily unavailable",
+                        }
                         response = await client.get(
                             "/api/history/probe", headers={"Authorization": f"Bearer {token}"}
                         )

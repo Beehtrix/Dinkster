@@ -1101,7 +1101,10 @@ def test_selection_options_api_uses_live_grants_without_exposing_paths(
             for kind in ("", "../private-model-directory", "model/checkpoint"):
                 response = await client.get("/api/assets/selections", params={"kind": kind})
                 assert response.status == 400
-                assert await response.json() == {"error": "unsupported-selection-kind"}
+                assert await response.json() == {
+                    "error": "unsupported-selection-kind",
+                    "message": "Unsupported selection kind.",
+                }
         finally:
             await client.close()
 

@@ -22,7 +22,14 @@ from ..projects import PROJECTS_KEY, project_needs
 routes = Routes("catalog")
 template_routes = Routes("catalog")
 choice_routes = Routes("catalog", error_headers={"Cache-Control": "no-store"})
+standalone_folder_routes = Routes("standaloneFolders")
 LAZY_CHOICE_TIMEOUT_SECONDS = 4.0
+
+
+@standalone_folder_routes.get("/supervisor/folders/places", audience={"frontend"}, capability=None)
+async def places(_request: web.Request) -> web.Response:
+    # Only Home browses the host filesystem; standalone forms accept typed paths.
+    return web.json_response({"places": []})
 
 
 @dataclass(frozen=True)
@@ -199,3 +206,164 @@ async def templates(request: web.Request, *, query: TemplatesQuery) -> web.Respo
     if len(rows) > limit:
         wire["cursor"] = encode_cursor(bound, (0.0, rows[limit - 1][0]))
     return web.json_response(wire)
+
+
+@routes.get("/api/workers", audience={"frontend", "operator"}, capability=None)
+async def workers(request: web.Request) -> web.Response:
+    from ..app import handle_workers
+
+    return await handle_workers(request)
+
+
+@routes.get("/api/composition", audience={"frontend", "operator"}, capability=None)
+async def composition(request: web.Request) -> web.Response:
+    from ..app import handle_composition
+
+    return await handle_composition(request)
+
+
+@routes.get("/api/extensions/snapshot", audience={"frontend", "operator"}, capability=None)
+async def extension_snapshot(request: web.Request) -> web.Response:
+    from ..app import handle_extension_snapshot
+
+    return await handle_extension_snapshot(request)
+
+
+@routes.get("/api/diagnostics", audience={"frontend", "operator"}, capability=None)
+async def diagnostics(request: web.Request) -> web.Response:
+    from ..app import handle_diagnostics
+
+    return await handle_diagnostics(request)
+
+
+@dataclass(frozen=True)
+class PackParams:
+    pack_id: str
+
+
+@dataclass(frozen=True)
+class PackStaticParams(PackParams):
+    path: str
+
+
+@dataclass(frozen=True)
+class BlueprintParams(PackParams):
+    blueprint_id: str
+
+
+@dataclass(frozen=True)
+class TemplateParams(PackParams):
+    template_id: str
+
+
+@dataclass(frozen=True)
+class PackDigestParams(PackParams):
+    digest: str
+
+
+@dataclass(frozen=True)
+class DocsQuery:
+    q: str = ""
+    kind: str = ""
+    pack: str = ""
+    id: str = ""
+    limit: int = 50
+    cursor: str | None = None
+
+
+@routes.get("/api/packs/{packId}/icon", audience={"frontend"}, capability=None, params=PackParams)
+async def pack_icon(request: web.Request, *, params: PackParams) -> web.Response:
+    from ..app import handle_pack_icon
+
+    return await handle_pack_icon(request, params)
+
+
+@routes.get(
+    "/packs/{packId}/static/{path:.*}",
+    audience={"frontend"},
+    capability=None,
+    params=PackStaticParams,
+)
+async def pack_static(request: web.Request, *, params: PackStaticParams) -> web.Response:
+    from ..app import handle_pack_static
+
+    return await handle_pack_static(request, params)
+
+
+@routes.get(
+    "/api/packs/{packId}/blueprints/{blueprintId}",
+    audience={"frontend"},
+    capability=None,
+    params=BlueprintParams,
+)
+async def blueprint(request: web.Request, *, params: BlueprintParams) -> web.Response:
+    from ..app import handle_pack_blueprint
+
+    return await handle_pack_blueprint(request, params)
+
+
+@template_routes.get(
+    "/api/packs/{packId}/templates/{templateId}",
+    audience={"frontend"},
+    capability=None,
+    params=TemplateParams,
+)
+async def template(request: web.Request, *, params: TemplateParams) -> web.Response:
+    from ..app import handle_pack_template
+
+    return await handle_pack_template(request, params)
+
+
+@template_routes.get(
+    "/api/packs/{packId}/templates/{templateId}/thumbnail",
+    audience={"frontend"},
+    capability=None,
+    params=TemplateParams,
+)
+async def template_thumbnail(request: web.Request, *, params: TemplateParams) -> web.Response:
+    from ..app import handle_pack_template_thumbnail
+
+    return await handle_pack_template_thumbnail(request, params)
+
+
+@routes.get("/api/docs", audience={"frontend"}, capability=None, query=DocsQuery)
+async def docs(request: web.Request, *, query: DocsQuery) -> web.Response:
+    from ..app import handle_docs_list
+
+    return await handle_docs_list(request, query)
+
+
+@routes.get(
+    "/api/packs/{packId}/docs/pages/{digest}",
+    audience={"frontend"},
+    capability=None,
+    params=PackDigestParams,
+)
+async def doc_page(request: web.Request, *, params: PackDigestParams) -> web.Response:
+    from ..app import handle_pack_doc_page
+
+    return await handle_pack_doc_page(request, params)
+
+
+@routes.get(
+    "/api/packs/{packId}/docs/assets/{digest}",
+    audience={"frontend"},
+    capability=None,
+    params=PackDigestParams,
+)
+async def doc_asset(request: web.Request, *, params: PackDigestParams) -> web.Response:
+    from ..app import handle_pack_doc_asset
+
+    return await handle_pack_doc_asset(request, params)
+
+
+@routes.get(
+    "/api/packs/{packId}/locales/{digest}",
+    audience={"frontend"},
+    capability=None,
+    params=PackDigestParams,
+)
+async def locale(request: web.Request, *, params: PackDigestParams) -> web.Response:
+    from ..app import handle_pack_locale_catalog
+
+    return await handle_pack_locale_catalog(request, params)
