@@ -14,7 +14,8 @@ python scripts/develop.py run -- python scripts/check_extension_factories.py \
   --baseline-ref "origin/${GITHUB_BASE_REF:-main}"
 python scripts/develop.py run -- python scripts/check_builtin_type_spellings.py
 python scripts/develop.py run -- python scripts/check_module_size_ceilings.py
-python scripts/develop.py run -- python scripts/check_storage_primitives.py
+python scripts/develop.py run -- python scripts/check_storage_primitives.py \
+  --baseline-ref "origin/${GITHUB_BASE_REF:-main}"
 python scripts/develop.py run -- python scripts/check_duplicate_code.py \
   --baseline-ref "origin/${GITHUB_BASE_REF:-main}"
 python scripts/develop.py run -- ruff format --check .

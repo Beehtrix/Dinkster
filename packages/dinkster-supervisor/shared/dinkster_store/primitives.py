@@ -8,9 +8,9 @@ import stat
 import tempfile
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TextIO, cast, overload
 from urllib.parse import quote
 
 if TYPE_CHECKING:
@@ -47,6 +47,60 @@ def _windows_file_api() -> Any:
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     return kernel
+
+
+@overload
+def open_read(path: Path | str, mode: Literal["rb"], *, buffering: int = -1) -> BinaryIO: ...
+
+
+@overload
+def open_read(
+    path: Path | str,
+    mode: Literal["r", "rt"] = "r",
+    *,
+    buffering: int = -1,
+    encoding: str | None = None,
+    errors: str | None = None,
+    newline: str | None = None,
+) -> TextIO: ...
+
+
+def open_read(
+    path: Path | str,
+    mode: Literal["r", "rt", "rb"] = "r",
+    *,
+    buffering: int = -1,
+    encoding: str | None = None,
+    errors: str | None = None,
+    newline: str | None = None,
+) -> BinaryIO | TextIO:
+    """Open read-only bytes or text, permitting Windows snapshot replacement."""
+    if mode not in {"r", "rt", "rb"}:
+        raise ValueError("open_read requires a read-only mode")
+    if os.name != "nt":
+        return cast(
+            "BinaryIO | TextIO", Path(path).open(mode, buffering, encoding, errors, newline)
+        )
+    import ctypes
+    import msvcrt
+
+    kernel = _windows_file_api()
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
+        raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        return cast("BinaryIO | TextIO", os.fdopen(fd, mode, buffering, encoding, errors, newline))
+    except BaseException:
+        # Text wrapper construction can already have closed its underlying fd.
+        with suppress(OSError):
+            os.close(fd)
+        raise
 
 
 def _windows_replace(source: str, destination: Path) -> None:

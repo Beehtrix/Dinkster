@@ -4,24 +4,63 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
+import subprocess
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
+READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
+READ_EXCEPTIONS = {
+    (
+        "packages/dinkster-assets/src/dinkster_assets/revision.py",
+        "_open_windows_file",
+    ): "Local asset revision identity requires write and deletion exclusion until close",
+}
 REMEDIES = {
     "replace": "atomic_write or replace_file",
     "sqlite": "open_sqlite",
     "lock": "lock_file",
+    "read": "open_read",
 }
 
 
 class Calls(ast.NodeVisitor):
     """Resolve imports and local callable aliases without matching source text."""
 
-    def __init__(self) -> None:
+    def __init__(self, path: str = "") -> None:
+        self.path = path
         self.bindings: dict[str, str] = {}
+        self.constants: dict[str, str | int | None] = {}
         self.counts: Counter[str] = Counter()
+        self.policy_counts: Counter[tuple[str, str]] = Counter()
+        self.functions: list[str] = []
+        self.fileio_class = False
+
+    def constant(self, node: ast.AST) -> str | int | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
+            return node.value
+        if isinstance(node, ast.Name):
+            return self.constants.get(node.id)
+        name = self.resolve(node)
+        if name.startswith("os.O_"):
+            # Symbolic bits keep this inventory independent of the host OS.
+            return {"os.O_WRONLY": 1, "os.O_RDWR": 2, "os.O_DIRECTORY": 4}.get(name, 0)
+        if (
+            isinstance(node, ast.Call)
+            and self.resolve(node.func) == "getattr"
+            and len(node.args) >= 2
+            and self.resolve(node.args[0]) == "os"
+        ):
+            attribute = self.constant(node.args[1])
+            if isinstance(attribute, str) and attribute.startswith("O_"):
+                return self.constant(ast.Attribute(value=node.args[0], attr=attribute))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            left, right = self.constant(node.left), self.constant(node.right)
+            if isinstance(left, int) and isinstance(right, int):
+                return left | right
+        return None
 
     def resolve(self, node: ast.AST) -> str:
         if isinstance(node, ast.Name):
@@ -41,6 +80,10 @@ class Calls(ast.NodeVisitor):
                 return node.args[0].value
             if name in {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}:
                 return "pathlib.Path()"
+            if name == "importlib.resources.files":
+                return "importlib.resources.Traversable()"
+            if name == "super":
+                return "super()"
             if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr
@@ -57,7 +100,11 @@ class Calls(ast.NodeVisitor):
                     or self.resolve(node.func.value).startswith("pathlib.Path()")
                 )
             ):
-                return "pathlib.Path()"
+                return (
+                    "importlib.resources.Traversable()"
+                    if self.resolve(node.func.value) == "importlib.resources.Traversable()"
+                    else "pathlib.Path()"
+                )
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             if self.resolve(node.left).startswith("pathlib.Path()"):
                 return "pathlib.Path()"
@@ -78,6 +125,7 @@ class Calls(ast.NodeVisitor):
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self.bindings[target.id] = value
+                self.constants[target.id] = self.constant(node.value)
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
@@ -93,22 +141,79 @@ class Calls(ast.NodeVisitor):
                 if node.value is not None
                 else ""
             )
+            self.constants[node.target.id] = (
+                self.constant(node.value) if node.value is not None else None
+            )
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         previous = self.bindings.copy()
+        constants = self.constants.copy()
+        self.functions.append(node.name)
         for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-            name = self.resolve(argument.annotation) if argument.annotation else ""
+            annotation = argument.annotation
+            if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                annotation = ast.parse(annotation.value, mode="eval").body
+            name = self.resolve(annotation) if annotation else ""
             self.bindings[argument.arg] = "pathlib.Path()" if name == "pathlib.Path" else ""
+            self.constants.pop(argument.arg, None)
         self.generic_visit(node)
         self.bindings = previous
+        self.constants = constants
+        self.functions.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         previous = self.bindings.copy()
+        constants = self.constants.copy()
+        previous_fileio = self.fileio_class
+        self.fileio_class = any(self.resolve(base) == "io.FileIO" for base in node.bases)
         self.generic_visit(node)
         self.bindings = previous
+        self.constants = constants
+        self.fileio_class = previous_fileio
+
+    def is_read(self, node: ast.Call, name: str) -> bool:
+        if name.endswith((".read_text", ".read_bytes")):
+            return not name.startswith("importlib.resources.Traversable()")
+        if name == "os.open":
+            flags = next((kw.value for kw in node.keywords if kw.arg == "flags"), None)
+            flags = flags if flags is not None else node.args[1] if len(node.args) > 1 else None
+            value = self.constant(flags) if flags is not None else None
+            return value is None or (isinstance(value, int) and not value & (1 | 4))
+        if name.endswith(".CreateFileW"):
+            access = self.constant(node.args[1]) if len(node.args) > 1 else None
+            return access is None or isinstance(access, int) and bool(access & 0x80000000)
+        constructor = self.fileio_class and name == "super().__init__"
+        direct = (
+            name
+            in {
+                "open",
+                "builtins.open",
+                "io.open",
+                "io.FileIO",
+                "pathlib.Path.open",
+                "pathlib.PosixPath.open",
+                "pathlib.WindowsPath.open",
+            }
+            or constructor
+        )
+        method = name.endswith(".open")
+        if not direct and not method:
+            return False
+        position = 1 if direct else 0
+        mode = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        mode = (
+            mode if mode is not None else node.args[position] if len(node.args) > position else None
+        )
+        if mode is None:
+            return direct or name.startswith("pathlib.Path()")
+        value = self.constant(mode)
+        if isinstance(value, str):
+            return value in {"r", "rb", "rt", "r+", "r+b", "rb+", "rt+", "r+t"}
+        # Dynamic modes on known file APIs need review; HTTP/archive opens do not.
+        return direct or name.startswith("pathlib.Path()")
 
     def visit_Call(self, node: ast.Call) -> None:
         name = self.resolve(node.func)
@@ -130,6 +235,19 @@ class Calls(ast.NodeVisitor):
             ".LockFileEx"
         ):
             self.counts["lock"] += 1
+        if self.is_read(node, name):
+            policy = (self.path, ".".join(self.functions))
+            if (
+                policy in READ_EXCEPTIONS
+                and name.endswith(".CreateFileW")
+                and len(node.args) > 2
+                and self.constant(node.args[2]) == 1
+            ):
+                self.policy_counts[policy] += 1
+                if self.policy_counts[policy] > 1:
+                    self.counts["read"] += 1
+            else:
+                self.counts["read"] += 1
         self.generic_visit(node)
 
 
@@ -142,7 +260,7 @@ def inventory(root: Path) -> dict[str, dict[str, int]]:
             relative = path.relative_to(root).as_posix()
             if relative == PRIMITIVES:
                 continue
-            visitor = Calls()
+            visitor = Calls(relative)
             visitor.visit(ast.parse(path.read_text("utf-8"), filename=relative))
             if visitor.counts:
                 counts[relative] = dict(sorted(visitor.counts.items()))
@@ -151,14 +269,68 @@ def inventory(root: Path) -> dict[str, dict[str, int]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--baseline-ref")
+    args = parser.parse_args()
     counts = inventory(ROOT)
+    path = ROOT / READ_ALLOWLIST
+    allowed = json.loads(path.read_text("utf-8"))["files"] if path.exists() else {}
+    baseline = None
+    if args.baseline_ref:
+        base = subprocess.run(
+            ["git", "merge-base", "HEAD", args.baseline_ref],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        shown = subprocess.run(
+            ["git", "show", f"{base}:{READ_ALLOWLIST}"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if shown.returncode == 0:
+            baseline = json.loads(shown.stdout)["files"]
+    reads = {file: kinds["read"] for file, kinds in counts.items() if kinds.get("read")}
+    raised = {
+        file: (count, allowed.get(file, 0))
+        for file, count in reads.items()
+        if count > allowed.get(file, 0)
+    }
+    if args.write and not path.exists() and baseline is None:
+        raised = {}
+    if baseline is not None:
+        raised.update(
+            {
+                file: (count, baseline.get(file, 0))
+                for file, count in allowed.items()
+                if count > baseline.get(file, 0)
+            }
+        )
+    failed = False
     for path, primitives in counts.items():
         for primitive, count in primitives.items():
+            if primitive == "read":
+                continue
             print(
                 f"{path}: {primitive} has {count} direct calls; "
                 f"use dinkster_store.primitives.{REMEDIES[primitive]}"
             )
+            failed = True
+    for file, (count, ceiling) in sorted(raised.items()):
+        print(f"{file}: direct reads rose: {count} > {ceiling}; use open_read")
+    failed |= bool(raised)
+    if args.write and not failed:
+        (ROOT / READ_ALLOWLIST).write_text(
+            json.dumps({"files": reads}, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    elif reads != allowed:
+        print(f"Refresh lowered direct-read counts with --write ({READ_ALLOWLIST})")
+        failed = True
+    for (file, function), policy in READ_EXCEPTIONS.items():
+        print(f"Read policy exception: {file}:{function}: {policy}")
     totals: Counter[str] = Counter()
     for primitives in counts.values():
         totals.update(primitives)
@@ -167,7 +339,7 @@ def main() -> int:
         + ", ".join(f"{primitive}={totals[primitive]}" for primitive in REMEDIES)
         + f" in {len(counts)} files"
     )
-    return int(bool(counts))
+    return int(failed)
 
 
 if __name__ == "__main__":

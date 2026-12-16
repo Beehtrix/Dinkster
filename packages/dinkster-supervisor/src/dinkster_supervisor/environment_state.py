@@ -17,11 +17,11 @@ from typing import BinaryIO, cast
 
 from dinkster_store import StorePathError, relative_path
 from dinkster_store.library_paths import default_library_root
-from dinkster_store.primitives import (
-    _windows_file_api,  # pyright: ignore[reportPrivateUsage]
-    lock_file,
-)
 from dinkster_store.primitives import atomic_write as atomic_write
+from dinkster_store.primitives import (
+    lock_file,
+    open_read,
+)
 
 from .environment_progress import preparation_progress
 
@@ -149,25 +149,8 @@ def relative_file(value: object) -> str:
 
 def read_document(path: Path) -> dict[str, object]:
     try:
-        if os.name == "nt":
-            import ctypes
-            import msvcrt
-
-            kernel = _windows_file_api()
-            # A rename needs DELETE access, including while its new name is readable.
-            handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
-            if handle == ctypes.c_void_p(-1).value:
-                error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
-                raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
-            try:
-                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                kernel.CloseHandle(handle)
-                raise
-            with os.fdopen(fd, "r", encoding="utf-8") as stream:
-                text = stream.read()
-        else:
-            text = path.read_text(encoding="utf-8")
+        with open_read(path, encoding="utf-8") as stream:
+            text = stream.read()
         value: object = json.loads(text)
     except (OSError, ValueError) as exc:
         raise EnvironmentError(f"cannot read {path.name}: {exc}") from exc
