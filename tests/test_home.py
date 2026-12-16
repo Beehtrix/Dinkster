@@ -133,7 +133,7 @@ def test_home_folder_navigation_and_creation(
     run_scenario(scenario())
 
 
-def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
+def test_home_local_routes_refuse_nonlocal_peers_before_acting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected(*args: object, **kwargs: object) -> Any:
@@ -187,6 +187,16 @@ def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
                         403,
                         {"error": "cannot-create"},
                     )
+                    response = await client.post("/supervisor/updating", headers=headers)
+                    assert response.status == 403
+                    assert (await response.json())["error"] == "forbidden"
+            local = {"X-Test-Peer": "127.0.0.1"}
+            status = await (await client.get("/supervisor/status", headers=local)).json()
+            assert "updating" not in status
+            response = await client.post("/supervisor/updating", headers=local)
+            assert response.status == 204
+            status = await (await client.get("/supervisor/status", headers=local)).json()
+            assert status["updating"] is True
         assert list(tmp_path.iterdir()) == []
 
     run_scenario(scenario())
@@ -1764,7 +1774,6 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
                 "",
                 "?project=missing",
                 "?project=..%2Ffilm",
-                "?project=film&project=film",
             ):
                 assert (await (await client.get("/supervisor/status" + query)).json())[
                     "execution"
@@ -4231,7 +4240,7 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
                 folder_resp = await client.post("/supervisor/projects/saved/folder")
                 folder_body = await folder_resp.json()
                 assert folder_resp.status == 503
-                assert folder_body["code"] == "recovery"
+                assert folder_body["error"] == "recovery"
                 assert "It must be recovered first." in folder_body["message"]
             running_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

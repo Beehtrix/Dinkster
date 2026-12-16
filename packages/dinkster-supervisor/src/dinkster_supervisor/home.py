@@ -154,7 +154,6 @@ import asyncio
 import contextlib
 import hashlib
 import importlib.util
-import ipaddress
 import json
 import logging
 import os
@@ -194,6 +193,7 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
+from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
 from dinkster_store.http_policy import install_response_compression
 from dinkster_store.primitives import replace_file
 from filelock import FileLock
@@ -230,6 +230,14 @@ from .home_setup import (
     handle_start,
 )
 from .home_sources import destination_space, handle_git_refs
+from .routes.home import (
+    HOME_CONTROLS_KEY,
+    HomeControls,
+    OpenEngineBody,
+    ProjectInstallationBody,
+)
+from .routes.home import routes as home_routes
+from .routes.supervisor import RESTART_ENGINE_KEY, STATUS_KEY, engine_routes, status_routes
 from .security.origins import listener_origins
 from .supervisor import (
     CORS_KEY,
@@ -241,7 +249,9 @@ from .supervisor import (
     WEBSOCKETS_KEY,
     EngineLink,
     install_cors,
+    install_gates,
     install_host_validation,
+    is_loopback,
     progress_from_health,
     proxy_to_engine,
 )
@@ -1470,16 +1480,15 @@ def _execution_host() -> dict[str, str | None]:
     return {"kind": "native", "distribution": None}
 
 
-async def _execution_status(request: web.Request) -> dict[str, object] | None:
+async def _execution_status(request: web.Request, project: str | None) -> dict[str, object] | None:
     from .environment_runtime import engine_provenance
 
     home = request.app[HOME_KEY]
-    project = request.query.get("project", "")
     target, epoch, url = home.target, home.selection_epoch, home.link.base_url
     if (
         target is None
         or home.link.state != "ready"
-        or len(request.query.getall("project", [])) != 1
+        or project is None
         or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None
     ):
         return None
@@ -1569,9 +1578,7 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
             status=400,
             headers={"Cache-Control": "no-store"},
         )
-    current = await _execution_status(
-        request.clone(rel_url=request.rel_url.with_query({"project": identifier}))
-    )
+    current = await _execution_status(request, identifier)
     if (
         current is None
         or current["filesystem"] is None
@@ -1588,12 +1595,12 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
     return None
 
 
-async def _handle_status(request: web.Request) -> web.Response:
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
     from .environment_stores import installation_id, installation_name
 
     home = request.app[HOME_KEY]
     count = await home.installation_count()
-    execution = await _execution_status(request)
+    execution = await _execution_status(request, project)
     status = home.link.status_wire()
     status["role"] = "home"
     status["supervisor"] = {"pid": os.getpid()}
@@ -1656,7 +1663,7 @@ async def _handle_status(request: web.Request) -> web.Response:
             and not status.get("detail")
         ):
             status["detail"] = "Updating library..."
-    return web.json_response(status)
+    return status
 
 
 OpenFolder = Callable[[Path], Awaitable[None]]
@@ -1692,36 +1699,25 @@ def system_open_folder() -> OpenFolder | None:
     return open_folder
 
 
-def _is_loopback(request: web.Request) -> bool:
-    if request.remote is None:
-        return False
-    try:
-        return ipaddress.ip_address(request.remote).is_loopback
-    except ValueError:
-        return False
-
-
 def _can_open_folder(request: web.Request) -> bool:
     """Only a page on this machine can see the file manager the process would open."""
-    return request.app[OPEN_FOLDER_KEY] is not None and _is_loopback(request)
+    return request.app[OPEN_FOLDER_KEY] is not None and is_loopback(request)
 
 
-async def _handle_updating(request: web.Request) -> web.Response:
-    """Mark this Home process as stopping for an update; loopback callers only."""
-    if not _is_loopback(request):
-        return web.json_response({"error": "forbidden"}, status=403)
+async def _mark_updating(request: web.Request) -> web.Response:
+    """Mark this Home process as stopping for an update."""
     request.app[HOME_KEY].updating = True
     return web.Response(status=204)
 
 
-async def _handle_open_folder(request: web.Request) -> web.Response:
+_ENGINE_NOT_READY = "The open engine is not ready yet."
+
+
+async def _open_project_folder(request: web.Request, identifier: str) -> web.Response:
     """Show a project's Files folder, read from its record, never from the request."""
     opener = request.app[OPEN_FOLDER_KEY]
     if opener is None or not _can_open_folder(request):
-        return web.json_response(
-            {"error": "no-file-manager", "message": "no file manager on this machine"}, status=404
-        )
-    identifier = request.match_info["project"]
+        raise EndpointError(404, "no-file-manager", "no file manager on this machine")
     home, library = request.app[HOME_KEY], request.app[LIBRARY_KEY]
     project: object = None
     try:
@@ -1741,40 +1737,27 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
                             detail = str(
                                 upstream_map.get("message") or upstream_map.get("error") or ""
                             )
-                            return web.json_response(
-                                {
-                                    "error": "folder-unavailable",
-                                    "code": upstream_code,
-                                    "message": detail,
-                                },
-                                status=response.status,
-                            )
+                            raise EndpointError(response.status, upstream_code, detail)
         else:
-            return web.json_response({"error": "engine-not-ready"}, status=503)
+            raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY)
     except LibraryError as error:
         if error.code != "missing":
-            return web.json_response(
-                {"error": "folder-unavailable", "code": error.code, "message": str(error)},
-                status=ERROR_STATUS.get(error.code, 503),
-            )
+            raise EndpointError(
+                ERROR_STATUS.get(error.code, 503), error.code, str(error)
+            ) from error
         project = None
     except _EngineOpening:
-        return web.json_response({"error": "engine-not-ready"}, status=503)
+        raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY) from None
     except aiohttp.ClientError as error:
-        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "folder-unavailable", str(error)) from error
     except (ValueError, KeyError):
         project = None
     record = cast("dict[str, object]", project) if isinstance(project, dict) else {}
     folder = record.get("filesFolder", record.get("folder"))
     if record.get("deleted") is not False or not isinstance(folder, str):
-        return web.json_response(
-            {"error": "no-folder", "message": "the project has no Files folder"}, status=404
-        )
+        raise EndpointError(404, "no-folder", "the project has no Files folder")
     if not await asyncio.to_thread(Path(folder).is_dir):
-        return web.json_response(
-            {"error": "no-folder", "message": "the project's Files folder does not exist"},
-            status=404,
-        )
+        raise EndpointError(404, "no-folder", "the project's Files folder does not exist")
     await opener(Path(folder))
     return web.json_response({"folder": folder})
 
@@ -2156,7 +2139,9 @@ def installation_library(root: Path) -> Path:
     return Path(library_root(root)).resolve()
 
 
-async def _handle_project_installation(request: web.Request) -> web.Response:
+async def _project_installation(
+    request: web.Request, project: str, choice: ProjectInstallationBody | None
+) -> web.Response:
     home = request.app[HOME_KEY]
     try:
         known = await home.installations()
@@ -2172,25 +2157,15 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
                     source = candidate
                     break
         revision = None
-        if request.method == "PUT":
-            raw: object = await request.json()
-            body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
-            if (
-                set(body) != {"root", "revision"}
-                or not isinstance(body["root"], str)
-                or type(body["revision"]) is not int
-                or body["revision"] < 1
-                or not Path(body["root"]).is_absolute()
-            ):
-                raise ValueError("supply an installation root and positive project revision")
-            root = await asyncio.to_thread(resolve_installation_root, Path(body["root"]))
+        if choice is not None:
+            root = await asyncio.to_thread(resolve_installation_root, Path(choice.root))
             if root not in known:
                 raise LibraryError("missing", "not an installation Dinkster knows")
             if source is None or await asyncio.to_thread(
                 installation_library, root
             ) != await asyncio.to_thread(installation_library, source):
                 raise ValueError("choose an installation that uses this project's library")
-            revision = body["revision"]
+            revision = choice.revision
         else:
             root = source
             if root is None:
@@ -2198,7 +2173,7 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
             project_installation_choice,
             root,
-            request.match_info["project"],
+            project,
             known,
             preferred,
             revision,
@@ -2214,14 +2189,14 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
                     result["installationId"] = identity
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
-        return web.json_response(
-            library_error_body(error, mutating=request.method == "PUT"),
-            status=ERROR_STATUS.get(error.code, 503),
-        )
-    except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
-        )
+        body = library_error_body(error, mutating=choice is not None)
+        raise EndpointError(
+            ERROR_STATUS.get(error.code, 503), error.code, str(body["message"])
+        ) from error
+    except ValueError as error:
+        raise EndpointError(400, "invalid-request", str(error)) from error
+    except OSError as error:
+        raise EndpointError(503, "installations-unavailable", str(error)) from error
 
 
 async def _handle_installation_folder(request: web.Request) -> web.Response:
@@ -2430,71 +2405,53 @@ async def _handle_pack_internet(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
 
 
-async def _handle_open(request: web.Request) -> web.Response:
+async def _open_engine(request: web.Request, body: OpenEngineBody) -> web.Response:
     try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    fields = cast("dict[str, object]", body) if isinstance(body, dict) else {}
-    root, engine = fields.get("root"), fields.get("engine", "main")
-    if not isinstance(root, str) or not root or not isinstance(engine, str) or not engine:
-        return web.json_response(
-            {"error": "invalid-request", "message": "root and engine must be strings"}, status=400
-        )
-    try:
-        await request.app[HOME_KEY].open(Path(root), engine)
+        await request.app[HOME_KEY].open(Path(body.root), body.engine)
     except LookupError as error:
-        return web.json_response(
-            {"error": "unknown-installation", "message": str(error)}, status=404
-        )
+        raise EndpointError(404, "unknown-installation", str(error)) from error
     except ValueError as error:
         # The store registry could not be read, so no installation can be checked.
-        return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
-        )
-    return await _handle_status(request)
+        raise EndpointError(503, "installations-unavailable", str(error)) from error
+    return web.json_response(await _status(request, None))
 
 
-async def _handle_restart(request: web.Request) -> web.Response:
+async def _restart_engine(request: web.Request) -> dict[str, object]:
     try:
         await request.app[HOME_KEY].restart()
     except LookupError as error:
-        return web.json_response(
-            {"error": "restart-unavailable", "message": str(error)}, status=409
-        )
+        raise EndpointError(409, "restart-unavailable", str(error)) from error
     except ValueError as error:
-        return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
-        )
-    return await _handle_status(request)
+        raise EndpointError(503, "installations-unavailable", str(error)) from error
+    return await _status(request, None)
 
 
-async def _handle_stop_engine(request: web.Request) -> web.Response:
+async def _stop_engine(request: web.Request) -> web.Response:
     try:
         await request.app[HOME_KEY].stop_open()
     except LookupError as error:
-        return web.json_response({"error": "nothing-open", "message": str(error)}, status=409)
+        raise EndpointError(409, "nothing-open", str(error)) from error
     except Exception as error:  # noqa: BLE001 - the refusal is reported to the caller
-        return web.json_response(
-            {"error": "stop-failed", "message": str(error) or type(error).__name__}, status=500
-        )
-    return await _handle_status(request)
+        raise EndpointError(500, "stop-failed", str(error) or type(error).__name__) from error
+    return web.json_response(await _status(request, None))
 
 
-async def _handle_engine_log(request: web.Request) -> web.Response:
+async def _engine_log(request: web.Request) -> web.Response:
     from .environment_runtime import engine_log_tail
 
     target = request.app[HOME_KEY].target
     if target is None:
-        return web.json_response({"error": "nothing-open"}, status=409)
+        raise EndpointError(409, "nothing-open", "No installation's engine is open.")
     try:
         tail = await asyncio.to_thread(engine_log_tail, target.root, target.engine)
-    except (OSError, ValueError):
-        return web.json_response({"error": "engine-log-unavailable"}, status=503)
+    except (OSError, ValueError) as error:
+        raise EndpointError(
+            503, "engine-log-unavailable", "The engine log could not be read."
+        ) from error
     return web.json_response(tail)
 
 
-async def _handle_shutdown(request: web.Request) -> web.Response:
+async def _shutdown(request: web.Request) -> web.Response:
     stopped, failed = await request.app[HOME_KEY].shutdown()
     # Exit after this answer is sent; the runner's cleanup waits for it.
     asyncio.get_running_loop().call_soon(request.app[EXIT_KEY])
@@ -2507,13 +2464,13 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
     )
 
 
-async def _handle_provisional_nodes(request: web.Request) -> web.Response:
+async def _provisional_nodes(request: web.Request, project: str | None) -> web.Response:
     shared = request.app[LIBRARY_KEY]
     table = await request.app[HOME_KEY].provisional_nodes(
-        request.query.get("project"), shared.root if shared is not None else None
+        project, shared.root if shared is not None else None
     )
     if table is None:
-        return web.json_response({"error": "no-node-table"}, status=404)
+        raise EndpointError(404, "no-node-table", "No engine has recorded a node table yet.")
     body = json.dumps(table).encode("utf-8")
     digest = hashlib.sha256(body).hexdigest()
     headers = {"ETag": f'"{digest}"', "Cache-Control": "no-cache"}
@@ -2678,7 +2635,20 @@ def create_home_app(
     app.on_startup.append(manage_session)
     app.on_shutdown.append(close)
     app.on_cleanup.append(close_session)
-    app.router.add_get(STATUS_PATH, _handle_status)
+    app[STATUS_KEY] = _status
+    app[RESTART_ENGINE_KEY] = _restart_engine
+    app[HOME_CONTROLS_KEY] = HomeControls(
+        open_engine=_open_engine,
+        stop_engine=_stop_engine,
+        engine_log=_engine_log,
+        shutdown=_shutdown,
+        mark_updating=_mark_updating,
+        open_project_folder=_open_project_folder,
+        project_installation=_project_installation,
+        provisional_nodes=_provisional_nodes,
+    )
+    for routes in (status_routes, engine_routes, home_routes):
+        install_routes(app, routes)
     app.router.add_get("/supervisor/folders/places", handle_places)
     app.router.add_get("/supervisor/folders", handle_folders)
     app.router.add_post("/supervisor/folders/create", handle_create_folder)
@@ -2703,10 +2673,6 @@ def create_home_app(
     app.router.add_get("/supervisor/installations/packs/internet", _handle_pack_internet)
     app.router.add_post("/supervisor/installations/packs/internet", _handle_pack_internet)
     app.router.add_delete("/supervisor/installations/packs/internet", _handle_pack_internet)
-    app.router.add_post("/supervisor/engine", _handle_open)
-    app.router.add_post("/supervisor/engine/restart", _handle_restart)
-    app.router.add_post("/supervisor/engine/stop", _handle_stop_engine)
-    app.router.add_get("/supervisor/engine/log", _handle_engine_log)
     app.router.add_get("/supervisor/setup", handle_plan)
     app.router.add_get("/supervisor/installations/update", _handle_update_plan)
     app.router.add_post("/supervisor/installations/update", handle_start)
@@ -2722,14 +2688,9 @@ def create_home_app(
     app.router.add_delete("/supervisor/setup/{id}", handle_job)
     app.router.add_get("/supervisor/installations/jobs/{id}", handle_job)
     app.router.add_delete("/supervisor/installations/jobs/{id}", handle_job)
-    app.router.add_post("/supervisor/shutdown", _handle_shutdown)
-    app.router.add_post("/supervisor/updating", _handle_updating)
-    app.router.add_post("/supervisor/projects/{project}/folder", _handle_open_folder)
-    app.router.add_get("/supervisor/projects/{project}/installation", _handle_project_installation)
-    app.router.add_put("/supervisor/projects/{project}/installation", _handle_project_installation)
-    app.router.add_route("*", "/supervisor/{tail:.*}", _handle_unknown)
-    app.router.add_get("/api/nodes/provisional", _handle_provisional_nodes)
-    app.router.add_route("*", "/{tail:.*}", _route)
+    install_gates(app)
+    install_fallback(app, _handle_unknown, "/supervisor")
+    install_fallback(app, _route)
     return app
 
 

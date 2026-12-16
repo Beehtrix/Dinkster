@@ -221,7 +221,28 @@ def _shutdown_token(request: web.Request) -> web.Response | None:
     return None
 
 
+def is_loopback(request: web.Request) -> bool:
+    """Whether the connection's peer address is on this machine.
+
+    This reads the socket peer only, never a forwarded-for header, so a
+    proxy on this machine makes every caller it forwards look local.
+    """
+    if request.remote is None:
+        return False
+    try:
+        return ipaddress.ip_address(request.remote).is_loopback
+    except ValueError:
+        return False
+
+
+def _loopback(request: web.Request) -> web.Response | None:
+    if is_loopback(request):
+        return None
+    return EndpointError(403, "forbidden", "Only a caller on this machine may do this.").response()
+
+
 _GATES: dict[str, Callable[[web.Request], web.Response | None]] = {
+    "loopback": _loopback,
     "shutdown-token": _shutdown_token,
 }
 

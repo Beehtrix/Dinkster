@@ -417,6 +417,120 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "engineLog",
+      "method": "GET",
+      "path": "/supervisor/engine/log",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "openEngine",
+      "method": "POST",
+      "path": "/supervisor/engine",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "openProjectFolder",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/folder",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "projectInstallation",
+      "method": "GET",
+      "path": "/supervisor/projects/{project}/installation",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "provisionalNodes",
+      "method": "GET",
+      "path": "/api/nodes/provisional",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "setProjectInstallation",
+      "method": "PUT",
+      "path": "/supervisor/projects/{project}/installation",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "shutdown",
+      "method": "POST",
+      "path": "/supervisor/shutdown",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "stopEngine",
+      "method": "POST",
+      "path": "/supervisor/engine/stop",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "updating",
+      "method": "POST",
+      "path": "/supervisor/updating",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback"
+    },
+    {
       "listener": "engine",
       "area": "identity",
       "name": "account",

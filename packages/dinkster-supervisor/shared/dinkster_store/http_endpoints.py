@@ -277,7 +277,9 @@ def install_fallback(app: web.Application, handler: Handler, prefix: str = "") -
 def catalog(listeners: Mapping[Listener, Iterable[Routes]]) -> list[dict[str, object]]:
     """The route catalog entries for each listener's groups, sorted by area and name.
 
-    An area and route name pair names one route across every listener.
+    An area and route name pair names one route across every listener, and
+    an area belongs to one listener, so a client builds each area's client on
+    one transport.
     """
     entries = [
         endpoint.catalog_entry(listener)
@@ -285,6 +287,14 @@ def catalog(listeners: Mapping[Listener, Iterable[Routes]]) -> list[dict[str, ob
         for group in groups
         for endpoint in group
     ]
+    owners: dict[object, object] = {}
+    for entry in entries:
+        owner = owners.setdefault(entry["area"], entry["listener"])
+        if owner != entry["listener"]:
+            raise ValueError(
+                f"area {entry['area']} is declared on both the {owner} and the "
+                f"{entry['listener']} listener"
+            )
     seen: set[tuple[object, object]] = set()
     for entry in entries:
         key = (entry["area"], entry["name"])
