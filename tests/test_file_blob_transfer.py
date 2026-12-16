@@ -8,6 +8,7 @@ from typing import Any, BinaryIO, cast
 import pytest
 from dinkster_assets import digest_file
 from dinkster_caches import BudgetedDiskCAS, CASError, DiskCAS
+from dinkster_store.primitives import open_read, replace_file
 from dinkster_workers import BoundaryError
 from dinkster_workers import blobs as blobs_module
 from dinkster_workers.blobs import BlobTransfer
@@ -60,7 +61,7 @@ def test_file_payload_streams_once_and_persists_locally(
         receiver_store = BudgetedDiskCAS(tmp_path / "receiver")
         sender, receiver = linked_pair(sender_store, receiver_store)
 
-        real_open = Path.open
+        real_open = open_read
         source_reads: list[int] = []
         source_handles: list[BinaryIO] = []
 
@@ -95,7 +96,7 @@ def test_file_payload_streams_once_and_persists_locally(
                 raise AssertionError("source.read_bytes() must not be used")
             return real_read_bytes(path)
 
-        monkeypatch.setattr(Path, "open", tracked_open)
+        monkeypatch.setattr(blobs_module, "open_read", tracked_open)
         monkeypatch.setattr(Path, "read_bytes", reject_source_read_bytes)
 
         first = await sender.ensure_peer_holds([(digest, source)])
@@ -168,6 +169,38 @@ def test_file_changed_after_local_adoption_fails_receiver_verification(tmp_path:
     run_scenario(scenario())
 
 
+def test_file_stream_keeps_open_reader_snapshot_during_replacement(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        source = tmp_path / "producer-video.bin"
+        expected = large_source(source)
+        digest = digest_file(source)
+        staged = tmp_path / "replacement"
+        replacement = b"new producer publication"
+        staged.write_bytes(replacement)
+        sender_store = DiskCAS(tmp_path / "sender")
+        receiver_store = DiskCAS(tmp_path / "receiver")
+        sender, receiver = linked_pair(sender_store, receiver_store)
+        real_send = sender._send
+
+        async def publish(header: dict[str, object], blobs: Sequence[bytes]) -> None:
+            if header.get("type") == "blobData" and staged.exists():
+                replace_file(staged, source, durable=False)
+            await real_send(header, blobs)
+
+        sender._send = publish
+        try:
+            moved = await sender.ensure_peer_holds([(digest, source)])
+            assert moved[digest][0] == len(expected)
+            assert sender_store.get(digest) == expected
+            assert receiver_store.get(digest) == expected
+            assert source.read_bytes() == replacement
+        finally:
+            sender.close()
+            receiver.close()
+
+    run_scenario(scenario())
+
+
 def test_interrupted_file_stream_closes_source_and_receiver_temp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -190,7 +223,7 @@ def test_interrupted_file_stream_closes_source_and_receiver_temp(
                 if chunks == 1:
                     raise asyncio.CancelledError
 
-        real_open = Path.open
+        real_open = open_read
         opens = 0
 
         def capture_transfer_open(path: Path, *args: Any, **kwargs: Any) -> BinaryIO:
@@ -202,7 +235,7 @@ def test_interrupted_file_stream_closes_source_and_receiver_temp(
                     source_handle = handle
             return handle
 
-        monkeypatch.setattr(Path, "open", capture_transfer_open)
+        monkeypatch.setattr(blobs_module, "open_read", capture_transfer_open)
         sender._send = interrupt
         with pytest.raises(asyncio.CancelledError):
             await sender.ensure_peer_holds([(digest, source)])

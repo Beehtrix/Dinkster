@@ -46,8 +46,14 @@ jobs:
           uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
             --with-editable ./packages/dinkster-assets --with-editable ./packages/dinkster-values \
             --with-editable ./packages/dinkster-supervisor \
+            --with-editable ./packages/dinkster-workers --with-editable ./packages/dinkster-schema \
+            --with-editable ./packages/dinkster-protocol --with-editable ./packages/dinkster-memory \
+            --with-editable ./packages/dinkster-caches \
+            --with-editable ./packages/dinkster-image-document \
+            --with-editable ./packages/dinkster-inference-wire \
             --with pytest --with pytest-xdist --with pytest-timeout \
-            python -m pytest --noconftest -q -n0 tests/test_storage_primitives.py
+            python -m pytest --noconftest -q -n0 \
+              tests/test_storage_primitives.py tests/test_file_blob_transfer.py
       - name: Attach a FAT32 publication test volume
         if: runner.os == 'Windows'
         shell: pwsh

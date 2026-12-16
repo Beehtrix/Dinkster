@@ -93,6 +93,7 @@ from dinkster_schema import (
     validate_claim,
     validate_name,
 )
+from dinkster_store.primitives import open_read, read_bytes, read_text
 from dinkster_values import MEBIBYTE
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
@@ -262,7 +263,7 @@ def _parse_frontend_assets(raw: object, manifest_path: Path) -> tuple[PackFronte
                 raise ManifestError(
                     f"{manifest_path}: frontend.assets exceeds {FRONTEND_ASSET_MAX_FILES} files"
                 )
-            data = path.read_bytes()
+            data = read_bytes(path)
             if len(data) > FRONTEND_ASSET_MAX_BYTES:
                 raise ManifestError(
                     f"{manifest_path}: frontend asset {path.name!r} exceeds "
@@ -295,7 +296,7 @@ def _parse_pack_settings(raw: object, manifest_path: Path) -> PackSettingsSchema
     if not path.is_file():
         raise ManifestError(f"{manifest_path}: settings.schema is not a file: {path}")
     try:
-        data = path.read_bytes()
+        data = read_bytes(path)
         if len(data) > PACK_SETTINGS_SCHEMA_MAX_BYTES:
             raise ManifestError(
                 f"{manifest_path}: settings.schema exceeds {PACK_SETTINGS_SCHEMA_MAX_BYTES} bytes"
@@ -400,7 +401,7 @@ def validate_pack_icon(manifest_path: Path, declared: str) -> tuple[PackIcon | N
         source_size = path.stat().st_size
         if source_size > ICON_MAX_BYTES:
             return None, f"is {source_size} bytes; the cap is {ICON_MAX_BYTES}"
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, f"file unreadable: {exc}"
     if len(data) > ICON_MAX_BYTES:
@@ -455,7 +456,7 @@ def _read_document_file(
                     f"the cap is {max_bytes} ({cap_reason})"
                 ),
             )
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, None, f"file {declared!r} unreadable: {exc}"
     if len(data) > max_bytes:
@@ -650,7 +651,7 @@ def load_pack_blueprints(path: Path | str) -> tuple[PackBlueprint, ...]:
     loading - blueprints can never break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -983,7 +984,7 @@ def _parse_locale_catalogs(
             problems.append(f"{path} exceeds the {LOCALE_CATALOG_PACK_MAX_BYTES}-byte pack budget")
             continue
         try:
-            data = path.read_bytes()
+            data = read_bytes(path)
         except OSError as exc:
             problems.append(f"{path} is unreadable: {exc}")
             continue
@@ -1054,7 +1055,7 @@ def _read_doc_file(path: Path, root: Path, max_bytes: int) -> tuple[bytes | None
         size = path.stat().st_size
         if size > max_bytes:
             return None, f"{path} is {size} bytes; the cap is {max_bytes}"
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, f"{path} is unreadable: {exc}"
     if len(data) > max_bytes:
@@ -1225,7 +1226,7 @@ def _guide_metadata(path: Path) -> tuple[int | None, tuple[str, ...], str | None
     if not config.is_file():
         return None, (), None, None
     try:
-        values = tomllib.loads(config.read_text(encoding="utf-8"))
+        values = tomllib.loads(read_text(config, encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return None, (), None, f"{config} is invalid: {exc}"
     unknown = set(values) - {"order", "tags", "guide_kind"}
@@ -1596,7 +1597,7 @@ def load_pack_templates(path: Path | str, *, pack: str) -> tuple[PackTemplate, .
     break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -1789,7 +1790,7 @@ def load_pack_assets(path: Path | str, *, pack: str) -> tuple[DeclaredAsset, ...
     break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -2718,7 +2719,7 @@ def _parse_sandbox(raw: object, manifest_path: Path) -> PackSandboxNeeds:
 def load_manifest(path: Path | str, *, part: str | None = None) -> PackManifest:
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError as exc:
         raise ManifestError(f"pack manifest not found: {manifest_path}") from exc
@@ -3330,7 +3331,7 @@ def load_pack_presentation(path: Path | str, *, pack_name: str = "") -> PackPres
     """
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return None

@@ -15,6 +15,7 @@ from typing import Any
 from dinkster_registry import LockedPack, Lockfile, artifact_digest, build_artifact
 from dinkster_schema import canonical_claim
 from dinkster_store import object_path, pack_archive_path, pack_label
+from dinkster_store.primitives import read_bytes
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
@@ -54,7 +55,7 @@ def build_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             library_versions[name] = fields["Version"]
         if name in library_wheels:
             raise ProvisionError(f"duplicate development library: {name}")
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        digest = hashlib.sha256(read_bytes(source)).hexdigest()
         if installed.get(wheel.name) != digest or version(name) != library_versions[name]:
             raise ProvisionError(f"selected local library differs from the snapshot: {name}")
         shutil.copyfile(source, wheel)
@@ -108,7 +109,7 @@ def build_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             build_artifact(source, wheel)
         else:
             build_pack_archive(source, wheel)
-        payload = wheel.read_bytes()
+        payload = read_bytes(wheel)
         identity = artifact_digest(payload)
         retained = pack_archive_path(
             artifacts, identity, label=pack_label(manifest.name, compatibility.version)

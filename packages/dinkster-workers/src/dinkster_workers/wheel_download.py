@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dinkster_store import object_path, readable_label
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 from dinkster_values import MEBIBYTE
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ _TIMEOUT = 30
 def verify_wheel(path: Path, wheel: LockedWheel) -> bool:
     if not path.is_file() or path.stat().st_size != wheel.size:
         return False
-    with path.open("rb") as stream:
+    with open_read(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest() == wheel.sha256
 
 

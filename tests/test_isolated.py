@@ -1612,7 +1612,7 @@ def test_pack_icon_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         read_paths.append(path)
         return original_read_bytes(path)
 
-    monkeypatch.setattr(Path, "read_bytes", record_read)
+    monkeypatch.setattr("dinkster_workers.manifest.read_bytes", record_read)
     icon, problem = validate_pack_icon(manifest_path, oversized_path.name)
     assert icon is None and problem is not None and "bytes" in problem
     assert oversized_path not in read_paths
@@ -1625,7 +1625,7 @@ def test_pack_icon_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             return png_bytes() + b"\x00" * ICON_MAX_BYTES
         return record_read(path)
 
-    monkeypatch.setattr(Path, "read_bytes", grow_after_stat)
+    monkeypatch.setattr("dinkster_workers.manifest.read_bytes", grow_after_stat)
     icon, problem = validate_pack_icon(manifest_path, growing_path.name)
     assert icon is None and problem is not None and "bytes" in problem
 
@@ -1715,7 +1715,7 @@ def test_manifest_drops_bad_locale_files_independently(
         read_paths.append(path)
         return original_read_bytes(path)
 
-    monkeypatch.setattr(Path, "read_bytes", tracked_read_bytes)
+    monkeypatch.setattr("dinkster_workers.manifest.read_bytes", tracked_read_bytes)
 
     manifest = load_manifest(manifest_path)
 

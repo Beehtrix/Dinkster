@@ -18,7 +18,7 @@ from typing import Any, cast
 from dinkster_protocol.lookups import lookup_marks_to_wire
 from dinkster_protocol.pack_surfaces import pack_surfaces_to_wire
 from dinkster_schema import TypeExpr, schema_to_wire
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 from .manifest import PackManifest
 from .session import PackDeclarations
@@ -136,7 +136,7 @@ def source_digest(manifest: PackManifest) -> str:
         relative = relative_str.encode()
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
-        data = path.read_bytes()
+        data = read_bytes(path)
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
     computed = digest.hexdigest()
@@ -234,7 +234,7 @@ def read_catalog(manifest: PackManifest) -> PackCatalog | None:
             if cached is not None and cached[0] == file_sig and cached[1] == expected_source:
                 _CATALOG_CACHE.move_to_end(key)
                 return cached[2]
-        data = json.loads(target.read_text(encoding="utf-8"))
+        data = json.loads(read_text(target, encoding="utf-8"))
         if data["version"] != 3 or data["source"] != expected_source:
             return None
         catalog = PackCatalog(data["declarations"], data["source"])

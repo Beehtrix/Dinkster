@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
 
+from dinkster_store.primitives import read_bytes, read_text
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import Tag
@@ -194,7 +195,7 @@ class PackLock:
     @classmethod
     def read(cls, path: Path) -> PackLock:
         try:
-            return cls.from_json(path.read_text(encoding="utf-8"))
+            return cls.from_json(read_text(path, encoding="utf-8"))
         except (ProvisionError, UnicodeError) as exc:
             raise ProvisionError(f"{path}: {exc}") from exc
 
@@ -632,11 +633,11 @@ def resolve_pack_lock(
             if len(resolved_indexes) == 1
             and not any(
                 line.lstrip().startswith("-") and not line.lstrip().startswith("--hash=")
-                for line in constraints.read_text(encoding="utf-8").splitlines()
+                for line in read_text(constraints, encoding="utf-8").splitlines()
             )
             else None
         )
-        data = tomllib.loads(output.read_text(encoding="utf-8"))
+        data = tomllib.loads(read_text(output, encoding="utf-8"))
         packages: list[LockedDistribution] = []
         for item in cast("list[dict[str, Any]]", data.get("packages", [])):
             candidates: list[LockedWheel] = []
@@ -668,7 +669,7 @@ def resolve_pack_lock(
                         download_wheel(url, downloaded, max_size=size)
                     except ProvisionError as exc:
                         raise ProvisionError(f"pack {pack}: {exc}") from exc
-                    content = downloaded.read_bytes()
+                    content = read_bytes(downloaded)
                     measured = hashlib.sha256(content).hexdigest()
                     if digest is not None and digest != measured:
                         raise ProvisionError(f"resolved wheel hash mismatch: {url}")

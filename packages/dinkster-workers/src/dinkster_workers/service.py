@@ -95,6 +95,7 @@ from dinkster_schema import (
     configure_logging_from_env,
     install_stream_capture,
 )
+from dinkster_store.primitives import read_text
 from dinkster_values import TypeRegistry, process_instance_token
 
 from .boundary import PROTOCOL_VERSION, BoundaryError, ValueCodec, read_frame, write_frame
@@ -152,7 +153,7 @@ class MachineProver(Protocol):
 
 def _resolve_token(token_file: str | None) -> bytes:
     if token_file is not None:
-        token = Path(token_file).read_text(encoding="utf-8").strip()
+        token = read_text(Path(token_file), encoding="utf-8").strip()
     else:
         token = os.environ.get(REMOTE_TOKEN_ENV, "")
     if len(token) < _MIN_TOKEN_CHARS:

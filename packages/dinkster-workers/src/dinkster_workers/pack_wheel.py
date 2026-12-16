@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_values.limits import (
     PACK_WHEEL_ARCHIVE_LIMIT_BYTES,
     PACK_WHEEL_EXPANDED_LIMIT_BYTES,
@@ -253,7 +254,7 @@ def pack_source_directory(manifest: PackManifest) -> Path:
     if not name.isidentifier() or keyword.iskeyword(name):
         raise PackArchiveError(f"wheel.import-name: {name!r} is not a Python package name")
     root = manifest.root
-    raw = tomllib.loads(manifest.path.read_text(encoding="utf-8"))["pack"]
+    raw = tomllib.loads(read_text(manifest.path, encoding="utf-8"))["pack"]
     for entry in raw.get("entry", {}).values():
         if isinstance(entry, str) and entry.partition(":")[0].partition(".")[0] != name:
             raise PackArchiveError(f"wheel.import-name: entry {entry!r} must belong to {name!r}")
@@ -282,7 +283,7 @@ def check_pack_project(manifest: PackManifest) -> None:
     path = manifest.root / "pyproject.toml"
     if not path.is_file():
         return
-    project = tomllib.loads(path.read_text(encoding="utf-8")).get("project", {})
+    project = tomllib.loads(read_text(path, encoding="utf-8")).get("project", {})
     if project.get("name") != manifest.name:
         raise PackArchiveError(
             f"wheel.distribution-name: distribution {project.get('name')!r} "
@@ -305,7 +306,7 @@ def _collect_entries(manifest: PackManifest) -> list[tuple[str, bytes]]:
     prefix = pack_import_name(manifest.name)
     entries: dict[str, bytes] = {}
     folded_paths: set[str] = set()
-    raw = tomllib.loads(manifest.path.read_text(encoding="utf-8"))["pack"]
+    raw = tomllib.loads(read_text(manifest.path, encoding="utf-8"))["pack"]
     resources = tuple(_resource_paths(raw))
     for path in root.rglob("*"):
         relative = path.relative_to(root)
@@ -332,7 +333,7 @@ def _collect_entries(manifest: PackManifest) -> list[tuple[str, bytes]]:
             for declared, directory in resources
         ):
             locations.add(relative.as_posix())
-        payload = path.read_bytes()
+        payload = read_bytes(path)
         _enforce_limit(len(payload), MAX_FILE_BYTES, f"file {relative.as_posix()!r}")
         if inside.as_posix() == MANIFEST_FILENAME:
             _enforce_limit(len(payload), MAX_MANIFEST_BYTES, "pack manifest")

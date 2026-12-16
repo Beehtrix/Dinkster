@@ -45,6 +45,7 @@ from dinkster_protocol.extension_contribution_kinds import (
     IMPLEMENTED_FRONTEND_CONTRIBUTION_KINDS,
 )
 from dinkster_schema import claim_covers, reserved_root
+from dinkster_store.primitives import open_read, read_text
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
@@ -355,7 +356,7 @@ def _known_pack_names(manifest: PackManifest, published_packs: Collection[str]) 
         for distribution, _ in installed_pack_manifests()
     )
     for path in manifest.root.parent.glob("*/dinkster-pack.toml"):
-        pack = tomllib.loads(path.read_text(encoding="utf-8")).get("pack", {})
+        pack = tomllib.loads(read_text(path, encoding="utf-8")).get("pack", {})
         if isinstance(pack.get("name"), str):
             pack_names.add(canonicalize_name(pack["name"]))
     return pack_names
@@ -574,7 +575,7 @@ def _check_icon(manifest: PackManifest) -> list[Finding]:
     loader drops an invalid icon before the manifest model sees it, so
     the raw declaration is re-read from the TOML."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -636,7 +637,7 @@ def _check_blueprints(manifest: PackManifest) -> list[Finding]:
     UTF-8, well-formed JSON, size caps, duplicate ids - never workflow
     document semantics, which are frontend-owned."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -712,7 +713,7 @@ def _check_assets(manifest: PackManifest) -> list[Finding]:
     source presence, path containment - never whether the pack's code
     actually loads the asset (declarations are distribution records)."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -777,7 +778,7 @@ def _check_templates(manifest: PackManifest) -> list[Finding]:
     surviving [[pack.assets]] declarations, or the template's acquisition
     plan can never be constructed."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -893,7 +894,7 @@ def _scan_sources(manifest: PackManifest, pack_names: Collection[str]) -> list[F
         relative = path.relative_to(manifest.root)
         test_source = "tests" in relative.parts[:-1]
         try:
-            source = path.read_text(encoding="utf-8", errors="replace")
+            source = read_text(path, encoding="utf-8", errors="replace")
         except OSError:
             continue
         imports: list[tuple[str, str | None, int]] = []

@@ -15,6 +15,7 @@ READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
 LIBRARY = "packages/dinkster-library/src/dinkster_library/"
 ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
 SUPERVISOR = "packages/dinkster-supervisor/src/dinkster_supervisor/"
+WORKERS = "packages/dinkster-workers/src/dinkster_workers/"
 READ_EXCEPTIONS = {
     (
         "packages/dinkster-assets/src/dinkster_assets/revision.py",
@@ -88,6 +89,54 @@ READ_EXCEPTIONS = {
     (SUPERVISOR + "sqlite_runtime.py", "check", "open:r+b"): (
         1,
         "SQLite admission deliberately truncates and maps writable shared-memory recovery state",
+    ),
+    (WORKERS + "_pipe_transport.py", "prepare_child_pipes", "os.open"): (
+        1,
+        "Stdio isolation duplicates the native null-device descriptor; Dinkster never replaces it",
+    ),
+    (WORKERS + "accelerator.py", "_read_file", "pathlib.Path().read_text"): (
+        1,
+        "ROCm version inspection reads vendor installation metadata Dinkster never replaces",
+    ),
+    (WORKERS + "development_sources.py", "build_inputs", ".read_text"): (
+        4,
+        "Selected generation wheel manifests and constraints are fixed snapshot inputs",
+    ),
+    (WORKERS + "development_sources.py", "build_inputs", "pathlib.Path().read_text"): (
+        1,
+        "The installed lock belongs to the fixed selected generation, never replaced in place",
+    ),
+    (WORKERS + "development_sources.py", "build_inputs", ".read_bytes"): (
+        1,
+        "Selected library wheels are retained under their immutable content digest",
+    ),
+    (WORKERS + "pack_lock.py", "_wheel_requirements", "open:rb"): (
+        1,
+        "Wheel metadata reads immutable retained wheels or private completed downloads",
+    ),
+    (WORKERS + "produced_assets.py", "ProducedAssetAuthority.capture", "open:rb"): (
+        1,
+        "Transferred and source asset resolvers return immutable content-addressed files",
+    ),
+    (WORKERS + "sandbox.py", "_read_sysctl", "pathlib.Path().read_text"): (
+        1,
+        "Kernel sysctl files are never replaced by Dinkster",
+    ),
+    (WORKERS + "sandbox.py", "_wsl_host_paths", "pathlib.Path().read_text"): (
+        1,
+        "The kernel procfs mount table is never replaced by Dinkster",
+    ),
+    (WORKERS + "saved_artifacts.py", "_open_candidate", "os.open"): (
+        1,
+        "Saved-output authority requires a descriptor relative to pinned no-follow ancestors",
+    ),
+    (WORKERS + "saved_artifacts.py", "_open_candidate", "open:rb"): (
+        1,
+        "Saved-output identity validation retains native Windows deletion exclusion until close",
+    ),
+    (WORKERS + "windows_sandbox.py", "detect_windows_sandbox", "open:rb"): (
+        1,
+        "Executor verification retains native deletion exclusion while hashing the pinned binary",
     ),
 }
 REMEDIES = {

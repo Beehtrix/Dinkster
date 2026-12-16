@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+from dinkster_store.primitives import read_text
+
 from ._pipe_transport import bridge_process, pipe_command
 from .egress import EGRESS_PROXY_ENV, EgressProxy
 from .interpreter import module_command
@@ -54,7 +56,7 @@ def detect_windows_sandbox() -> WindowsSandboxCapability:
             f"Dinkster's source-built MXC executor is missing; repair Desktop. {_WSL_HELP}",
         )
     try:
-        metadata = json.loads(executable.with_name("mxc-build.json").read_text(encoding="utf-8"))
+        metadata = json.loads(read_text(executable.with_name("mxc-build.json"), encoding="utf-8"))
         with executable.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         if (
