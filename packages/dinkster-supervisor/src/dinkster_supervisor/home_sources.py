@@ -189,12 +189,10 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
     return arguments, refusals
 
 
-async def handle_git_refs(request: web.Request) -> web.Response:
+async def git_refs(address: str) -> web.Response:
+    """The branches and tags at a git address; a refusal is part of the answer."""
     result: dict[str, object] = {"branches": [], "tags": [], "defaultBranch": None, "refusal": None}
     try:
-        if set(request.query) != {"address"}:
-            raise ValueError("supply only address")
-        address = request.query["address"]
         parse_git_source(address)
     except ValueError as error:
         result["refusal"] = {"code": "not-git-address", "detail": str(error)}

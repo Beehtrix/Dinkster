@@ -1,5 +1,6 @@
 """Home's installations: the ones it knows, and each one's name, facts, disk
-space, project usage, history and folder.
+space, project usage, history, folder, packs, pack sandbox and pack internet
+addresses, plus the branches and tags of a git address to build from.
 
 A route that names an installation takes its absolute ``root``; Home answers
 404 ``unknown-installation`` for a root it does not know. Home supplies the
@@ -54,6 +55,54 @@ class SpaceQuery:
             _absolute(self.root)
 
 
+@dataclass(frozen=True)
+class EngineQuery:
+    root: str
+    engine: str = "main"
+
+    def __post_init__(self) -> None:
+        _absolute(self.root)
+
+
+@dataclass(frozen=True)
+class SandboxChoice:
+    root: str
+    sandbox_packs: bool
+
+    def __post_init__(self) -> None:
+        _absolute(self.root)
+
+
+@dataclass(frozen=True)
+class PackQuery:
+    root: str
+    pack: str
+    engine: str = "main"
+
+    def __post_init__(self) -> None:
+        _absolute(self.root)
+        if not self.pack:
+            raise ValueError("supply a pack")
+
+
+@dataclass(frozen=True)
+class PackAddress:
+    """One pack's internet address; DELETE sends it as the query."""
+
+    root: str
+    pack: str
+    address: str
+    engine: str = "main"
+
+    def __post_init__(self) -> None:
+        PackQuery(self.root, self.pack, self.engine)
+
+
+@dataclass(frozen=True)
+class GitAddress:
+    address: str
+
+
 Answer = Callable[[web.Request, str], Awaitable[web.Response]]
 
 
@@ -68,6 +117,13 @@ class InstallationControls:
     usage: Answer
     history: Answer
     open_folder: Answer
+    packs: Callable[[web.Request, EngineQuery], Awaitable[web.Response]]
+    sandbox: Callable[[web.Request, str, bool], Awaitable[web.Response]]
+    set_sandbox: Callable[[web.Request, SandboxChoice], Awaitable[web.Response]]
+    pack_internet: Callable[
+        [web.Request, PackQuery, PackAddress | None, bool], Awaitable[web.Response]
+    ]
+    git_refs: Callable[[str], Awaitable[web.Response]]
 
 
 INSTALLATION_CONTROLS_KEY: web.AppKey[InstallationControls] = web.AppKey("installation_controls")
@@ -79,7 +135,11 @@ async def list_installations(request: web.Request) -> web.Response:
 
 
 @routes.put(
-    "/supervisor/installations/name", audience={"frontend"}, capability=None, body=InstallationName
+    "/supervisor/installations/name",
+    audience={"frontend"},
+    capability=None,
+    body=InstallationName,
+    strict=True,
 )
 async def rename(request: web.Request, *, body: InstallationName) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].rename(request, body)
@@ -90,13 +150,18 @@ async def rename(request: web.Request, *, body: InstallationName) -> web.Respons
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def facts(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].facts(request, query.root)
 
 
 @routes.get(
-    "/supervisor/installations/space", audience={"frontend"}, capability=None, query=SpaceQuery
+    "/supervisor/installations/space",
+    audience={"frontend"},
+    capability=None,
+    query=SpaceQuery,
+    strict=True,
 )
 async def space(request: web.Request, *, query: SpaceQuery) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].space(request, query)
@@ -107,6 +172,7 @@ async def space(request: web.Request, *, query: SpaceQuery) -> web.Response:
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def usage(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].usage(request, query.root)
@@ -117,6 +183,7 @@ async def usage(request: web.Request, *, query: InstallationRoot) -> web.Respons
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def history(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].history(request, query.root)
@@ -127,6 +194,97 @@ async def history(request: web.Request, *, query: InstallationRoot) -> web.Respo
     audience={"frontend"},
     capability=None,
     body=InstallationRoot,
+    strict=True,
 )
 async def open_folder(request: web.Request, *, body: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].open_folder(request, body.root)
+
+
+@routes.get(
+    "/supervisor/installations/packs",
+    audience={"frontend"},
+    capability=None,
+    query=EngineQuery,
+    strict=True,
+)
+async def packs(request: web.Request, *, query: EngineQuery) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].packs(request, query)
+
+
+@routes.get(
+    "/supervisor/installations/sandbox",
+    audience={"frontend"},
+    capability=None,
+    query=InstallationRoot,
+    strict=True,
+)
+async def sandbox(request: web.Request, *, query: InstallationRoot) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].sandbox(request, query.root, False)
+
+
+@routes.get(
+    "/supervisor/installations/sandbox/readiness",
+    audience={"frontend"},
+    capability=None,
+    query=InstallationRoot,
+    strict=True,
+)
+async def sandbox_readiness(request: web.Request, *, query: InstallationRoot) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].sandbox(request, query.root, True)
+
+
+@routes.put(
+    "/supervisor/installations/sandbox",
+    audience={"frontend"},
+    capability=None,
+    body=SandboxChoice,
+    strict=True,
+)
+async def set_sandbox(request: web.Request, *, body: SandboxChoice) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].set_sandbox(request, body)
+
+
+@routes.get(
+    "/supervisor/installations/packs/internet",
+    audience={"frontend"},
+    capability=None,
+    query=PackQuery,
+    strict=True,
+)
+async def pack_internet(request: web.Request, *, query: PackQuery) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].pack_internet(request, query, None, False)
+
+
+@routes.post(
+    "/supervisor/installations/packs/internet",
+    audience={"frontend"},
+    capability=None,
+    body=PackAddress,
+    strict=True,
+)
+async def allow_pack_internet(request: web.Request, *, body: PackAddress) -> web.Response:
+    pack = PackQuery(body.root, body.pack, body.engine)
+    return await request.app[INSTALLATION_CONTROLS_KEY].pack_internet(request, pack, body, True)
+
+
+@routes.delete(
+    "/supervisor/installations/packs/internet",
+    audience={"frontend"},
+    capability=None,
+    query=PackAddress,
+    strict=True,
+)
+async def remove_pack_internet(request: web.Request, *, query: PackAddress) -> web.Response:
+    pack = PackQuery(query.root, query.pack, query.engine)
+    return await request.app[INSTALLATION_CONTROLS_KEY].pack_internet(request, pack, query, False)
+
+
+@routes.get(
+    "/supervisor/installations/git-refs",
+    audience={"frontend"},
+    capability=None,
+    query=GitAddress,
+    strict=True,
+)
+async def git_refs(request: web.Request, *, query: GitAddress) -> web.Response:
+    return await request.app[INSTALLATION_CONTROLS_KEY].git_refs(query.address)

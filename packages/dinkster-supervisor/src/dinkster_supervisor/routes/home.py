@@ -127,6 +127,7 @@ async def project_installation(request: web.Request, *, params: ProjectParams) -
     capability=None,
     params=ProjectParams,
     body=ProjectInstallationBody,
+    strict=True,
 )
 async def set_project_installation(
     request: web.Request, *, params: ProjectParams, body: ProjectInstallationBody

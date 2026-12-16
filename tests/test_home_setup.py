@@ -1102,6 +1102,8 @@ def test_home_git_refs_timeout_terminates_child(monkeypatch: pytest.MonkeyPatch)
             assert (await response.json())["refusal"][
                 "code"
             ] == "not-git-address" and children == []
+            response = await client.get(path, params={"address": "not git", "branch": "main"})
+            assert response.status == 400 and children == []
             response = await client.get(path, params={"address": "https://example.com/repo.git"})
             assert (await response.json())["refusal"] == {"code": "timeout"}
             assert len(children) == 1 and children[0].returncode is not None

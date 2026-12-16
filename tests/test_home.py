@@ -2896,6 +2896,7 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
             for body, expected_status in (
                 ({"root": str(renders)}, 404),
                 ({"root": "relative"}, 400),
+                ({"root": str(root), "folder": str(renders)}, 400),
             ):
                 refused = await process.post(installation_folder, json=body)
                 assert refused.status == expected_status
@@ -3069,7 +3070,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "source": "user",
             }
             removed = await client.delete(
-                internet, json={**pack_query, "address": "https://api.example.test"}
+                internet, params={**pack_query, "address": "https://api.example.test"}
             )
             assert removed.status == 200
             assert (await removed.json())["internetAddresses"] == [
@@ -3083,7 +3084,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "address": "https://api.example.test",
                 "source": "pack",
             }
-            assert (await client.delete(internet, json=user)).status == 200
+            assert (await client.delete(internet, params=user)).status == 200
             for path, valid in (
                 (sandbox, query),
                 (sandbox + "/readiness", query),
@@ -3094,24 +3095,24 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 assert (
                     await client.get(path, params={**valid, "root": str(tmp_path / "unknown")})
                 ).status == 404
+            unknown = str(tmp_path / "unknown")
             for method, path, valid in (
                 ("PUT", sandbox, {**query, "sandboxPacks": True}),
                 ("POST", internet, user),
-                ("DELETE", internet, user),
             ):
                 assert (
                     await client.request(method, path, json={**valid, "extra": False})
                 ).status == 400
                 assert (
-                    await client.request(
-                        method, path, json={**valid, "root": str(tmp_path / "unknown")}
-                    )
+                    await client.request(method, path, json={**valid, "root": unknown})
                 ).status == 404
+            assert (await client.delete(internet, params={**user, "extra": "no"})).status == 400
+            assert (await client.delete(internet, params={**user, "root": unknown})).status == 404
             assert (await client.put(sandbox, json={**query, "sandboxPacks": 1})).status == 400
             assert (
                 await client.post(internet, json={**user, "address": "https://127.0.0.1"})
             ).status == 400
-            assert (await client.delete(internet, json={**user, "pack": "unknown"})).status == 404
+            assert (await client.delete(internet, params={**user, "pack": "unknown"})).status == 404
             assert (await client.post(internet, json={**user, "pack": "missing"})).status == 503
             # Probe the selected engine with no host tools on PATH, not Home's interpreter.
             with monkeypatch.context() as isolated:
@@ -3196,6 +3197,8 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unknown")}, 404),
+                ({"root": str(nightly), "generation": "1"}, 400),
+                ([("root", str(nightly)), ("root", str(stable))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             response = await client.get(endpoint, params={"root": str(nightly)})
@@ -3310,6 +3313,8 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unknown")}, 404),
+                ({"root": str(roots[0]), "environment": "b" * 32}, 400),
+                ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             for root, expected in zip(roots[:4], (1003, 4, 0, None), strict=True):
@@ -3346,6 +3351,9 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             ).status == 409
             assert (
                 await client.put(choice, json={"root": str(roots[1]), "revision": 2})
+            ).status == 400
+            assert (
+                await client.put(choice, json={"root": str(roots[2]), "revision": 2, "force": True})
             ).status == 400
             for root, expected in ((roots[0], 1002), (roots[2], 1)):
                 response = await client.get(endpoint, params={"root": str(root)})
@@ -3547,6 +3555,8 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unregistered")}, 404),
+                ({"root": str(root), "generation": "1"}, 400),
+                ([("root", str(root)), ("root", str(empty))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             response = await client.get(endpoint, params={"root": str(root)})

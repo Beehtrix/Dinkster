@@ -229,7 +229,7 @@ from .home_setup import (
     handle_sources_plan,
     handle_start,
 )
-from .home_sources import destination_space, handle_git_refs
+from .home_sources import destination_space, git_refs
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
 from .routes.home import (
@@ -241,8 +241,12 @@ from .routes.home import (
 from .routes.home import routes as home_routes
 from .routes.installations import (
     INSTALLATION_CONTROLS_KEY,
+    EngineQuery,
     InstallationControls,
     InstallationName,
+    PackAddress,
+    PackQuery,
+    SandboxChoice,
     SpaceQuery,
 )
 from .routes.installations import routes as installation_routes
@@ -2256,17 +2260,14 @@ async def _installation_history(request: web.Request, value: str) -> web.Respons
     return web.json_response({"root": str(root), "current": current, "history": entries})
 
 
-async def _handle_installation_packs(request: web.Request) -> web.Response:
+async def _installation_packs(request: web.Request, query: EngineQuery) -> web.Response:
     from .environment_runtime import installation_pack_metadata
 
-    root, fields = await _installation_fields(request, {"root", "engine"})
-    engine = fields.get("engine", "main")
-    if not isinstance(engine, str):
-        return web.json_response({"error": "invalid-request"}, status=400)
+    root = await _known_root(request, query.root)
     try:
-        metadata = await asyncio.to_thread(installation_pack_metadata, root, engine)
+        metadata = await asyncio.to_thread(installation_pack_metadata, root, query.engine)
     except ValueError as error:
-        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+        raise EndpointError(400, "invalid-request", str(error)) from error
     return web.json_response(metadata)
 
 
@@ -2309,22 +2310,16 @@ async def _installation_fields(
     return root, fields
 
 
-async def _handle_installation_sandbox(request: web.Request) -> web.Response:
+async def _installation_sandbox(request: web.Request, value: str, readiness: bool) -> web.Response:
     from .environment_runtime import sandbox_readiness
-    from .environment_sandbox import read_sandbox_settings, set_sandbox_switch
+    from .environment_sandbox import read_sandbox_settings
     from .environment_state import read_current
 
-    allowed = {"root", "sandboxPacks"} if request.method == "PUT" else {"root"}
-    root, fields = await _installation_fields(request, allowed)
+    root = await _known_root(request, value)
     try:
-        if request.method == "PUT":
-            enabled = fields.get("sandboxPacks")
-            if type(enabled) is not bool:
-                raise ValueError("sandboxPacks must be a boolean")
-            return web.json_response(await asyncio.to_thread(set_sandbox_switch, root, enabled))
         settings = await asyncio.to_thread(read_sandbox_settings, root)
         answer: dict[str, object] = {"root": str(root), "sandboxPacks": settings["sandboxPacks"]}
-        if request.path.endswith("/readiness"):
+        if readiness:
             context = installation_context(root)
             current = (
                 await asyncio.to_thread(read_current, root)
@@ -2346,53 +2341,60 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
             answer.update(report)
         return web.json_response(answer)
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+        raise EndpointError(400, "invalid-request", str(error)) from error
 
 
-async def _handle_pack_internet(request: web.Request) -> web.Response:
+async def _set_installation_sandbox(request: web.Request, choice: SandboxChoice) -> web.Response:
+    from .environment_sandbox import set_sandbox_switch
+
+    root = await _known_root(request, choice.root)
+    try:
+        return web.json_response(
+            await asyncio.to_thread(set_sandbox_switch, root, choice.sandbox_packs)
+        )
+    except (OSError, ValueError) as error:
+        raise EndpointError(400, "invalid-request", str(error)) from error
+
+
+async def _pack_internet(
+    request: web.Request, query: PackQuery, change: PackAddress | None, allow: bool
+) -> web.Response:
     from .environment_runtime import installation_pack_metadata
     from .environment_sandbox import change_internet_address
 
-    allowed = {"root", "engine", "pack"}
-    if request.method != "GET":
-        allowed.add("address")
-    root, fields = await _installation_fields(request, allowed)
-    engine, pack = fields.get("engine", "main"), fields.get("pack")
-    if not isinstance(engine, str) or not isinstance(pack, str) or not pack:
-        return web.json_response({"error": "invalid-request"}, status=400)
+    root = await _known_root(request, query.root)
     try:
-        metadata = await asyncio.to_thread(installation_pack_metadata, root, engine)
+        metadata = await asyncio.to_thread(installation_pack_metadata, root, query.engine)
         if not metadata["available"]:
             return web.json_response(metadata, status=503)
         rows = cast("list[dict[str, object]]", metadata["packs"])
-        row = next((row for row in rows if row["pack"] == pack), None)
+        row = next((row for row in rows if row["pack"] == query.pack), None)
         if row is None:
-            return web.json_response({"error": "unknown-pack"}, status=404)
+            raise EndpointError(404, "unknown-pack", "This installation has no such pack.")
         if row["internetAddresses"] is None:
-            return web.json_response({"error": "pack-metadata-unavailable"}, status=503)
-        if request.method != "GET":
-            address = fields.get("address")
-            if not isinstance(address, str):
-                raise ValueError("address must be an exact HTTPS origin")
+            raise EndpointError(
+                503, "pack-metadata-unavailable", "The pack's internet addresses are unknown."
+            )
+        if change is not None:
             row["internetAddresses"] = await asyncio.to_thread(
                 change_internet_address,
                 root,
-                pack,
-                address,
+                query.pack,
+                change.address,
                 cast("list[str]", row["networkOrigins"]),
                 str(metadata["snapshot"]),
-                allow=request.method == "POST",
+                allow=allow,
             )
         return web.json_response(
             {
                 "root": str(root),
-                "engine": engine,
-                "pack": pack,
+                "engine": query.engine,
+                "pack": query.pack,
                 "internetAddresses": row["internetAddresses"],
             }
         )
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+        raise EndpointError(400, "invalid-request", str(error)) from error
 
 
 async def _open_engine(request: web.Request, body: OpenEngineBody) -> web.Response:
@@ -2646,23 +2648,20 @@ def create_home_app(
         usage=_installation_usage,
         history=_installation_history,
         open_folder=_open_installation_folder,
+        packs=_installation_packs,
+        sandbox=_installation_sandbox,
+        set_sandbox=_set_installation_sandbox,
+        pack_internet=_pack_internet,
+        git_refs=git_refs,
     )
     for routes in (status_routes, engine_routes, home_routes, folder_routes, installation_routes):
         install_routes(app, routes)
-    app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
     app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/move", handle_start)
     app.router.add_post("/supervisor/installations/remove/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/remove", handle_start)
     app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/development", handle_start)
-    app.router.add_get("/supervisor/installations/packs", _handle_installation_packs)
-    app.router.add_get("/supervisor/installations/sandbox", _handle_installation_sandbox)
-    app.router.add_put("/supervisor/installations/sandbox", _handle_installation_sandbox)
-    app.router.add_get("/supervisor/installations/sandbox/readiness", _handle_installation_sandbox)
-    app.router.add_get("/supervisor/installations/packs/internet", _handle_pack_internet)
-    app.router.add_post("/supervisor/installations/packs/internet", _handle_pack_internet)
-    app.router.add_delete("/supervisor/installations/packs/internet", _handle_pack_internet)
     app.router.add_get("/supervisor/setup", handle_plan)
     app.router.add_get("/supervisor/installations/update", _handle_update_plan)
     app.router.add_post("/supervisor/installations/update", handle_start)

@@ -816,9 +816,33 @@
     {
       "listener": "supervisor",
       "area": "installations",
+      "name": "allowPackInternet",
+      "method": "POST",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
       "name": "facts",
       "method": "GET",
       "path": "/supervisor/installations/facts",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "gitRefs",
+      "method": "GET",
+      "path": "/supervisor/installations/git-refs",
       "params": [],
       "audience": [
         "frontend"
@@ -864,9 +888,81 @@
     {
       "listener": "supervisor",
       "area": "installations",
+      "name": "packInternet",
+      "method": "GET",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "packs",
+      "method": "GET",
+      "path": "/supervisor/installations/packs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "removePackInternet",
+      "method": "DELETE",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
       "name": "rename",
       "method": "PUT",
       "path": "/supervisor/installations/name",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "sandbox",
+      "method": "GET",
+      "path": "/supervisor/installations/sandbox",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "sandboxReadiness",
+      "method": "GET",
+      "path": "/supervisor/installations/sandbox/readiness",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "setSandbox",
+      "method": "PUT",
+      "path": "/supervisor/installations/sandbox",
       "params": [],
       "audience": [
         "frontend"
