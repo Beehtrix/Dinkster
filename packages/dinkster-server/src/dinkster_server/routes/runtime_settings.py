@@ -186,13 +186,10 @@ class SecurityAnswerBody:
     "/api/security/answers",
     audience={"operator"},
     capability="settings:write",
+    operator=True,
     body=SecurityAnswerBody,
 )
 async def answer_security(request: web.Request, *, body: SecurityAnswerBody) -> web.Response:
-    if not principal_for(request).is_operator:
-        raise EndpointError(
-            403, "security-authority-required", "Security answers require human settings authority."
-        )
     answers = request.app[SECURITY_KEY].answers
     if answers is None:
         raise EndpointError(

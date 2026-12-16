@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_server.auth import Principal, StaticBearerAuthenticator, install_auth
 from dinkster_store.http_endpoints import (
     DEFAULT_BODY_LIMIT,
     BodyLimit,
@@ -14,6 +15,7 @@ from dinkster_store.http_endpoints import (
     catalog,
     install_routes,
 )
+from dinkster_supervisor.supervisor import install_gates
 
 from tests.async_scenarios import run_scenario
 
@@ -27,6 +29,82 @@ class SelectionQuery:
 @dataclass(frozen=True)
 class SelectionBody:
     selection: list[SelectionQuery]
+
+
+def test_operator_authority_precedes_decoding_without_restricting_contextual_reads() -> None:
+    async def scenario() -> None:
+        routes = Routes("test", error_headers={"Cache-Control": "no-store"})
+
+        @routes.post(
+            "/select",
+            audience={"frontend"},
+            capability="assets:read",
+            operator=True,
+            body=SelectionBody,
+        )
+        async def select(request: web.Request, *, body: SelectionBody) -> web.Response:
+            return web.json_response(asdict(body))
+
+        @routes.get("/visible", audience={"frontend"}, capability="assets:read")
+        async def visible(request: web.Request) -> web.Response:
+            return web.json_response({"visible": True})
+
+        app = web.Application()
+        install_auth(
+            app,
+            StaticBearerAuthenticator(
+                {
+                    "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                    "operator": Principal(
+                        "operator", {"local": frozenset({"assets:read", "settings:write"})}
+                    ),
+                    "ungranted": Principal("ungranted", {}),
+                }
+            ),
+        )
+        install_routes(app, routes)
+        assert {
+            endpoint.path: endpoint.catalog_entry("engine")["operator"] for endpoint in routes
+        } == {
+            "/select": True,
+            "/visible": False,
+        }
+        async with TestClient(TestServer(app)) as client:
+            for token, status, code in (
+                ("ungranted", 403, "capability-required"),
+                ("reader", 403, "operator-required"),
+                ("operator", 400, "invalid-request"),
+            ):
+                response = await client.post(
+                    "/select", data="not JSON", headers={"Authorization": f"Bearer {token}"}
+                )
+                assert response.status == status
+                assert (await response.json())["error"] == code
+                if token != "ungranted":
+                    assert response.headers["Cache-Control"] == "no-store"
+            response = await client.post(
+                "/select", json={"selection": []}, headers={"Authorization": "Bearer operator"}
+            )
+            assert response.status == 200
+            assert await response.json() == {"selection": []}
+            response = await client.get("/visible", headers={"Authorization": "Bearer reader"})
+            assert response.status == 200
+            assert await response.json() == {"visible": True}
+
+    run_scenario(scenario())
+
+
+def test_supervisor_refuses_unenforced_operator_authority() -> None:
+    routes = Routes("test")
+
+    @routes.get("/operator", audience={"operator"}, capability=None, operator=True)
+    async def operator(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    install_routes(app, routes)
+    with pytest.raises(ValueError, match="no supervisor gate enforces operator authority"):
+        install_gates(app)
 
 
 @pytest.mark.parametrize("strict", (False, True))

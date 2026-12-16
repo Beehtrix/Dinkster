@@ -44,7 +44,6 @@ from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
-from dinkster_server.auth import require_operator
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_server.routes.models import (
@@ -92,7 +91,6 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         return EndpointError(status, code, str(error))
 
     def require_settings_access(request: web.Request, *, write: bool = False) -> None:
-        require_operator(request)
         if not service.shared_models or write and not service.allow_changes:
             raise EndpointError(403, "model-settings-disabled", "Model settings are disabled.")
 

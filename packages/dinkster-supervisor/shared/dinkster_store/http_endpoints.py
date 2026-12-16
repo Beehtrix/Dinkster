@@ -155,6 +155,7 @@ class Endpoint:
     strict: bool
     body_limit: BodyLimit
     handler: Handler
+    operator: bool = False
 
     def catalog_entry(self, listener: Listener) -> dict[str, object]:
         return {
@@ -166,6 +167,7 @@ class Endpoint:
             "params": _PLACEHOLDER.findall(self.path),
             "audience": sorted(self.audience),
             "capability": self.capability,
+            "operator": self.operator,
             "bodyLimit": None if self.body is None else self.body_limit.size,
         }
 
@@ -178,6 +180,8 @@ class Routes:
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
     ``strict`` rejects undeclared fields and repeated scalar query fields.
+    ``operator`` requires the engine's nondelegated human settings authority
+    after capability checks and before decoding.
     ``body_limit`` replaces ``DEFAULT_BODY_LIMIT`` for one route: a larger
     body answers 413 with its code and a sentence naming the limit. The
     handler can still read the bytes the seam read, such as to forward them.
@@ -198,6 +202,7 @@ class Routes:
         *,
         audience: Iterable[Audience],
         capability: str | None,
+        operator: bool = False,
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
@@ -241,6 +246,7 @@ class Routes:
                 strict=strict,
                 body_limit=body_limit,
                 handler=handler,
+                operator=operator,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")

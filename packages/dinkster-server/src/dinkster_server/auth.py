@@ -506,14 +506,6 @@ def sign_in_kind(principal: Principal) -> str:
     return "jwt" if principal.verified_jwt else "token"
 
 
-def require_operator(request: web.Request) -> Principal:
-    """Require the request's current operator authority and return its principal."""
-    principal = principal_for(request)
-    if not principal.is_operator:
-        raise EndpointError(403, "operator-required", "A local operator is required.")
-    return principal
-
-
 def authorization_reason(principal: Principal) -> str:
     """Encode a socket-safe authorization reason with revocation identity."""
     reason = principal.authorization_error or "authorization-expired"
@@ -1228,6 +1220,12 @@ def install_auth(
                 },
                 status=403,
             )
+        if endpoint is not None and endpoint.operator and not principal.is_operator:
+            operator_error = EndpointError(
+                403, "operator-required", "A local operator is required."
+            )
+            operator_error.headers = endpoint.error_headers
+            return operator_error.response()
         return await handler(request)
 
     @web.middleware

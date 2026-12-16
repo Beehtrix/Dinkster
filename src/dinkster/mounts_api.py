@@ -89,7 +89,7 @@ from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
-from dinkster_server.auth import principal_for, require_operator, resolve_scope
+from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
@@ -1047,7 +1047,6 @@ async def _resolve_digest_locations(
 
 
 async def handle_mount_locations(request: web.Request, query: LocationsQuery) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     project = query.project
     await validate_project(request, project)
@@ -1104,7 +1103,6 @@ async def handle_mount_locations(request: web.Request, query: LocationsQuery) ->
 
 async def handle_mount_locations_batch(request: web.Request, body: LocationsBody) -> web.Response:
     """Resolve file locations for a batch of digests without repeating the mount table."""
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     scope = resolve_scope(principal_for(request), "assets:read", body.scope)
     await validate_project(request, body.project)
@@ -1123,7 +1121,6 @@ async def handle_mount_locations_batch(request: web.Request, body: LocationsBody
 async def handle_mount_import_file(
     request: web.Request, query: ImportFileQuery, body: ImportFileBody
 ) -> web.StreamResponse:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1159,8 +1156,6 @@ async def handle_mount_import_file(
 
 
 async def handle_mount_resolve_path(request: web.Request, body: ResolvePathBody) -> web.Response:
-    require_operator(request)
-
     def respond(body: dict[str, object]) -> web.Response:
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
@@ -1523,7 +1518,6 @@ async def handle_mount_entries(
 
 
 async def handle_mount_add(request: web.Request, body: AddMountBody) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1602,7 +1596,6 @@ async def handle_mount_add(request: web.Request, body: AddMountBody) -> web.Resp
 async def handle_mount_access(
     request: web.Request, params: MountParams, query: ProjectQuery, body: AccessBody
 ) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1661,7 +1654,6 @@ async def handle_mount_access(
 
 
 async def handle_mount_remove(request: web.Request, params: MountParams) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1717,7 +1709,6 @@ async def handle_folder_removal(
     action: RemoveFolderQuery | ForgetFolderBody | None,
 ) -> web.Response:
     """Inspect or remove a known folder through the shared helper's safety checks."""
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1774,7 +1765,6 @@ async def handle_folder_removal(
 
 
 async def handle_output_mount_update(request: web.Request, body: OutputBody) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1810,7 +1800,6 @@ def _is_operator(request: web.Request) -> bool:
 async def handle_project_update(
     request: web.Request, params: ProjectParams, body: ProjectBody
 ) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")
@@ -1843,7 +1832,6 @@ async def handle_project_update(
 
 
 async def handle_mount_retry(request: web.Request, params: MountParams) -> web.Response:
-    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         raise EndpointError(403, "mount-changes-disabled", "Mount changes are disabled.")

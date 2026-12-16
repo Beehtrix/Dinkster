@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
-from dinkster_server.auth import require_operator, resolve_scope
+from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.routes.models import (
     PROVIDER_SIGN_IN_KEY,
     ModelScopeQuery,
@@ -76,7 +76,7 @@ def add_provider_sign_in_routes(
             raise
 
     def authority(request: web.Request, query: ModelScopeQuery) -> tuple[str, str]:
-        principal = require_operator(request)
+        principal = principal_for(request)
         return principal.principal_id, resolve_scope(principal, "settings:write", query.scope)
 
     def reply(value: dict[str, object], status: int = 200) -> web.Response:

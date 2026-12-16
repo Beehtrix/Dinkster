@@ -496,12 +496,16 @@ ACCOUNT_KEY: web.AppKey[AccountControls] = web.AppKey("account_controls")
 account_routes = Routes("identity", error_headers={**_HEADERS, "Referrer-Policy": "no-referrer"})
 
 
-@account_routes.get("/api/account", audience={"frontend"}, capability="settings:read")
+@account_routes.get(
+    "/api/account", audience={"frontend"}, capability="settings:read", operator=True
+)
 async def account(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].status(request)
 
 
-@account_routes.get("/api/account/projects", audience={"frontend"}, capability="settings:read")
+@account_routes.get(
+    "/api/account/projects", audience={"frontend"}, capability="settings:read", operator=True
+)
 async def account_projects(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].projects(request)
 
@@ -510,6 +514,7 @@ async def account_projects(request: web.Request) -> web.Response:
     "/api/account/projects/{project}",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     params=AccountProjectParams,
     body=AccountLinkBody,
 )
@@ -520,26 +525,36 @@ async def link_account_project(
 
 
 @account_routes.post(
-    "/api/account/sign-in", audience={"frontend"}, capability="settings:write", body=EmptyBody
+    "/api/account/sign-in",
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
+    body=EmptyBody,
 )
 async def start_account_sign_in(request: web.Request, *, body: EmptyBody) -> web.Response:
     return await request.app[ACCOUNT_KEY].start(request)
 
 
-@account_routes.delete("/api/account/sign-in", audience={"frontend"}, capability="settings:write")
+@account_routes.delete(
+    "/api/account/sign-in", audience={"frontend"}, capability="settings:write", operator=True
+)
 async def cancel_account_sign_in(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].cancel(request)
 
 
 @account_routes.post(
-    "/api/account/sign-in/code", audience={"frontend"}, capability="settings:write"
+    "/api/account/sign-in/code", audience={"frontend"}, capability="settings:write", operator=True
 )
 async def account_sign_in_code(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].code(request)
 
 
 @account_routes.post(
-    "/api/account/sign-out", audience={"frontend"}, capability="settings:write", body=EmptyBody
+    "/api/account/sign-out",
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
+    body=EmptyBody,
 )
 async def sign_out_account(request: web.Request, *, body: EmptyBody) -> web.Response:
     return await request.app[ACCOUNT_KEY].sign_out(request)

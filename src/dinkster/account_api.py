@@ -42,7 +42,6 @@ _COOKIE = "dinkster_account"
 def _account_error(status: int, code: str) -> EndpointError:
     messages = {
         "same-origin-required": "Account controls require the same browser origin.",
-        "operator-required": "Account controls require operator authority.",
         "account-session-ended": "The account session ended. Sign in again.",
         "account-status-unavailable": "Cannot read account status. Try again.",
         "account-sign-in-owner-required": "Only the browser that started sign-in may control it.",
@@ -205,8 +204,6 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         if request.method not in {"GET", "HEAD"} and not _same_origin(request):
             raise _account_error(403, "same-origin-required")
         principal = principal_for(request)
-        if not principal.is_operator:
-            raise _account_error(403, "operator-required")
         if browser is not None:
             if principal == browser.initiator and (not principal.local or browser.owns(request)):
                 return browser.revision

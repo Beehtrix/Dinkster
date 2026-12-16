@@ -171,7 +171,7 @@ async def list_mounts(request: web.Request, *, query: ProjectQuery) -> web.Respo
     return await request.app[MOUNT_CONTROLS_KEY].list(request, query)
 
 
-@routes.get("/api/mounts/removal", audience={"frontend"}, capability="assets:read")
+@routes.get("/api/mounts/removal", audience={"frontend"}, capability="assets:read", operator=True)
 async def removals(request: web.Request) -> web.Response:
     return await request.app[MOUNT_CONTROLS_KEY].removal(request, None, None)
 
@@ -180,6 +180,7 @@ async def removals(request: web.Request) -> web.Response:
     "/api/mounts/locations",
     audience={"frontend", "operator"},
     capability="assets:read",
+    operator=True,
     query=LocationsQuery,
     strict=True,
 )
@@ -191,6 +192,7 @@ async def locations(request: web.Request, *, query: LocationsQuery) -> web.Respo
     "/api/mounts/locations",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     body=LocationsBody,
     strict=True,
 )
@@ -209,6 +211,7 @@ async def entries(request: web.Request, *, query: EntriesQuery) -> web.Response:
     "/api/mounts/resolve-path",
     audience={"frontend", "operator"},
     capability="assets:read",
+    operator=True,
     body=ResolvePathBody,
     strict=True,
 )
@@ -220,6 +223,7 @@ async def resolve_path(request: web.Request, *, body: ResolvePathBody) -> web.Re
     "/api/mounts/import-file",
     audience={"operator"},
     capability="assets:write",
+    operator=True,
     query=ImportFileQuery,
     body=ImportFileBody,
     strict=True,
@@ -254,7 +258,13 @@ async def mount_entries(
     return await request.app[MOUNT_CONTROLS_KEY].entries(request, query, params.mount_id)
 
 
-@routes.put("/api/mounts/output", audience={"frontend"}, capability="assets:write", body=OutputBody)
+@routes.put(
+    "/api/mounts/output",
+    audience={"frontend"},
+    capability="assets:write",
+    operator=True,
+    body=OutputBody,
+)
 async def output(request: web.Request, *, body: OutputBody) -> web.Response:
     return await request.app[MOUNT_CONTROLS_KEY].output(request, body)
 
@@ -263,6 +273,7 @@ async def output(request: web.Request, *, body: OutputBody) -> web.Response:
     "/api/mounts/projects/{project}",
     audience={"frontend", "operator"},
     capability="assets:write",
+    operator=True,
     params=ProjectParams,
     body=ProjectBody,
     strict=True,
@@ -277,6 +288,7 @@ async def project(
     "/api/mounts/{mountId}/access",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     params=MountParams,
     query=ProjectQuery,
     body=AccessBody,
@@ -292,6 +304,7 @@ async def access(
     "/api/mounts/{mountId}/removal",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     params=MountParams,
 )
 async def removal(request: web.Request, *, params: MountParams) -> web.Response:
@@ -302,6 +315,7 @@ async def removal(request: web.Request, *, params: MountParams) -> web.Response:
     "/api/mounts/{mountId}/removal",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     params=MountParams,
     query=RemoveFolderQuery,
     strict=True,
@@ -316,6 +330,7 @@ async def delete_folder(
     "/api/mounts/{mountId}/removal",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     params=MountParams,
     body=ForgetFolderBody,
     strict=True,
@@ -330,6 +345,7 @@ async def forget_folder(
     "/api/mounts/{mountId}/retry",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     params=MountParams,
 )
 async def retry(request: web.Request, *, params: MountParams) -> web.Response:
@@ -337,7 +353,11 @@ async def retry(request: web.Request, *, params: MountParams) -> web.Response:
 
 
 @routes.post(
-    "/api/mounts", audience={"frontend", "operator"}, capability="assets:write", body=AddMountBody
+    "/api/mounts",
+    audience={"frontend", "operator"},
+    capability="assets:write",
+    operator=True,
+    body=AddMountBody,
 )
 async def add(request: web.Request, *, body: AddMountBody) -> web.Response:
     return await request.app[MOUNT_CONTROLS_KEY].add(request, body)
@@ -347,6 +367,7 @@ async def add(request: web.Request, *, body: AddMountBody) -> web.Response:
     "/api/mounts/{mountId}",
     audience={"frontend", "operator"},
     capability="assets:write",
+    operator=True,
     params=MountParams,
 )
 async def remove(request: web.Request, *, params: MountParams) -> web.Response:

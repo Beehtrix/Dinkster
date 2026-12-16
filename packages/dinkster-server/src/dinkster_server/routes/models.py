@@ -55,6 +55,7 @@ PROVIDER_SIGN_IN_KEY: web.AppKey[ProviderSignInControls] = web.AppKey("provider_
     "/api/models/providers/huggingface/sign-in",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     query=ModelScopeQuery,
     body=ProviderSignInBody,
 )
@@ -68,6 +69,7 @@ async def start_provider_sign_in(
     "/api/models/providers/huggingface/sign-in/{flowId}",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     params=ProviderSignInParams,
     query=ModelScopeQuery,
 )
@@ -81,6 +83,7 @@ async def poll_provider_sign_in(
     "/api/models/providers/huggingface/sign-in/{flowId}",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     params=ProviderSignInParams,
     query=ModelScopeQuery,
 )
@@ -186,6 +189,7 @@ MODEL_SETTINGS_KEY: web.AppKey[ModelSettingsControls] = web.AppKey("model_settin
     "/api/models/settings",
     audience={"frontend", "operator"},
     capability="settings:read",
+    operator=True,
     query=ModelProjectQuery,
 )
 async def settings(request: web.Request, *, query: ModelProjectQuery) -> web.Response:
@@ -196,6 +200,7 @@ async def settings(request: web.Request, *, query: ModelProjectQuery) -> web.Res
     "/api/models/settings",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     query=ModelProjectQuery,
     body=ModelSettingsBody,
 )
@@ -209,6 +214,7 @@ async def save_settings(
     "/api/models/locations/{location}/children",
     audience={"frontend"},
     capability="settings:read",
+    operator=True,
     params=ModelLocationParams,
     query=ModelChildrenQuery,
 )
@@ -219,7 +225,11 @@ async def location_children(
 
 
 @settings_routes.post(
-    "/api/models/inspect", audience={"frontend"}, capability="settings:write", body=ModelInspectBody
+    "/api/models/inspect",
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
+    body=ModelInspectBody,
 )
 async def inspect_location(request: web.Request, *, body: ModelInspectBody) -> web.Response:
     return await request.app[MODEL_SETTINGS_KEY].inspect(request, body)
@@ -229,6 +239,7 @@ async def inspect_location(request: web.Request, *, body: ModelInspectBody) -> w
     "/api/models/locations/{location}/projects/{project}",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     params=ModelLocationProjectParams,
     body=ModelProjectBody,
 )
@@ -242,6 +253,7 @@ async def project_location(
     "/api/models/hidden/{project}",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     params=ModelProjectParams,
     body=ModelHiddenBody,
 )
@@ -255,6 +267,7 @@ async def hide_model(
     "/api/models/hidden/{project}",
     audience={"frontend", "operator"},
     capability="settings:write",
+    operator=True,
     params=ModelProjectParams,
     query=ModelUnhideQuery,
 )
@@ -301,7 +314,9 @@ class ModelLicenseControls:
 MODEL_LICENSE_KEY: web.AppKey[ModelLicenseControls] = web.AppKey("model_license_controls")
 
 
-@license_routes.get("/api/models/licenses", audience={"frontend"}, capability="settings:read")
+@license_routes.get(
+    "/api/models/licenses", audience={"frontend"}, capability="settings:read", operator=True
+)
 async def licenses(request: web.Request) -> web.Response:
     return await request.app[MODEL_LICENSE_KEY].get(request)
 
@@ -310,6 +325,7 @@ async def licenses(request: web.Request) -> web.Response:
     "/api/models/licenses",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     body=ModelLicenseBody,
 )
 async def save_licenses(request: web.Request, *, body: ModelLicenseBody) -> web.Response:
@@ -385,6 +401,7 @@ MODEL_DOWNLOAD_KEY: web.AppKey[ModelDownloadControls] = web.AppKey("model_downlo
     "/api/models/providers/huggingface",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     query=ModelScopeQuery,
 )
 async def provider_credentials(request: web.Request, *, query: ModelScopeQuery) -> web.Response:
@@ -395,6 +412,7 @@ async def provider_credentials(request: web.Request, *, query: ModelScopeQuery) 
     "/api/models/providers/huggingface",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     query=ModelScopeQuery,
     body=ModelCredentialBody,
 )
@@ -408,6 +426,7 @@ async def save_provider_credentials(
     "/api/models/providers/huggingface",
     audience={"frontend"},
     capability="settings:write",
+    operator=True,
     query=ModelScopeQuery,
 )
 async def clear_provider_credentials(
@@ -420,6 +439,7 @@ async def clear_provider_credentials(
     "/api/models/presence",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     body=ModelReviewBody,
 )
 async def model_presence(request: web.Request, *, body: ModelReviewBody) -> web.Response:
@@ -430,6 +450,7 @@ async def model_presence(request: web.Request, *, body: ModelReviewBody) -> web.
     "/api/models/downloads/plan",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     body=ModelDownloadPlanBody,
 )
 async def plan_download(request: web.Request, *, body: ModelDownloadPlanBody) -> web.Response:
@@ -440,6 +461,7 @@ async def plan_download(request: web.Request, *, body: ModelDownloadPlanBody) ->
     "/api/models/downloads/start",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     query=ModelScopeQuery,
     body=ModelDownloadStartBody,
 )
@@ -453,6 +475,7 @@ async def start_download(
     "/api/models/downloads",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     query=ModelScopeQuery,
 )
 async def downloads(request: web.Request, *, query: ModelScopeQuery) -> web.Response:
@@ -463,6 +486,7 @@ async def downloads(request: web.Request, *, query: ModelScopeQuery) -> web.Resp
     "/api/models/downloads/{jobId}",
     audience={"frontend"},
     capability="assets:read",
+    operator=True,
     params=ModelDownloadParams,
     query=ModelScopeQuery,
 )
@@ -476,6 +500,7 @@ async def download_job(
     "/api/models/downloads/{jobId}",
     audience={"frontend"},
     capability="assets:write",
+    operator=True,
     params=ModelDownloadParams,
     query=ModelScopeQuery,
 )

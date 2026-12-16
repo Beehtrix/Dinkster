@@ -7,7 +7,7 @@ import sqlite3
 
 from aiohttp import web
 from dinkster_assets import AssetError
-from dinkster_server.auth import principal_for, require_operator, resolve_scope
+from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.routes.models import (
     MODEL_LICENSE_KEY,
     ModelLicenseBody,
@@ -26,7 +26,7 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
     rules = downloads.licenses
 
     def authority(request: web.Request, capability: str) -> None:
-        principal = require_operator(request)
+        principal = principal_for(request)
         resolve_scope(principal, capability, None)
 
     async def settings(request: web.Request) -> web.Response:
