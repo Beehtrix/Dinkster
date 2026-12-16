@@ -34,7 +34,7 @@ Decoding rules, shared by path, query, and body:
 - A body larger than the route's limit, ``DEFAULT_BODY_LIMIT`` unless the
   route declares ``body_limit``, answers 413. The catalog records the limit
   as ``bodyLimit`` on every route that takes a body. Named policies also
-  record ``bodyLimitPolicy``; an app's ``body_limits`` overrides their
+  record ``bodyLimitPolicy``; ``set_body_limits`` overrides their
   effective bytes without changing the catalog's default.
 - A WebSocket route that a browser opens with a single-use ticket in its
   ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
@@ -249,7 +249,7 @@ class Routes:
                     f"{method} {path}: path placeholders {placeholders} "
                     f"must match the params model fields {declared}"
                 )
-            if body is not None and method in ("GET", "DELETE"):
+            if body is not None and method == "GET":
                 raise TypeError(f"{method} {path}: {method} routes take no body")
             if body_limit is not DEFAULT_BODY_LIMIT and body is None:
                 raise TypeError(f"{method} {path}: body_limit needs a body model")
@@ -310,18 +310,19 @@ ENDPOINTS_KEY: web.AppKey[dict[tuple[str, str], Endpoint]] = web.AppKey("dinkste
 BODY_LIMITS_KEY: web.AppKey[Mapping[str, int]] = web.AppKey("dinkster_body_limits")
 
 
-def install_routes(
-    app: web.Application, routes: Routes, *, body_limits: Mapping[str, int] | None = None
-) -> None:
-    """Register a group; optional policy overrides apply to every group on the app.
+def set_body_limits(app: web.Application, limits: Mapping[str, int]) -> None:
+    """Configure named body policies for the whole app, independently of groups.
 
     Overrides are startup configuration, not catalog facts. The catalog always
     records the declaration's default bytes and policy name.
     """
-    if body_limits is not None:
-        if any(type(size) is not int or size < 1 for size in body_limits.values()):
-            raise ValueError("body limits must be positive integer byte counts")
-        app[BODY_LIMITS_KEY] = dict(body_limits)
+    if any(type(size) is not int or size < 1 for size in limits.values()):
+        raise ValueError("body limits must be positive integer byte counts")
+    app[BODY_LIMITS_KEY] = dict(limits)
+
+
+def install_routes(app: web.Application, routes: Routes) -> None:
+    """Register a group without changing app-wide configuration."""
     endpoints = app.setdefault(ENDPOINTS_KEY, {})
     for endpoint in routes:
         key = (endpoint.method, endpoint.path)

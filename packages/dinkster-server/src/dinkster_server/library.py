@@ -121,6 +121,10 @@ from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_shared_routes.library import (
+    LIBRARY_LIST_KEY,
+    LibraryQuery,
+)
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_store.primitives import replace_file
 from dinkster_values import (
@@ -2226,55 +2230,13 @@ async def handle_library_create(request: web.Request) -> web.Response:
     return web.json_response(wire, status=201)
 
 
-async def handle_library_list(request: web.Request) -> web.Response:
-    library = request.app[LIBRARY_KEY]
-    scope = _require_scope(request.query.get("scope"))
+async def list_library(request: web.Request, query: LibraryQuery) -> dict[str, object]:
+    scope = query.scope.strip()
     if not principal_for(request).allows_in(scope, "assets:read"):
-        return web.json_response({"records": []})
-    text = request.query.get("q", "")
-    label = request.query.get("label", "")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
-    from dinkster_library import LibraryError
-    from dinkster_library.http_routes import (
-        LIST_ERROR_STATUS,
-        library_error_body,
-        library_list_call,
-    )
-
+        return {"records": []}
     from .projects import PROJECTS_KEY
 
-    helper = request.app.get(PROJECTS_KEY)
-    if helper is not None:
-        try:
-            result = await helper.call("records.list", **library_list_call(request.query))
-        except LibraryError as error:
-            return web.json_response(
-                library_error_body(error), status=LIST_ERROR_STATUS.get(error.code, 503)
-            )
-        if result["cursor"] is None:
-            del result["cursor"]
-        return web.json_response(result)
-    bound = {"s": scope, "q": text, "l": label}
-    after = None
-    cursor = request.query.get("cursor")
-    if cursor:
-        after = decode_cursor(cursor, bound)
-    records = await asyncio.to_thread(
-        library.store.query,
-        scope,
-        text=text,
-        label=label,
-        limit=limit + 1,
-        after=after,
-    )
-    wire: dict[str, object] = {"records": [record.to_wire() for record in records[:limit]]}
-    if len(records) > limit:
-        last = records[limit - 1]
-        wire["cursor"] = encode_cursor(bound, (last.modified, last.id))
-    return web.json_response(wire)
+    return await request.app[PROJECTS_KEY].call("records.list", **query.arguments())
 
 
 async def handle_library_get(request: web.Request) -> web.Response:
@@ -2511,7 +2473,7 @@ def add_library_routes(
         app.router.add_get("/api/assets/{digest}/sources", handle_asset_sources_get)
         app.router.add_post("/api/assets/{digest}/sources", handle_asset_sources_add)
     app.router.add_post("/api/library", handle_library_create)
-    app.router.add_get("/api/library", handle_library_list)
+    app[LIBRARY_LIST_KEY] = list_library
     install_routes(app, storage_cleanup_routes)
     app.router.add_get("/api/library/result-offers/{token}", handle_result_asset_offer)
     app.router.add_get("/api/library/terminal-results/{job_ref}", handle_terminal_result)

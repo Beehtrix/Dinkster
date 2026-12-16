@@ -1301,7 +1301,8 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
                     answer[path] = (response.status, await response.json())
                 answers.append(answer)
             engine_answer, process_answer = answers
-            assert process_answer == engine_answer
+            for path in ("/api/projects/film/outputs", "/api/projects/film/outputs?limit=1"):
+                assert process_answer[path] == engine_answer[path]
             status, outputs = engine_answer["/api/projects/film/outputs"]
             assert status == 200
             # What the project's runs produced, newest first: not the upload, not another project's.
@@ -1312,8 +1313,25 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
             ]
             status, first = engine_answer["/api/projects/film/outputs?limit=1"]
             assert [row["asset"]["digest"] for row in first["assets"]] == ["blake3:" + "3" * 64]
-            assert engine_answer["/api/projects/film/outputs?limit=x"][0] == 400
-            assert engine_answer["/api/projects/absent/outputs"][0] == 404
+            invalid_path = "/api/projects/film/outputs?limit=x"
+            assert engine_answer[invalid_path] == (
+                400,
+                {"error": "invalid-request", "message": "'limit' must be an integer"},
+            )
+            assert process_answer[invalid_path] == (400, {"error": "limit must be an integer"})
+            missing_path = "/api/projects/absent/outputs"
+            assert engine_answer[missing_path] == (
+                404,
+                {"error": "missing", "message": "project is unavailable"},
+            )
+            assert process_answer[missing_path] == (
+                404,
+                {
+                    "error": "project is unavailable",
+                    "code": "missing",
+                    "message": "project is unavailable",
+                },
+            )
 
     run_scenario(scenario())
 

@@ -301,6 +301,7 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
         root = tmp_path / "library"
@@ -308,7 +309,9 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
             helper.call("references.engine.attach", engine="12" * 16)
             store = LibraryStore(helper)
             library = ServerLibrary(AssetVault(tmp_path / "vault"), store)
-            client = TestClient(TestServer(create_app(make_engine, SCHEMAS, library=library)))
+            app = create_app(make_engine, SCHEMAS, library=library)
+            add_project_routes(app, helper, engine_version="0.0.21")
+            client = TestClient(TestServer(app))
             await client.start_server()
             try:
                 body = b'{"graphs":{"main":{}}}'
@@ -1763,7 +1766,7 @@ def test_asset_catalog_persists_aliases_and_pages_identities(
             ]
             assert str(root) not in json.dumps(before)
             assert client.app[LIBRARY_KEY].vault.digests() == []
-            assert await (await client.get("/api/library?scope=local")).json() == {"records": []}
+            assert client.app[LIBRARY_KEY].store.query("local") == []
         finally:
             await client.close()
 
@@ -3259,6 +3262,14 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
             project = (await registered.json())["project"]
             listed = await (await client.get("/api/projects", headers=reader)).json()
             assert project in listed["items"]
+            for path in ("/api/projects", "/api/projects/film", "/api/environment"):
+                head = await client.head(path, headers=reader)
+                assert head.status == 200
+                assert await head.read() == b""
+                assert head.content_type == "application/json"
+            assert await (await client.get("/api/projects/film", headers=reader)).json() == {
+                "project": project
+            }
             assert (await client.get("/api/projects/film/needs", headers=reader)).status == 200
             denied = await client.delete(
                 "/api/projects/film", headers=writer, json={"revision": 1, "deleteFolders": True}
@@ -3724,9 +3735,16 @@ def test_library_browse_query_first_paging(tmp_path: Path) -> None:
     """The browse surface is query-first: cursors are bound to the query
     that produced them, changing the query invalidates the cursor loudly,
     and pages never repeat or skip."""
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
-        client = await make_client(tmp_path)
+        helper = LibraryClient(tmp_path)
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
+        app = create_app(make_engine, SCHEMAS, library=library)
+        add_project_routes(app, helper, engine_version="0.0.21")
+        client = TestClient(TestServer(app))
+        await client.start_server()
         try:
             body = b'{"graphs": {}}'
             digest = (await (await client.post("/api/assets", data=body)).json())["digest"]
@@ -3773,5 +3791,6 @@ def test_library_browse_query_first_paging(tmp_path: Path) -> None:
             assert [r["name"] for r in found["records"]] == ["Workflow 3"]
         finally:
             await client.close()
+            helper.close()
 
     run_scenario(scenario())

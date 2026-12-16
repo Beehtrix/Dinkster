@@ -20,6 +20,7 @@ from dinkster_store.http_endpoints import (
     EndpointError,
     install_fallback,
     install_routes,
+    set_body_limits,
 )
 
 from .leases import LeaseStore, LeaseStoreError
@@ -590,7 +591,8 @@ def create_ingress_app(
         history=_history,
         health=_health,
     )
-    install_routes(app, status_routes, body_limits={WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
+    set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
+    install_routes(app, status_routes)
     install_routes(app, ingress_routes)
     install_fallback(app, _unknown_supervisor, "/supervisor")
     # Explicit primary-only matrix for catalog, state, and mutation surfaces.

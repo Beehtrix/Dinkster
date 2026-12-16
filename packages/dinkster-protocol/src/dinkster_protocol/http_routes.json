@@ -1395,6 +1395,22 @@
     },
     {
       "listener": "engine",
+      "area": "libraryBrowse",
+      "name": "listRecords",
+      "method": "GET",
+      "path": "/api/library",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
       "area": "memory",
       "name": "cacheBlob",
       "method": "GET",
@@ -2259,6 +2275,198 @@
       ],
       "capability": "assets:write",
       "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projectEnvironment",
+      "name": "active",
+      "method": "GET",
+      "path": "/api/environment",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "delete",
+      "method": "DELETE",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "getProject",
+      "method": "GET",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "listProjects",
+      "method": "GET",
+      "path": "/api/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "needs",
+      "method": "GET",
+      "path": "/api/projects/{project}/needs",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "opened",
+      "method": "POST",
+      "path": "/api/projects/{project}/opened",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "outputs",
+      "method": "GET",
+      "path": "/api/projects/{project}/outputs",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "patch",
+      "method": "PATCH",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "register",
+      "method": "POST",
+      "path": "/api/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 16777216
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "removal",
+      "method": "GET",
+      "path": "/api/projects/{project}/removal",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "usage",
+      "method": "GET",
+      "path": "/api/projects/{project}/usage",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null

@@ -130,6 +130,7 @@ path = "hatch_build.py"
 "packages/dinkster-library/src/dinkster_library" = "dinkster_library"
 "packages/dinkster-collab/src/dinkster_collab" = "dinkster_collab"
 "packages/dinkster-supervisor/shared/dinkster_store" = "dinkster_store"
+"packages/dinkster-supervisor/shared/dinkster_shared_routes" = "dinkster_shared_routes"
 
 [tool.ruff]
 line-length = 100

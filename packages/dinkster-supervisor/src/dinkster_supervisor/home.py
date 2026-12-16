@@ -1747,11 +1747,9 @@ async def _open_project_folder(request: web.Request, identifier: str) -> web.Res
                     upstream: object = await response.json(content_type=None)
                     if isinstance(upstream, dict):
                         upstream_map = cast("dict[str, object]", upstream)
-                        upstream_code = upstream_map.get("code")
+                        upstream_code = upstream_map.get("error")
                         if isinstance(upstream_code, str) and upstream_code != "missing":
-                            detail = str(
-                                upstream_map.get("message") or upstream_map.get("error") or ""
-                            )
+                            detail = str(upstream_map.get("message") or "")
                             raise EndpointError(response.status, upstream_code, detail)
         else:
             raise EndpointError(503, "engine-not-ready", _ENGINE_NOT_READY)

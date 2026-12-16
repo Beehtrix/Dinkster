@@ -1642,7 +1642,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
 def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
     from dinkster_library import AsyncLibraryClient
     from dinkster_library._records import Records
-    from dinkster_server.projects import PROJECTS_KEY, project_request
+    from dinkster_server.projects import PROJECTS_KEY, call_project
+    from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+    from dinkster_shared_routes.projects import routes as project_routes
+    from dinkster_store.http_endpoints import install_routes
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
@@ -1686,7 +1689,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
             ),
         )
         app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
-        app.router.add_get("/api/projects/{project}/needs", project_request)
+        app[PROJECT_CALL_KEY] = call_project
+        install_routes(app, project_routes)
         b = {"Authorization": "Bearer b"}
         both = {"Authorization": "Bearer both"}
         try:
@@ -1763,22 +1767,14 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("helper_list", (False, True))
-def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_list: bool) -> None:
-    from dinkster_library import AsyncLibraryClient
-    from dinkster_library._records import Records
-    from dinkster_server.projects import PROJECTS_KEY
+def test_library_metadata_reads_require_the_record_scope(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
-        records = Records(tmp_path)
-
-        class InProcessProjects:
-            async def call(self, operation: str, **arguments: object) -> dict[str, object]:
-                return records.dispatch(operation, arguments)
+        helper = LibraryClient(tmp_path)
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
 
         app = create_app(
             _media_engine,
@@ -1794,8 +1790,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                 }
             ),
         )
-        if helper_list:
-            app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
+        add_project_routes(app, helper, engine_version="0.0.21")
         headers = {
             token: {"Authorization": "Bearer " + token}
             for token in ("a", "viewer", "b", "both", "local")
@@ -1825,7 +1820,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                 for token in ("a", "viewer", "both", "local"):
                     listed = await client.get("/api/library?scope=a", headers=headers[token])
                     assert listed.status == 200, await listed.text()
-                    assert await listed.json() == {"records": [record]}
+                    assert await listed.json() == {"records": [record | {"project": "default"}]}
                     fetched = await client.get(detail + "?scope=a", headers=headers[token])
                     assert fetched.status == 200, await fetched.text()
                     assert await fetched.json() == record
@@ -1848,7 +1843,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                     assert refused.status == 404, await refused.text()
                     assert await refused.json() == await missing.json()
         finally:
-            records.close()
+            helper.close()
 
     run_scenario(scenario())
 
@@ -1874,7 +1869,7 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
                 uploaded = await client.post("/api/assets?scope=a", data=private_bytes, headers=a)
                 assert uploaded.status == 201
                 body = {"scope": "b", "name": "Document", "digest": digest, "mediaType": media_type}
-                before = await (await client.get("/api/library?scope=b", headers=b)).json()
+                before = library.store.query("b")
                 refused = await client.post("/api/library", json=body, headers=b)
                 assert refused.status == 404, await refused.text()
                 missing = await client.post(
@@ -1882,7 +1877,7 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
                 )
                 assert missing.status == 404
                 assert await missing.json() == await refused.json()
-                assert await (await client.get("/api/library?scope=b", headers=b)).json() == before
+                assert library.store.query("b") == before
                 assert not library.store.has_asset_grant("b", digest)
 
                 own_bytes = ("own " + media_type).encode()

@@ -15,9 +15,9 @@ from typing import cast
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LibraryRecord
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
-from dinkster_library.client import MAX_MESSAGE
-
-from .library import json_body
+from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_shared_routes.projects import routes as project_routes
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
@@ -219,9 +219,7 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
         for record in workflows:
             resolve_scope(principal_for(request), "assets:read", record["scope"])
     except web.HTTPForbidden as error:
-        raise web.HTTPForbidden(
-            text='{"error": "project needs are unavailable"}', content_type="application/json"
-        ) from error
+        raise EndpointError(403, "forbidden", "project needs are unavailable") from error
     unreadable: set[tuple[str, str]] = set()
     for record in workflows:
         try:
@@ -282,96 +280,55 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     return await asyncio.to_thread(compute)
 
 
-async def project_request(request: web.Request) -> web.Response:
-    from dinkster_library.http_routes import (
-        ERROR_STATUS,
-        outputs_call,
-        project_call,
-    )
+async def call_project(
+    request: web.Request, operation: str, **arguments: object
+) -> dict[str, object]:
+    """Supply live engine facts and deletion settlement to the shared HTTP routes."""
+    from .app import STATE_KEY
+    from .auth import principal_for
 
     client = request.app[PROJECTS_KEY]
-    identifier = request.match_info.get("project")
-    # The matched route, not the path, names the action: a project may be called "restore".
-    resource = request.match_info.route.resource
-    route = resource.canonical if resource is not None else ""
-    try:
-        if route.endswith("/needs"):
-            assert identifier is not None
-            return web.json_response(
-                await project_needs(request, identifier), headers={"Cache-Control": "no-store"}
-            )
-        if route.endswith("/opened"):
-            assert identifier is not None
-            return web.json_response(await client.call("projects.opened", id=identifier))
-        if route.endswith("/usage"):
-            assert identifier is not None
-            return web.json_response(await client.call("projects.usage", id=identifier))
-        if route.endswith("/removal"):
-            assert identifier is not None
-            from .app import STATE_KEY
-
-            result = await client.call("projects.removal", id=identifier)
-            result["runs"] = sum(
-                job.project == identifier and job.state in ("queued", "running")
-                for job in request.app[STATE_KEY].queue.jobs()
-            )
-            return web.json_response(result, headers={"Cache-Control": "no-store"})
-        if route.endswith("/outputs"):
-            assert identifier is not None
-            result = await client.call("assets.list", **outputs_call(identifier, request.query))
-            return web.json_response(result)
-        if request.method == "POST" and identifier is None:
-            request = request.clone(client_max_size=MAX_MESSAGE)
-        body = {} if request.method == "GET" else await json_body(request)
-        operation, arguments = project_call(request.method, identifier, request.query, body)
-        if request.method != "GET" and project_is_deleting(request.app, identifier):
-            return web.json_response({"error": "project deletion is in progress"}, status=409)
-        if operation == "projects.delete":
-            assert identifier is not None
-            from .auth import principal_for
-
-            if body.get("deleteFolders") is True and not principal_for(request).may_operate:
-                return web.json_response({"error": "operator-required"}, status=403)
-            deleting = request.app[_DELETING_PROJECTS_KEY]
-            if identifier in deleting:
-                return web.json_response({"error": "project deletion is in progress"}, status=409)
-            project = cast(
-                "dict[str, object] | None",
-                (await client.call("projects.get", id=identifier))["project"],
-            )
-            if project is None:
-                return web.json_response({"error": "project does not exist"}, status=404)
-            if identifier == "default":
-                return web.json_response(
-                    {"error": "the default project cannot be deleted"}, status=400
-                )
-            if type(body.get("revision")) is not int or body["revision"] != project["revision"]:
-                return web.json_response(
-                    {"error": "project changed; read it again before deleting"}, status=409
-                )
-            arguments["expectedUid"] = project["uid"]
-            if identifier in deleting:
-                return web.json_response({"error": "project deletion is in progress"}, status=409)
-            deleting.add(identifier)
-            try:
-                from .app import STATE_KEY
-
-                state = request.app[STATE_KEY]
-                await state.queue.remove_project(identifier)
-                state.prune_job_state()
-                return web.json_response(await client.call(operation, **arguments))
-            finally:
-                deleting.discard(identifier)
+    identifier = cast(str, arguments.get("id"))
+    if operation == "projects.needs":
+        return await project_needs(request, identifier)
+    if operation == "projects.removal":
         result = await client.call(operation, **arguments)
-        return web.json_response(result)
-    except ValueError as error:
-        return web.json_response({"error": str(error)}, status=400)
-    except LibraryError as error:
-        from dinkster_library.http_routes import library_error_body
-
-        mutating = request.method in {"POST", "PATCH", "DELETE"} and not route.endswith("/opened")
-        status = ERROR_STATUS.get(error.code, 503)
-        return web.json_response(library_error_body(error, mutating=mutating), status=status)
+        result["runs"] = sum(
+            job.project == identifier and job.state in ("queued", "running")
+            for job in request.app[STATE_KEY].queue.jobs()
+        )
+        return result
+    if operation in {"projects.patch", "projects.delete"} and project_is_deleting(
+        request.app, identifier
+    ):
+        raise EndpointError(409, "project-deleting", "project deletion is in progress")
+    if operation != "projects.delete":
+        return await client.call(operation, **arguments)
+    if arguments.get("deleteFolders") is True and not principal_for(request).may_operate:
+        raise EndpointError(
+            403, "operator-required", "An operator is required to delete project folders."
+        )
+    deleting = request.app[_DELETING_PROJECTS_KEY]
+    project = cast(
+        "dict[str, object] | None", (await client.call("projects.get", id=identifier))["project"]
+    )
+    if project is None:
+        raise EndpointError(404, "missing", "project does not exist")
+    if identifier == "default":
+        raise EndpointError(400, "invalid-request", "the default project cannot be deleted")
+    if type(arguments.get("revision")) is not int or arguments["revision"] != project["revision"]:
+        raise EndpointError(409, "stale", "project changed; read it again before deleting")
+    arguments["expectedUid"] = project["uid"]
+    if identifier in deleting:
+        raise EndpointError(409, "project-deleting", "project deletion is in progress")
+    deleting.add(identifier)
+    try:
+        state = request.app[STATE_KEY]
+        await state.queue.remove_project(identifier)
+        state.prune_job_state()
+        return await client.call(operation, **arguments)
+    finally:
+        deleting.discard(identifier)
 
 
 def add_project_routes(
@@ -379,9 +336,6 @@ def add_project_routes(
 ) -> None:
     environment: dict[str, str] | None = None
     app[_DELETING_PROJECTS_KEY] = set()
-
-    async def active_environment(request: web.Request) -> web.Response:
-        return web.json_response({"environment": environment})
 
     async def relay_changes(client: AsyncLibraryClient, cursor: int) -> None:
         from dinkster_schema import core_logger
@@ -494,14 +448,13 @@ def add_project_routes(
                     await client.close()
 
     app.cleanup_ctx.append(helper_lifetime)
-    app.router.add_get("/api/environment", active_environment)
-    app.router.add_get("/api/projects", project_request)
-    app.router.add_post("/api/projects", project_request)
-    app.router.add_get("/api/projects/{project}", project_request)
-    app.router.add_patch("/api/projects/{project}", project_request)
-    app.router.add_delete("/api/projects/{project}", project_request)
-    app.router.add_get("/api/projects/{project}/needs", project_request)
-    app.router.add_get("/api/projects/{project}/usage", project_request)
-    app.router.add_get("/api/projects/{project}/removal", project_request)
-    app.router.add_post("/api/projects/{project}/opened", project_request)
-    app.router.add_get("/api/projects/{project}/outputs", project_request)
+    from dinkster_shared_routes.library import routes as library_browse_routes
+
+    from .library import LIBRARY_KEY
+    from .routes.projects import environment_routes
+
+    app[PROJECT_CALL_KEY] = call_project
+    install_routes(app, environment_routes)
+    install_routes(app, project_routes)
+    if LIBRARY_KEY in app:
+        install_routes(app, library_browse_routes)

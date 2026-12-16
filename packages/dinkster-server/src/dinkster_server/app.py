@@ -324,6 +324,7 @@ from dinkster_store.http_endpoints import (
     EndpointError,
     install_routes,
     invalid_request,
+    set_body_limits,
 )
 from dinkster_store.http_policy import authority_hostname as _authority_hostname
 from dinkster_store.http_policy import cors_origin as cors_origin
@@ -5168,9 +5169,8 @@ def create_app(
         permission_store=permission_store,
         agent_presence_seconds=lambda: state.settings.agent_presence_seconds,
     )
-    install_routes(
-        app, health_routes.routes, body_limits={WORKFLOW_BODY_LIMIT.name: workflow_body_limit}
-    )
+    set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
+    install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
     install_routes(app, catalog_routes.routes)
     install_routes(app, catalog_routes.choice_routes)

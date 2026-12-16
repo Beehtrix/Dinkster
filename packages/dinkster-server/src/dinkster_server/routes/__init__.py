@@ -10,6 +10,8 @@ engine; the generator lists them with these.
 
 from __future__ import annotations
 
+from dinkster_shared_routes.library import routes as library_browse_routes
+from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import Routes
 
 from . import (
@@ -22,6 +24,9 @@ from . import (
     mounts,
     runtime_settings,
     storage_cleanup,
+)
+from . import (
+    projects as project_environment,
 )
 
 ENGINE_ROUTES: tuple[Routes, ...] = (
@@ -46,6 +51,9 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     models.provider_routes,
     models.provider_callback_routes,
     mounts.routes,
+    project_environment.environment_routes,
+    project_routes,
+    library_browse_routes,
     runtime_settings.routes,
     runtime_settings.security_routes,
     storage_cleanup.routes,

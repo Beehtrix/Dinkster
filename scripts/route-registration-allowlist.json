@@ -2,12 +2,11 @@
   "files": {
     "packages/dinkster-server/src/dinkster_server/_federated_asset_catalog.py": 2,
     "packages/dinkster-server/src/dinkster_server/app.py": 18,
-    "packages/dinkster-server/src/dinkster_server/library.py": 26,
+    "packages/dinkster-server/src/dinkster_server/library.py": 25,
     "packages/dinkster-server/src/dinkster_server/local_uploads.py": 4,
     "packages/dinkster-server/src/dinkster_server/lookups.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_functions.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3,
-    "packages/dinkster-server/src/dinkster_server/projects.py": 11,
     "packages/dinkster-server/src/dinkster_server/training_sessions.py": 3,
     "src/dinkster/activation.py": 2,
     "src/dinkster/frontend.py": 4,

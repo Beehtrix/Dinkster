@@ -35,7 +35,9 @@ from dinkster_server.auth import (
     principal_for,
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
-from dinkster_server.projects import PROJECTS_KEY, project_request
+from dinkster_server.projects import PROJECTS_KEY, call_project
+from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import Routes, install_routes
 
 from dinkster.account import (
@@ -1669,7 +1671,8 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
             app[PROJECTS_KEY] = AsyncLibraryClient(helper)
             install_auth(app, Auth())
             add_account_routes(app, session)
-            app.router.add_patch("/api/projects/{project}", project_request)
+            app[PROJECT_CALL_KEY] = call_project
+            install_routes(app, project_routes)
             headers = {"Authorization": "Bearer operator"}
             async with TestClient(TestServer(app), headers=headers) as client:
                 for token, expected in (("unknown", 401), ("agent", 403), ("editor", 403)):
