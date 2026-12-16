@@ -9,6 +9,8 @@ from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 
+from dinkster_store.primitives import open_sqlite
+
 from .client import LibraryError
 
 
@@ -84,7 +86,7 @@ def convert_databases(backup: Path, target: sqlite3.Connection, engine: str) -> 
         path = backup / "library" / name
         if not path.exists():
             continue
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+        with closing(open_sqlite(path, mode="ro", immutable=True)) as source:
             source.row_factory = sqlite3.Row
             with target:
                 target.execute("BEGIN IMMEDIATE")

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import tomllib
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+from dinkster_store.primitives import open_sqlite
 
 from ._provenance import provenance_document, replace_layer
 from ._records import object_value
@@ -175,7 +176,7 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
         return
     target = records.root / "account"
     target.mkdir()
-    with closing(sqlite3.connect(target / "model-settings.sqlite")) as db:
+    with closing(open_sqlite(target / "model-settings.sqlite")) as db:
         if previous.is_file():
             if settings.is_file() or selections.is_file():
                 logging.getLogger(__name__).warning(
@@ -183,9 +184,7 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
                     "preferences are preserved unchanged for recovery in %s",
                     account,
                 )
-            with closing(
-                sqlite3.connect(previous.as_uri() + "?mode=ro&immutable=1", uri=True)
-            ) as source:
+            with closing(open_sqlite(previous, mode="ro", immutable=True)) as source:
                 if source.execute("PRAGMA user_version").fetchone()[0] != 1:
                     raise LibraryError("migration", "Unsupported account preference format")
                 source.backup(db)

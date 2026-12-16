@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from dinkster_store.primitives import open_sqlite
 from filelock import FileLock, Timeout
 
 from ._legacy_records import legacy_store_exists
@@ -119,7 +120,7 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
             )
         db_path = home / "model-settings.sqlite"
         if not writing and db_path.exists():
-            with closing(sqlite3.connect(db_path, timeout=30)) as db:
+            with closing(open_sqlite(db_path, timeout=30)) as db:
                 db.execute("BEGIN")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (0, 1):
@@ -133,7 +134,7 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                         object_value(json.loads(row[1]), "stored model settings") if row else {}
                     )
                     return {"folders": {"revision": revision, "values": values}}
-        with closing(sqlite3.connect(db_path, timeout=30)) as db, db:
+        with closing(open_sqlite(db_path, timeout=30)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
@@ -186,7 +187,7 @@ def _remember_directories(db: sqlite3.Connection, paths: Iterable[object]) -> No
 
 def selected_directories() -> list[Path]:
     home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
-    with model_settings_lock(), closing(sqlite3.connect(home / "model-settings.sqlite")) as db:
+    with model_settings_lock(), closing(open_sqlite(home / "model-settings.sqlite")) as db:
         if not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='selected_directories'"
         ).fetchone():
@@ -196,7 +197,7 @@ def selected_directories() -> list[Path]:
 
 def remember_selected_directories(paths: Iterable[object]) -> None:
     home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
-    with model_settings_lock(), closing(sqlite3.connect(home / "model-settings.sqlite")) as db, db:
+    with model_settings_lock(), closing(open_sqlite(home / "model-settings.sqlite")) as db, db:
         _remember_directories(db, paths)
 
 

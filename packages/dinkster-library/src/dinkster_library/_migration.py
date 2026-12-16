@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import time
 import uuid
 from collections.abc import Generator
@@ -20,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from ._records import Records
 
+from dinkster_store.primitives import open_sqlite, replace_file
 from filelock import FileLock, Timeout
 
 from ._helper_locks import WAIT_SECONDS, Coordination, stopped_cutover, update_busy_error
@@ -71,10 +71,7 @@ def _publish(path: Path, value: dict[str, object]) -> None:
         pending.unlink()
     with pending.open("xb") as stream:
         stream.write(json.dumps(value, ensure_ascii=True, allow_nan=False).encode("utf-8"))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(pending, path)
-    _sync_directory(path.parent)
+    replace_file(pending, path)
 
 
 def _verify(backup: Path, root: Path, account: Path) -> None:
@@ -229,10 +226,8 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
                                     _regular(sidecar)
                             # Copy the logical database, including committed WAL pages.
                             # Copying only the main file silently loses recent records.
-                            with closing(
-                                sqlite3.connect(original.as_uri() + "?mode=ro", uri=True)
-                            ) as src:
-                                with closing(sqlite3.connect(target)) as dst:
+                            with closing(open_sqlite(original, mode="ro")) as src:
+                                with closing(open_sqlite(target)) as dst:
                                     src.backup(dst)
                                     if dst.execute("PRAGMA integrity_check").fetchall() != [
                                         ("ok",)
@@ -306,9 +301,7 @@ def _stage_working_state(backup: Path, destination: Path) -> None:
             os.fsync(stream.fileno())
     history = backup / "library/history.sqlite"
     if "library/history.sqlite" in cast("dict[str, object]", manifest["files"]):
-        with closing(
-            sqlite3.connect(history.as_uri() + "?mode=ro&immutable=1", uri=True)
-        ) as source:
+        with closing(open_sqlite(history, mode="ro", immutable=True)) as source:
             tables = {
                 row[0]
                 for row in source.execute(
@@ -319,7 +312,7 @@ def _stage_working_state(backup: Path, destination: Path) -> None:
                 raise LibraryError("migration", "Unknown direct-engine history tables")
             if "accepted" in tables:
                 target_path = destination / "accepted.sqlite"
-                with closing(sqlite3.connect(target_path)) as target:
+                with closing(open_sqlite(target_path)) as target:
                     source.backup(target)
                     with target:
                         target.execute("DROP TABLE history")
@@ -361,10 +354,8 @@ def _converted_records(
         previous = backup / "library" / "records.sqlite"
         if previous.exists():
             with (
-                closing(
-                    sqlite3.connect(previous.as_uri() + "?mode=ro&immutable=1", uri=True)
-                ) as source,
-                closing(sqlite3.connect(stage / "records.sqlite")) as target,
+                closing(open_sqlite(previous, mode="ro", immutable=True)) as source,
+                closing(open_sqlite(stage / "records.sqlite")) as target,
             ):
                 source.backup(target)
         stopped_cutover(stage, environment={})
@@ -394,19 +385,16 @@ def _replace_database(source: Path, target: Path) -> None:
             _regular(path)
             path.unlink()
     with (
-        closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
-        closing(sqlite3.connect(pending)) as dst,
+        closing(open_sqlite(source, mode="ro")) as src,
+        closing(open_sqlite(pending)) as dst,
     ):
         src.backup(dst)
         if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise LibraryError("migration", "Invalid converted record database")
         dst.execute("PRAGMA journal_mode=DELETE")
-    with pending.open("r+b") as stream:
-        os.fsync(stream.fileno())
     if os.path.lexists(target):
         _regular(target)
-    os.replace(pending, target)
-    _sync_directory(target.parent)
+    replace_file(pending, target)
 
 
 def _retire(path: Path) -> None:
@@ -481,7 +469,7 @@ def publish_records(
                     # Stores outside conversion stay in their original database;
                     # the revision fence still refuses every direct-engine reader.
                     shutil.copyfile(legacy, stop)
-                with closing(sqlite3.connect(stop)) as db, db:
+                with closing(open_sqlite(stop)) as db, db:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS alembic_version (version_num TEXT NOT NULL)"
                     )
@@ -502,10 +490,7 @@ def publish_records(
                         pending = target.with_name(target.name + ".pending")
                         _retire(pending)
                         shutil.copyfile(source, pending)
-                        with pending.open("r+b") as stream:
-                            os.fsync(stream.fileno())
-                        os.replace(pending, target)
-                        _sync_directory(target.parent)
+                        replace_file(pending, target)
                 _publish(
                     state / "owner.json",
                     {"format": "dinkster.engine-state/1", "library": str(root)},

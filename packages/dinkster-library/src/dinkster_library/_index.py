@@ -6,12 +6,12 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
 
 from blake3 import blake3
+from dinkster_store.primitives import open_sqlite
 from filelock import FileLock
 
 from .client import LibraryError
@@ -70,7 +70,7 @@ def index_file(
     # not retain the miss it observed before the other helper finished.
     with (
         FileLock(locks / f"{folder}.lock"),
-        closing(sqlite3.connect(home / "digest-index.sqlite", timeout=30)) as db,
+        closing(open_sqlite(home / "digest-index.sqlite", timeout=30)) as db,
     ):
         with db:
             db.execute("BEGIN IMMEDIATE")

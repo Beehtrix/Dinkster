@@ -33,6 +33,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, cast
 
+from dinkster_store.primitives import replace_file
 from filelock import FileLock
 
 from .identity import AssetError, require_digest
@@ -138,7 +139,7 @@ def probe_cached(
                 pending.flush()
                 os.fsync(pending.fileno())
                 pending.close()
-                os.replace(temporary, target)
+                replace_file(temporary, target, durable=False)
             finally:
                 temporary.unlink(missing_ok=True)
         return metadata

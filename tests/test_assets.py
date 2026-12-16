@@ -31,6 +31,7 @@ from dinkster_assets import (
     is_digest,
     register_asset_type,
 )
+from dinkster_assets.library import WRITES_SIDECAR_NAME, append_write_record, load_write_records
 from dinkster_assets.value import value_asset_references
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
@@ -98,6 +99,15 @@ def test_virtual_paths_reject_traversal() -> None:
 
 
 # --- library: real directories, scanned once, digests cached -----------------
+
+
+def test_sidecar_append_refuses_shared_lock_identity(tmp_path: Path) -> None:
+    identity = tmp_path / "other-lock"
+    identity.touch()
+    os.link(identity, tmp_path / f"{WRITES_SIDECAR_NAME}.lock")
+    with pytest.raises(OSError, match="regular single-link file"):
+        append_write_record(tmp_path, "output.bin", digest_bytes(b"output"), 6, 1)
+    assert load_write_records(tmp_path) == {}
 
 
 def make_models_dir(tmp_path: Path) -> Path:

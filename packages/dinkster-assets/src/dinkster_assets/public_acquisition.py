@@ -16,7 +16,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import lock_open_file
+from dinkster_store.primitives import lock_open_file, replace_file
 from dinkster_values import MEBIBYTE
 
 from .fetch import FetchResult
@@ -410,7 +410,7 @@ class PublicAcquisitionReceiptStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             temporary.write_text(serialized, "utf-8")
-            os.replace(temporary, self._path)
+            replace_file(temporary, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 temporary.unlink()

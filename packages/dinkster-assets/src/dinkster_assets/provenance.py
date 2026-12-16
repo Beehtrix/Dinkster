@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import replace_file
 
 from .identity import AssetError, require_digest
 
@@ -292,7 +293,7 @@ class ProvenanceStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             tmp.write_text(serialized, "utf-8")
-            os.replace(tmp, self._path)
+            replace_file(tmp, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()

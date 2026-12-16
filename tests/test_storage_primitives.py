@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
-from dinkster_store.primitives import atomic_write, lock_file, replace_file
+from dinkster_store.primitives import atomic_write, lock_file, open_sqlite, replace_file
 
 
 @pytest.fixture
@@ -109,6 +111,49 @@ def test_published_mode_is_set_before_visibility(publication_directory: Path) ->
     before = staged.stat().st_mode
     replace_file(staged, path, durable=False)
     assert path.stat().st_mode == before
+
+
+def test_memory_databases_are_private_and_never_persist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with closing(open_sqlite(":memory:")) as first, closing(open_sqlite(":memory:")) as second:
+        first.execute("CREATE TABLE items (value TEXT)")
+        first.execute("INSERT INTO items VALUES ('only first')")
+        first.commit()
+        assert first.execute("SELECT value FROM items").fetchall() == [("only first",)]
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            second.execute("SELECT value FROM items")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native filenames")
+@pytest.mark.parametrize("kind", ["unc", "extended", "extended-unc"])
+def test_sqlite_windows_paths_preserve_open_modes(tmp_path: Path, kind: str) -> None:
+    local = tmp_path / "database # percent %.sqlite"
+    unc = "\\\\localhost\\" + local.drive[0] + "$\\" + str(local.relative_to(local.anchor))
+    filename = {
+        "unc": unc,
+        "extended": "\\\\?\\" + str(local),
+        "extended-unc": "\\\\?\\UNC\\" + unc[2:],
+    }[kind]
+    with closing(open_sqlite(filename)) as connection:
+        connection.execute("CREATE TABLE items (value TEXT)")
+        connection.execute("INSERT INTO items VALUES ('network bytes')")
+        connection.commit()
+    assert local.is_file()
+    for immutable in (False, True):
+        with closing(
+            open_sqlite(Path(filename).resolve(), mode="ro", immutable=immutable)
+        ) as reader:
+            assert reader.execute("SELECT value FROM items").fetchall() == [("network bytes",)]
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                reader.execute("INSERT INTO items VALUES ('refused')")
+    with closing(open_sqlite(filename, mode="rw")) as writer:
+        writer.execute("INSERT INTO items VALUES ('second')")
+        writer.commit()
+    with closing(open_sqlite(local)) as reader:
+        assert reader.execute("SELECT count(*) FROM items").fetchone() == (2,)
 
 
 def test_native_lock_excludes_another_process_and_supports_shared_readers(tmp_path: Path) -> None:

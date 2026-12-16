@@ -7,6 +7,8 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING, cast
 
+from dinkster_store.primitives import open_sqlite
+
 from ._legacy_records import legacy_store_exists
 from ._records import object_value, project_id
 from .client import LibraryError
@@ -33,7 +35,7 @@ def workflow_records(records: Records) -> list[dict[str, object]]:
         ]
     # This bridge reads the stable direct-engine table without opening it for
     # migration. It must also see writes by engines that know nothing of facts.
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    connection = open_sqlite(path.resolve(), mode="ro", timeout=30)
     connection.row_factory = sqlite3.Row
     try:
         documents: list[dict[str, object]] = []

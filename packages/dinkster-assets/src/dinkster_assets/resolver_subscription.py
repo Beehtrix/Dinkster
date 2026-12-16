@@ -22,6 +22,7 @@ from typing import IO, cast
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import replace_file
 
 from .component_manifest import AssetComponentManifest
 from .identity import AssetError
@@ -880,7 +881,7 @@ class ResolverSubscriptionStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             tmp.write_bytes(encoded)
-            os.replace(tmp, self._path)
+            replace_file(tmp, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()

@@ -45,6 +45,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from dinkster_store.primitives import open_sqlite
+
 from .catalog import validate_virtual_path
 from .identity import AssetError, digest_bytes, digest_file, require_digest
 from .integrity import open_verified
@@ -359,10 +361,12 @@ class LibraryStore:
 
         if not read_only:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        database = Path(path).resolve().as_uri() + "?mode=ro" if read_only else str(path)
+        database = Path(path).resolve() if read_only else Path(path)
         self._engine = sa.create_engine(
             "sqlite://",
-            creator=lambda: sqlite3.connect(database, uri=read_only, check_same_thread=False),
+            creator=lambda: open_sqlite(
+                database, mode="ro" if read_only else "rwc", check_same_thread=False
+            ),
             poolclass=StaticPool,
         )
         try:

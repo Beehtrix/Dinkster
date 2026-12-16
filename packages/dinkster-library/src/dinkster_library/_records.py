@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_sqlite
+
 from ._helper_locks import Coordination, database_identity
 from ._references import References
 from .client import LibraryError
@@ -86,7 +88,7 @@ class Records:
                     before = database_identity(root)
                 else:
                     self._coordination.exclusive("update")
-                self._connection = sqlite3.connect(
+                self._connection = open_sqlite(
                     root / "records.sqlite",
                     timeout=max(0, self._coordination.deadline - time.monotonic()),
                 )
@@ -143,7 +145,7 @@ class Records:
                 before = (
                     database_identity(root) if os.path.lexists(root / "records.sqlite") else None
                 )
-                self._connection = sqlite3.connect(
+                self._connection = open_sqlite(
                     root / "records.sqlite",
                     timeout=max(0, self._coordination.deadline - time.monotonic()),
                 )
@@ -185,7 +187,7 @@ class Records:
                             )
                         )
                         backup_root.mkdir(parents=True)
-                        backup = sqlite3.connect(backup_root / "records.sqlite")
+                        backup = open_sqlite(backup_root / "records.sqlite")
                         try:
                             db.backup(backup)
                         finally:

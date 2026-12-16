@@ -14,7 +14,6 @@ layout) and a resolver (digest -> real path) for materialization.
 
 from __future__ import annotations
 
-import importlib
 import json
 import mimetypes
 import os
@@ -25,7 +24,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 from dinkster_library.index_format import DEFAULT_IGNORE as DEFAULT_IGNORE
 from dinkster_library.index_format import INDEX_NAME as INDEX_NAME
@@ -33,7 +32,7 @@ from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import lock_file, replace_file
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -51,28 +50,12 @@ class AssetScanProgress:
     waiting_for_run: bool = False
 
 
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
-
-    def flock(self, fd: int, operation: int, /) -> None: ...
-
-
 @contextmanager
 def _sidecar_lock(root: Path) -> Generator[None]:
-    """Serialize sidecar append/prune across processes when flock exists."""
+    """Serialize sidecar append/prune across processes."""
     lock_path = root / f"{WRITES_SIDECAR_NAME}.lock"
-    with lock_path.open("a+b") as handle:
-        try:
-            fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-        except ImportError:  # pragma: no cover - non-POSIX fallback
-            yield
-            return
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with lock_file(lock_path):
+        yield
 
 
 def append_write_record(

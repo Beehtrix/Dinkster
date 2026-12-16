@@ -13,7 +13,7 @@ whose name begins with the source's complete 64-hex name plus a dot.
 
 Ingest streams: multi-gigabyte models never pass through memory whole.
 A writer hashes chunks as they arrive and lands the file atomically
-(dot-prefixed temp + ``os.replace``) only if the bytes hash to the digest
+(dot-prefixed temp + ``replace_file``) only if the bytes hash to the digest
 the caller expected - a failed or tampered download leaves nothing behind
 but the temp file it cleans up. Reads trust the name: content was verified
 on the way in, and re-hashing many-GB files on every resolve would make
@@ -169,7 +169,7 @@ class VaultWriter:
                 raise AssetPublicationError("asset publication metadata is unavailable") from exc
         self._target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.replace(self._tmp, self._target)
+            replace_file(self._tmp, self._target, durable=False)
         except OSError as exc:
             self._discard()
             # A racing ingest of the same content already landed identical

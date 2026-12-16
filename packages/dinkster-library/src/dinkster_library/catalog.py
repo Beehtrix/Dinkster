@@ -11,6 +11,8 @@ from contextlib import closing
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from dinkster_store.primitives import open_sqlite
+
 from ._legacy_records import legacy_store_exists
 
 if TYPE_CHECKING:
@@ -154,7 +156,7 @@ def recorded_assets(records: Records, arguments: dict[str, object]) -> dict[str,
     saved_digest = "digest" if legacy else "json_extract(document,'$.digest')"
     live = "" if legacy else " AND deleted=0"
     placeholders = ",".join("?" for _ in digests)
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+    with closing(open_sqlite(path.resolve(), mode="ro", timeout=30)) as db:
         rows = db.execute(
             f"SELECT {saved_digest} FROM {saved} WHERE {saved_digest} IN ({placeholders}){live} "
             f"UNION SELECT digest FROM media_grants WHERE digest IN ({placeholders}) "

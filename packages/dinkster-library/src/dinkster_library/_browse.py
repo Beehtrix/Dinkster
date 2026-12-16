@@ -12,6 +12,8 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from dinkster_store.primitives import open_sqlite
+
 from ._legacy_records import legacy_store_exists
 from ._records import object_value, project_id
 from ._settings import preference, project_mount_ids
@@ -112,7 +114,7 @@ def list_records(records: Records, arguments: dict[str, object]) -> dict[str, ob
         clauses.append("(r.modified,r.id)<(?,?)")
         parameters.extend(after)
     parameters.append(limit + 1)
-    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    connection = open_sqlite(path.resolve(), mode="ro", timeout=30)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute(
@@ -324,7 +326,7 @@ def _asset_store(records: Records) -> sqlite3.Connection:
     path = records.root / "library.sqlite"
     if not legacy_store_exists(records.root):
         path = records.root / "records.sqlite"
-    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    return open_sqlite(path.resolve(), mode="ro", timeout=30)
 
 
 def _listed(records: Records, project: str) -> bool:
