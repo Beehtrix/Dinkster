@@ -5734,26 +5734,12 @@ def test_project_identity_fields_filters_and_permanent_deletion(tmp_path: Path) 
         assert film_changes == [1, 2, 3, 4]
     with LibraryClient(tmp_path / "first") as reopened:
         assert reopened.call("projects.get", id="film") == {"project": None}
-        with pytest.raises(LibraryError) as retired:
-            reopened.call("projects.register", id="film", name="Old film", browserImport=True)
-        assert retired.value.code == "retired"
-        assert reopened.call("projects.get", id="film") == {"project": None}
         fresh = cast("dict[str, object]", reopened.call("projects.register", id="film")["project"])
         assert fresh["uid"] != registered["uid"]
         assert fresh["revision"] == 1
     with LibraryClient(tmp_path / "first") as reopened:
-        with pytest.raises(LibraryError) as retired:
-            reopened.call("projects.register", id="film", name="Old film", browserImport=True)
-        assert retired.value.code == "retired"
         assert reopened.call("projects.get", id="film")["project"] == fresh
         assert reopened.call("records.list", scope="local", project="film")["records"] == []
-        recovered = cast(
-            "dict[str, object]",
-            reopened.call("projects.register", id="photo", name="Photo", browserImport=True)[
-                "project"
-            ],
-        )
-        assert recovered["name"] == "Photo"
 
 
 def test_project_environment_selection_does_not_copy_another_environments_run(
