@@ -368,6 +368,33 @@ def test_http_license_authority_follows_current_policy(
             assert await save("operator", 2, "allow") == 200
             current = await review("alice")
             assert current["permitted"] is True
+            operator_headers = {"Authorization": "Bearer operator"}
+            settings = await client.get("/api/models/licenses", headers=operator_headers)
+            assert (await settings.json())["changedBy"] == {"principalId": "owner", "kind": "human"}
+
+            # An operator's agent may accept licenses once its owner lets it operate,
+            # and the acceptance is recorded as the agent's, with its owner.
+            minted = await client.post(
+                "/api/auth/delegations",
+                json={"scope": "local", "displayName": "License agent"},
+                headers=operator_headers,
+            )
+            delegation = await minted.json()
+            agent_id = "agent:" + delegation["id"]
+            assert await save(delegation["token"], 3, "refuse") == 403
+            switched = await client.put(
+                f"/api/principals/{agent_id}/permissions",
+                json={"operate": True, "settings": True},
+                headers=operator_headers,
+            )
+            assert switched.status == 200
+            assert await save(delegation["token"], 3, "refuse") == 200
+            settings = await client.get("/api/models/licenses", headers=operator_headers)
+            assert (await settings.json())["changedBy"] == {
+                "principalId": agent_id,
+                "kind": "agent",
+                "ownerId": "owner",
+            }
 
     run_scenario(scenario())
 

@@ -319,6 +319,7 @@ async def secret(request: web.Request, *, params: SecretParams) -> web.Response:
 
 @secret_routes.put(
     "/api/secrets/{name}",
+    person_only=True,
     audience={"frontend"},
     capability=None,
     params=SecretParams,
@@ -332,6 +333,7 @@ async def write_secret(
 
 @secret_routes.delete(
     "/api/secrets/{name}",
+    person_only=True,
     audience={"frontend"},
     capability=None,
     params=SecretParams,
@@ -474,6 +476,7 @@ def _machine_changed() -> EndpointError:
 
 @machine_routes.put(
     "/api/machines/{name}/trust",
+    person_only=True,
     audience={"frontend"},
     capability=None,
     params=MachineParams,
@@ -578,6 +581,7 @@ async def link_account_project(
 
 @account_routes.post(
     "/api/account/sign-in",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -588,14 +592,22 @@ async def start_account_sign_in(request: web.Request, *, body: EmptyBody) -> web
 
 
 @account_routes.delete(
-    "/api/account/sign-in", audience={"frontend"}, capability="settings:write", operator=True
+    "/api/account/sign-in",
+    person_only=True,
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
 )
 async def cancel_account_sign_in(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].cancel(request)
 
 
 @account_routes.post(
-    "/api/account/sign-in/code", audience={"frontend"}, capability="settings:write", operator=True
+    "/api/account/sign-in/code",
+    person_only=True,
+    audience={"frontend"},
+    capability="settings:write",
+    operator=True,
 )
 async def account_sign_in_code(request: web.Request) -> web.Response:
     return await request.app[ACCOUNT_KEY].code(request)
@@ -603,6 +615,7 @@ async def account_sign_in_code(request: web.Request) -> web.Response:
 
 @account_routes.post(
     "/api/account/sign-out",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -614,6 +627,7 @@ async def sign_out_account(request: web.Request, *, body: EmptyBody) -> web.Resp
 
 @machine_routes.post(
     "/api/machines/{name}/stop-trust",
+    person_only=True,
     audience={"frontend"},
     capability=None,
     params=MachineParams,

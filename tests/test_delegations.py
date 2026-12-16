@@ -641,6 +641,75 @@ def test_each_accounts_built_in_agent_is_its_own(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_operate_lets_an_operators_agent_pass_the_operator_check_but_never_person_only(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        operator = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+        member = Principal("bob", {SCOPE: frozenset({"assets:read", "sessions:read"})})
+        authenticator = StaticBearerAuthenticator({"alice-token": operator, "bob-token": member})
+        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        app = web.Application()
+        install_auth(app, authenticator, permission_store=permissions)
+        add_principal_routes(app, authenticator, permissions)
+        probe = Routes("probe")
+
+        async def answer(request: web.Request) -> web.Response:
+            return web.json_response(principal_for(request).principal_id)
+
+        probe.get("/api/operate", audience={"frontend"}, capability="assets:read", operator=True)(
+            answer
+        )
+        probe.post("/api/person", audience={"frontend"}, capability=None, person_only=True)(answer)
+        install_routes(app, probe)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            agents: dict[str, tuple[str, dict[str, str]]] = {}
+            for owner in ("alice", "bob"):
+                human = {"Authorization": f"Bearer {owner}-token"}
+                minted = await (
+                    await client.post(
+                        "/api/auth/delegations",
+                        headers=human,
+                        json={"scope": SCOPE, "displayName": owner},
+                    )
+                ).json()
+                agent = {"Authorization": "Bearer " + minted["token"]}
+                agents[owner] = ("agent:" + minted["id"], agent)
+
+            async def status(path: str, headers: dict[str, str], method: str = "GET") -> object:
+                response = await client.request(method, path, headers=headers)
+                return (
+                    response.status if response.status == 200 else (await response.json())["error"]
+                )
+
+            async def operate(owner: str) -> None:
+                switched = await client.put(
+                    f"/api/principals/{agents[owner][0]}/permissions",
+                    headers={"Authorization": f"Bearer {owner}-token"},
+                    json={"operate": True},
+                )
+                assert (await switched.json())["operate"] is True
+
+            alice_agent, bob_agent = agents["alice"][1], agents["bob"][1]
+            # Off by default; the operator owner switches it on for this one agent.
+            assert await status("/api/operate", alice_agent) == "operator-required"
+            await operate("alice")
+            assert await status("/api/operate", alice_agent) == 200
+            # An owner who is not an operator cannot make its agent one.
+            await operate("bob")
+            assert await status("/api/operate", bob_agent) == "operator-required"
+            # Person-only routes refuse every agent, and only agents.
+            assert await status("/api/person", alice_agent, "POST") == "person-required"
+            assert await status("/api/person", {"Authorization": "Bearer bob-token"}, "POST") == 200
+        finally:
+            await client.close()
+            permissions.close()
+
+    run_scenario(scenario())
+
+
 def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

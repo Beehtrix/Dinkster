@@ -53,6 +53,7 @@ PROVIDER_SIGN_IN_KEY: web.AppKey[ProviderSignInControls] = web.AppKey("provider_
 
 @provider_routes.post(
     "/api/models/providers/huggingface/sign-in",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -67,6 +68,7 @@ async def start_provider_sign_in(
 
 @provider_routes.post(
     "/api/models/providers/huggingface/sign-in/{flowId}",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -81,6 +83,7 @@ async def poll_provider_sign_in(
 
 @provider_routes.delete(
     "/api/models/providers/huggingface/sign-in/{flowId}",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -410,6 +413,7 @@ async def provider_credentials(request: web.Request, *, query: ModelScopeQuery) 
 
 @download_routes.put(
     "/api/models/providers/huggingface",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,
@@ -424,6 +428,7 @@ async def save_provider_credentials(
 
 @download_routes.delete(
     "/api/models/providers/huggingface",
+    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,

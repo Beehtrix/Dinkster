@@ -41,8 +41,15 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
 
     async def save_settings(request: web.Request, body: ModelLicenseBody) -> web.Response:
         authority(request, "settings:write")
+        principal = principal_for(request)
+        # An agent's acceptance is recorded as its own, with the owner it acts for.
+        changed_by = {"principalId": principal.principal_id, "kind": principal.kind}
+        if principal.owner_id is not None:
+            changed_by["ownerId"] = principal.owner_id
         try:
-            result = await asyncio.to_thread(rules.update, body.rules.value, body.revision)
+            result = await asyncio.to_thread(
+                rules.update, body.rules.value, body.revision, changed_by
+            )
         except ValueError as error:
             raise EndpointError(409, "model-license-rules-refused", str(error)) from error
         except sqlite3.Error:

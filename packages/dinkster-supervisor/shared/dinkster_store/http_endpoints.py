@@ -39,6 +39,8 @@ Decoding rules, shared by path, query, and body:
 - A WebSocket route that a browser opens with a single-use ticket in its
   ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
   ``socketTicket``, and only those routes redeem a ticket.
+- A route only a person may call, never an agent whatever its switches,
+  declares ``person_only=True``; the catalog records it as ``personOnly``.
 
 Programmatic errors produced by the seam or raised by a handler have one shape::
 
@@ -170,6 +172,7 @@ class Endpoint:
     handler: Handler
     operator: bool = False
     socket_ticket: bool = False
+    person_only: bool = False
 
     def path_value(self, request: web.Request, field: str) -> str | None:
         """The matched path value of the params model's ``field``, or None when
@@ -190,6 +193,7 @@ class Endpoint:
             "capability": self.capability,
             "operator": self.operator,
             "socketTicket": self.socket_ticket,
+            "personOnly": self.person_only,
             "bodyLimit": None if self.body is None else self.body_limit.size,
             **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
         }
@@ -203,8 +207,9 @@ class Routes:
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
     ``strict`` rejects undeclared fields and repeated scalar query fields.
-    ``operator`` requires the engine's nondelegated human settings authority
-    after capability checks and before decoding.
+    ``operator`` requires the engine's nondelegated human settings authority,
+    or an agent its operator owner switched on to operate, after capability
+    checks and before decoding. ``person_only`` refuses every agent.
     ``socket_ticket`` lets a GET WebSocket route authenticate with a ticket.
     ``body_limit`` replaces ``DEFAULT_BODY_LIMIT`` for one route: a larger
     body answers 413 with its code and a sentence naming the limit. The
@@ -228,6 +233,7 @@ class Routes:
         capability: str | None,
         operator: bool = False,
         socket_ticket: bool = False,
+        person_only: bool = False,
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
@@ -275,6 +281,7 @@ class Routes:
                 handler=handler,
                 operator=operator,
                 socket_ticket=socket_ticket,
+                person_only=person_only,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")

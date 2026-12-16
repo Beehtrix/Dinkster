@@ -172,9 +172,9 @@ owner) never raises an owner's total. An owner may close a generation session
 its agent opened.
 
 Each agent has its own permission switches (`edit`, `execute`, `read`,
-`assets`, `settings`, `queue`). A new agent starts with `settings` and `queue`
-off and the rest on, and its owner may turn any of them on or off for that one
-agent. An agent starts from its owner's own row, which
+`assets`, `settings`, `queue`, `operate`). A new agent starts with `settings`,
+`queue` and `operate` off and the rest on, and its owner may turn any of them on
+or off for that one agent. An agent starts from its owner's own row, which
 holds the switches for all of that owner's agents, and its own row overrides
 them. `GET /api/principals` lists the caller's agents, including its built-in
 agent (and, without sign-in, the local built-in agent for an operator), with
@@ -182,6 +182,20 @@ agent (and, without sign-in, the local built-in agent for an operator), with
 `PUT /api/principals/{principalId}/permissions`. An agent never changes
 switches. Revoking a delegation removes its agent's row; an expired delegation
 keeps its row until its owner revokes it.
+
+Routes declared `operator` administer the whole engine (mounts, model
+downloads and locations, storage cleanup, account projects) and need an
+operator: a person with `settings:write`. `operate` grants no capability of its
+own; it lets an agent pass that check while its owner is an operator, and the
+route's capability still has to come through the agent's other switches. Routes
+declared `personOnly` in the route catalog refuse every agent with 403
+`{"error":"person-required"}`, whatever its switches: changing secrets and
+machine trust, answering security questions, and signing in to or out of an
+account or Hugging Face. Accepting model licenses is an operator route: an
+agent with `operate` (and `settings`) may do it, and the license rules record
+the acceptance under the agent's id with its owner (`changedBy`). `principals:manage` is the
+one capability no switch covers, so changing switches and minting delegations
+also stay with people.
 
 See [collaboration integration](collaboration-integration.md#delegated-agents)
 for client credentials, actor attribution and refusal recovery.

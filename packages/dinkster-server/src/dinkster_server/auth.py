@@ -79,6 +79,9 @@ PERMISSION_CATEGORIES: Mapping[str, frozenset[str]] = MappingProxyType(
         "assets": frozenset({"assets:write"}),
         "settings": frozenset({"settings:write"}),
         "queue": frozenset({"queue:control"}),
+        # Grants no capability: it lets an agent pass the operator check while
+        # its owner is an operator (see Principal.operates).
+        "operate": frozenset(),
     }
 )
 AGENT_PERMISSION_DEFAULTS: Mapping[str, bool] = MappingProxyType(
@@ -89,6 +92,7 @@ AGENT_PERMISSION_DEFAULTS: Mapping[str, bool] = MappingProxyType(
         "assets": True,
         "settings": False,
         "queue": False,
+        "operate": False,
     }
 )
 
@@ -131,6 +135,8 @@ class Principal:
     """The identity issuer that verified ``principal_id``; None when an operator named it."""
     owner_id: str | None = None
     """The human an agent acts for; None for a human."""
+    operates: bool = False
+    """An agent whose operate switch is on while its owner is an operator."""
 
     @property
     def authority_id(self) -> str:
@@ -158,9 +164,19 @@ class Principal:
         return any(capability in capabilities for capabilities in self.grants.values())
 
     @property
+    def is_person(self) -> bool:
+        """A person acting directly, not an agent of any kind."""
+        return self.kind == "human" and self.delegation_id is None
+
+    @property
     def is_operator(self) -> bool:
-        """Only a nondelegated human with settings authority can manage local storage."""
-        return self.kind == "human" and self.delegation_id is None and self.allows("settings:write")
+        """A person with settings authority: one who administers this engine."""
+        return self.is_person and self.allows("settings:write")
+
+    @property
+    def may_operate(self) -> bool:
+        """Passes the operator check: an operator, or an agent one let operate."""
+        return self.is_operator or self.operates
 
     def allows_in(self, scope: str, capability: str) -> bool:
         """Authorize one capability against one resource scope."""
@@ -448,6 +464,13 @@ class PrincipalPermissionStore:
         if principal.kind == "human":
             return principal
         categories = self.categories(principal.principal_id, principal.owner_id)
+        # Before masking, an owned agent's grants are its owner's, so this asks
+        # whether the owner is an operator now.
+        operates = (
+            categories["operate"]
+            and principal.owner_id is not None
+            and principal.allows("settings:write")
+        )
         allowed = frozenset(
             capability
             for category, capabilities in PERMISSION_CATEGORIES.items()
@@ -459,6 +482,7 @@ class PrincipalPermissionStore:
             grants={
                 scope: capabilities & allowed for scope, capabilities in principal.grants.items()
             },
+            operates=operates,
         )
 
 
@@ -1300,7 +1324,11 @@ def install_auth(
                 },
                 status=403,
             )
-        if endpoint is not None and endpoint.operator and not principal.is_operator:
+        if endpoint is not None and endpoint.person_only and not principal.is_person:
+            person_error = EndpointError(403, "person-required", "Only a person can do this.")
+            person_error.headers = endpoint.error_headers
+            return person_error.response()
+        if endpoint is not None and endpoint.operator and not principal.may_operate:
             operator_error = EndpointError(
                 403, "operator-required", "A local operator is required."
             )

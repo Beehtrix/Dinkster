@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,18 +103,32 @@ class ModelLicenseRules:
                             )
                     connection.execute("DROP TABLE IF EXISTS acknowledgements")
                     connection.execute("PRAGMA user_version=2")
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    # Who last changed the rules; rules saved before this was kept say nobody.
+                    connection.execute("ALTER TABLE rules ADD COLUMN changed_by TEXT")
+                    connection.execute("PRAGMA user_version=3")
         return connection
 
     def settings(self) -> dict[str, object]:
         with closing(self._connect()) as connection:
-            row = connection.execute("SELECT revision, actions FROM rules WHERE id=1").fetchone()
+            row = connection.execute(
+                "SELECT revision, actions, changed_by FROM rules WHERE id=1"
+            ).fetchone()
         return {
             "revision": row[0] if row else 0,
             "rules": json.loads(row[1]) if row else dict(DEFAULT_RULES),
             "sourceListVersion": self.catalog["version"],
+            **({"changedBy": json.loads(row[2])} if row and row[2] else {}),
         }
 
-    def update(self, rules: object, revision: object) -> dict[str, object]:
+    def update(
+        self, rules: object, revision: object, changed_by: Mapping[str, str] | None = None
+    ) -> dict[str, object]:
+        """Save the rules; ``changed_by`` names who accepted them, as ``principalId``
+        and ``kind``, with ``ownerId`` for an agent."""
         if (
             not isinstance(rules, dict)
             or set(cast("dict[object, object]", rules)) != set(DEFAULT_RULES)
@@ -131,8 +146,12 @@ class ModelLicenseRules:
             if current != revision:
                 raise ValueError("model license rules changed; reload before saving")
             connection.execute(
-                "INSERT OR REPLACE INTO rules VALUES (1, ?, ?)",
-                (current + 1, json.dumps(rules, sort_keys=True)),
+                "INSERT OR REPLACE INTO rules VALUES (1, ?, ?, ?)",
+                (
+                    current + 1,
+                    json.dumps(rules, sort_keys=True),
+                    None if changed_by is None else json.dumps(dict(changed_by), sort_keys=True),
+                ),
             )
         return self.settings()
 

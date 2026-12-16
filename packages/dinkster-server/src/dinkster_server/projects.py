@@ -330,7 +330,7 @@ async def project_request(request: web.Request) -> web.Response:
             assert identifier is not None
             from .auth import principal_for
 
-            if body.get("deleteFolders") is True and not principal_for(request).is_operator:
+            if body.get("deleteFolders") is True and not principal_for(request).may_operate:
                 return web.json_response({"error": "operator-required"}, status=403)
             deleting = request.app[_DELETING_PROJECTS_KEY]
             if identifier in deleting:

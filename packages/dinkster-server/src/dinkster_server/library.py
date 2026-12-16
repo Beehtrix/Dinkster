@@ -1656,7 +1656,7 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
     source = request.query.get("source", "scoped")
     if source not in {"scoped", "unrecorded"}:
         return _json_error(400, "unknown catalog source")
-    if source == "unrecorded" and not principal.is_operator:
+    if source == "unrecorded" and not principal.may_operate:
         return _json_error(403, "operator-required")
     allowed = {
         "scope",

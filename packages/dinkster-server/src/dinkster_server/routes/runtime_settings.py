@@ -184,6 +184,7 @@ class SecurityAnswerBody:
 
 @security_routes.post(
     "/api/security/answers",
+    person_only=True,
     audience={"operator"},
     capability="settings:write",
     operator=True,
