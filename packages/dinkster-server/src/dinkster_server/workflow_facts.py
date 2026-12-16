@@ -1,9 +1,11 @@
 """Read the editor's workflow documents in the engine: facts of a saved document,
-and the numbers a session write changes. The library never interprets graphs."""
+and the node shapes and numbers a session write changes. The library never
+interprets graphs."""
 
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -250,6 +252,306 @@ def number_write_refusal(
 
 
 _ABSENT = object()
+
+
+def node_shape_refusal(before: object, after: object) -> dict[str, object] | None:
+    """Refuse a write that leaves a node the editor's loader would refuse.
+
+    Mirrors the frontend's ``checkNode`` (packages/core/src/format/validate.ts)
+    and its rule that a node's key is its id, for every node the write
+    changed; with ``before`` None, every node. The graphs and node maps that
+    hold nodes must be objects. tests/fixtures/workflow-node-shapes.json holds
+    the cases both sides must agree on."""
+    problems: list[dict[str, object]] = []
+
+    def refuse(graph: str | None, node: str | None, field: str, message: str) -> None:
+        problems.append({"graph": graph, "node": node, "field": field, "message": message})
+
+    graphs = cast("dict[str, object]", after).get("graphs") if isinstance(after, dict) else None
+    if not isinstance(graphs, dict):
+        refuse(None, None, "graphs", "expected an object")
+    else:
+        old_graphs = (
+            cast("dict[str, object]", before).get("graphs") if isinstance(before, dict) else None
+        )
+        for graph_id, graph in cast("dict[str, object]", graphs).items():
+            nodes = (
+                cast("dict[str, object]", graph).get("nodes") if isinstance(graph, dict) else None
+            )
+            if not isinstance(nodes, dict):
+                refuse(
+                    graph_id, None, "nodes" if isinstance(graph, dict) else "", "expected an object"
+                )
+                continue
+            old_graph = (
+                cast("dict[str, object]", old_graphs).get(graph_id)
+                if isinstance(old_graphs, dict)
+                else None
+            )
+            old_nodes = (
+                cast("dict[str, object]", old_graph).get("nodes")
+                if isinstance(old_graph, dict)
+                else None
+            )
+            if old_nodes is nodes:
+                continue
+            for node_id, node in cast("dict[str, object]", nodes).items():
+                # A patch copies only the containers it changes, so most nodes are the same object.
+                if (
+                    isinstance(old_nodes, dict)
+                    and cast("dict[str, object]", old_nodes).get(node_id) is node
+                ):
+                    continue
+                for field, message in _node_shape_problems(node_id, node):
+                    refuse(graph_id, node_id, field, message)
+    if not problems:
+        return None
+
+    def sentence(problem: dict[str, object]) -> str:
+        where = (
+            f"Node {problem['node']} in graph {problem['graph']}"
+            if problem["node"] is not None
+            else f"Graph {problem['graph']}"
+            if problem["graph"] is not None
+            else "The workflow"
+        )
+        field = f" {problem['field']}" if problem["field"] else ""
+        return f"{where}:{field} {problem['message']}."
+
+    return {
+        "error": "node-shape-invalid",
+        "message": " ".join(sentence(problem) for problem in problems) + " Nothing stored.",
+        "problems": problems,
+    }
+
+
+_CONTROLLER_MODES = frozenset({"fixed", "increment", "decrement", "randomize"})
+_NODE_MODES = frozenset({"active", "muted", "bypassed"})
+_PREVIEW_MODES = frozenset({"off", "cheap", "quality", "auto"})
+_REGION_FIELDS = frozenset(
+    {
+        "kind",
+        "countPort",
+        "untilOutput",
+        "elementPorts",
+        "statePorts",
+        "outputRoles",
+        "continueOutput",
+        "binding",
+        "maxIterations",
+        "cachePolicy",
+        "executionTarget",
+    }
+)
+# JavaScript's \s, which the editor's execution target rule uses.
+_JS_WHITESPACE = re.compile(
+    "[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+)
+_SAFE_INTEGER = 2**53 - 1
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_safe_integer(value: object, minimum: int) -> bool:
+    return (
+        _is_number(value)
+        and float(cast("float", value)).is_integer()
+        and minimum <= cast("float", value) <= _SAFE_INTEGER
+    )
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_execution_target(value: object) -> bool:
+    return (
+        isinstance(value, str) and bool(value) and not _JS_WHITESPACE.search(value) and value != "@"
+    )
+
+
+def _node_shape_problems(key: str, node: object) -> list[tuple[str, str]]:
+    if not isinstance(node, dict):
+        return [("", "expected an object")]
+    fields = cast("dict[str, object]", node)
+    problems: list[tuple[str, str]] = []
+
+    def get(name: str) -> object:
+        return fields.get(name, _ABSENT)
+
+    if not _is_text(get("id")):
+        problems.append(("id", "expected a non-empty string"))
+    elif get("id") != key:
+        problems.append(("id", f"must equal its key {key!r}"))
+    if not _is_text(get("type")):
+        problems.append(("type", "expected a non-empty string"))
+    if get("virtual") not in (_ABSENT, True):
+        problems.append(("virtual", "expected true"))
+    if not isinstance(get("values"), dict):
+        problems.append(("values", "expected an object"))
+    names = get("additionalInputs")
+    if names is not _ABSENT:
+        if not isinstance(names, list):
+            problems.append(("additionalInputs", "expected an array"))
+        else:
+            items = cast("list[object]", names)
+            if not all(_is_text(name) and "\0" not in cast("str", name) for name in items):
+                problems.append(("additionalInputs", "expected non-empty names without NUL"))
+            elif len(set(cast("list[str]", items))) != len(items):
+                problems.append(("additionalInputs", "input names must be unique"))
+    controllers = get("controllers")
+    if controllers is not _ABSENT:
+        if not isinstance(controllers, dict):
+            problems.append(("controllers", "expected an object"))
+        elif any(
+            mode not in _CONTROLLER_MODES
+            for mode in cast("dict[str, object]", controllers).values()
+        ):
+            problems.append(
+                ("controllers", f"expected one of {'|'.join(sorted(_CONTROLLER_MODES))}")
+            )
+    chains = get("numberChains")
+    if chains is not _ABSENT:
+        if not isinstance(chains, dict):
+            problems.append(("numberChains", "expected an object"))
+        for state in cast("dict[str, object]", chains).values() if isinstance(chains, dict) else ():
+            if not isinstance(state, dict):
+                problems.append(("numberChains", "expected an object"))
+                continue
+            ratio = cast("dict[str, object]", state).get("ratio", _ABSENT)
+            if ratio is not _ABSENT and not (
+                isinstance(ratio, list)
+                and len(cast("list[object]", ratio)) == 2
+                and all(
+                    _is_number(part) and cast("float", part) > 0
+                    for part in cast("list[object]", ratio)
+                )
+            ):
+                problems.append(("numberChains", "ratio expects two finite positive numbers"))
+    if get("mode") is not _ABSENT and get("mode") not in _NODE_MODES:
+        problems.append(("mode", f"expected one of {'|'.join(sorted(_NODE_MODES))}"))
+    dynamic = get("dynamic")
+    if dynamic is not _ABSENT:
+        if not isinstance(dynamic, dict):
+            problems.append(("dynamic", "expected an object"))
+        else:
+            for state in cast("dict[str, object]", dynamic).values():
+                problems.extend(("dynamic", message) for message in _dynamic_problems(state))
+    region = get("region")
+    if region is not _ABSENT:
+        problems.extend(("region", message) for message in _region_problems(region))
+    if get("executionTarget") is not _ABSENT and not _is_execution_target(get("executionTarget")):
+        problems.append(
+            ("executionTarget", "expected a non-empty execution target without whitespace")
+        )
+    if get("title") is not _ABSENT and not isinstance(get("title"), str):
+        problems.append(("title", "expected a string"))
+    if get("previews") is not _ABSENT and get("previews") not in _PREVIEW_MODES:
+        problems.append(("previews", f"expected one of {'|'.join(sorted(_PREVIEW_MODES))}"))
+    if get("ext") is not _ABSENT and not isinstance(get("ext"), dict):
+        problems.append(("ext", "expected an object"))
+    return problems
+
+
+def _dynamic_problems(state: object) -> list[str]:
+    if not isinstance(state, dict):
+        return ["expected an object"]
+    fields = cast("dict[str, object]", state)
+    problems: list[str] = []
+    members = fields.get("members", _ABSENT)
+    if members is not _ABSENT:
+        if not isinstance(members, list):
+            problems.append("members expects an array")
+        elif not all(_is_text(member) for member in cast("list[object]", members)):
+            problems.append("members expects non-empty strings")
+        elif len(set(cast("list[str]", members))) != len(cast("list[str]", members)):
+            problems.append("members must be unique")
+    if not isinstance(fields.get("selected", ""), str):
+        problems.append("selected expects a string")
+    options = fields.get("options", _ABSENT)
+    if options is not _ABSENT and not (
+        isinstance(options, list)
+        and all(
+            isinstance(option, (str, bool)) or _is_number(option)
+            for option in cast("list[object]", options)
+        )
+    ):
+        problems.append("options expects strings, booleans or finite numbers")
+    labels = fields.get("memberLabels", _ABSENT)
+    if labels is not _ABSENT and not (
+        isinstance(labels, dict)
+        and all(
+            member and _is_text(label)
+            for member, label in cast("dict[str, object]", labels).items()
+        )
+    ):
+        problems.append("memberLabels expects non-empty labels by non-empty member id")
+    if "seq" in fields and not _is_safe_integer(fields["seq"], 0):
+        problems.append("seq expects a safe integer >= 0")
+    return problems
+
+
+def _region_problems(region: object) -> list[str]:
+    if not isinstance(region, dict):
+        return ["expected an object"]
+    fields = cast("dict[str, object]", region)
+    problems = [f"unknown region property {key!r}" for key in fields if key not in _REGION_FIELDS]
+    if fields.get("kind") not in ("map", "fold", "while", "repeat"):
+        problems.append("kind expects 'map'|'fold'|'while'|'repeat'")
+    for name in ("countPort", "untilOutput", "continueOutput"):
+        if name in fields and not _is_text(fields[name]):
+            problems.append(f"{name} expects a non-empty string")
+    for name in ("elementPorts", "statePorts"):
+        if name not in fields:
+            continue
+        ports = fields[name]
+        if not isinstance(ports, list):
+            problems.append(f"{name} expects an array")
+        elif not all(_is_text(port) for port in cast("list[object]", ports)):
+            problems.append(f"{name} expects non-empty strings")
+        elif len(set(cast("list[str]", ports))) != len(cast("list[str]", ports)):
+            problems.append(f"{name} must not repeat a port id")
+    if "outputRoles" in fields:
+        roles = fields["outputRoles"]
+        if not isinstance(roles, dict):
+            problems.append("outputRoles expects an object")
+        else:
+            for output, role in cast("dict[str, object]", roles).items():
+                if not output:
+                    problems.append("outputRoles ids must be non-empty")
+                if not isinstance(role, dict):
+                    problems.append(f"outputRoles.{output} expects an output role object")
+                    continue
+                role_fields = cast("dict[str, object]", role)
+                kind = role_fields.get("kind")
+                if kind in ("gather", "compact", "flatten", "last"):
+                    if set(role_fields) != {"kind"}:
+                        problems.append(f"outputRoles.{output}: {kind} role accepts only 'kind'")
+                elif kind == "state":
+                    if not set(role_fields) <= {"kind", "statePort"}:
+                        problems.append(
+                            f"outputRoles.{output}: state role accepts only 'kind' and 'statePort'"
+                        )
+                    if not _is_text(role_fields.get("statePort")):
+                        problems.append(
+                            f"outputRoles.{output}.statePort expects a non-empty string"
+                        )
+                else:
+                    problems.append(
+                        f"outputRoles.{output}.kind expects 'gather', 'compact', 'state',"
+                        " 'flatten', or 'last'"
+                    )
+    if "binding" in fields and fields["binding"] not in ("zip", "cross", "broadcast"):
+        problems.append("binding expects 'zip', 'cross', or 'broadcast'")
+    if "maxIterations" in fields and not _is_safe_integer(fields["maxIterations"], 0):
+        problems.append("maxIterations expects a safe integer >= 0")
+    if "cachePolicy" in fields and fields["cachePolicy"] not in ("reuse", "rerun"):
+        problems.append("cachePolicy expects 'reuse' or 'rerun'")
+    if "executionTarget" in fields and not _is_execution_target(fields["executionTarget"]):
+        problems.append("executionTarget expects a non-empty execution target without whitespace")
+    return problems
 
 
 def _workflow_nodes(document: object) -> list[tuple[str, str, dict[str, object]]]:

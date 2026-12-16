@@ -2579,7 +2579,7 @@ def test_session_ops_judge_each_described_entry_by_its_own_limits() -> None:
     workflow = {
         "format": "dinkster-workflow",
         "formatVersion": 1,
-        "graphs": {"root": {"nodes": {"n": {"type": "test.entries", "values": values}}}},
+        "graphs": {"root": {"nodes": {"n": {"id": "n", "type": "test.entries", "values": values}}}},
     }
 
     async def scenario() -> None:
@@ -2603,6 +2603,94 @@ def test_session_ops_judge_each_described_entry_by_its_own_limits() -> None:
                 }
                 response = await client.post(ops, json=op)
                 assert response.status == expected, (key, await response.text())
+
+    run_scenario(scenario())
+
+
+def test_node_shapes_are_judged_as_the_editor_loads_them() -> None:
+    from dinkster_server.workflow_facts import node_shape_refusal
+
+    cases = json.loads(
+        (Path(__file__).parent / "fixtures" / "workflow-node-shapes.json").read_text()
+    )["cases"]
+    for case in cases:
+        document = {"graphs": {"g0": {"nodes": {case["key"]: case["node"]}}}}
+        refusal = node_shape_refusal(None, document)
+        assert (refusal is None) == case["accepted"], (case["name"], refusal)
+    for document in ({}, {"graphs": 5}, {"graphs": {"g0": 5}}, {"graphs": {"g0": {}}}):
+        assert node_shape_refusal(None, document) is not None, document
+    # Only the nodes a write changes are judged.
+    bad = {"id": "bad"}
+    before = {
+        "graphs": {"g0": {"nodes": {"bad": bad, "n": {"id": "n", "type": "t", "values": {}}}}}
+    }
+    after = {"graphs": {"g0": {"nodes": {"bad": bad, "n": {"id": "n", "type": "u", "values": {}}}}}}
+    assert node_shape_refusal(before, after) is None
+    assert node_shape_refusal(None, after) is not None
+
+
+def test_sessions_refuse_a_node_the_editor_would_refuse_at_creation_and_in_ops() -> None:
+    from dinkster.serve import _add_collaboration_routes
+
+    def workflow(node: dict[str, object]) -> dict[str, object]:
+        return {
+            "format": "dinkster-workflow",
+            "formatVersion": 1,
+            "graphs": {"root": {"nodes": {"n": node}}},
+        }
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS)
+        assert _add_collaboration_routes(app, None)
+        async with TestClient(TestServer(app)) as client:
+            typeless = await client.post(
+                "/api/sessions",
+                json={
+                    "scope": "local",
+                    "documentId": "w",
+                    "snapshot": workflow({"id": "n", "values": {}}),
+                },
+            )
+            assert typeless.status == 422, await typeless.text()
+            body = await typeless.json()
+            assert body["error"] == "node-shape-invalid"
+            assert body["problems"] == [
+                {
+                    "graph": "root",
+                    "node": "n",
+                    "field": "type",
+                    "message": "expected a non-empty string",
+                }
+            ]
+            created = await client.post(
+                "/api/sessions",
+                json={
+                    "scope": "local",
+                    "documentId": "w",
+                    "snapshot": workflow({"id": "n", "type": "t", "values": {}}),
+                },
+            )
+            assert created.status == 201, await created.text()
+            path = f"/api/sessions/{(await created.json())['sessionId']}"
+            op = {
+                "protocolVersion": 1,
+                "opId": "typeless",
+                "actorId": "a1",
+                "baseRevision": 0,
+                "patch": [
+                    {
+                        "op": "add",
+                        "path": ["graphs", "root", "nodes", "m"],
+                        "value": {"id": "m", "values": {}},
+                    }
+                ],
+            }
+            refused = await client.post(path + "/ops", json=op)
+            assert refused.status == 422, await refused.text()
+            assert (await refused.json())["error"] == "node-shape-invalid"
+            op["opId"] = "typed"
+            op["patch"][0]["value"] = {"id": "m", "type": "t", "values": {}}
+            assert (await client.post(path + "/ops", json=op)).status == 200
 
     run_scenario(scenario())
 

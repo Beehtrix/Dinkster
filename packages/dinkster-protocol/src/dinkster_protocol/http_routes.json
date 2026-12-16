@@ -140,20 +140,6 @@
     {
       "listener": "engine",
       "area": "collab",
-      "name": "putSnapshot",
-      "method": "PUT",
-      "path": "/api/sessions/{sessionId}/snapshot",
-      "params": [
-        "sessionId"
-      ],
-      "audience": [
-        "frontend"
-      ],
-      "capability": "sessions:write"
-    },
-    {
-      "listener": "engine",
-      "area": "collab",
       "name": "renameSession",
       "method": "PUT",
       "path": "/api/sessions/{sessionId}/title",

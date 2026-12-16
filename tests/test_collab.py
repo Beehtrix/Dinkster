@@ -28,10 +28,12 @@ from dinkster_collab import (
     UnknownSessionError,
     add_session_routes,
 )
+from dinkster_collab.sessions import FOLD_AT, RETAINED_TAIL
 
 from tests.async_scenarios import run_scenario
 
-REPLACE = [{"op": "replace", "path": ["meta", "title"], "value": "new"}]
+# A root replace applies to any document a test opens with.
+REPLACE = [{"op": "replace", "path": [], "value": {"meta": {"title": "new"}}}]
 
 
 # -- patch shape validation ----------------------------------------------------
@@ -143,24 +145,49 @@ def test_session_lifecycle_over_http() -> None:
             assert [op["opId"] for op in page["ops"]] == ["a", "b"]
             assert page["revision"] == 2
 
-            # Checkpoint prunes; stale cursors are told to resync.
-            resp = await client.put(
-                f"/api/sessions/{sid}/snapshot", json={"revision": 2, "document": {"v": 2}}
+            # A patch that does not apply to the session's document is refused.
+            resp = await client.post(
+                f"/api/sessions/{sid}/ops",
+                json=op_body("c", 2, patch=[{"op": "remove", "path": ["missing"]}]),
             )
-            assert (await resp.json())["snapshotRevision"] == 2
-            resp = await client.get(f"/api/sessions/{sid}/ops?after=0")
-            assert resp.status == 410
-            assert (await resp.json()) == {
-                "error": "resync-required",
-                "message": ANY,
-                "snapshotRevision": 2,
-            }
-            snap = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
-            assert snap == {"revision": 2, "document": {"v": 2}}
+            assert resp.status == 409
+            assert await resp.json() == {"error": "patch-conflict", "message": ANY}
 
             # Close: descriptor 404s afterwards.
             assert (await client.delete(f"/api/sessions/{sid}")).status == 200
             assert (await client.get(f"/api/sessions/{sid}")).status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_a_cursor_behind_the_fold_is_told_to_resync_from_the_server_snapshot() -> None:
+    async def scenario() -> None:
+        service = SessionService()
+        sid = service.create(scope="local", document_id="d", snapshot={"n": 0}).session_id
+        for revision in range(FOLD_AT + 1):
+            service.append(
+                sid,
+                op_id=f"o{revision}",
+                actor_id="u1",
+                base_revision=revision,
+                patch=[{"op": "replace", "path": ["n"], "value": revision + 1}],
+            )
+        folded = FOLD_AT + 1 - RETAINED_TAIL
+        client = await make_client(service)
+        try:
+            resp = await client.get(f"/api/sessions/{sid}/ops?after={folded - 1}")
+            assert resp.status == 410
+            assert await resp.json() == {
+                "error": "resync-required",
+                "message": ANY,
+                "snapshotRevision": folded,
+            }
+            snap = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
+            assert snap == {"revision": folded, "document": {"n": folded}}
+            page = await (await client.get(f"/api/sessions/{sid}/ops?after={folded}")).json()
+            assert len(page["ops"]) == RETAINED_TAIL
         finally:
             await client.close()
 
@@ -469,105 +496,46 @@ def test_numeric_correction_provenance_reaches_peers_and_survives_restart(tmp_pa
     run_scenario(scenario())
 
 
-def test_session_kind_and_snapshot_validation_over_http() -> None:
-    def validator(document_kind: str, document_id: str, snapshot: object) -> str | None:
-        if document_kind == "workflow" and snapshot != {"lineage": document_id}:
-            return "invalid workflow snapshot"
-        return None
-
-    async def scenario() -> None:
-        service = SessionService(snapshot_validator=validator)
-        client = await make_client(service)
-        try:
-            invalid_kind = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "other",
-                    "snapshot": {},
-                },
-            )
-            assert invalid_kind.status == 400
-            invalid = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "workflow",
-                    "snapshot": {},
-                },
-            )
-            assert invalid.status == 400
-            created = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "workflow",
-                    "snapshot": {"lineage": "workflow-one"},
-                },
-            )
-            assert created.status == 201
-            descriptor = await created.json()
-            assert descriptor["documentKind"] == "workflow"
-            session_id = descriptor["sessionId"]
-            assert (
-                await client.post(f"/api/sessions/{session_id}/ops", json=op_body("a", 0))
-            ).status == 200
-            rejected = await client.put(
-                f"/api/sessions/{session_id}/snapshot",
-                json={"revision": 1, "document": {}},
-            )
-            assert rejected.status == 400
-            assert (await rejected.json())["error"] == "document-invalid"
-            snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
-            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "workflow-one"}}
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
-
-
-def test_checkpoint_cannot_store_a_value_the_write_check_refuses_an_op() -> None:
-    class AtMostTen:
+def test_the_write_check_judges_the_opening_document_and_each_op_alike() -> None:
+    class NeedsLineage:
         def remembers(self, document_kind: str, path: Any, value: object) -> bool:
             return False
 
         def refusal(
             self, document_kind: str, before: Any, after: Any, held: Any
         ) -> dict[str, object] | None:
-            if after["n"] != before["n"] and after["n"] > 10:
-                return {"error": "value-outside-limits"}
+            if not isinstance(after, dict) or "lineage" not in after:
+                return {"error": "lineage-required", "message": "a workflow needs a lineage"}
             return None
 
     async def scenario() -> None:
-        client = await make_client(SessionService(write_check=AtMostTen()))
+        client = await make_client(SessionService(write_check=NeedsLineage()))
         try:
-            created = await client.post(
+            invalid_kind = await client.post(
                 "/api/sessions",
-                json={"scope": "local", "documentId": "w", "snapshot": {"n": 1}},
+                json={"scope": "local", "documentId": "w", "documentKind": "other", "snapshot": {}},
             )
-            session_id = (await created.json())["sessionId"]
-            path = ["n"]
+            assert invalid_kind.status == 400
             refused = await client.post(
-                f"/api/sessions/{session_id}/ops",
-                json=op_body("big", 0, patch=[{"op": "replace", "path": path, "value": 999}]),
+                "/api/sessions", json={"scope": "local", "documentId": "w", "snapshot": {}}
             )
             assert refused.status == 422
-            accepted = await client.post(
-                f"/api/sessions/{session_id}/ops",
-                json=op_body("small", 0, patch=[{"op": "replace", "path": path, "value": 5}]),
+            assert await refused.json() == {
+                "error": "lineage-required",
+                "message": "a workflow needs a lineage",
+            }
+            created = await client.post(
+                "/api/sessions",
+                json={"scope": "local", "documentId": "w", "snapshot": {"lineage": "w"}},
             )
-            assert accepted.status == 200
-            checkpoint = await client.put(
-                f"/api/sessions/{session_id}/snapshot",
-                json={"revision": 1, "document": {"n": 999}},
-            )
-            assert checkpoint.status == 422
-            assert await checkpoint.json() == {"error": "value-outside-limits", "message": ANY}
+            assert created.status == 201
+            session_id = (await created.json())["sessionId"]
+            dropped = op_body("drop", 0, patch=[{"op": "remove", "path": ["lineage"]}])
+            refused = await client.post(f"/api/sessions/{session_id}/ops", json=dropped)
+            assert refused.status == 422
+            assert (await refused.json())["error"] == "lineage-required"
             snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
-            assert await snapshot.json() == {"revision": 0, "document": {"n": 1}}
+            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "w"}}
         finally:
             await client.close()
 
@@ -697,11 +665,6 @@ def test_acl_routes_enforce_roles_and_guard_the_last_owner() -> None:
 
             refusals = (
                 await client.post(f"/api/sessions/{sid}/ops", json=op_body("no", 0), headers=bob),
-                await client.put(
-                    f"/api/sessions/{sid}/snapshot",
-                    json={"revision": 0, "document": None},
-                    headers=bob,
-                ),
                 await client.delete(f"/api/sessions/{sid}", headers=bob),
                 await client.get(f"/api/sessions/{sid}/acl", headers=bob),
                 await client.put(f"/api/sessions/{sid}/acl", json=policy, headers=bob),

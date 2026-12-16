@@ -8,7 +8,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
 
 - POST   /api/sessions                    open a session:
                                           {scope, documentId, documentKind?, snapshot, title?}
-                                          -> 201 session descriptor
+                                          -> 201 session descriptor; 422
+                                          with the host's refusal when its
+                                          write check refuses the document
 - GET    /api/sessions?scope=             list one scope's sessions
 - GET    /api/sessions/{sessionId}        session descriptor; 404 gone
 - PUT    /api/sessions/{sessionId}/title  replace {title}, editor required;
@@ -46,8 +48,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           first binds it, and another
                                           principal receives 409
                                           actor-principal-mismatch;
-                                          409 snapshot-required at the
-                                          retention cap; 422 with the
+                                          409 patch-conflict when the patch
+                                          does not apply to the session's
+                                          document; 422 with the
                                           host's refusal when its write
                                           check refuses the op; 406 on an
                                           unsupported protocolVersion;
@@ -62,15 +65,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           {snapshotRevision} when N
                                           predates the retained log
 - GET    /api/sessions/{sessionId}/snapshot
-                                          {revision, document} checkpoint
-- PUT    /api/sessions/{sessionId}/snapshot
-                                          install a client-materialized
-                                          checkpoint {revision, document};
-                                          prunes covered ops; 409 when
-                                          the revision does not advance
-                                          the checkpoint or is ahead of
-                                          the session; 400 when kind
-                                          validation refuses the document
+                                          {revision, document}: the
+                                          document the server folded its
+                                          older ops into
 - GET    /api/sessions/{sessionId}/events WebSocket: session descriptor
                                           on connect, then every ordered
                                           op ("op" envelopes) live;
@@ -92,7 +89,7 @@ presence, never an ingestion path, so ordering has exactly one door.
 When mounted on an authenticated host, route-layer checks bind every
 session operation to the session's scope. The standalone package keeps
 its implicit local-superuser posture. Session ACL refusals are 403
-{"error": "session-role"}; operations and snapshots require editor,
+{"error": "session-role"}; operations and titles require editor,
 reads and event sockets require viewer, and close/ACL management require
 owner. Legacy persisted sessions without an owner retain open editor
 access, can be closed by editors, expose their ACL, and refuse ACL
@@ -127,14 +124,13 @@ from .sessions import (
     ActorPrincipalMismatchError,
     DocumentSession,
     InvalidNumericCorrectionsError,
-    InvalidSnapshotError,
     NoSessionOwnerError,
     OpContentMismatchError,
+    PatchConflictError,
     ResyncRequiredError,
     SessionOp,
     SessionRoleError,
     SessionService,
-    SnapshotRequiredError,
     StaleBaseError,
     UnknownSessionError,
     WriteCheck,
@@ -582,6 +578,8 @@ async def create_session(request: web.Request, *, body: JsonBody) -> web.Respons
             admission_check=_admission_check(request),
             title=fields.get("title"),
         )
+    except WriteRefusedError as exc:
+        raise _write_refused(exc) from exc
     except ValueError as exc:
         raise invalid_request(str(exc)) from exc
     return web.json_response(_session_wire(session, request), status=201)
@@ -745,10 +743,6 @@ def _write_refused(exc: WriteRefusedError) -> EndpointError:
     return EndpointError(422, str(code), str(message), **fields)
 
 
-def _document_invalid(exc: InvalidSnapshotError) -> EndpointError:
-    return EndpointError(400, "document-invalid", str(exc))
-
-
 # The op envelope carries a JSON patch, so the handler decodes it.
 @routes.post(
     "/api/sessions/{sessionId}/ops",
@@ -827,15 +821,9 @@ async def append_op(request: web.Request, *, params: SessionParams, body: JsonBo
         ) from exc
     except WriteRefusedError as exc:
         raise _write_refused(exc) from exc
-    except InvalidSnapshotError as exc:
-        raise _document_invalid(exc) from exc
-    except SnapshotRequiredError as exc:
+    except PatchConflictError as exc:
         raise EndpointError(
-            409,
-            "snapshot-required",
-            "the op log is full; post a checkpoint first",
-            revision=exc.revision,
-            snapshotRevision=exc.snapshot_revision,
+            409, "patch-conflict", f"the patch does not apply to the session's document: {exc}"
         ) from exc
     wire = _op_wire(session.session_id, op)
     if replayed:
@@ -899,45 +887,6 @@ async def ops_after(
 async def get_snapshot(request: web.Request, *, params: SessionParams) -> web.Response:
     session = _get_session(request, params, "sessions:read", "viewer")
     return web.json_response({"revision": session.snapshot_revision, "document": session.snapshot})
-
-
-# The checkpoint carries the whole document, so the handler decodes it.
-@routes.put(
-    "/api/sessions/{sessionId}/snapshot",
-    audience={"frontend"},
-    capability="sessions:write",
-    params=SessionParams,
-    body=JsonBody,
-)
-async def put_snapshot(
-    request: web.Request, *, params: SessionParams, body: JsonBody
-) -> web.Response:
-    service = request.app[SESSIONS_KEY]
-    session = _get_session(request, params, "sessions:write", "editor")
-    checkpoint = _object(body)
-    revision = checkpoint.get("revision")
-    if not isinstance(revision, int) or isinstance(revision, bool):
-        raise invalid_request("'revision' must be an integer")
-    if "document" not in checkpoint:
-        raise invalid_request("'document' is required (the materialized state)")
-    try:
-        service.checkpoint(
-            session.session_id,
-            revision=revision,
-            document=checkpoint["document"],
-            principal_id=_principal(request).principal_id,
-            admission_check=_admission_check(request),
-        )
-    except WriteRefusedError as exc:
-        raise _write_refused(exc) from exc
-    except InvalidSnapshotError as exc:
-        raise _document_invalid(exc) from exc
-    except ValueError as exc:
-        raise EndpointError(409, "snapshot-invalid", str(exc)) from exc
-    session = service.get(session.session_id)
-    return web.json_response(
-        {"snapshotRevision": session.snapshot_revision, "revision": session.revision}
-    )
 
 
 @routes.get(
@@ -1223,16 +1172,13 @@ def install_session_extension(
     database: Path | None,
     principal_for: Callable[[web.Request], ScopePrincipal],
     resolve_scope: Callable[[Any, str, object | None], str],
-    snapshot_validator: Callable[[str, str, object], str | None] | None = None,
     write_check: WriteCheck | None = None,
     document_admission: Callable[[web.Request, str, str, object], None] | None = None,
 ) -> None:
     """Install collaboration state, routes, and persistence cleanup on a host app."""
     store = SessionStore(database) if database is not None else None
     try:
-        service = SessionService(
-            store=store, snapshot_validator=snapshot_validator, write_check=write_check
-        )
+        service = SessionService(store=store, write_check=write_check)
         add_session_routes(
             app,
             service,

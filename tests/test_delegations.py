@@ -526,7 +526,7 @@ def test_store_failure_does_not_advance_memory(
     service = SessionService(store=store)
     sid = service.create(scope="local", document_id="d", snapshot={}).session_id
 
-    def fail(*args: object) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(store, "append_op", fail)

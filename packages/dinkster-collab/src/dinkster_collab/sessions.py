@@ -3,24 +3,21 @@
 A session is a server-authoritative, append-only log of forward JSON
 patches over one document. The server orders operations with contiguous
 revisions and optimistic concurrency on baseRevision, makes operations
-replayable after a revision cursor, and keeps one snapshot checkpoint so
-the log stays bounded. Clients materialize documents and retain inverse
-patches for undo. Presence is an ephemeral relay in the routes layer and
-never touches this module.
+replayable after a revision cursor, and folds old operations into its own
+snapshot so the log stays bounded. The service keeps each session's current
+document by applying ops exactly as clients do; an op that does not apply
+to it is refused. Clients materialize documents and retain inverse patches
+for undo. Presence is an ephemeral relay in the routes layer and never
+touches this module.
 
-Write checks: with a ``write_check``, the service keeps each session's
-current document by applying ops exactly as clients do, and shows the
-check the document before and after each new op, and the document at a
-checkpoint's revision beside the checkpoint. A refused op is not
-ordered and a refused checkpoint is not installed. An op that does not
-apply to the current document cannot be judged; it is ordered as before,
-and no client can apply it either. The
-service also remembers every value each path the check names has held in
+Write checks: with a ``write_check``, the service shows the check the
+document before and after each new op, and the document a session opens
+with. A refused op is not ordered and a refused document opens no session.
+The service also remembers every value each path the check names has held in
 the session, starting with the document the session opened with, so the
 check can accept a value being put back, such as by an undo. An optional
 per-operation admission check judges the materialized document before
-creation, append, or checkpoint changes state. With admission enabled,
-an op that cannot materialize is refused rather than ordered unchecked.
+creation or append changes state.
 
 Concurrency contract (v1, protocolVersion 1): an op names the revision
 it was built on (baseRevision). If that is no longer the head, the
@@ -32,12 +29,12 @@ contract later without a new surface.
 Idempotency: opId is globally unique per client op. Replaying a
 retained opId returns the already-assigned envelope instead of
 appending twice. The idempotency window equals the retention window:
-ops pruned by a snapshot checkpoint forget their opIds too.
+ops folded into the snapshot forget their opIds too, and since acceptance
+is exact-base, a retry of a folded op always has a stale base.
 
-Bounds: a session retains at most ``max_retained_ops`` un-checkpointed
-ops. At the cap, appends are refused with snapshot-required until a
-client posts a checkpoint - backpressure toward the documented duty,
-never silent unbounded growth.
+Bounds: once more than ``FOLD_AT`` ops are retained, the append that
+crosses it folds all but the newest ``RETAINED_TAIL`` into the snapshot,
+in the same store transaction.
 
 Execution never consumes live session state: jobs are submitted from
 immutable document snapshots (the /api/jobs contract), and nothing in
@@ -60,6 +57,11 @@ if TYPE_CHECKING:
     from .store import SessionStore
 
 PROTOCOL_VERSION = 1
+# A client more than RETAINED_TAIL ops behind loads the snapshot (one document)
+# instead of catching up op by op; a fold rewrites the snapshot once per
+# FOLD_AT - RETAINED_TAIL + 1 ops.
+FOLD_AT = 256
+RETAINED_TAIL = 128
 DOCUMENT_KINDS = ("workflow",)
 MAX_SESSION_TITLE = 200
 
@@ -113,15 +115,6 @@ class StaleBaseError(Exception):
         self.revision = revision
 
 
-class SnapshotRequiredError(Exception):
-    """Retention cap hit: a checkpoint must land before more ops can."""
-
-    def __init__(self, revision: int, snapshot_revision: int) -> None:
-        super().__init__("retained-op cap reached; checkpoint a snapshot before appending")
-        self.revision = revision
-        self.snapshot_revision = snapshot_revision
-
-
 class ResyncRequiredError(Exception):
     """The requested cursor predates the retained log: refetch the snapshot."""
 
@@ -146,10 +139,6 @@ class SessionRoleError(Exception):
 
 class NoSessionOwnerError(Exception):
     """A legacy session without an owner cannot have its ACL replaced."""
-
-
-class InvalidSnapshotError(ValueError):
-    """The document-kind validator refused a session snapshot."""
 
 
 class InvalidNumericCorrectionsError(ValueError):
@@ -233,6 +222,7 @@ class WriteCheck(Protocol):
     ) -> Mapping[str, object] | None:
         """The JSON answer refusing a write, or None to accept it.
 
+        ``before`` is None for the document a session opens with.
         ``held(path, value)`` tells whether a remembered path held ``value``
         earlier in the session."""
         ...
@@ -247,7 +237,7 @@ class WriteRefusedError(Exception):
 
 
 class PatchConflictError(ValueError):
-    """A patch does not apply to the document."""
+    """A patch does not apply to the document; an op carrying it is refused."""
 
 
 def apply_patch(document: object, patch: Sequence[Mapping[str, Any]]) -> object:
@@ -370,8 +360,8 @@ class DocumentSession:
     scope: str
     document_id: str
     snapshot: object
-    """Client-materialized document at ``snapshot_revision``. Ops are never
-    applied to it; checkpoints replace it wholesale."""
+    """The document at ``snapshot_revision``. Ops are never applied to it in
+    place; a fold replaces it with the document the ops built."""
     snapshot_revision: int = 0
     created_at: float = field(default_factory=time.time)
     ops: list[SessionOp] = field(default_factory=lambda: [])
@@ -390,36 +380,31 @@ class DocumentSession:
         return self.ops[-1].revision if self.ops else self.snapshot_revision
 
 
+def _copy(session: DocumentSession) -> DocumentSession:
+    """A caller's copy of ``session``. Documents are never changed in place and
+    held values only grow, so the copy shares them: copying a large document
+    on every request would hold the event loop for each one."""
+    return deepcopy(
+        session, {id(session.snapshot): session.snapshot, id(session.held): session.held}
+    )
+
+
 class SessionService:
     """Session ordering, idempotent append, catch-up reads, and snapshot
-    checkpoints. Single-threaded by construction (event-loop discipline,
-    like the job queue) - no locks needed."""
+    folds. Single-threaded by construction (event-loop discipline, like
+    the job queue) - no locks needed."""
 
     def __init__(
         self,
         *,
-        max_retained_ops: int = 4096,
         store: SessionStore | None = None,
-        snapshot_validator: Callable[[str, str, object], str | None] | None = None,
         write_check: WriteCheck | None = None,
     ) -> None:
-        if max_retained_ops < 1:
-            raise ValueError("max_retained_ops must be >= 1")
-        self._max_retained_ops = max_retained_ops
         self._store = store
-        self._snapshot_validator = snapshot_validator
         self._write_check = write_check
         self._documents: dict[str, tuple[int, object]] = {}
         loaded = store.load_all() if store is not None else []
         self._sessions = {session.session_id: session for session in loaded}
-
-    def _validated_snapshot(self, document_kind: str, document_id: str, snapshot: object) -> object:
-        normalized = _normalize_json(snapshot, "snapshot")
-        if self._snapshot_validator is not None:
-            problem = self._snapshot_validator(document_kind, document_id, normalized)
-            if problem is not None:
-                raise InvalidSnapshotError(problem)
-        return normalized
 
     def create(
         self,
@@ -438,18 +423,24 @@ class SessionService:
             session_id=new_session_id(),
             scope=scope,
             document_id=document_id,
-            snapshot=self._validated_snapshot(document_kind, document_id, snapshot),
+            snapshot=_normalize_json(snapshot, "snapshot"),
             document_kind=document_kind,
             acl={principal_id: "owner"},
             title=validate_title(title) if title is not None else None,
         )
+        self._remember(session, session.snapshot, [()])
+        if self._write_check is not None:
+            refusal = self._write_check.refusal(
+                document_kind, None, session.snapshot, self._held(session)
+            )
+            if refusal is not None:
+                raise WriteRefusedError(refusal)
         if admission_check is not None:
             admission_check(scope, document_kind, session.snapshot)
-        self._remember(session, session.snapshot, [()])
         self._sessions[session.session_id] = session
         if self._store is not None:
             self._store.put_session(session)
-        return deepcopy(session)
+        return _copy(session)
 
     def _document(self, session: DocumentSession, revision: int | None = None) -> object:
         """The document at a retained revision, or the session head by default."""
@@ -465,6 +456,7 @@ class SessionService:
             try:
                 document = apply_patch(document, op.patch)
             except PatchConflictError:
+                # Ordered before such ops were refused; clients skipped it too.
                 continue
             self._remember(session, document, [tuple(entry["path"]) for entry in op.patch])
         if revision == session.revision:
@@ -527,10 +519,10 @@ class SessionService:
         return session
 
     def get(self, session_id: str) -> DocumentSession:
-        return deepcopy(self._get_authoritative(session_id))
+        return _copy(self._get_authoritative(session_id))
 
     def sessions(self, scope: str | None = None) -> list[DocumentSession]:
-        return [deepcopy(s) for s in self._sessions.values() if scope is None or s.scope == scope]
+        return [_copy(s) for s in self._sessions.values() if scope is None or s.scope == scope]
 
     def rename(
         self, session_id: str, title: str, *, principal_id: str = "local"
@@ -541,7 +533,7 @@ class SessionService:
         if self._store is not None:
             self._store.rename(session_id, title)
         session.title = title
-        return deepcopy(session)
+        return _copy(session)
 
     def role_for(self, session_id: str, principal_id: str) -> str:
         session = self._get_authoritative(session_id)
@@ -581,7 +573,7 @@ class SessionService:
             self._store.replace_acl(session_id, default_role, normalized_entries)
         session.default_role = default_role
         session.acl = normalized_entries
-        return deepcopy(session)
+        return _copy(session)
 
     def close(self, session_id: str, *, principal_id: str = "local") -> DocumentSession:
         session = self._get_authoritative(session_id)
@@ -605,7 +597,7 @@ class SessionService:
         self._documents.pop(session_id, None)
         if self._store is not None:
             self._store.delete_session(session_id)
-        return deepcopy(session)
+        return _copy(session)
 
     def append(
         self,
@@ -644,43 +636,31 @@ class SessionService:
         self.check_actor_principal(session_id, actor_id, principal_id)
         if base_revision != session.revision:
             raise StaleBaseError(session.revision)
-        if len(session.ops) >= self._max_retained_ops:
-            raise SnapshotRequiredError(session.revision, session.snapshot_revision)
-        document: object | None = None
-        if admission_check is not None or self._write_check is not None or corrections:
-            document = self._document(session)
-            try:
-                after = apply_patch(document, normalized_patch)
-            except PatchConflictError as exc:
-                if corrections:
-                    raise InvalidNumericCorrectionsError(str(exc)) from exc
-                if admission_check is not None:
-                    raise InvalidSnapshotError(str(exc)) from exc
-            else:
-                for correction in corrections:
-                    before_number = _correction_number(document, correction["owner"])
-                    after_number = _correction_number(after, correction["owner"])
-                    if (
-                        session.document_kind != "workflow"
-                        or isinstance(before_number, bool)
-                        or not isinstance(before_number, (int, float))
-                        or isinstance(after_number, bool)
-                        or not isinstance(after_number, (int, float))
-                        or before_number == after_number
-                    ):
-                        raise InvalidNumericCorrectionsError(
-                            "correction owner must identify a changed numeric stored workflow value"
-                        )
-                if self._write_check is not None:
-                    refusal = self._write_check.refusal(
-                        session.document_kind, document, after, self._held(session)
-                    )
-                    if refusal is not None:
-                        raise WriteRefusedError(refusal)
-                if admission_check is not None:
-                    admission_check(session.scope, session.document_kind, after)
-                document = after
-                self._remember(session, after, [tuple(entry["path"]) for entry in normalized_patch])
+        document = self._document(session)
+        after = apply_patch(document, normalized_patch)
+        for correction in corrections:
+            before_number = _correction_number(document, correction["owner"])
+            after_number = _correction_number(after, correction["owner"])
+            if (
+                session.document_kind != "workflow"
+                or isinstance(before_number, bool)
+                or not isinstance(before_number, (int, float))
+                or isinstance(after_number, bool)
+                or not isinstance(after_number, (int, float))
+                or before_number == after_number
+            ):
+                raise InvalidNumericCorrectionsError(
+                    "correction owner must identify a changed numeric stored workflow value"
+                )
+        if self._write_check is not None:
+            refusal = self._write_check.refusal(
+                session.document_kind, document, after, self._held(session)
+            )
+            if refusal is not None:
+                raise WriteRefusedError(refusal)
+        if admission_check is not None:
+            admission_check(session.scope, session.document_kind, after)
+        self._remember(session, after, [tuple(entry["path"]) for entry in normalized_patch])
         op = SessionOp(
             op_id=op_id,
             actor_id=actor_id,
@@ -692,13 +672,26 @@ class SessionService:
             actor_kind=actor_kind,
             numeric_corrections=corrections,
         )
+        fold: tuple[int, object] | None = None
+        if len(session.ops) + 1 > FOLD_AT:
+            revision = op.revision - RETAINED_TAIL
+            fold = (revision, self._document(session, revision))
         if self._store is not None:
-            self._store.append_op(session_id, op, principal_id)
+            self._store.append_op(
+                session_id,
+                op,
+                principal_id,
+                fold=None if fold is None else (json.dumps(fold[1]), fold[0], session.held),
+            )
         session.ops.append(op)
         session.ops_by_id[op_id] = op
         session.actor_bindings.setdefault(actor_id, principal_id)
-        if admission_check is not None or self._write_check is not None or corrections:
-            self._documents[session_id] = (op.revision, document)
+        self._documents[session_id] = (op.revision, after)
+        if fold is not None:
+            session.snapshot_revision, session.snapshot = fold
+            for pruned in session.ops[: len(session.ops) - RETAINED_TAIL]:
+                del session.ops_by_id[pruned.op_id]
+            del session.ops[: len(session.ops) - RETAINED_TAIL]
         return deepcopy(op), False
 
     def bind_actor(self, session_id: str, actor_id: str, principal_id: str) -> None:
@@ -731,60 +724,9 @@ class SessionService:
     ) -> list[SessionOp]:
         """Catch-up read: every retained op with revision > after, in
         order. A cursor older than the snapshot cannot be served (those
-        ops are pruned) - the client must resync from the snapshot."""
+        ops are folded) - the client must resync from the snapshot."""
         session = self._get_authoritative(session_id)
         self.require_role(session_id, principal_id, "viewer")
         if after < session.snapshot_revision:
             raise ResyncRequiredError(session.snapshot_revision)
         return [deepcopy(op) for op in session.ops if op.revision > after]
-
-    def checkpoint(
-        self,
-        session_id: str,
-        *,
-        revision: int,
-        document: object,
-        principal_id: str = "local",
-        admission_check: Callable[[str, str, object], None] | None = None,
-    ) -> DocumentSession:
-        """Install a client-materialized snapshot at ``revision`` and
-        prune the ops it covers. The revision must name a state the
-        session actually reached and advance the existing checkpoint."""
-        session = self._get_authoritative(session_id)
-        self.require_role(session_id, principal_id, "editor")
-        if revision <= session.snapshot_revision:
-            raise ValueError(
-                f"snapshot revision {revision} does not advance the"
-                f" checkpoint (already at {session.snapshot_revision})"
-            )
-        if revision > session.revision:
-            raise ValueError(
-                f"snapshot revision {revision} is ahead of the session (at {session.revision})"
-            )
-        snapshot = self._validated_snapshot(session.document_kind, session.document_id, document)
-        if self._write_check is not None:
-            # A checkpoint replaces the document the ops built, so it may
-            # store no value that an op making the same change could not.
-            refusal = self._write_check.refusal(
-                session.document_kind,
-                self._document(session, revision),
-                snapshot,
-                self._held(session),
-            )
-            if refusal is not None:
-                raise WriteRefusedError(refusal)
-        if admission_check is not None:
-            admission_check(session.scope, session.document_kind, snapshot)
-        # Remember the values of the ops about to be pruned before they are gone.
-        self._document(session)
-        session.snapshot = snapshot
-        session.snapshot_revision = revision
-        self._documents.pop(session_id, None)
-        retained = [op for op in session.ops if op.revision > revision]
-        pruned = [op for op in session.ops if op.revision <= revision]
-        session.ops = retained
-        for op in pruned:
-            del session.ops_by_id[op.op_id]
-        if self._store is not None:
-            self._store.checkpoint(session_id, json.dumps(session.snapshot), revision, session.held)
-        return deepcopy(session)

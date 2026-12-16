@@ -166,7 +166,17 @@ class SessionStore:
                 (default_role, session_id),
             )
 
-    def append_op(self, session_id: str, op: SessionOp, principal_id: str) -> None:
+    def append_op(
+        self,
+        session_id: str,
+        op: SessionOp,
+        principal_id: str,
+        *,
+        fold: tuple[str, int, dict[str, set[str]]] | None = None,
+    ) -> None:
+        """Store one op; with ``fold`` (snapshot JSON, its revision, held
+        values), replace the snapshot and drop the ops it covers in the same
+        transaction."""
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO actors (session_id, actor_id, principal_id) VALUES (?, ?, ?)"
@@ -191,30 +201,23 @@ class SessionStore:
                     json.dumps(op.numeric_corrections),
                 ),
             )
+            if fold is not None:
+                snapshot, revision, held = fold
+                self._conn.execute(
+                    "UPDATE sessions SET snapshot = ?, snapshot_revision = ?, held = ?"
+                    " WHERE session_id = ?",
+                    (snapshot, revision, _held_json(held), session_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM ops WHERE session_id = ? AND revision <= ?",
+                    (session_id, revision),
+                )
 
     def put_actor(self, session_id: str, actor_id: str, principal_id: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO actors (session_id, actor_id, principal_id) VALUES (?, ?, ?)",
                 (session_id, actor_id, principal_id),
-            )
-
-    def checkpoint(
-        self,
-        session_id: str,
-        snapshot_json_text: str,
-        snapshot_revision: int,
-        held: dict[str, set[str]],
-    ) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE sessions SET snapshot = ?, snapshot_revision = ?, held = ?"
-                " WHERE session_id = ?",
-                (snapshot_json_text, snapshot_revision, _held_json(held), session_id),
-            )
-            self._conn.execute(
-                "DELETE FROM ops WHERE session_id = ? AND revision <= ?",
-                (session_id, snapshot_revision),
             )
 
     def delete_session(self, session_id: str) -> None:

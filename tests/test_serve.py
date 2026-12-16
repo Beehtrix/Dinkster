@@ -1443,7 +1443,15 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                     if session_id is None:
                         async with client.post(
                             base + "/api/sessions",
-                            json={"scope": "local", "documentId": "one", "snapshot": {"v": 7}},
+                            json={
+                                "scope": "local",
+                                "documentId": "one",
+                                "snapshot": {
+                                    "format": "dinkster-workflow",
+                                    "formatVersion": 1,
+                                    "graphs": {},
+                                },
+                            },
                         ) as response:
                             assert response.status == 201, await response.text()
                             session_id = (await response.json())["sessionId"]
@@ -1977,7 +1985,15 @@ runpy.run_module("dinkster_library", run_name="__main__")
                 aiohttp.ClientSession() as session,
                 session.post(
                     f"http://127.0.0.1:{first_port}/api/sessions",
-                    json={"scope": "local", "documentId": "open-before-peer", "snapshot": {"v": 7}},
+                    json={
+                        "scope": "local",
+                        "documentId": "open-before-peer",
+                        "snapshot": {
+                            "format": "dinkster-workflow",
+                            "formatVersion": 1,
+                            "graphs": {},
+                        },
+                    },
                 ) as response,
             ):
                 assert response.status == 201, await response.text()
@@ -3756,6 +3772,7 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
                     "root": {
                         "nodes": {
                             "s": {
+                                "id": "s",
                                 "type": "limits.sampler",
                                 "values": {
                                     "steps": 12000,
@@ -3859,7 +3876,11 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
             pasted = {
                 "op": "add",
                 "path": ["graphs", "root", "nodes", "p"],
-                "value": {"type": "limits.sampler", "values": {"steps": 12000, "frames": 6}},
+                "value": {
+                    "id": "p",
+                    "type": "limits.sampler",
+                    "values": {"steps": 12000, "frames": 6},
+                },
             }
             status, refusal = await post([pasted])
             assert status == 422

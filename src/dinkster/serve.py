@@ -128,7 +128,11 @@ from dinkster_server import (
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
-from dinkster_server.workflow_facts import is_node_number, number_write_refusal
+from dinkster_server.workflow_facts import (
+    is_node_number,
+    node_shape_refusal,
+    number_write_refusal,
+)
 from dinkster_store.primitives import replace_file
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
@@ -206,7 +210,7 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             raise
         return False
 
-    class NumberLimits:
+    class WorkflowWrites:
         def remembers(self, document_kind: str, path: tuple[str | int, ...], value: object) -> bool:
             return document_kind == "workflow" and is_node_number(path, value)
 
@@ -219,7 +223,9 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         ) -> dict[str, object] | None:
             if document_kind != "workflow":
                 return None
-            return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
+            return node_shape_refusal(before, after) or number_write_refusal(
+                before, after, app[STATE_KEY].schemas, held
+            )
 
     def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
         if not isinstance(document, dict) or kind != "workflow":
@@ -274,7 +280,7 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         database=database,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
-        write_check=NumberLimits(),
+        write_check=WorkflowWrites(),
         document_admission=admit_document,
     )
     return True

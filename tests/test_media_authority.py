@@ -1951,6 +1951,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 "main": {
                     "nodes": {
                         "source": {
+                            "id": "source",
                             "type": "example",
                             "metadata": metadata,
                             "values": {"digest": metadata["digest"]},
@@ -2028,14 +2029,6 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 clean_op["patch"][0]["value"] = empty
                 clean = await client.post(path + "/ops", json=clean_op, headers=headers("b"))
                 assert clean.status == 200, await clean.text()
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 1, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == 404, await checkpoint.text()
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 0, "document": empty}
                 # Independently supplied bytes authorize the same reference in B, not A's identity.
                 upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
@@ -2048,30 +2041,20 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                         "DELETE FROM media_grants WHERE scope = ? AND digest = ?",
                         ("b", digest_bytes(data)),
                     )
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 2, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == 404, await checkpoint.text()
-                assert await checkpoint.json() == {
+                op["baseRevision"] = 2
+                op["opId"] = "revoked"
+                revoked = await client.post(path + "/ops", json=op, headers=headers("b"))
+                assert revoked.status == 404, await revoked.text()
+                assert await revoked.json() == {
                     "error": "not-found",
                     "message": "asset not held here",
                 }
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 0, "document": empty}
                 operations = await client.get(path + "/ops?after=0", headers=headers("b"))
                 assert [item["revision"] for item in (await operations.json())["ops"]] == [1, 2]
                 upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 2, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == 200, await checkpoint.text()
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 2, "document": document}
+                regranted = await client.post(path + "/ops", json=op, headers=headers("b"))
+                assert regranted.status == 200, await regranted.text()
         finally:
             await client.close()
 

@@ -23,10 +23,12 @@ on each write.
 
 Clients materialize documents and retain inverse patches locally. Submit undo
 as a new forward operation with a new opId and current baseRevision. Rebase
-and resubmit after a stale base; post a client-materialized checkpoint to free
-retained-log capacity. The server never transforms patches. A host write check
-can materialize workflow patches before ordering, retaining remembered values
-for undo.
+and resubmit after a stale base. The server never transforms patches; it applies
+each one to the session's document and refuses one that does not apply with
+409 `patch-conflict`. Once more than 256 operations are retained, the server
+folds all but the newest 128 into its own snapshot; a client whose cursor falls
+behind it gets 410 `resync-required` and loads `GET .../snapshot`. A host write
+check judges each patch before ordering, retaining remembered values for undo.
 Keep actor ids safe for document node ids and JavaScript cursor-map keys:
 `.` is graph addressing syntax and `__proto__` is unsafe as an object key.
 
@@ -67,7 +69,7 @@ must retain those display bounds independently of the server's operation caps.
 ## Architecture constraints
 
 Workflow documents use the server-ordered patch surface.
-Hosts validate complete snapshots at creation and checkpoint boundaries while commands stay client-side.
+Hosts judge the document a session opens with and every patch; commands stay client-side.
 Heavy media must not ride operations or presence: reference assets by content
 digest and transfer bytes out of band so the log stays small enough to retain,
 replay and persist.
