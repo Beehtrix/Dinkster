@@ -206,7 +206,7 @@ from .home_context import (
     installation_context,
     resolve_installation_root,
 )
-from .home_folders import handle_create_folder, handle_folders, handle_places
+from .home_folders import folder_controls
 from .home_frontend import (
     FrontendSource,
     archive_frontend_assets,
@@ -230,6 +230,8 @@ from .home_setup import (
     handle_start,
 )
 from .home_sources import destination_space, handle_git_refs
+from .routes.folders import FOLDER_CONTROLS_KEY
+from .routes.folders import routes as folder_routes
 from .routes.home import (
     HOME_CONTROLS_KEY,
     HomeControls,
@@ -237,6 +239,13 @@ from .routes.home import (
     ProjectInstallationBody,
 )
 from .routes.home import routes as home_routes
+from .routes.installations import (
+    INSTALLATION_CONTROLS_KEY,
+    InstallationControls,
+    InstallationName,
+    SpaceQuery,
+)
+from .routes.installations import routes as installation_routes
 from .routes.supervisor import RESTART_ENGINE_KEY, STATUS_KEY, engine_routes, status_routes
 from .security.origins import listener_origins
 from .supervisor import (
@@ -1762,7 +1771,21 @@ async def _open_project_folder(request: web.Request, identifier: str) -> web.Res
     return web.json_response({"folder": folder})
 
 
-async def _handle_installations(request: web.Request) -> web.Response:
+async def _known_root(request: web.Request, value: str) -> Path:
+    """The installation Home knows at ``value``, resolved as Home records it."""
+    try:
+        roots = await request.app[HOME_KEY].installations()
+    except ValueError as error:
+        raise EndpointError(503, "installations-unavailable", str(error)) from error
+    root = await asyncio.to_thread(resolve_installation_root, Path(value))
+    if root not in roots:
+        raise EndpointError(
+            404, "unknown-installation", "Dinkster does not know this installation."
+        )
+    return root
+
+
+async def _installations(request: web.Request) -> web.Response:
     from .environment_stores import installation_id, installation_name
 
     try:
@@ -1781,26 +1804,23 @@ async def _handle_installations(request: web.Request) -> web.Response:
                 }
             )
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
-        )
+        raise EndpointError(503, "installations-unavailable", str(error)) from error
     return web.json_response({"installations": rows})
 
 
-async def _handle_installation_name(request: web.Request) -> web.Response:
+async def _rename_installation(request: web.Request, body: InstallationName) -> web.Response:
     from .environment_stores import display_name, installation_name
 
-    root, fields = await _installation_fields(request, {"root", "name"})
+    root = await _known_root(request, body.root)
     try:
-        name = fields.get("name")
-        if not isinstance(name, str) or not display_name(name):
+        if not display_name(body.name):
             raise ValueError("Enter a name.")
     except ValueError as error:
-        return web.json_response({"error": "invalid-name", "message": str(error)}, status=400)
+        raise EndpointError(400, "invalid-name", str(error)) from error
     try:
-        saved = await asyncio.to_thread(installation_name, root, name=name)
+        saved = await asyncio.to_thread(installation_name, root, name=body.name)
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "name-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "name-unavailable", str(error)) from error
     return web.json_response({"root": str(root), "name": saved})
 
 
@@ -1891,25 +1911,20 @@ def installation_facts(root: Path) -> dict[str, object]:
     }
 
 
-async def _handle_installation_facts(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
-
+async def _installation_facts(request: web.Request, value: str) -> web.Response:
+    root = await _known_root(request, value)
     try:
         return web.json_response(await asyncio.to_thread(installation_facts, root))
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "facts-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "facts-unavailable", str(error)) from error
 
 
-async def _handle_installation_space(request: web.Request) -> web.Response:
+async def _installation_space(request: web.Request, query: SpaceQuery) -> web.Response:
     from .environment_space import space_report
 
-    if "destination" in request.query:
-        if set(request.query) != {"destination"}:
-            return web.json_response({"error": "invalid-fields"}, status=400)
-        return web.json_response(
-            await asyncio.to_thread(destination_space, request.query["destination"])
-        )
-    root, _ = await _installation_fields(request, {"root"})
+    if query.destination is not None:
+        return web.json_response(await asyncio.to_thread(destination_space, query.destination))
+    root = await _known_root(request, cast("str", query.root))
 
     def observe() -> object:
         context = installation_context(root)
@@ -1918,7 +1933,7 @@ async def _handle_installation_space(request: web.Request) -> web.Response:
     try:
         return web.json_response({"root": str(root), "space": await asyncio.to_thread(observe)})
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "space-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "space-unavailable", str(error)) from error
 
 
 def project_installation_roots(
@@ -2039,8 +2054,8 @@ def installation_project_usage(
     return {"root": str(root), "projects": count}
 
 
-async def _handle_installation_usage(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+async def _installation_usage(request: web.Request, value: str) -> web.Response:
+    root = await _known_root(request, value)
     try:
         home = request.app[HOME_KEY]
         known = await home.installations()
@@ -2051,11 +2066,9 @@ async def _handle_installation_usage(request: web.Request) -> web.Response:
             )
         )
     except LibraryError as error:
-        return web.json_response(
-            {"error": "usage-unavailable", "code": error.code, "message": str(error)}, status=503
-        )
+        raise EndpointError(503, error.code, str(error)) from error
     except (OSError, ValueError) as error:
-        return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "usage-unavailable", str(error)) from error
 
 
 def project_installation_choice(
@@ -2199,46 +2212,25 @@ async def _project_installation(
         raise EndpointError(503, "installations-unavailable", str(error)) from error
 
 
-async def _handle_installation_folder(request: web.Request) -> web.Response:
+async def _open_installation_folder(request: web.Request, value: str) -> web.Response:
     opener = request.app[OPEN_FOLDER_KEY]
     if opener is None or not _can_open_folder(request):
-        return web.json_response(
-            {"error": "no-file-manager", "message": "no file manager on this machine"}, status=404
-        )
-    root, _ = await _installation_fields(request, {"root"})
+        raise EndpointError(404, "no-file-manager", "no file manager on this machine")
+    root = await _known_root(request, value)
     if not await asyncio.to_thread(root.is_dir):
-        return web.json_response(
-            {"error": "no-folder", "message": "the installation folder does not exist"}, status=404
-        )
+        raise EndpointError(404, "no-folder", "the installation folder does not exist")
     try:
         await opener(root)
     except OSError as error:
-        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+        raise EndpointError(503, "folder-unavailable", str(error)) from error
     return web.json_response({"folder": str(root)})
 
 
-async def _handle_installation_history(request: web.Request) -> web.Response:
+async def _installation_history(request: web.Request, value: str) -> web.Response:
     from .environment_history import history
     from .environment_state import read_current
 
-    root = Path(request.query.get("root", ""))
-    if (
-        set(request.query) != {"root"}
-        or len(request.query.getall("root")) != 1
-        or not root.is_absolute()
-    ):
-        return web.json_response(
-            {"error": "invalid-request", "message": "provide one absolute root"}, status=400
-        )
-    try:
-        roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
-        return web.json_response(
-            {"error": "installations-unavailable", "message": str(error)}, status=503
-        )
-    root = root.resolve()
-    if root not in roots:
-        return web.json_response({"error": "unknown-installation"}, status=404)
+    root = await _known_root(request, value)
     try:
         if not await asyncio.to_thread(root.is_dir):
             raise FileNotFoundError("the installation folder is missing")
@@ -2260,9 +2252,7 @@ async def _handle_installation_history(request: web.Request) -> web.Response:
         ]
         current = await asyncio.to_thread(read_current, root)
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": "history-unavailable", "message": str(error)}, status=503
-        )
+        raise EndpointError(503, "history-unavailable", str(error)) from error
     return web.json_response({"root": str(root), "current": current, "history": entries})
 
 
@@ -2647,15 +2637,18 @@ def create_home_app(
         project_installation=_project_installation,
         provisional_nodes=_provisional_nodes,
     )
-    for routes in (status_routes, engine_routes, home_routes):
+    app[FOLDER_CONTROLS_KEY] = folder_controls()
+    app[INSTALLATION_CONTROLS_KEY] = InstallationControls(
+        installations=_installations,
+        rename=_rename_installation,
+        facts=_installation_facts,
+        space=_installation_space,
+        usage=_installation_usage,
+        history=_installation_history,
+        open_folder=_open_installation_folder,
+    )
+    for routes in (status_routes, engine_routes, home_routes, folder_routes, installation_routes):
         install_routes(app, routes)
-    app.router.add_get("/supervisor/folders/places", handle_places)
-    app.router.add_get("/supervisor/folders", handle_folders)
-    app.router.add_post("/supervisor/folders/create", handle_create_folder)
-    app.router.add_get("/supervisor/installations", _handle_installations)
-    app.router.add_put("/supervisor/installations/name", _handle_installation_name)
-    app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
-    app.router.add_get("/supervisor/installations/space", _handle_installation_space)
     app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
     app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/move", handle_start)
@@ -2663,9 +2656,6 @@ def create_home_app(
     app.router.add_post("/supervisor/installations/remove", handle_start)
     app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/development", handle_start)
-    app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
-    app.router.add_post("/supervisor/installations/folder", _handle_installation_folder)
-    app.router.add_get("/supervisor/installations/history", _handle_installation_history)
     app.router.add_get("/supervisor/installations/packs", _handle_installation_packs)
     app.router.add_get("/supervisor/installations/sandbox", _handle_installation_sandbox)
     app.router.add_put("/supervisor/installations/sandbox", _handle_installation_sandbox)

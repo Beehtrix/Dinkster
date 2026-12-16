@@ -418,6 +418,42 @@
     },
     {
       "listener": "supervisor",
+      "area": "folders",
+      "name": "create",
+      "method": "POST",
+      "path": "/supervisor/folders/create",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback"
+    },
+    {
+      "listener": "supervisor",
+      "area": "folders",
+      "name": "listing",
+      "method": "GET",
+      "path": "/supervisor/folders",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback"
+    },
+    {
+      "listener": "supervisor",
+      "area": "folders",
+      "name": "places",
+      "method": "GET",
+      "path": "/supervisor/folders/places",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
       "area": "home",
       "name": "engineLog",
       "method": "GET",
@@ -785,6 +821,90 @@
       "name": "wsTicket",
       "method": "POST",
       "path": "/api/auth/ws-ticket",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "facts",
+      "method": "GET",
+      "path": "/supervisor/installations/facts",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "history",
+      "method": "GET",
+      "path": "/supervisor/installations/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "listInstallations",
+      "method": "GET",
+      "path": "/supervisor/installations",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "openFolder",
+      "method": "POST",
+      "path": "/supervisor/installations/folder",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "rename",
+      "method": "PUT",
+      "path": "/supervisor/installations/name",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "space",
+      "method": "GET",
+      "path": "/supervisor/installations/space",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "usage",
+      "method": "GET",
+      "path": "/supervisor/installations/usage",
       "params": [],
       "audience": [
         "frontend"

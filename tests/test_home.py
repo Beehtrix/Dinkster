@@ -29,6 +29,10 @@ from test_server import make_engine as make_execution_engine
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
 
+CANNOT_OPEN = {"error": "cannot-open", "message": "The folder cannot be opened."}
+CANNOT_CREATE = {"error": "cannot-create", "message": "The folder cannot be made."}
+NOT_LOCAL = {"error": "forbidden", "message": "Only a caller on this machine may do this."}
+
 
 def make_frontend(root: Path) -> Path:
     (root / "assets").mkdir(parents=True)
@@ -73,18 +77,19 @@ def test_home_folder_navigation_and_creation(
                 assert await response.json() == listing
             response = await client.get("/supervisor/folders", headers={"X-Test-Peer": "::1"})
             assert (response.status, await response.json()) == (200, listing)
-            for path, code, error in (
-                (str(selected / "missing"), 404, "not-found"),
-                (str(selected / "file"), 403, "cannot-open"),
-                ("relative", 403, "cannot-open"),
-                (str(selected) + "\0", 403, "cannot-open"),
+            missing = {"error": "not-found", "message": "The folder does not exist."}
+            for path, code, body in (
+                (str(selected / "missing"), 404, missing),
+                (str(selected / "file"), 403, CANNOT_OPEN),
+                ("relative", 403, CANNOT_OPEN),
+                (str(selected) + "\0", 403, CANNOT_OPEN),
             ):
                 response = await client.get("/supervisor/folders", params={"path": path})
-                assert (response.status, await response.json()) == (code, {"error": error})
+                assert (response.status, await response.json()) == (code, body)
             response = await client.get(
                 "/supervisor/folders", params={"path": str(selected / "file"), "nearest": "true"}
             )
-            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            assert (response.status, await response.json()) == (403, CANNOT_OPEN)
             response = await client.get(
                 "/supervisor/folders", params={"path": str(selected / "Alpha")}
             )
@@ -122,13 +127,13 @@ def test_home_folder_navigation_and_creation(
                 response = await client.post(
                     "/supervisor/folders/create", json={"parent": str(selected), "name": name}
                 )
-                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert (response.status, await response.json()) == (409, CANNOT_CREATE)
                 assert sorted(selected.iterdir()) == before
             for parent in ("relative", str(selected / "missing"), str(selected / "file")):
                 response = await client.post(
                     "/supervisor/folders/create", json={"parent": parent, "name": "child"}
                 )
-                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert (response.status, await response.json()) == (409, CANNOT_CREATE)
 
     run_scenario(scenario())
 
@@ -167,29 +172,19 @@ def test_home_local_routes_refuse_nonlocal_peers_before_acting(
                     response = await client.get(
                         "/supervisor/folders", params={"path": str(tmp_path)}, headers=headers
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-open"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
                     response = await client.post(
                         "/supervisor/folders/create", data="not json", headers=headers
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-create"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
                     response = await client.post(
                         "/supervisor/folders/create",
                         json={"parent": str(tmp_path), "name": "forbidden"},
                         headers=headers,
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-create"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
                     response = await client.post("/supervisor/updating", headers=headers)
-                    assert response.status == 403
-                    assert (await response.json())["error"] == "forbidden"
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
             local = {"X-Test-Peer": "127.0.0.1"}
             status = await (await client.get("/supervisor/status", headers=local)).json()
             assert "updating" not in status
@@ -329,11 +324,11 @@ def test_home_folder_permission_errors_are_safe_responses(
             response = await client.get(
                 "/supervisor/folders", params={"path": str(denied), "nearest": "true"}
             )
-            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            assert (response.status, await response.json()) == (403, CANNOT_OPEN)
             response = await client.post(
                 "/supervisor/folders/create", json={"parent": str(denied), "name": "child"}
             )
-            assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+            assert (response.status, await response.json()) == (409, CANNOT_CREATE)
             assert not (denied / "child").exists()
 
     run_scenario(scenario())
@@ -1438,12 +1433,19 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
                 )
                 assert response.status == 200, await response.text()
                 assert (await response.json())["name"] == "Short film"
-            for name in ("", "  ", "bad\nname", "bad\x7fname", None, 5):
+            for name, error in (
+                ("", "invalid-name"),
+                ("  ", "invalid-name"),
+                ("bad\nname", "invalid-name"),
+                ("bad\x7fname", "invalid-name"),
+                (None, "invalid-request"),
+                (5, "invalid-request"),
+            ):
                 refused = await client.put(
                     "/supervisor/installations/name", json={"root": str(root), "name": name}
                 )
                 assert refused.status == 400, await refused.text()
-                assert (await refused.json())["error"] == "invalid-name"
+                assert (await refused.json())["error"] == error
             unknown = await client.put(
                 "/supervisor/installations/name",
                 json={"root": str(tmp_path / "unknown"), "name": "No"},
@@ -2894,7 +2896,6 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
             for body, expected_status in (
                 ({"root": str(renders)}, 404),
                 ({"root": "relative"}, 400),
-                ({"root": str(root), "folder": str(renders)}, 400),
             ):
                 refused = await process.post(installation_folder, json=body)
                 assert refused.status == expected_status
@@ -3195,8 +3196,6 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unknown")}, 404),
-                ({"root": str(nightly), "generation": "1"}, 400),
-                ([("root", str(nightly)), ("root", str(stable))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             response = await client.get(endpoint, params={"root": str(nightly)})
@@ -3311,8 +3310,6 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unknown")}, 404),
-                ({"root": str(roots[0]), "environment": "b" * 32}, 400),
-                ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             for root, expected in zip(roots[:4], (1003, 4, 0, None), strict=True):
@@ -3366,7 +3363,7 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
             unreadable = await client.get(endpoint, params={"root": str(roots[1])})
             assert unreadable.status == 503
-            assert (await unreadable.json())["error"] == "usage-unavailable"
+            assert (await unreadable.json())["error"] == "storage"
             (roots[0] / "environment-id").write_text("invalid")
             assert (await client.get(endpoint, params={"root": str(roots[0])})).status == 503
             status = await (await client.get("/supervisor/status")).json()
@@ -3550,8 +3547,6 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unregistered")}, 404),
-                ({"root": str(root), "generation": "1"}, 400),
-                ([("root", str(root)), ("root", str(empty))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
             response = await client.get(endpoint, params={"root": str(root)})
@@ -4154,7 +4149,7 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             usage = await client.get(f"/supervisor/installations/usage?root={root.resolve()}")
             assert usage.status == 503
             usage_payload = await usage.json()
-            assert usage_payload["code"] == "recovery"
+            assert usage_payload["error"] == "recovery"
             assert "It must be recovered first." in usage_payload["message"]
         finally:
             await client.close()

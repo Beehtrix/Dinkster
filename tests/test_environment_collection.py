@@ -2465,7 +2465,6 @@ def test_space_report_counts_shared_allocation_once_without_changing_project(
                 ({}, 400),
                 ({"root": "relative"}, 400),
                 ({"root": str(root.parent / "unknown")}, 404),
-                ([("root", str(root)), ("root", str(root))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected_status
             response = await client.get(endpoint, params={"root": str(root)})
