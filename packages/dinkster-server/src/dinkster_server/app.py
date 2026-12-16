@@ -422,7 +422,7 @@ from .secrets import (
     add_secret_routes,
 )
 from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
-from .training_sessions import TrainingSessionStore, add_training_routes
+from .training_sessions import TRAINING_SESSIONS_KEY, TrainingSessionStore
 
 if TYPE_CHECKING:
     from .routes.execution import EventsQuery, ValueQuery
@@ -5092,6 +5092,7 @@ def create_app(
     from .routes import execution as execution_routes
     from .routes import health as health_routes
     from .routes import memory as memory_routes
+    from .routes import training as training_routes
 
     app = web.Application(client_max_size=DEFAULT_BODY_LIMIT.size)
     if (
@@ -5223,7 +5224,8 @@ def create_app(
     if history is not None:
         add_history_routes(app, history)
     if training_sessions is not None:
-        add_training_routes(app, training_sessions)
+        app[TRAINING_SESSIONS_KEY] = training_sessions
+        install_routes(app, training_routes.routes)
     if execution_journal is not None:
         add_execution_journal_routes(app, execution_journal)
 

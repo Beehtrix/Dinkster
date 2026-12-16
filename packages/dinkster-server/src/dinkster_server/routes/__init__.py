@@ -24,6 +24,7 @@ from . import (
     mounts,
     runtime_settings,
     storage_cleanup,
+    training,
 )
 from . import (
     projects as project_environment,
@@ -57,4 +58,5 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     runtime_settings.routes,
     runtime_settings.security_routes,
     storage_cleanup.routes,
+    training.routes,
 )

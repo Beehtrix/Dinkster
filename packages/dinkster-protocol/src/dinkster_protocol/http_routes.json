@@ -3103,6 +3103,60 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "checkpoints",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/checkpoints",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "events",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/events",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "session",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
     }
   ]
 }

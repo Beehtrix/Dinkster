@@ -43,8 +43,6 @@ capability.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -62,9 +60,7 @@ from dinkster_protocol.training import (
     training_session_stream,
 )
 
-from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .journal import JournalPage, JournalStore, JournalTransaction
-from .paging import journal_page_parameters
 
 __all__ = [
     "TRAINING_SESSIONS_KEY",
@@ -77,7 +73,6 @@ __all__ = [
     "TrainingSessionRecord",
     "TrainingSessionStore",
     "UnknownTrainingSession",
-    "add_training_routes",
 ]
 
 
@@ -1087,97 +1082,3 @@ class TrainingSessionStore:
 
 
 TRAINING_SESSIONS_KEY: web.AppKey[TrainingSessionStore] = web.AppKey("training_sessions")
-
-
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
-
-
-def _training_scope(request: web.Request) -> str:
-    principal = principal_for(request)
-    value = request.query.get("scope")
-    if principal.local:
-        if value is None or not value.strip():
-            raise web.HTTPBadRequest(
-                text=json.dumps({"error": "scope is required (single-user: 'local')"}),
-                content_type="application/json",
-            )
-        return value.strip()
-    if value is None:
-        return resolve_scope(principal, "training:read", None)
-    if not value or value != value.strip() or any(ch.isspace() for ch in value):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "scope must be a non-empty whitespace-free string"}),
-            content_type="application/json",
-        )
-    return value
-
-
-def _training_scope_allowed(request: web.Request, scope: str) -> bool:
-    principal = principal_for(request)
-    return principal is LOCAL_PRINCIPAL or principal.allows_in(scope, "training:read")
-
-
-async def _scoped_session(request: web.Request) -> TrainingSessionRecord | None:
-    """The request's session, or None when it does not exist IN THIS SCOPE.
-    A wrong scope is indistinguishable from a miss."""
-    store = request.app[TRAINING_SESSIONS_KEY]
-    scope = _training_scope(request)
-    if not _training_scope_allowed(request, scope):
-        return None
-    record = await asyncio.to_thread(store.get_session, request.match_info["session_id"])
-    if record is None or record.scope != scope:
-        return None
-    return record
-
-
-async def handle_training_session_get(request: web.Request) -> web.Response:
-    record = await _scoped_session(request)
-    if record is None:
-        return _json_error(404, "no such training session")
-    wire = record.to_wire()
-    wire["handle"] = record.handle().to_wire()
-    return web.json_response(wire)
-
-
-async def handle_training_session_events(request: web.Request) -> web.Response:
-    record = await _scoped_session(request)
-    if record is None:
-        return _json_error(404, "no such training session")
-    store = request.app[TRAINING_SESSIONS_KEY]
-    try:
-        after, limit = journal_page_parameters(request.query)
-    except ValueError as error:
-        return _json_error(400, str(error))
-    page = await asyncio.to_thread(
-        lambda: store.read_events(record.session_id, after=after, limit=limit)
-    )
-    return web.json_response(
-        {
-            "records": [event.to_wire() for event in page.records],
-            "latestSeq": page.latest_seq,
-            "coalescedBelow": page.coalesced_below,
-            "handle": record.handle().to_wire(),
-        }
-    )
-
-
-async def handle_training_session_checkpoints(request: web.Request) -> web.Response:
-    record = await _scoped_session(request)
-    if record is None:
-        return _json_error(404, "no such training session")
-    store = request.app[TRAINING_SESSIONS_KEY]
-    checkpoints = await asyncio.to_thread(store.list_checkpoints, record.session_id)
-    return web.json_response({"checkpoints": [checkpoint.to_wire() for checkpoint in checkpoints]})
-
-
-def add_training_routes(app: web.Application, store: TrainingSessionStore) -> None:
-    """Routes only - the store's lifecycle belongs to create_app's cleanup,
-    which closes it (and with it the journal file it owns) after the queue
-    drains."""
-    app[TRAINING_SESSIONS_KEY] = store
-    app.router.add_get("/api/training/sessions/{session_id}", handle_training_session_get)
-    app.router.add_get("/api/training/sessions/{session_id}/events", handle_training_session_events)
-    app.router.add_get(
-        "/api/training/sessions/{session_id}/checkpoints", handle_training_session_checkpoints
-    )

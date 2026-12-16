@@ -1092,8 +1092,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         "/v1/responses",
     }:
         return "jobs:submit"
-    if path.startswith("/api/training"):
-        return "training:read"
     if path == "/api/environment":
         return "assets:read"
     if path.startswith("/api/install/activation"):
