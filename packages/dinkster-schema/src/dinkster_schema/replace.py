@@ -1163,8 +1163,9 @@ class ReplacementRule:
             if not isinstance(self.source_body, tuple):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError("replacement rule source_body must be a tuple of schema rows")
             ImportSourceSchema(self.from_type, body=self.source_body)
-        if not self.cases:
-            raise ValueError(f"rule for {self.from_type}: at least one case required")
+        if not self.cases and not self.note.strip():
+            # A rule without cases migrates nothing; its note is what it says.
+            raise ValueError(f"rule for {self.from_type}: a rule without cases needs a note")
         if self.migration is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
             self.migration, ReplacementMigration
         ):
@@ -1777,6 +1778,42 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         from_version=wire.get("fromVersion", ""),
         source_body=source_body,
     )
+
+
+def removed_node_rules(
+    removed: Mapping[str, Sequence[ReplacementRule]],
+    served: Mapping[str, str],
+    carried: Mapping[str, Sequence[ReplacementRule]],
+) -> tuple[dict[str, tuple[ReplacementRule, ...]], tuple[str, ...]]:
+    """Each pack's removed-node rules whose source name nothing else claims.
+
+    ``removed`` maps a pack id to its ``[[pack.removed]]`` rules, ``served``
+    maps every served node type to its pack, and ``carried`` maps a successor
+    node type to the rules its schema carries. A removed name that a pack
+    serves, that a carried rule migrates, or that a pack sorting earlier
+    already lists is dropped with a problem naming both sides."""
+    claims = {
+        rule.from_type: f"the rule on {successor!r} already migrates it"
+        for successor, rules in carried.items()
+        for rule in rules
+    }
+    claims |= {node_type: f"pack {pack_id!r} serves it" for node_type, pack_id in served.items()}
+    kept: dict[str, tuple[ReplacementRule, ...]] = {}
+    problems: list[str] = []
+    for pack_id in sorted(removed):
+        rules: list[ReplacementRule] = []
+        for rule in removed[pack_id]:
+            if (claim := claims.get(rule.from_type)) is not None:
+                problems.append(
+                    f"pack {pack_id!r} lists {rule.from_type!r} as removed, but {claim}; "
+                    "ignoring the entry"
+                )
+                continue
+            claims[rule.from_type] = f"pack {pack_id!r} already lists it"
+            rules.append(rule)
+        if rules:
+            kept[pack_id] = tuple(rules)
+    return kept, tuple(problems)
 
 
 # -- cross-schema reference checks (tooling: dinkster doctor) ---------------------

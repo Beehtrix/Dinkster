@@ -175,6 +175,7 @@ from .replace import (
     ReplacementRule,
     ValueTransform,
     problem_to_wire,
+    removed_node_rules,
     validate_replacement_references,
 )
 from .replace_join import JoinReplacementRule
@@ -339,6 +340,7 @@ __all__ = [
     "ReplacementPredicate",
     "ReplacementProblem",
     "ReplacementRule",
+    "removed_node_rules",
     "JoinReplacementRule",
     "RepeatReplacementRule",
     "Reporter",

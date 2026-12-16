@@ -1222,6 +1222,7 @@ def _installed_pack_spec(
         docs=manifest_info.docs,
         locale_catalogs=manifest_info.locale_catalogs,
         templates=manifest_info.templates,
+        removed=manifest_info.removed,
         network_origins=manifest_info.network_origins,
     )
     return PackSpec(

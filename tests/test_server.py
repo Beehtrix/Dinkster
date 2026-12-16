@@ -2270,6 +2270,50 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
     run_scenario(scenario())
 
 
+def test_removed_node_notes_ride_the_replacement_table_unless_another_side_claims_the_name(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from dinkster_server.app import nodes_wire
+
+    def removed(*names: str) -> tuple[ReplacementRule, ...]:
+        return tuple(ReplacementRule(name, note=f"{name} is gone") for name in names)
+
+    schemas = {
+        **SCHEMAS,
+        "new": NodeSchema(
+            "new",
+            body=(Input("value", FLOAT),),
+            replacements=(ReplacementRule("old", (ReplacementCase.build("new"),)),),
+        ),
+    }
+    packs = {
+        "alpha": PackInfo("Alpha", removed=removed("Gone", "test.echo", "old")),
+        "beta": PackInfo("Beta", removed=removed("Gone", "Lost")),
+    }
+
+    async def scenario() -> None:
+        app = create_app(make_engine, schemas, packs=packs)
+        async with TestClient(TestServer(app)) as client:
+            body = await (await client.get("/api/nodes")).json()
+            sources = body["dinkster"]["replacements"]["sources"]
+            assert sources == ["Gone", "Lost", "old"]
+            table = await client.get(
+                f"/api/nodes/replacements/{body['dinkster']['replacements']['hash']}"
+            )
+            rules = await table.json()
+            assert rules["pack:alpha"] == [{"from": "Gone", "note": "Gone is gone", "cases": []}]
+            assert rules["pack:beta"] == [{"from": "Lost", "note": "Lost is gone", "cases": []}]
+            assert [rule["from"] for rule in rules["new"]] == ["old"]
+            only_beta = cast("Any", nodes_wire(app[STATE_KEY], {"beta", "core"}))
+            assert only_beta["dinkster"]["replacements"]["sources"] == ["Lost", "old"]
+        warnings = [record.getMessage() for record in caplog.records]
+        assert any("'alpha'" in m and "'test.echo'" in m and "'core'" in m for m in warnings)
+        assert any("'alpha'" in m and "'old'" in m and "'new'" in m for m in warnings)
+        assert any("'beta'" in m and "'Gone'" in m and "'alpha'" in m for m in warnings)
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("terminal", ("completed", "failed", "cancelled"))
 def test_folder_scan_waits_only_during_http_job_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str

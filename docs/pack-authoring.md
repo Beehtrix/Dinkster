@@ -730,13 +730,16 @@ manifest. Locale filenames are canonical lowercase tags such as `en`,
   },
   "blueprints": { "starter": { "name": "Starter", "description": "Start here." } },
   "guides": { "getting-started": { "title": "Getting started" } },
-  "searchTerms": { "my-pack.shout": ["uppercase"] }
+  "searchTerms": { "my-pack.shout": ["uppercase"] },
+  "removed": { "PerpNeg": "Perp-Neg is gone. Use the CFG guider." }
 }
 ```
 
 Every section is optional. Node and search-term keys must belong to the
 pack's namespace and resolve to a node the pack publishes. Blueprint and
-guide keys must resolve within the same pack. A node's `messages` table uses
+guide keys must resolve within the same pack. `removed` keys must be a
+`from` name of one of the pack's `[[pack.removed]]` entries, and the value
+translates that entry's note. A node's `messages` table uses
 its declared validation `message` and `fixLabel` strings as keys, with the
 translated strings as values. Both use the same per-string locale lookup;
 no rule numbering or declaration changes are needed. Equal source strings
@@ -850,6 +853,18 @@ from signatures:
   installed schema declares, such as retired flat input IDs or the inputs of a
   foreign node it replaces. Doctor and the server validate all source and
   target references.
+- A node type with no successor, one you removed or a ComfyUI node you do not
+  port, gets a `[[pack.removed]]` entry with only `from` and `note`. The note
+  tells the user what to use instead, and clients show it where the saved node
+  cannot load. Declare one entry per name, so a ComfyUI name and your own
+  removed id are two entries. The server ignores an entry, with a warning, when
+  a pack serves that name or another rule already claims it.
+
+  ```toml
+  [[pack.removed]]
+  from = "PerpNeg"
+  note = "Perp-Neg was removed. Use the CFG guider with a negative prompt."
+  ```
 
 ## Value types and codecs
 

@@ -612,6 +612,21 @@ def _check_icon(manifest: PackManifest) -> list[Finding]:
     ]
 
 
+def _check_removed(manifest: PackManifest) -> list[Finding]:
+    """[[pack.removed]] entries the loader drops, as errors."""
+    return [
+        Finding(
+            "error",
+            "removed.invalid",
+            problem,
+            "give each [[pack.removed]] entry only from and a note "
+            "(the loader would warn and drop this entry)",
+            str(manifest.path),
+        )
+        for problem in manifest.removed_problems
+    ]
+
+
 def _check_blueprints(manifest: PackManifest) -> list[Finding]:
     """Publish-time gate for [[pack.blueprints]], via the SAME validator
     the loader applies (warn-and-drop there, error here) so the linter and
@@ -1288,6 +1303,7 @@ def diagnose_static(
     findings.extend(_check_reserved_namespaces(manifest))
     findings.extend(_check_icon(manifest))
     findings.extend(_check_blueprints(manifest))
+    findings.extend(_check_removed(manifest))
     findings.extend(_check_assets(manifest))
     findings.extend(_check_templates(manifest))
     findings.extend(_check_extension_consumers(manifest))

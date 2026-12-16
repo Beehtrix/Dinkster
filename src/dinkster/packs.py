@@ -180,12 +180,14 @@ def pack_info_from_presentation(
 def pack_info_from_manifest(manifest: PackManifest) -> PackInfo:
     """Manifest -> packs-table conversion: the pack's declared presentation
     (falling back to the pack name) plus its shipped blueprints, templates,
-    and declared assets."""
+    removed node types, and declared assets."""
     info = pack_info_from_presentation(manifest.presentation, manifest.name)
     if manifest.blueprints:
         info = replace(info, blueprints=blueprint_assets(manifest.blueprints))
     if manifest.templates:
         info = replace(info, templates=template_assets(manifest.templates))
+    if manifest.removed:
+        info = replace(info, removed=manifest.removed)
     if manifest.docs is not None:
         info = replace(info, docs=_docs_asset(manifest))
     if manifest.locale_catalogs:

@@ -300,12 +300,14 @@ from dinkster_schema import (
     SCHEMA_WIRE_VERSION,
     NodeSchema,
     ReplacementProblem,
+    ReplacementRule,
     TypeAcceptanceProvider,
     TypeExpr,
     combo_choices_json_bytes,
     core_logger,
     plan_type_equivalence,
     problem_to_wire,
+    removed_node_rules,
     schema_signature,
     schema_to_wire,
     validate_name,
@@ -314,6 +316,7 @@ from dinkster_schema import (
 )
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
+from dinkster_schema.replace import rule_to_wire
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_store.http_endpoints import EndpointError, install_routes, invalid_request
 from dinkster_store.http_policy import authority_hostname as _authority_hostname
@@ -1003,6 +1006,9 @@ class PackInfo:
     """Starter workflow documents the pack ships; descriptors ride the
     packs table inline, bodies ride the lazy per-pack endpoint. Never
     identity - excluded from schema signatures and execution identity."""
+    removed: tuple[ReplacementRule, ...] = ()
+    """Node types the pack no longer serves ([[pack.removed]]), as rules
+    without cases. They ride the replacement table, never to_wire()."""
     assets: tuple[DeclaredAsset, ...] = ()
     """Digest-pinned assets the pack distributes ([[pack.assets]]):
     declarations only, exposed as descriptors so clients can narrate
@@ -1431,6 +1437,7 @@ class ServerState:
         self._job_admission_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
         self.replacement_tables: tuple[int, dict[str, str]] = (0, {})
         self.unfiltered_replacements: tuple[int, str] | None = None
+        self.removed_rules: tuple[int, dict[str, tuple[ReplacementRule, ...]]] = (0, {})
 
     def workers(self) -> tuple[WorkerInfo, ...]:
         if self._workers is None:
@@ -2616,6 +2623,21 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # signature can never feed back into its own input.
         entry["signature"] = schema_signature(schema)
         nodes[type_id] = entry
+    if state.removed_rules[0] != state.schema_epoch:
+        removed, problems = removed_node_rules(
+            {pack_id: info.removed for pack_id, info in state.packs.items()},
+            {type_id: state.node_packs.get(type_id, CORE_PACK_ID) for type_id in state.schemas},
+            {type_id: schema.replacements for type_id, schema in state.schemas.items()},
+        )
+        for problem in problems:
+            _log.warning("%s", problem)
+        state.removed_rules = (state.schema_epoch, removed)
+    # Pack-level rules ride the same table under "pack:<id>"; no node type
+    # can start with "pack:" because pack claims never contain a colon.
+    for pack_id, rules in state.removed_rules[1].items():
+        if enabled is None or pack_id in enabled:
+            rules_by_successor[f"pack:{pack_id}"] = [rule_to_wire(rule) for rule in rules]
+            replacement_sources.update(rule.from_type for rule in rules)
     canonical_replacements = json.dumps(rules_by_successor, sort_keys=True, separators=(",", ":"))
     replacements_hash = hashlib.sha256(canonical_replacements.encode("utf-8")).hexdigest()
     cached_epoch, cached_tables = state.replacement_tables

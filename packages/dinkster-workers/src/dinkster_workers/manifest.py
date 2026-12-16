@@ -30,7 +30,8 @@ parent's governor via the memory relay when the pack runs isolated.
 reported across the boundary in hello/memoryReport frames for the
 parent's observability. Informational only, never admission.
 Optional ``[pack.presentation]`` declares badge data,
-``[[pack.blueprints]]`` entries declare starter workflow documents, and
+``[[pack.blueprints]]`` entries declare starter workflow documents,
+``[[pack.removed]]`` entries name node types the pack no longer serves, and
 ``[[pack.assets]]`` entries declare distributable assets (models the
 pack's nodes need, digest-pinned, packaged and/or remote) - all
 advisory, warn-and-drop validated, never identity. Model packs use strict
@@ -82,6 +83,7 @@ from dinkster_protocol.frontend_modules import FrontendModule
 from dinkster_protocol.pack_surfaces import PACK_SETTINGS_SCHEMA_MAX_BYTES, pack_surfaces_from_wire
 from dinkster_schema import (
     PackCompatibility,
+    ReplacementRule,
     canonical_claim,
     canonical_name,
     claim_covers,
@@ -96,6 +98,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from .egress import normalize_egress_origin
+from .removed_nodes import parse_removed_nodes
 
 
 class ManifestError(Exception):
@@ -799,11 +802,12 @@ def _validate_locale_catalog(
     namespaces: tuple[str, ...],
     blueprint_ids: set[str],
     guide_ids: set[str],
+    removed_names: set[str],
 ) -> tuple[tuple[str, ...] | None, str | None]:
     if not isinstance(document, dict):
         return None, f"{path} root must be an object"
     table = cast("dict[str, object]", document)
-    unknown = set(table) - {"nodes", "blueprints", "guides", "searchTerms"}
+    unknown = set(table) - {"nodes", "blueprints", "guides", "searchTerms", "removed"}
     if unknown:
         return None, f"{path} has unknown fields: {', '.join(sorted(unknown))}"
     node_references: set[str] = set()
@@ -892,6 +896,15 @@ def _validate_locale_catalog(
         ):
             return None, problem
 
+    removed = table.get("removed", {})
+    if not isinstance(removed, dict):
+        return None, f"{path} removed must be an object"
+    for source, note in cast("dict[str, object]", removed).items():
+        if source not in removed_names:
+            return None, f"{path} translates {source!r}, which no [[pack.removed]] entry lists"
+        if problem := _catalog_text(note, f"{path} removed.{source}"):
+            return None, problem
+
     search_terms = table.get("searchTerms", {})
     if not isinstance(search_terms, dict):
         return None, f"{path} searchTerms must be an object"
@@ -914,6 +927,7 @@ def _parse_locale_catalogs(
     namespaces: tuple[str, ...],
     blueprint_ids: set[str],
     guide_ids: set[str],
+    removed_names: set[str],
 ) -> tuple[tuple[PackLocaleCatalog, ...], tuple[str, ...]]:
     root = manifest_path.parent / "locales"
     if not root.exists() and not root.is_symlink():
@@ -992,7 +1006,7 @@ def _parse_locale_catalogs(
             problems.append(f"{path} is invalid JSON: {exc}")
             continue
         node_references, problem = _validate_locale_catalog(
-            document, path, namespaces, blueprint_ids, guide_ids
+            document, path, namespaces, blueprint_ids, guide_ids, removed_names
         )
         if node_references is None:
             assert problem is not None
@@ -2114,6 +2128,11 @@ class PackManifest:
     nothing downloads at load, composition, or install; acquisition
     stays behind digest-exact consent. Warn-and-drop per entry; never
     identity."""
+    removed: tuple[ReplacementRule, ...] = ()
+    """Validated [[pack.removed]] entries: node types the pack no longer
+    serves, each a rule without cases that carries the user's note."""
+    removed_problems: tuple[str, ...] = ()
+    """Dropped [[pack.removed]] entries, retained for doctor findings."""
     templates: tuple[PackTemplate, ...] = ()
     """Validated [[pack.templates]] entries: complete starter workflow
     documents the pack ships as plain data, with asset requirements as
@@ -2857,6 +2876,9 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
 
     assets = _parse_assets(pack.get("assets"), manifest_path, name)
     blueprints = _parse_blueprints(pack.get("blueprints"), manifest_path)
+    removed, removed_problems = parse_removed_nodes(pack.get("removed"))
+    for problem in removed_problems:
+        core_logger("workers").warning("%s: %s; dropping it", manifest_path, problem)
     templates = _parse_templates(
         pack.get("templates"), manifest_path, tuple(asset.id for asset in assets)
     )
@@ -2871,6 +2893,7 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         namespaces,
         {blueprint.id for blueprint in blueprints},
         {page.id for page in (() if docs is None else docs.pages) if page.kind == "guide"},
+        {rule.from_type for rule in removed},
     )
     type_namespaces = _parse_type_namespaces(pack.get("type-namespaces"), name, manifest_path)
     manifest = PackManifest(
@@ -2913,6 +2936,8 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         workgroup_handler_entry=workgroup_handler_entry,
         presentation=_parse_presentation(pack.get("presentation"), name, manifest_path),
         blueprints=blueprints,
+        removed=removed,
+        removed_problems=removed_problems,
         assets=assets,
         templates=templates,
         docs=docs,
