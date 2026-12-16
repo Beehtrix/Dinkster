@@ -960,16 +960,13 @@ DELEGATIONS_KEY: web.AppKey[DelegationStore] = web.AppKey("delegations")
 
 _CATALOG_PATHS = frozenset(
     {
-        "/api/nodes",
-        "/api/comfy-translations",
         "/api/workers",
         "/api/composition",
-        "/api/templates",
         "/api/diagnostics",
         "/api/extensions/snapshot",
     }
 )
-_CATALOG_PREFIXES = ("/api/nodes/replacements/", "/api/choices/", "/api/packs/", "/packs/")
+_CATALOG_PREFIXES = ("/api/packs/", "/packs/")
 
 
 def required_capability(method: str, path: str) -> str | object | None:

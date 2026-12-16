@@ -3,6 +3,70 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "catalog",
+      "name": "choices",
+      "method": "GET",
+      "path": "/api/choices/{choiceId}",
+      "params": [
+        "choiceId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "nodes",
+      "method": "GET",
+      "path": "/api/nodes",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "replacements",
+      "method": "GET",
+      "path": "/api/nodes/replacements/{hash}",
+      "params": [
+        "hash"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "templates",
+      "method": "GET",
+      "path": "/api/templates",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
       "area": "collab",
       "name": "appendOp",
       "method": "POST",

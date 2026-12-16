@@ -375,7 +375,6 @@ from .library import (
     LIBRARY_KEY,
     ServerLibrary,
     add_library_routes,
-    effective_upload_limits,
     recover_asset_observations,
     require_asset_read,
     run_media_publication,
@@ -445,8 +444,6 @@ PACK_SETTINGS_KEY: web.AppKey[PackSettingsStore] = web.AppKey("pack_settings")
 # the fetch timeout so a hung provider yields a deterministic error before
 # the frontend's own request deadline races it.
 LazyChoiceFetcher = Callable[[], Awaitable[Sequence[str]]]
-
-LAZY_CHOICE_TIMEOUT_SECONDS = 4.0
 
 
 class ChoiceOwnerGone(Exception):
@@ -2523,52 +2520,6 @@ async def handle_workers(request: web.Request) -> web.Response:
     return web.json_response({"workers": [worker.to_wire() for worker in state.workers()]})
 
 
-async def handle_nodes(request: web.Request) -> web.Response:
-    from dinkster_library import LibraryError
-
-    from .projects import PROJECTS_KEY, project_needs
-
-    state = request.app[STATE_KEY]
-    enabled: set[str] | None = None
-    if "project" in request.query:
-        if PROJECTS_KEY not in request.app:
-            raise web.HTTPServiceUnavailable(text="project library is unavailable")
-        try:
-            needs = await project_needs(request, request.query["project"])
-        except LibraryError as error:
-            from dinkster_library.http_routes import library_error_body
-
-            status = {"missing": 404, "invalid": 400}.get(error.code, 503)
-            return web.json_response(library_error_body(error), status=status)
-        enabled = {
-            CORE_PACK_ID,
-            *cast("list[str]", needs["extra"]),
-            *(str(pack["pack"]) for pack in cast("list[dict[str, object]]", needs["packs"])),
-        }
-    wire = nodes_wire(state, enabled)
-    library = request.app.get(LIBRARY_KEY)
-    if library is not None:
-        limits = effective_upload_limits(request)
-        header = cast("dict[str, object]", wire["dinkster"])
-        header["uploadLimits"] = dict(limits) if limits is not None else None
-        header["uploadLimitsPartial"] = limits is library.local_upload_limits
-        header["uploadLimitsDefault"] = (
-            dict(library.upload_limits) if library.upload_limits is not None else None
-        )
-        header["localUploadProof"] = True
-    body = json.dumps(wire).encode("utf-8")
-    digest = hashlib.sha256(body).hexdigest()
-    headers = {"ETag": f'"{digest}"', "Cache-Control": "no-cache"}
-    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers=headers)
-    return web.Response(
-        body=body,
-        content_type="application/json",
-        charset="utf-8",
-        headers=headers,
-    )
-
-
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
     """The ``/api/nodes`` body, limited to the ``enabled`` packs when given."""
     nodes: dict[str, dict[str, object]] = {}
@@ -2792,27 +2743,6 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     replace_file(staged, path, durable=False)
 
 
-async def handle_nodes_replacements(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    if (
-        state.unfiltered_replacements is None
-        or state.unfiltered_replacements[0] != state.schema_epoch
-    ):
-        nodes_wire(state)
-    requested_hash = request.match_info["hash"]
-    cached_epoch, cached_tables = state.replacement_tables
-    canonical_replacements = (
-        cached_tables.get(requested_hash) if cached_epoch == state.schema_epoch else None
-    )
-    if canonical_replacements is None:
-        return web.json_response({"error": "unknown-replacements-hash"}, status=404)
-    return web.Response(
-        text=canonical_replacements,
-        content_type="application/json",
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
-    )
-
-
 async def handle_extension_snapshot(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
     return web.Response(
@@ -2862,70 +2792,6 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
                 for pack_id, detail in sorted(degraded_packs.items())
             ],
         }
-    )
-
-
-async def handle_choices(request: web.Request) -> web.Response:
-    """One combo choice list as a JSON array of strings - the remote half
-    of the wire-v9 ComboWidget contract: a successful fetch REPLACES the
-    schema's baked static options, an unknown id is a plain 404. Choice
-    ids are single namespaced tokens (``comfy.samplers``), so an ordinary
-    path variable carries them. Static lists are enumerated at worker
-    startup and change only on pack add/reload/remove; lazy lists run the
-    owning worker's provider on every fetch. The response is deliberately
-    uncached: refresh cadence is frontend policy."""
-    state = request.app[STATE_KEY]
-    choice_id = request.match_info["choice_id"]
-    values: Sequence[str] | None = state.choices.get(choice_id)
-    if values is None:
-        fetcher = state.lazy_choices.get(choice_id)
-        if fetcher is None:
-            raise web.HTTPNotFound(
-                text=json.dumps({"error": "no such choice list"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            )
-        # Lazy list: run the owning worker's provider, exactly once per
-        # fetch, under the server-owned timeout. Provider failures are the
-        # owner's fault (502), a hung provider is a timeout (504), and a
-        # dead owner is unavailability (503) - all uncached JSON, so a
-        # refresh retries against live state.
-        try:
-            values = tuple(await asyncio.wait_for(fetcher(), LAZY_CHOICE_TIMEOUT_SECONDS))
-        except TimeoutError:
-            raise web.HTTPGatewayTimeout(
-                text=json.dumps({"error": f"choice list {choice_id!r} timed out"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-        except ChoiceOwnerGone:
-            raise web.HTTPServiceUnavailable(
-                text=json.dumps({"error": f"choice list {choice_id!r} owner is not connected"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-        except Exception as exc:
-            raise web.HTTPBadGateway(
-                text=json.dumps({"error": f"choice list {choice_id!r} provider failed: {exc}"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-    try:
-        body = combo_choices_json_bytes(
-            values,
-            subject=f"HTTP choice {choice_id!r}",
-        )
-    except ValueError as exc:
-        raise web.HTTPBadGateway(
-            text=json.dumps({"error": f"choice list {choice_id!r} is invalid: {exc}"}),
-            content_type="application/json",
-            headers={"Cache-Control": "no-store"},
-        ) from None
-    return web.Response(
-        body=body,
-        content_type="application/json",
-        charset="utf-8",
-        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -3316,77 +3182,6 @@ async def handle_pack_locale_catalog(request: web.Request) -> web.Response:
             content_type="application/json",
         )
     return _immutable_pack_response(request, catalog.digest, catalog.data, "application/json")
-
-
-def _template_matches(template: PackTemplateAsset, text: str, tag_filter: str) -> bool:
-    if tag_filter and tag_filter not in template.tags:
-        return False
-    if text:
-        needle = text.lower()
-        hay = (
-            template.id,
-            template.name,
-            template.description,
-            *template.tags,
-        )
-        if not any(needle in value.lower() for value in hay):
-            return False
-    return True
-
-
-async def handle_templates_list(request: web.Request) -> web.Response:
-    """Query-first paged template index over every pack's shipped
-    templates. The frontend collection contract: listings own their
-    query (q= substring over id/name/description/tags, tag= exact tag,
-    pack= exact pack id), the cursor BINDS the query that minted it
-    (mismatch is a loud 400 via decode_cursor), and descriptors stay
-    kilobyte-scale - bodies ride the lazy per-pack endpoint. Order is
-    deterministic (pack id, then template id); the keyset cursor carries
-    the last row's qualified id, so pages stay stable as long as the
-    composition does. Asset requirements ride as pack-local ids that
-    clients join against the packs table's asset descriptors."""
-    state = request.app[STATE_KEY]
-    text = request.query.get("q", "")
-    tag_filter = request.query.get("tag", "")
-    pack_filter = request.query.get("pack", "")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "limit must be an integer"}),
-            content_type="application/json",
-        ) from None
-    bound = {"q": text, "t": tag_filter, "p": pack_filter}
-    after_id = ""
-    cursor = request.query.get("cursor")
-    if cursor:
-        after_id = decode_cursor(cursor, bound)[1]
-
-    # Collect-then-sort over the qualified "pack/template" id: the SAME
-    # key the cursor carries, so keyset resumption can never skip or
-    # repeat a row (iterating packs in dict-sorted order would disagree
-    # with qualified-string order for pack ids containing '-' or '.').
-    # The collection is composition-bounded and descriptors are tiny, so
-    # materializing the filtered set is cheap.
-    rows: list[tuple[str, str, PackTemplateAsset]] = []
-    for pack_id, info in state.packs.items():
-        if pack_filter and pack_id != pack_filter:
-            continue
-        for template in info.templates:
-            if not _template_matches(template, text, tag_filter):
-                continue
-            qualified = f"{pack_id}/{template.id}"
-            if after_id and qualified <= after_id:
-                continue
-            rows.append((qualified, pack_id, template))
-    rows.sort(key=lambda row: row[0])
-
-    wire: dict[str, object] = {
-        "templates": [template.descriptor(pack_id) for _, pack_id, template in rows[:limit]]
-    }
-    if len(rows) > limit:
-        wire["cursor"] = encode_cursor(bound, (0.0, rows[limit - 1][0]))
-    return web.json_response(wire)
 
 
 def _parse_previews(
@@ -5285,6 +5080,7 @@ def create_app(
         publish_image_documents=publish_image_documents if has_library else None,
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
+    from .routes import catalog as catalog_routes
     from .routes import execution as execution_routes
     from .routes import health as health_routes
     from .routes import memory as memory_routes
@@ -5367,20 +5163,19 @@ def create_app(
     )
     install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
-    app.router.add_get("/api/nodes", handle_nodes)
-    app.router.add_get("/api/nodes/replacements/{hash}", handle_nodes_replacements)
+    install_routes(app, catalog_routes.routes)
+    install_routes(app, catalog_routes.choice_routes)
     app.router.add_get("/api/workers", handle_workers)
     app.router.add_get("/api/extensions/snapshot", handle_extension_snapshot)
     app.router.add_get("/api/composition", handle_composition)
     app.router.add_get("/api/diagnostics", handle_diagnostics)
-    app.router.add_get("/api/choices/{choice_id}", handle_choices)
     app.router.add_get("/api/packs/{pack_id}/icon", handle_pack_icon)
     app.router.add_get("/packs/{pack_id}/static/{path:.*}", handle_pack_static)
     app.router.add_get("/api/packs/{pack_id}/settings", handle_pack_settings_get)
     app.router.add_put("/api/packs/{pack_id}/settings", handle_pack_settings_put)
     app.router.add_get("/api/packs/{pack_id}/blueprints/{blueprint_id}", handle_pack_blueprint)
     if state.settings.features["templates"]["enabled"]:
-        app.router.add_get("/api/templates", handle_templates_list)
+        install_routes(app, catalog_routes.template_routes)
         app.router.add_get("/api/packs/{pack_id}/templates/{template_id}", handle_pack_template)
         app.router.add_get(
             "/api/packs/{pack_id}/templates/{template_id}/thumbnail",
