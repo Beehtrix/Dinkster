@@ -214,16 +214,17 @@ def test_shutdown_requires_matching_instance_and_token() -> None:
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
-            assert (await client.post("/supervisor/shutdown")).status == 403
-            assert (
-                await client.post(
-                    "/supervisor/shutdown",
-                    headers={
-                        "X-Dinkster-Instance": "launcher-instance",
-                        "X-Dinkster-Shutdown-Token": "wrong-token",
-                    },
-                )
-            ).status == 403
+            for headers in (
+                {},
+                {
+                    "X-Dinkster-Instance": "launcher-instance",
+                    "X-Dinkster-Shutdown-Token": "wrong-token",
+                },
+            ):
+                refused = await client.post("/supervisor/shutdown", headers=headers)
+                assert refused.status == 403
+                assert (await refused.json())["error"] == "shutdown-unauthorized"
+                assert not stopped.is_set()
             response = await client.post(
                 "/supervisor/shutdown",
                 headers={
