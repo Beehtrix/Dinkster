@@ -116,14 +116,6 @@ from dinkster_store.http_policy import (
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
-from .routes.supervisor import (
-    RESTART_ENGINE_KEY,
-    SHUTDOWN_KEY,
-    STATUS_KEY,
-    engine_routes,
-    shutdown_routes,
-    status_routes,
-)
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -777,6 +769,15 @@ def create_supervisor_app(
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
     directly and point base_url at an in-process engine)."""
+    from .routes.supervisor import (
+        RESTART_ENGINE_KEY,
+        SHUTDOWN_KEY,
+        STATUS_KEY,
+        engine_routes,
+        shutdown_routes,
+        status_routes,
+    )
+
     app = web.Application()
     if (
         os.environ.get("DINKSTER_MOVE_HEALTH") is not None

@@ -698,6 +698,60 @@
     },
     {
       "listener": "supervisor",
+      "area": "station",
+      "name": "installs",
+      "method": "GET",
+      "path": "/supervisor/installs",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "restart",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/restart",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "start",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/start",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "stop",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/stop",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
       "area": "supervisor",
       "name": "restartEngine",
       "method": "POST",

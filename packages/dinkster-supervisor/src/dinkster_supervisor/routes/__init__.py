@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from dinkster_store.http_endpoints import Routes
 
-from . import supervisor
+from . import station, supervisor
 
 SUPERVISOR_ROUTES: tuple[Routes, ...] = (
     supervisor.status_routes,
     supervisor.engine_routes,
     supervisor.shutdown_routes,
+    station.routes,
 )
