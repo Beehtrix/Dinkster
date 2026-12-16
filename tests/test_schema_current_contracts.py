@@ -6,6 +6,7 @@ from dinkster_schema import (
     ComboWidget,
     Formula,
     Group,
+    HostRoleSpec,
     Input,
     Node,
     NodeOutputError,
@@ -55,6 +56,28 @@ def test_output_presentation_survives_transport_without_changing_cache_identity(
                 replace(plain.outputs[0], media_facts={"width": Formula("missing")}),
             ),
         )
+
+
+def test_host_role_names_its_rows_and_stays_out_of_cache_identity() -> None:
+    from dinkster_schema import schema_signature
+
+    plain = NodeSchema(
+        "test.join",
+        body=(
+            Group("inputs", value=Input("input", TypeExpr.wildcard()), keys=Numbered("input")),
+            Output("list", TypeExpr.list_of(TypeExpr.wildcard())),
+        ),
+    )
+    role = HostRoleSpec("make-list", {"items": "inputs", "list": "list"})
+    restored = schema_from_wire(schema_to_wire(replace(plain, host_role=role)))
+    assert restored.host_role is not None
+    assert restored.host_role.name == "make-list"
+    assert dict(restored.host_role.parts) == {"items": "inputs", "list": "list"}
+    assert schema_signature(restored) == schema_signature(plain)
+    with pytest.raises(ValueError, match="part 'list' names 'out'"):
+        replace(plain, host_role=HostRoleSpec("make-list", {"items": "inputs", "list": "out"}))
+    with pytest.raises(ValueError, match="names its parts"):
+        HostRoleSpec("make-list", {})
 
 
 def test_hiding_the_preview_section_preserves_outputs_and_cached_computation() -> None:

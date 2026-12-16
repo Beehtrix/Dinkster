@@ -2300,6 +2300,34 @@ class SlotValue:
 
 
 @dataclass(frozen=True)
+class HostRoleSpec:
+    """The role by which the host asks for this node, with the rows it uses.
+
+    The host inserts the node that serves a role, for example to take one
+    item from a list, and wires it through ``parts``: each part the role
+    defines names a top-level input, output or input group of the body.
+    One served node holds a role; composition refuses a second one, as it
+    refuses a node type two packs declare. Which editor draws a node is
+    ``editor_role``, a separate fact many nodes may share."""
+
+    name: str
+    parts: Mapping[str, str] = field(hash=False)
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if not isinstance(cast("object", self.name), str) or not self.name:
+            raise ValueError("host_role name must be a non-empty string")
+        if not isinstance(cast("object", self.parts), Mapping) or not self.parts:
+            raise ValueError(f"host_role {self.name!r} names its parts")
+        for part, row in self.parts.items():
+            check_id(part, f"host_role {self.name!r} part")
+            if not isinstance(cast("object", row), str) or not row:
+                raise ValueError(f"host_role {self.name!r} part {part!r} names a row")
+        object.__setattr__(self, "parts", MappingProxyType(dict(self.parts)))
+
+
+@dataclass(frozen=True)
 class SelectorSpec:
     """Engine-owned routing: the ``input`` row picks one member of the values
     group ``group`` and the node's one output passes that member on. The
@@ -2626,6 +2654,8 @@ class NodeSchema:
     description: str = ""
     editor_role: str | None = None
     """Frontend capability role. Presentation metadata only."""
+    host_role: HostRoleSpec | None = None
+    """The role the host asks for this node by; never part of the signature."""
     inputs: tuple[Input, ...] = ()
     outputs: tuple[Output, ...] = ()
     slot_choices: tuple[tuple[str, str], ...] = ()
@@ -2835,6 +2865,23 @@ class NodeSchema:
             except ValueError as exc:
                 raise ValueError(f"{self.node_type}: {exc}") from None
 
+    def _check_host_role(self, role: HostRoleSpec) -> None:
+        if not isinstance(cast("object", role), HostRoleSpec):
+            raise ValueError(f"{self.node_type}: host_role must be a HostRoleSpec")
+        if self.effective:
+            return
+        from .body import Group, scope_rows
+
+        rows = {
+            row.id for row in scope_rows(self.body) if isinstance(row, (Input, Output, Group))
+        } | {spec.id for spec in (*self.inputs, *self.outputs)}
+        for part, row in role.parts.items():
+            if row not in rows:
+                raise ValueError(
+                    f"{self.node_type}: host_role {role.name!r} part {part!r} names "
+                    f"{row!r}, which is not a top-level input, output or input group"
+                )
+
     def _check_selector(self, selector: SelectorSpec) -> None:
         from .body import Group, scope_rows
 
@@ -2913,6 +2960,8 @@ class NodeSchema:
             not isinstance(cast("object", self.editor_role), str) or not self.editor_role
         ):
             raise ValueError(f"{self.node_type}: editor_role must be a non-empty string")
+        if self.host_role is not None:
+            self._check_host_role(self.host_role)
         if self.chunk_safe is not None:
             inputs, outputs = self.chunk_safe
             inputs, outputs = tuple(inputs), tuple(outputs)

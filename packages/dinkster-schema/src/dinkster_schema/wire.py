@@ -33,6 +33,7 @@ from .model import (
     CurveWidget,
     Deprecation,
     FileReader,
+    HostRoleSpec,
     Input,
     MirrorBinding,
     MirrorSpec,
@@ -1134,6 +1135,11 @@ def schema_to_wire(
             raise ValueError(f"node {schema.node_type!r}, {exc}") from exc
     if schema.editor_role is not None:
         wire["editorRole"] = schema.editor_role
+    if schema.host_role is not None:
+        wire["hostRole"] = {
+            "name": schema.host_role.name,
+            "parts": dict(sorted(schema.host_role.parts.items())),
+        }
     if schema.additional_inputs is not None:
         wire["additionalInputs"] = type_expr_to_wire(schema.additional_inputs, wire_version)
     if schema.slot_choices:
@@ -1290,6 +1296,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("mirrorBindings", None)
     wire.pop("displayName", None)
     wire.pop("editorRole", None)
+    wire.pop("hostRole", None)
     wire.pop("category", None)
     wire.pop("description", None)
 
@@ -1984,6 +1991,15 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         for rule in replacement_data
         if rule.get("kind") in ("repeat", "join")
     )
+    host_role = None
+    if "hostRole" in wire:
+        declaration = _expect_object(wire["hostRole"], "hostRole")
+        _reject_unknown_fields(declaration, frozenset({"name", "parts"}), "hostRole")
+        parts = _expect_object(declaration.get("parts"), "hostRole.parts")
+        host_role = HostRoleSpec(
+            _expect_str(declaration.get("name"), "hostRole.name"),
+            {part: _expect_str(row, f"hostRole.parts.{part}") for part, row in parts.items()},
+        )
     chunk_safe = None
     chunk_safe_applies = None
     if "chunkSafe" in wire:
@@ -2012,6 +2028,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         editor_role=(
             _expect_str(wire["editorRole"], "editorRole") if "editorRole" in wire else None
         ),
+        host_role=host_role,
         additional_inputs=(
             type_expr_from_wire(_expect_object(wire["additionalInputs"], "additionalInputs"))
             if "additionalInputs" in wire

@@ -1349,6 +1349,60 @@ def test_compose_rejects_separator_equivalent_pack_names(tmp_path: Path) -> None
     run_scenario(scenario())
 
 
+def _role_pack(root: Path, name: str, host_role: str | None, editor_role: str) -> Path:
+    root.mkdir()
+    (root / f"{name}_nodes.py").write_text(
+        "from dinkster_schema import HostRoleSpec,Input,Node,NodeSchema,Output,TypeExpr\n"
+        "T=TypeExpr.wildcard()\n"
+        "class Pick(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        f"        return NodeSchema(node_type='{name}.pick', editor_role='{editor_role}',\n"
+        + (
+            f"            host_role=HostRoleSpec('{host_role}',{{'list':'items','item':'item'}}),\n"
+            if host_role
+            else ""
+        )
+        + "            body=(Input('items',T),Output('item',T)))\n"
+        "    @classmethod\n"
+        "    def execute(cls,*,items): return cls.outputs(item=items)\n"
+        "NODES=[Pick]\n"
+    )
+    manifest = root / "dinkster-pack.toml"
+    manifest.write_text(
+        f'[pack]\nname = "{name}"\npublisher = "dinkster"\n'
+        f'namespaces = ["{name}"]\n[pack.entry]\nnodes = "{name}_nodes:NODES"\n'
+    )
+    return manifest
+
+
+def test_compose_gives_a_host_role_one_node_and_lets_editor_roles_repeat(tmp_path: Path) -> None:
+    """The host inserts the one node that serves a role, so two served nodes
+    declaring a role is the same startup error as two packs declaring a node
+    type. Sharing an editor role, which only picks the editor, still composes."""
+
+    async def scenario() -> None:
+        first = _role_pack(tmp_path / "a", "rolea", "get-item", "shared")
+        second = _role_pack(tmp_path / "b", "roleb", None, "shared")
+        composition = await compose_serving(
+            [first, second], include_default_packs=False, worker_env=WORKER_ENV
+        )
+        try:
+            assert composition.schemas["rolea.pick"].host_role is not None
+        finally:
+            await composition.close()
+        third = _role_pack(tmp_path / "c", "rolec", "get-item", "other")
+        with pytest.raises(
+            CompositionError,
+            match="host role 'get-item' is declared by both 'rolea.pick' .* and 'rolec.pick'",
+        ):
+            await compose_serving(
+                [first, third], include_default_packs=False, worker_env=WORKER_ENV
+            )
+
+    run_scenario(scenario())
+
+
 def test_compose_rejects_uncovered_node_type(tmp_path: Path) -> None:
     """A worker announcing a node type outside its manifest's claims is a
     startup error: the loading record, not the schema, is the authority

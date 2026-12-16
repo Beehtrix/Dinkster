@@ -828,6 +828,14 @@ Facts that matter:
   elaborated once before execution. Most packs never need them - a
   data-dependent number of results is a `list<T>` value on one static
   output, not variable ports.
+- **host_role** marks the one node the frontend inserts for a job, and the
+  rows it wires: `host_role=HostRoleSpec("get-item", {"list": "list",
+  "item": "item", "index": "index"})` for taking one item from a list, and
+  `HostRoleSpec("make-list", {"items": "inputs", "list": "list"})` for
+  making a list, where a part names a top-level input, output or input
+  group. Composition refuses two served nodes with one role, as it refuses
+  two packs declaring one node type. It is not `editor_role`, which picks
+  the editor that draws a node and may repeat; neither joins the signature.
 
 ### Deprecation and replacement
 

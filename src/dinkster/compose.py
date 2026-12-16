@@ -349,6 +349,20 @@ _CHECKOUT_PACKS_LOCK = Path(__file__).with_name("checkout-packs.lock")
 _MODEL_PACK_IDS: tuple[str, ...] = ()
 
 
+def _refuse_shared_host_roles(served: Iterable[tuple[str, NodeSchema]]) -> None:
+    """One served node holds each host role, as one pack declares each node type."""
+    holders: dict[str, tuple[str, str]] = {}
+    for pack, schema in served:
+        if schema.host_role is None:
+            continue
+        holder = holders.setdefault(schema.host_role.name, (schema.node_type, pack))
+        if holder[0] != schema.node_type:
+            raise CompositionError(
+                f"host role {schema.host_role.name!r} is declared by both "
+                f"{holder[0]!r} ({holder[1]}) and {schema.node_type!r} ({pack})"
+            )
+
+
 def _trusted_reserved_claims_can_overlap(first: str, second: str) -> bool:
     root = reserved_root(first)
     return root is not None and reserved_root(second) == root
@@ -5348,6 +5362,21 @@ class ServingComposer:
         schemas = dict(self._core_schemas)
         for record in records.values():
             schemas.update(record.delta.schemas)
+        _refuse_shared_host_roles(
+            (
+                *((CORE_PACK_ID, schema) for schema in self._core_schemas.values()),
+                *(
+                    (record.delta.pack, schema)
+                    for record in records.values()
+                    for schema in record.delta.schemas.values()
+                ),
+                *(
+                    (remote.delta.pack, schema)
+                    for remote in (self._remotes if remotes is None else remotes).values()
+                    for schema in remote.delta.schemas.values()
+                ),
+            )
+        )
         generation_nodes = self._generation_provider_nodes(records, schemas)
         vision_nodes = self._vision_provider_nodes(schemas, generation_nodes)
 
