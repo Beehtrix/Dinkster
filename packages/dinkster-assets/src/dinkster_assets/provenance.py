@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 
 from .identity import AssetError, require_digest
 
@@ -114,7 +114,8 @@ class ProvenanceStore:
             return
         self._path = Path(path)
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return
         if isinstance(loaded, list):

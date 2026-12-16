@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 from dinkster_values.asset_folders import current_asset_folders, use_asset_folders
 
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
@@ -143,7 +143,8 @@ class EmbeddingNameIndex:
     def __init__(self, snapshot_path: Path | str) -> None:
         path = Path(snapshot_path)
         try:
-            loaded: object = json.loads(path.read_text("utf-8"))
+            with open_read(path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError) as exc:
             raise MountsError(f"malformed configured mounts snapshot {path}: {exc}") from exc
         snapshot = cast("dict[str, object]", loaded) if isinstance(loaded, dict) else {}
@@ -173,7 +174,8 @@ class EmbeddingNameIndex:
                 raise MountsError(f"malformed embedding mount row in {path}")
             root_path, index_path = Path(cast("str", root)), Path(cast("str", index))
             try:
-                document: object = json.loads(index_path.read_text("utf-8"))
+                with open_read(index_path, encoding="utf-8") as handle:
+                    document: object = json.load(handle)
             except (OSError, ValueError) as exc:
                 raise MountsError(f"malformed embedding asset index {index_path}: {exc}") from exc
             if not isinstance(document, dict):
@@ -519,14 +521,16 @@ def load_mounts(path: Path) -> tuple[MountDef, ...]:
     (an install with no grants is valid, not an error)."""
     if not path.is_file():
         return ()
-    return parse_mounts(path.read_text("utf-8"), str(path))
+    with open_read(path, encoding="utf-8") as handle:
+        return parse_mounts(handle.read(), str(path))
 
 
 def load_output_mount(path: Path) -> str | None:
     """Read the configured default output mount, if one is selected."""
     if not path.is_file():
         return None
-    _, output_mount = _parse_mount_config(path.read_text("utf-8"), str(path))
+    with open_read(path, encoding="utf-8") as handle:
+        _, output_mount = _parse_mount_config(handle.read(), str(path))
     return output_mount
 
 
@@ -2439,7 +2443,8 @@ class MountSnapshotResolver:
         if stamp is None:
             return
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return
         if not isinstance(loaded, dict):

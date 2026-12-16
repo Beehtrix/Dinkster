@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 
+from dinkster_store.primitives import open_read
 from dinkster_values.asset_folders import current_asset_folders
 
 from .identity import AssetError
@@ -39,7 +40,8 @@ def image_place_files(
     if not snapshot:
         raise AssetError("image places require a mounts snapshot")
     # Snapshot rows are host-issued authority, not graph data.
-    raw = json.loads(Path(snapshot).read_text("utf-8"))
+    with open_read(snapshot, encoding="utf-8") as handle:
+        raw = json.load(handle)
     rows = raw.get("mounts", [])
     row = next((row for row in rows if row.get("id") == mount), None)
     if row is None:

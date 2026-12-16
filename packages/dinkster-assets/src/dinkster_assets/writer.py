@@ -41,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 
-from dinkster_store.primitives import lock_open_file
+from dinkster_store.primitives import lock_open_file, open_read
 from dinkster_values import MEBIBYTE
 from dinkster_values.asset_folders import current_asset_folders
 
@@ -142,7 +142,8 @@ class MountSnapshotWriter:
         if not isinstance(index, str):
             raise AssetError("mount index must be a path")
         try:
-            loaded: object = json.loads(Path(index).read_text("utf-8"))
+            with open_read(index, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return None
         row = cast("dict[str, object]", loaded).get(relative) if isinstance(loaded, dict) else None
@@ -154,7 +155,8 @@ class MountSnapshotWriter:
 
     def _rows(self) -> list[dict[str, object]]:
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             raise AssetError(
                 f"no readable mounts snapshot at {self._path}; this process "
@@ -202,7 +204,8 @@ class MountSnapshotWriter:
                 raise AssetError("no default output mount is configured for this project")
             return context.output_mount
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             raise AssetError(f"no readable mounts snapshot at {self._path}") from None
         selected = (

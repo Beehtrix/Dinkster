@@ -9,6 +9,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import BinaryIO
 
+from dinkster_store.primitives import open_read
+
 from .identity import AssetError
 
 
@@ -53,7 +55,7 @@ def _close_windows_file(handle: int) -> None:
 def open_local_file(path: Path) -> BinaryIO:
     """Open local bytes with Windows write exclusion retained until close."""
     if os.name != "nt":
-        return path.open("rb")
+        return open_read(path, "rb")
     import msvcrt
 
     handle = _open_windows_file(path)

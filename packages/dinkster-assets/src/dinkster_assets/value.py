@@ -23,6 +23,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_read
 from dinkster_values import (
     ASSET_BASE_TYPE,
     GIBIBYTE,
@@ -207,7 +208,7 @@ def _publish_video_source(source: bytes | Path) -> AssetRef:
             for offset in range(0, size, MEBIBYTE):
                 writer.write(source[offset : offset + MEBIBYTE])
         else:
-            with source.open("rb") as handle:
+            with open_read(source, "rb") as handle:
                 while chunk := handle.read(MEBIBYTE):
                     writer.write(chunk)
         writer.commit()

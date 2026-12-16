@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE
 
 from .fetch import (
@@ -133,7 +134,7 @@ def acquire_need(
             failures.append(f"packaged {source.pack}:{source.path}: not present")
             continue
         try:
-            with file.open("rb") as handle, vault.writer(need.digest) as writer:
+            with open_read(file, "rb") as handle, vault.writer(need.digest) as writer:
                 while chunk := handle.read(_COPY_CHUNK_SIZE):
                     writer.write(chunk)
                 path = writer.commit(

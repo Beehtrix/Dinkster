@@ -22,7 +22,7 @@ from typing import IO, cast
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 
 from .component_manifest import AssetComponentManifest
 from .identity import AssetError
@@ -230,7 +230,7 @@ def _read_bounded(handle: IO[bytes]) -> bytes:
 
 def _read_local(path: str) -> bytes:
     try:
-        with Path(path).open("rb") as handle:
+        with open_read(path, "rb") as handle:
             return _read_bounded(handle)
     except OSError as exc:
         raise ResolverSubscriptionError(f"cannot read resolver index {path!r}: {exc}") from exc
@@ -715,7 +715,7 @@ class ResolverSubscriptionStore:
 
     def _load(self) -> list[ResolverSubscription]:
         try:
-            with self._path.open("rb") as handle:
+            with open_read(self._path, "rb") as handle:
                 if os.fstat(handle.fileno()).st_size > RESOLVER_SUBSCRIPTIONS_MAX_BYTES:
                     raise ResolverSubscriptionError(
                         "resolver subscription file exceeds "

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 from dinkster_library.media import MEDIA_FORMATS
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE
 from dinkster_values.media_containers import bmff_boxes as _bmff_boxes
 from dinkster_values.media_containers import ebml_elements as _ebml_elements
@@ -157,7 +158,7 @@ def classify_media_file(path: Path) -> MediaClassification:
     # blocking deletion of the underlying file.
     try:
         with (
-            path.open("rb") as handle,
+            open_read(path, "rb") as handle,
             mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
         ):
             return _classify_media_buffer(data)

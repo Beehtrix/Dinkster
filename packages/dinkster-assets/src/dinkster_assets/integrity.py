@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
+from dinkster_store.primitives import open_read
+
 from .identity import CHUNK_SIZE, DIGEST_PREFIX, AssetError, new_hasher
 from .scratch import ProducedScratchLease, hold_produced_asset_read, retain_produced_asset_path
 
@@ -139,7 +141,7 @@ def _stat_scheme() -> str | None:
 def _verification_stat(path: Path) -> os.stat_result:
     """Use descriptor change time rather than Windows path creation time."""
     if os.name == "nt":
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             return os.fstat(handle.fileno())
     return path.stat()
 
@@ -237,7 +239,7 @@ def digest_file_with_record(
     path: Path,
 ) -> tuple[str, AssetVerificationRecord | None]:
     """Hash one ingest candidate and bind its digest to the same descriptor."""
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         before = _fingerprint(os.fstat(handle.fileno()))
         digest = _hash_handle(handle)
         after_stat = os.fstat(handle.fileno())
@@ -246,10 +248,10 @@ def digest_file_with_record(
         return digest, verification_record(digest, after_stat)
 
 
-class _ProducedAssetFile(io.FileIO):
+class _ProducedAssetFile(io.BufferedReader):
     def __init__(self, path: Path, lease: ProducedScratchLease) -> None:
         self._lease = lease
-        super().__init__(path, "rb")
+        super().__init__(open_read(path, "rb", buffering=0))
 
     def close(self) -> None:
         try:
@@ -280,9 +282,9 @@ def open_verified(
     lease = hold_produced_asset_read(path)
     try:
         handle = (
-            path.open("rb")
+            open_read(path, "rb")
             if lease is None
-            else cast(BinaryIO, io.BufferedReader(_ProducedAssetFile(path, lease)))
+            else cast(BinaryIO, _ProducedAssetFile(path, lease))
         )
     except BaseException:
         if lease is not None:

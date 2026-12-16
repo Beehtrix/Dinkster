@@ -32,7 +32,7 @@ from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
-from dinkster_store.primitives import lock_file, replace_file
+from dinkster_store.primitives import lock_file, open_read, replace_file
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -95,7 +95,8 @@ def load_write_records(root: Path) -> dict[str, dict[str, object]]:
     files themselves are still on disk for the next scan."""
     rows: dict[str, dict[str, object]] = {}
     try:
-        text = (root / WRITES_SIDECAR_NAME).read_text("utf-8")
+        with open_read(root / WRITES_SIDECAR_NAME, encoding="utf-8") as handle:
+            text = handle.read()
     except OSError:
         return rows
     for line in text.splitlines():
@@ -804,7 +805,8 @@ class LocalAssetLibrary:
         ):
             source = self._legacy_index_path
         try:
-            loaded: object = json.loads(source.read_text("utf-8"))
+            with open_read(source, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return {}
         if not isinstance(loaded, dict):
@@ -828,8 +830,9 @@ class LocalAssetLibrary:
         with self._index_write_lock:
             serialized = json.dumps(index, indent=1)
             try:
-                if self._index_path.read_text("utf-8") == serialized:
-                    return True
+                with open_read(self._index_path, encoding="utf-8") as handle:
+                    if handle.read() == serialized:
+                        return True
             except (OSError, ValueError):
                 pass
             tmp = self._index_path.with_name(
@@ -877,7 +880,8 @@ class IndexedAssetResolver:
         ] = {}
         self._entries_by_relative: dict[str, AssetEntry] = {}
         try:
-            loaded: object = json.loads(self._index_path.read_text("utf-8"))
+            with open_read(self._index_path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError) as error:
             raise AssetError(
                 f"no readable asset index at {self._index_path}: {error} "

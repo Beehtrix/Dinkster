@@ -104,6 +104,39 @@ def test_library_open_reader_keeps_digest_snapshot_during_publication(tmp_path: 
     assert path.read_bytes() == b"different replacement"
 
 
+@pytest.mark.parametrize("produced", [False, True])
+def test_asset_open_reader_keeps_verified_snapshot_and_lease(
+    tmp_path: Path, produced: bool
+) -> None:
+    from dinkster_assets import digest_bytes, open_verified
+    from dinkster_assets.scratch import ProducedScratchState, claim_inactive_produced_scratch
+
+    original = b"old verified snapshot" * 2048
+    digest = digest_bytes(original)
+    state = ProducedScratchState(tmp_path)
+    if produced:
+        state.bind("streaming job", 1)
+    name = digest.split(":", 1)[1]
+    path = tmp_path / name[:2] / name
+    path.parent.mkdir()
+    path.write_bytes(original)
+    if produced:
+        state.published(digest, len(original))
+    staged = tmp_path / "staged"
+    staged.write_bytes(b"different replacement")
+    with open_verified(path, digest) as reader:
+        assert reader.read(17) == original[:17]
+        replace_file(staged, path, durable=False)
+        assert reader.read() == original[17:]
+        assert path.read_bytes() == b"different replacement"
+        if produced:
+            with claim_inactive_produced_scratch(tmp_path) as inactive:
+                assert not inactive
+    if produced:
+        with claim_inactive_produced_scratch(tmp_path) as inactive:
+            assert inactive
+
+
 def test_published_mode_is_set_before_visibility(publication_directory: Path) -> None:
     path = publication_directory / "state"
     atomic_write(path, b"private")

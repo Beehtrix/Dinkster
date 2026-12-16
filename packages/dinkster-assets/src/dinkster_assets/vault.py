@@ -31,7 +31,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 
 from .identity import AssetError, new_hasher, require_digest
 from .integrity import (
@@ -81,7 +81,8 @@ class AssetVault:
             return None
         record: AssetVerificationRecord | None = None
         try:
-            loaded: object = json.loads(_record_path(path).read_text("utf-8"))
+            with open_read(_record_path(path), encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             pass
         else:

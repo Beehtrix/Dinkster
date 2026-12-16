@@ -16,7 +16,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import lock_open_file, replace_file
+from dinkster_store.primitives import lock_open_file, open_read, replace_file
 from dinkster_values import MEBIBYTE
 
 from .fetch import FetchResult
@@ -239,7 +239,7 @@ class PublicAcquisitionReceiptStore:
 
     def _load(self) -> dict[str, PublicAcquisitionReceiptV1]:
         try:
-            with self._path.open("rb") as handle:
+            with open_read(self._path, "rb") as handle:
                 if os.fstat(handle.fileno()).st_size > PUBLIC_ACQUISITION_MAX_BYTES:
                     raise AssetError("public acquisition receipt store exceeds its byte limit")
                 data = handle.read(PUBLIC_ACQUISITION_MAX_BYTES + 1)

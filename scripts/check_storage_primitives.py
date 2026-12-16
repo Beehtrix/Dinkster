@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
 READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
 LIBRARY = "packages/dinkster-library/src/dinkster_library/"
+ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
 READ_EXCEPTIONS = {
     (
         "packages/dinkster-assets/src/dinkster_assets/revision.py",
@@ -46,6 +47,22 @@ READ_EXCEPTIONS = {
     (LIBRARY + "_migration.py", "_stage_working_state", "open:r+b"): (
         2,
         "Staged engine state and SQLite backups require writable fsync descriptors",
+    ),
+    (ASSETS + "file3d.py", "load_file3d", ".read_bytes"): (
+        2,
+        "Bound AssetRef and LocalAssetRef readers preserve digest or native revision authority",
+    ),
+    (ASSETS + "writer.py", "AssetWriter._open_lock_file", "os.open"): (
+        1,
+        "Permanent writer lock requires read/write creation with no-follow and identity checks",
+    ),
+    (ASSETS + "writer.py", "AssetWriter._open_windows_lock_file", "CreateFileW:0"): (
+        1,
+        "Writer lock initialization requires exclusive creation without following reparse points",
+    ),
+    (ASSETS + "writer.py", "AssetWriter._open_windows_lock_file", "CreateFileW:7"): (
+        1,
+        "Permanent writer coordination requires read/write access and native identity checks",
     ),
 }
 REMEDIES = {

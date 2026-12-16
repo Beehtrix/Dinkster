@@ -33,7 +33,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, cast
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 from filelock import FileLock
 
 from .identity import AssetError, require_digest
@@ -51,7 +51,7 @@ def probe_file(path: Path) -> dict[str, object]:
     ``path`` from is the cache key. Never raises on content: unrecognized
     or malformed bytes report ``{"format": "unknown"}``."""
     try:
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             return probe_handle(handle)
     except OSError:
         return {"format": "unknown"}
@@ -124,7 +124,8 @@ def probe_cached(
         effective_record = record if record is not None and record.matches(path) else None
         with open_verified(path, digest, effective_record) as handle:
             try:
-                stored: object = json.loads(target.read_text("utf-8"))
+                with open_read(target, encoding="utf-8") as cached:
+                    stored: object = json.load(cached)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
             else:
