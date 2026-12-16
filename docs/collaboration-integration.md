@@ -35,9 +35,8 @@ Keep actor ids safe for document node ids and JavaScript cursor-map keys:
 ## Delegated agents
 
 The UI and CLI must never pass the user's full JWT to an agent. Mint a scoped
-delegation instead, with a session restriction when appropriate. Keep sending
-verified human requests while the user is signed in; durable credentials do
-not grant unattended access. See [delegations and freshness](auth.md#durable-delegations-and-user-sessions).
+delegation instead, with a session restriction when appropriate. A delegation
+acts only while its owner holds authority. See [delegations and owner authority](auth.md#durable-delegations-and-user-sessions).
 Mint a fresh single-use [WebSocket ticket](auth.md#browser-websocket-tickets)
 for every connection; never put a long-lived credential in the URL.
 Agent job callers use their actor id as `clientId` for attribution.

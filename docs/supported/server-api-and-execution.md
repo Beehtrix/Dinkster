@@ -497,10 +497,11 @@
   identity-service Ed25519 JWTs verified against cached JWKS, or both with
   static credentials tried first
 - User-delegated agents retain credentials across restarts with optional
-  expiry and explicit revocation. Authenticated servers require a recently
-  verified user JWT; signing in resumes the same delegation under the user's
-  current grants and permission toggles. Auth-off agents do not require JWT
-  freshness. Explicitly helper-backed hosts share permission overrides and
+  expiry and explicit revocation. A delegation acts while its owner holds
+  authority: a static credential always, a native account while signed in, an
+  identity JWT until its expiry; signing in again resumes the same delegation
+  under the user's current grants and permission toggles. Minting needs
+  sign-in. Explicitly helper-backed hosts share permission overrides and
   delegation revocations across engines and restarts. Stale permission edits
   return 409; unavailable authorization storage returns 503 without using cached
   grants. Human-kind credentials, whether JWT or static, remain usable during an

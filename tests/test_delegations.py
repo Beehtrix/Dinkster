@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -12,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from dinkster_collab import SessionService, SessionStore, add_session_routes
 from dinkster_library import LibraryClient
 from dinkster_server.auth import (
+    BROWSER_AUTH_KEY,
     CAPABILITIES,
     CompositeAuthenticator,
     DelegationStore,
@@ -116,15 +118,6 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             issued = await response.json()
             assert issued["token"] != human_token
             agent = {"Authorization": f"Bearer {issued['token']}"}
-            if not jwt_auth:
-                suspended = await client.get(path + "/snapshot", headers=agent)
-                assert suspended.status == 403
-                assert await suspended.json() == {"error": "user-session-required"}
-                signed_human = {
-                    "Authorization": "Bearer "
-                    + _sign(key, _claims(grants={SCOPE: sorted(user.grants[SCOPE])}))
-                }
-                assert (await client.get("/api/principals", headers=signed_human)).status == 200
             assert (await client.get(path + "/snapshot", headers=agent)).status == 200
             assert (await client.get("/api/sessions/another", headers=agent)).status == 403
             assert (
@@ -260,6 +253,79 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
     run_scenario(scenario())
 
 
+class _SignedInAccount:
+    """A native account sign-in: one principal, current until it signs out."""
+
+    def __init__(self, principal: Principal) -> None:
+        self.principal = replace(principal, browser_session_id="revision-1")
+        self.live = True
+
+    def authenticate(self, request: web.Request) -> Principal | None:
+        return self.principal if "X-Account" in request.headers else None
+
+    def current(self, principal: Principal) -> bool:
+        return self.live and principal.browser_session_id == "revision-1"
+
+    def signed_in(self, principal_id: str) -> Principal | None:
+        live = self.live and principal_id == self.principal.principal_id
+        return self.principal if live else None
+
+
+def test_owner_authority_follows_how_the_owner_signed_in(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+
+        async def start(tokens: dict[str, Principal]) -> tuple[TestClient, _SignedInAccount]:
+            app = web.Application()
+            authenticator = StaticBearerAuthenticator(tokens)
+            install_auth(app, authenticator, permission_store=permissions)
+            add_principal_routes(app, authenticator, permissions)
+            account = _SignedInAccount(owner)
+            app[BROWSER_AUTH_KEY] = account
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            return client, account
+
+        async def agent_error(client: TestClient, token: object) -> str | None:
+            response = await client.post(
+                "/api/auth/ws-ticket", headers={"Authorization": f"Bearer {token}"}
+            )
+            return None if response.status == 200 else (await response.json())["error"]
+
+        client, account = await start({"alice-token": owner})
+        try:
+            static = await (
+                await client.post(
+                    "/api/auth/delegations",
+                    headers={"Authorization": "Bearer alice-token"},
+                    json={"scope": SCOPE, "displayName": "Static owner's agent"},
+                )
+            ).json()
+            signed_in = await (
+                await client.post(
+                    "/api/auth/delegations",
+                    headers={"X-Account": "1"},
+                    json={"scope": SCOPE, "displayName": "Account owner's agent"},
+                )
+            ).json()
+            assert await agent_error(client, static["token"]) is None
+            assert await agent_error(client, signed_in["token"]) is None
+            account.live = False
+            assert await agent_error(client, static["token"]) is None
+            assert await agent_error(client, signed_in["token"]) == "user-session-required"
+        finally:
+            await client.close()
+        client, account = await start({})
+        try:
+            assert await agent_error(client, static["token"]) == "delegation-owner-unknown"
+            assert await agent_error(client, signed_in["token"]) is None
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -301,16 +367,16 @@ def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
         assert "expiresAt" in listed[1]
         assert store.list("someone-else") == []
         other.revoke("someone-else", str(issued["id"]))
-        assert store.authorization_error(str(issued["id"])) is None
+        assert store.status(str(issued["id"])) == (None, "token")
         other.revoke("owner", str(issued["id"]))
         changes = peer.call("changes")
         other.revoke("owner", str(issued["id"]))
         assert peer.call("changes") == changes
-        assert store.authorization_error(str(issued["id"])) == "delegation-revoked"
+        assert store.status(str(issued["id"]))[0] == "delegation-revoked"
         principal = store.authenticate(str(issued["token"]))
         assert principal is not None and principal.authorization_error == "delegation-revoked"
         assert [item["id"] for item in store.list("owner")] == [expiring["id"]]
-        assert store.authorization_error("missing") == "authorization-expired"
+        assert store.status("missing")[0] == "authorization-expired"
         limit_owner = Principal("limit-owner", {"scope": CAPABILITIES})
         for _ in range(32):
             other.mint(limit_owner, "scope", "Agent", None)
@@ -325,7 +391,7 @@ def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
             SimpleNamespace(time=lambda: cast(float, expiring["expiresAt"]) + 1),
         )
         assert store.authenticate(str(expiring["token"])) is None
-        assert store.authorization_error(str(expiring["id"])) == "authorization-expired"
+        assert store.status(str(expiring["id"]))[0] == "authorization-expired"
         helper.close()
         with pytest.raises(web.HTTPServiceUnavailable):
             store.authenticate(str(issued["token"]))

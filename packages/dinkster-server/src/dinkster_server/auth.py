@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import re
 import secrets
 import sqlite3
@@ -169,6 +168,10 @@ class BrowserAuthenticator(Protocol):
     def authenticate(self, request: web.Request) -> Principal | None: ...
 
     def current(self, principal: Principal) -> bool: ...
+
+    def signed_in(self, principal_id: str) -> Principal | None:
+        """The account principal while that account is signed in on this machine."""
+        ...
 
 
 BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
@@ -438,28 +441,69 @@ def principal_for(request: web.Request) -> Principal:
         return replace(principal, grants={})
     try:
         if principal.delegation_id is not None:
-            authorization_error = request.app[DELEGATIONS_KEY].authorization_error(
+            authorization_error, owner_kind = request.app[DELEGATIONS_KEY].status(
                 principal.delegation_id
             )
             if authorization_error is not None:
                 return replace(principal, grants={}, authorization_error=authorization_error)
-        if principal.delegation_id is not None and not principal.local:
-            user = request.app[USER_SESSIONS_KEY].current(principal.principal_id)
-            if user is None:
-                return replace(principal, grants={}, authorization_error="user-session-required")
-            principal = replace(
-                principal,
-                grants={
-                    scope: user.grants.get(scope, frozenset()) - {"principals:manage"}
-                    for scope in principal.grants
-                },
-            )
+            if not principal.local:
+                owner = _owner_authority(request.app, principal.principal_id, owner_kind)
+                if isinstance(owner, str):
+                    return replace(principal, grants={}, authorization_error=owner)
+                principal = replace(
+                    principal,
+                    grants={
+                        scope: owner.grants.get(scope, frozenset()) - {"principals:manage"}
+                        for scope in principal.grants
+                    },
+                )
         return request.app[PRINCIPAL_PERMISSIONS_KEY].apply(principal)
     except web.HTTPServiceUnavailable:
         if request.headers.get("Upgrade", "").lower() != "websocket":
             raise
         # Streams must withdraw authority, not write an HTTP error into a WebSocket.
         return replace(principal, grants={}, authorization_error="authorization-store-unavailable")
+
+
+def _owner_authority(
+    app: web.Application, owner_id: str, owner_kind: str | None
+) -> Principal | str:
+    """The authority a delegation's owner holds now, or why it holds none.
+
+    A static-token owner holds its configured grants at any time; an account
+    owner while that account is signed in on this engine; a JWT owner until
+    the expiry of the last JWT it presented here (kept in memory, so a restart
+    waits for its next request). Records minted before the owner's sign-in
+    kind was stored try each kind in turn.
+    """
+    seen = app[OWNER_PRESENCE_KEY].last(owner_id)
+    presence = app[AGENT_PRESENCE_KEY]()
+    if presence is not None and (seen is None or time.monotonic() - seen[1] >= presence):
+        return "user-session-required"
+    if owner_kind in (None, "token"):
+        static = app[STATIC_PRINCIPALS_KEY]
+        owner = static.principal(owner_id) if static is not None else None
+        if owner is not None:
+            return owner
+        if owner_kind == "token":
+            return "delegation-owner-unknown"
+    if owner_kind in (None, "account"):
+        browser = app.get(BROWSER_AUTH_KEY)
+        owner = browser.signed_in(owner_id) if browser is not None else None
+        if owner is not None:
+            return owner
+    if owner_kind in (None, "jwt") and seen is not None:
+        owner = seen[0]
+        if owner.verified_jwt and owner.expires_at is not None and owner.expires_at > time.time():
+            return owner
+    return "user-session-required"
+
+
+def sign_in_kind(principal: Principal) -> str:
+    """How a delegation owner signed in: an account, an identity JWT, or a static token."""
+    if principal.browser_session_id is not None:
+        return "account"
+    return "jwt" if principal.verified_jwt else "token"
 
 
 def require_operator(request: web.Request) -> Principal:
@@ -670,42 +714,34 @@ def add_principal_routes(
     install_routes(app, principal_routes)
 
 
-class VerifiedUserSessions:
-    """Recent human JWT authority; restarting intentionally clears freshness."""
+class OwnerPresence:
+    """When each human last sent an authenticated request, and with what authority."""
 
-    def __init__(self, freshness_seconds: float = 600) -> None:
-        if not math.isfinite(freshness_seconds) or freshness_seconds <= 0:
-            raise ValueError("user session freshness must be positive and finite")
-        self.freshness_seconds = freshness_seconds
-        self._users: dict[str, tuple[Principal, float]] = {}
-        self._next_sweep = time.monotonic()
+    def __init__(self) -> None:
+        self._owners: dict[str, tuple[Principal, float]] = {}
 
-    def verified(self, principal: Principal) -> None:
-        if (
-            principal.verified_jwt
-            and principal.kind == "human"
-            and principal.delegation_id is None
-            and principal.expires_at is not None
-            and principal.expires_at > time.time()
-        ):
-            now = time.monotonic()
-            if now >= self._next_sweep:
-                self._users = {
-                    owner: session
-                    for owner, session in self._users.items()
-                    if now - session[1] < self.freshness_seconds
-                }
-                self._next_sweep = now + self.freshness_seconds
-            self._users[principal.principal_id] = (principal, now)
+    def seen(self, principal: Principal) -> None:
+        owners = self._owners
+        # Reinsert so iteration order is least recently seen first.
+        if owners.pop(principal.principal_id, None) is None and len(owners) >= 4096:
+            owners.pop(next(iter(owners)))
+        owners[principal.principal_id] = (principal, time.monotonic())
 
-    def current(self, principal_id: str) -> Principal | None:
-        found = self._users.get(principal_id)
-        if found is None or time.monotonic() - found[1] >= self.freshness_seconds:
-            return None
-        return found[0]
+    def last(self, principal_id: str) -> tuple[Principal, float] | None:
+        return self._owners.get(principal_id)
 
 
-USER_SESSIONS_KEY: web.AppKey[VerifiedUserSessions] = web.AppKey("verified_user_sessions")
+OWNER_PRESENCE_KEY: web.AppKey[OwnerPresence] = web.AppKey("owner_presence")
+# The agent-presence-seconds runtime setting: None, or how recently an owner
+# must have been seen for its delegated agents to act.
+AGENT_PRESENCE_KEY: web.AppKey[Callable[[], int | None]] = web.AppKey("agent_presence")
+# The operator's static principals; None without --auth.
+STATIC_PRINCIPALS_KEY: web.AppKey[StaticBearerAuthenticator | None] = web.AppKey(
+    "static_principals"
+)
+# Whether requests must sign in; without it every local caller has full
+# authority, so a delegation could not limit anything.
+SIGN_IN_REQUIRED_KEY: web.AppKey[bool] = web.AppKey("sign_in_required")
 
 
 class DelegationStore:
@@ -737,9 +773,14 @@ class DelegationStore:
                     display_name TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     expires_at REAL,
-                    revoked_at REAL
+                    revoked_at REAL,
+                    owner_kind TEXT
                 )"""
             )
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(delegations)")}
+            if "owner_kind" not in columns:
+                # Records from before the owner's sign-in kind was stored keep NULL.
+                self._conn.execute("ALTER TABLE delegations ADD COLUMN owner_kind TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -761,18 +802,22 @@ class DelegationStore:
             assert self._conn is not None
             row = self._conn.execute(
                 "SELECT id, principal_id AS principalId, scope, session_id AS sessionId, "
-                "display_name AS displayName, expires_at AS expiresAt, revoked_at AS revokedAt "
-                "FROM delegations WHERE " + ("credential_hash" if credential else "id") + " = ?",
+                "display_name AS displayName, expires_at AS expiresAt, revoked_at AS revokedAt, "
+                "owner_kind AS ownerKind FROM delegations WHERE "
+                + ("credential_hash" if credential else "id")
+                + " = ?",
                 (identifier,),
             ).fetchone()
             return dict(row) if row is not None else None
 
-    def authorization_error(self, delegation_id: str) -> str | None:
+    def status(self, delegation_id: str) -> tuple[str | None, str | None]:
+        """Why the delegation is unusable (or None), and how its owner signed in."""
         row = self._find(delegation_id)
         expiry = cast("float | None", row.get("expiresAt")) if row else None
         if row is None or (expiry is not None and expiry <= time.time()):
-            return "authorization-expired"
-        return "delegation-revoked" if row.get("revokedAt") is not None else None
+            return "authorization-expired", None
+        owner = cast("str | None", row.get("ownerKind"))
+        return ("delegation-revoked" if row.get("revokedAt") is not None else None), owner
 
     def authenticate(self, token: str) -> Principal | None:
         row = self._find(hashlib.sha256(token.encode()).hexdigest(), credential=True)
@@ -873,6 +918,7 @@ class DelegationStore:
                         "sessionId": session_id,
                         "displayName": name,
                         "createdAt": now,
+                        "ownerKind": sign_in_kind(principal),
                         **({"expiresAt": expiry} if expiry is not None else {}),
                     },
                 )
@@ -894,7 +940,9 @@ class DelegationStore:
                     text='{"error":"delegation-limit"}', content_type="application/json"
                 )
             self._conn.execute(
-                "INSERT INTO delegations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                "INSERT INTO delegations (id, principal_id, agent_principal_id, credential_hash,"
+                " scope, session_id, display_name, created_at, expires_at, owner_kind)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     delegation_id,
                     principal.principal_id,
@@ -905,6 +953,7 @@ class DelegationStore:
                     name,
                     now,
                     expiry,
+                    sign_in_kind(principal),
                 ),
             )
         return {
@@ -975,7 +1024,7 @@ def install_auth(
     route_capabilities: Mapping[tuple[str, str], str] | None = None,
     federated_asset_paths: frozenset[str] = frozenset(),
     permission_store: PrincipalPermissionStore | None = None,
-    user_session_freshness_seconds: float = 600,
+    agent_presence_seconds: Callable[[], int | None] = lambda: None,
 ) -> None:
     """Attach one principal per request and enforce route capabilities."""
     app[WS_TICKETS_KEY] = WebSocketTicketStore()
@@ -983,7 +1032,16 @@ def install_auth(
     app[PRINCIPAL_PERMISSIONS_KEY] = store
     app[KNOWN_PRINCIPALS_KEY] = {}
     app[DELEGATIONS_KEY] = DelegationStore(store.path)
-    app[USER_SESSIONS_KEY] = VerifiedUserSessions(user_session_freshness_seconds)
+    app[OWNER_PRESENCE_KEY] = OwnerPresence()
+    app[AGENT_PRESENCE_KEY] = agent_presence_seconds
+    app[STATIC_PRINCIPALS_KEY] = (
+        authenticator
+        if isinstance(authenticator, StaticBearerAuthenticator)
+        else authenticator.static_authenticator
+        if isinstance(authenticator, CompositeAuthenticator)
+        else None
+    )
+    app[SIGN_IN_REQUIRED_KEY] = authenticator is not None
 
     async def close_delegations(app: web.Application) -> None:
         app[DELEGATIONS_KEY].close()
@@ -1021,6 +1079,9 @@ def install_auth(
                     or ticket_principal.browser_session_id != browser_principal.browser_session_id
                 ):
                     return web.json_response({"error": "account-session-ended"}, status=401)
+                # The ticket carries what the browser's request said it was, such
+                # as an agent running in the page, which a socket cannot say itself.
+                browser_principal = replace(browser_principal, kind=ticket_principal.kind)
             if authenticator is None and request.headers.get("X-Dinkster-Actor-Kind") == "agent":
                 browser_principal = replace(browser_principal, kind="agent")
             request[RAW_PRINCIPAL_KEY] = browser_principal
@@ -1043,8 +1104,6 @@ def install_auth(
                     principal = request.app[DELEGATIONS_KEY].authenticate(token)
                 if principal is None:
                     principal = await authenticator.authenticate(token)
-                    if principal is not None:
-                        request.app[USER_SESSIONS_KEY].verified(principal)
             is_ws_route = request.method == "GET" and canonical in (
                 "/api/events",
                 "/api/sessions/{sessionId}/events",
@@ -1096,6 +1155,8 @@ def install_auth(
             and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
         ):
             return web.json_response({"error": "agent-delegation-required"}, status=403)
+        if raw.kind == "human" and not raw.local and raw.delegation_id is None:
+            request.app[OWNER_PRESENCE_KEY].seen(raw)
         if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
             known = request.app[KNOWN_PRINCIPALS_KEY]
             if len(known) >= 4096 and raw.principal_id not in known:

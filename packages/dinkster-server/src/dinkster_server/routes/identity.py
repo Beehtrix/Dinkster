@@ -23,6 +23,7 @@ from ..auth import (
     PERMISSION_CATEGORIES,
     PRINCIPAL_PERMISSIONS_KEY,
     RAW_PRINCIPAL_KEY,
+    SIGN_IN_REQUIRED_KEY,
     WS_TICKET_TTL_SECONDS,
     WS_TICKETS_KEY,
     Principal,
@@ -178,6 +179,12 @@ class DelegationBody:
     body=DelegationBody,
 )
 async def create_delegation(request: web.Request, *, body: DelegationBody) -> web.Response:
+    if not request.app[SIGN_IN_REQUIRED_KEY]:
+        raise EndpointError(
+            403,
+            "sign-in-required",
+            "Agent limits need sign-in: without it every local caller has full access.",
+        )
     principal = _delegation_owner(request)
     if body.scope not in principal.grants:
         raise EndpointError(400, "invalid-delegation", "Choose a scope granted to this principal.")

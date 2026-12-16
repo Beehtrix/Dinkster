@@ -22,7 +22,8 @@ by the server; hiding a frontend menu is not a security boundary.
       "jobs",
       "logging",
       "execution-cache-ram",
-      "execution-cache-disk"
+      "execution-cache-disk",
+      "agent-presence-seconds"
     ]
   },
   "settings": {
@@ -37,7 +38,7 @@ by the server; hiding a frontend menu is not a security boundary.
 }
 ```
 
-The actual response contains all ten sections. `source` is one of
+The actual response contains all eleven sections. `source` is one of
 `cli`, `persisted`, `config`, `default`, or `runtime`. `writable` is true
 only when the category was granted with `--allow-settings-changes`.
 `persistence.available` is false when `--library-root ''` disabled the
@@ -61,6 +62,7 @@ section in the same shape used by GET.
 | `logging` | `{"level":"info","overrides":{"dinkster.pack.a":"debug"}}` | live |
 | `execution-cache-ram` | `{"activeHeadroomBytes":"4G","inactiveHeadroomBytes":null,"capBytes":null}`; each value is bytes, a K/M/G/T string, or null for the default | live |
 | `execution-cache-disk` | `{"enabled":true,"budgetBytes":"10G"}` | live |
+| `agent-presence-seconds` | Integer seconds >= 1, or null (the default) for no limit; a delegated agent acts only while its owner sent an authenticated request within this many seconds ([auth](auth.md#durable-delegations-and-user-sessions)) | live |
 
 Memory-budget updates merge the supplied devices into the effective map.
 `MemoryGovernor.set_budget` only replaces the declared limit. Lowering a

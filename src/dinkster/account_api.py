@@ -114,6 +114,12 @@ class _BrowserAccount:
             return False
         return True
 
+    def signed_in(self, principal_id: str) -> Principal | None:
+        principal = self.principal
+        if principal is None or principal.principal_id != principal_id:
+            return None
+        return principal if self.current(principal) else None
+
     def authenticate(self, request: web.Request) -> Principal | None:
         if _COOKIE not in request.cookies:
             return None

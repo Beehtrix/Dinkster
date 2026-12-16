@@ -112,6 +112,8 @@ def _delegations(
         credential = _hash(document.get("credentialHash"))
         if document.get("sessionId") is not None:
             text(document["sessionId"], "sessionId")
+        if document.get("ownerKind") not in (None, "token", "jwt", "account"):
+            raise LibraryError("invalid", "ownerKind must be token, jwt or account")
         created = _timestamp(document.get("createdAt"), "createdAt")
         if document.get("expiresAt") is not None:
             if _timestamp(document["expiresAt"], "expiresAt") <= created:

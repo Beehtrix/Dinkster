@@ -57,6 +57,7 @@ def settings(
             "logging": {"level": "info", "overrides": {}},
             "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
             "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+            "agent-presence-seconds": None,
         },
         {
             "memory-budgets": "config",
@@ -69,6 +70,7 @@ def settings(
             "logging": "default",
             "execution-cache-ram": "default",
             "execution-cache-disk": "default",
+            "agent-presence-seconds": "default",
         },
         granted=granted,
         path=path,

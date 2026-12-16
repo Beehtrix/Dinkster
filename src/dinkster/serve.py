@@ -1442,12 +1442,6 @@ def main(argv: list[str] | None = None) -> None:
         help="identity-service JWKS endpoint (default: $DINKSTER_IDENTITY_JWKS_URL)",
     )
     parser.add_argument(
-        "--user-session-freshness-seconds",
-        type=parse_positive_float,
-        default=600,
-        help="how long a verified human JWT keeps delegations usable (default: 600 seconds)",
-    )
-    parser.add_argument(
         "--identity-issuer",
         default=os.environ.get(_IDENTITY_ISSUER_ENV, ""),
         metavar="URL",
@@ -2108,6 +2102,7 @@ def _serve(
             "logging": {"level": log_level, "overrides": effective_overrides},
             "execution-cache-ram": cache_ram,
             "execution-cache-disk": cache_disk,
+            "agent-presence-seconds": persisted_settings.get("agent-presence-seconds"),
         },
         {
             "memory-budgets": memory_source,
@@ -2120,6 +2115,9 @@ def _serve(
             "logging": logging_source,
             "execution-cache-ram": cache_ram_source,
             "execution-cache-disk": cache_disk_source,
+            "agent-presence-seconds": "persisted"
+            if "agent-presence-seconds" in persisted_settings
+            else "default",
         },
         granted=granted_settings,
         path=library_helper if library_helper is not None else settings_path,
@@ -2956,7 +2954,6 @@ def _serve(
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
                 principal_permissions=principal_permissions,
-                user_session_freshness_seconds=args.user_session_freshness_seconds,
                 library=library if library_helper is None else None,
                 make_library=bind_library if library_helper is not None else None,
                 history=history,

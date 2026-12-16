@@ -870,7 +870,7 @@ writable.
 Grant runtime mutation for one category. The v1 categories are
 `memory-budgets`, `memory-headroom`, `aimdo-policy`, `dtype-policy`,
 `fp8-matmul`, `worker-comfy-args`, `jobs`, `logging`, `execution-cache-ram`,
-and `execution-cache-disk`. Repeat the flag to grant a union:
+`execution-cache-disk`, and `agent-presence-seconds`. Repeat the flag to grant a union:
 
 ```
 --allow-settings-changes=memory-budgets --allow-settings-changes=jobs

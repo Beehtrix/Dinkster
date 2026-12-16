@@ -111,21 +111,35 @@ have no default expiry and survive restart; optional `expiresInSeconds` is
 independent of the minting JWT's expiry. Revocation is persisted. Unrevoked
 records are capped transactionally at 32 per owner and 4096 overall.
 
-Using a delegation requires a recently verified human JWT for that owner.
-`--user-session-freshness-seconds` defaults to 600. Any request authenticated
-with a valid human JWT refreshes an in-memory monotonic timestamp and replaces
-the owner's role ceiling with that JWT's grants. Static credentials, agent
-traffic and merely keeping a socket open do not refresh this window. Clients
-must keep sending authenticated requests with current human JWTs while signed
-in. Identity authority changes arrive in subsequent JWTs or through freshness
-expiry; no live identity introspection or identity extension is involved.
+Minting needs sign-in: without `--auth` or an identity service every local
+caller already has full access, so `POST /api/auth/delegations` returns 403
+`{"error":"sign-in-required"}`.
 
-After restart or window expiry, agent HTTP requests return 403 with
+A delegation acts with its owner's current grants, minus `principals:manage`,
+for as long as the owner holds authority. Each record keeps how the owner
+signed in when it was minted:
+
+- A static `--auth` credential holds authority at any time. If a later start
+  no longer configures that principal, agent requests return 403
+  `{"error":"delegation-owner-unknown"}`.
+- A native account holds authority while that account is signed in on this
+  engine. The browser sign-in lives in memory, so signing out or a restart
+  suspends its agents until the account signs in again.
+- An identity-service JWT holds authority until the expiry of the last JWT the
+  owner presented to this engine. That record is kept in memory, so after a
+  restart the owner's next request resumes its agents. A fresher JWT also
+  replaces the owner's role ceiling with its grants.
+
+The `agent-presence-seconds` runtime setting (default unset) adds one more
+condition: the owner must have sent an authenticated request within that many
+seconds. Agent traffic and merely keeping a socket open do not count.
+
+While the owner holds no authority, agent HTTP requests return 403 with
 `{"error":"user-session-required"}`; both collab and job-event sockets close
 with code 1008 and the same reason within the one-second authorization recheck.
-The next verified user request reactivates the same unrevoked delegation.
+The owner's next qualifying request reactivates the same unrevoked delegation.
 Permission, role and revocation refusals remain definitive. Auth-off local
-agents do not require JWT freshness.
+agents send `X-Dinkster-Actor-Kind: agent` and need no delegation.
 
 See [collaboration integration](collaboration-integration.md#delegated-agents)
 for client credentials, actor attribution and refusal recovery.

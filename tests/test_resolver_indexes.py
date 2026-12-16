@@ -63,6 +63,7 @@ def resolver_settings() -> RuntimeSettings:
             "logging": {"level": "info", "overrides": {}},
             "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
             "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+            "agent-presence-seconds": None,
         },
         {category: "default" for category in SETTINGS_CATEGORIES},
         features={"resolver": {"enabled": True}},

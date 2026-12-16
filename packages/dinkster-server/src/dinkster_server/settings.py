@@ -35,6 +35,7 @@ SETTINGS_CATEGORIES = (
     "logging",
     "execution-cache-ram",
     "execution-cache-disk",
+    "agent-presence-seconds",
 )
 _CATEGORY_SET = frozenset(SETTINGS_CATEGORIES)
 _SETTING_FIELDS = {
@@ -60,6 +61,8 @@ SETTING_DEFAULTS: dict[str, object] = {
         "capBytes": None,
     },
     "execution-cache-disk": {"enabled": False, "budgetBytes": DEFAULT_DISK_CACHE_BYTES},
+    # None: a delegated agent acts whether or not its owner was seen recently.
+    "agent-presence-seconds": None,
 }
 _MUTABILITY = {
     "memory-budgets": "live",
@@ -72,6 +75,7 @@ _MUTABILITY = {
     "logging": "live",
     "execution-cache-ram": "live",
     "execution-cache-disk": "live",
+    "agent-presence-seconds": "live",
 }
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
 _DTYPE_MODES = frozenset({"auto", "float16", "bfloat16", "float32"})
@@ -287,6 +291,14 @@ def _execution_cache_disk(value: object) -> dict[str, object]:
     }
 
 
+def _agent_presence_seconds(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SettingsError("agent-presence-seconds must be null or an integer >= 1")
+    return value
+
+
 def ram_headroom(value: Mapping[str, object]) -> RamHeadroom:
     """The governor's RAM thresholds for an execution-cache-ram setting."""
     return RamHeadroom(
@@ -316,6 +328,8 @@ def normalize_setting(category: str, value: object) -> object:
         return _execution_cache_ram(value)
     if category == "execution-cache-disk":
         return _execution_cache_disk(value)
+    if category == "agent-presence-seconds":
+        return _agent_presence_seconds(value)
     raise SettingsError(f"unknown settings category: {category!r}")
 
 
@@ -558,6 +572,10 @@ class RuntimeSettings:
     @property
     def execution_cache_disk(self) -> dict[str, object]:
         return cast("dict[str, object]", deepcopy(self._values["execution-cache-disk"]))
+
+    @property
+    def agent_presence_seconds(self) -> int | None:
+        return cast("int | None", self._values["agent-presence-seconds"])
 
     @property
     def worker_comfy_args(self) -> tuple[str, ...]:

@@ -1390,6 +1390,7 @@ class ServerState:
                 "logging": {"level": "info", "overrides": {}},
                 "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
                 "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+                "agent-presence-seconds": None,
             },
             {category: "default" for category in SETTINGS_CATEGORIES},
         )
@@ -4764,7 +4765,6 @@ def create_app(
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
-    user_session_freshness_seconds: float = 600,
     library: ServerLibrary | None = None,
     make_library: Callable[[Engine], ServerLibrary] | None = None,
     history: HistoryStore | None = None,
@@ -5341,7 +5341,7 @@ def create_app(
         route_capabilities=route_capabilities,
         federated_asset_paths=federated_paths,
         permission_store=permission_store,
-        user_session_freshness_seconds=user_session_freshness_seconds,
+        agent_presence_seconds=lambda: state.settings.agent_presence_seconds,
     )
     install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)

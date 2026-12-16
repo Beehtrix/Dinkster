@@ -20,13 +20,13 @@ from dinkster_collab import SessionService, SessionStore, add_session_routes
 from dinkster_server.app import create_app
 from dinkster_server.auth import (
     CAPABILITIES,
-    USER_SESSIONS_KEY,
     Principal,
     PrincipalPermissionStore,
     TokenAuthenticator,
     principal_for,
     resolve_scope,
 )
+from dinkster_server.settings import SETTINGS_KEY
 from joserfc.jwk import OKPKey
 from test_server import SCHEMAS, echo_graph, make_engine, submit_body
 from test_token_authenticator import (
@@ -60,7 +60,9 @@ def human_headers(key: OKPKey, **claims: object) -> dict[str, str]:
 
 
 @asynccontextmanager
-async def server(path: Path, url: str | None, freshness: float = 600) -> AsyncIterator[TestClient]:
+async def server(
+    path: Path, url: str | None, presence: int | None = None
+) -> AsyncIterator[TestClient]:
     permissions = PrincipalPermissionStore(path / "principals.sqlite")
     sessions = SessionStore(path / "sessions.sqlite")
     app = create_app(
@@ -68,8 +70,9 @@ async def server(path: Path, url: str | None, freshness: float = 600) -> AsyncIt
         SCHEMAS,
         authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE) if url else None,
         principal_permissions=permissions,
-        user_session_freshness_seconds=freshness,
     )
+    if presence is not None:
+        app[SETTINGS_KEY].update("agent-presence-seconds", presence)
     add_session_routes(
         app,
         SessionService(store=sessions),
@@ -265,7 +268,7 @@ def test_delegation_and_revocation_survive_restart(
     run_scenario(scenario())
 
 
-def test_freshness_suspends_http_and_both_sockets_then_resumes(
+def test_agent_presence_suspends_http_and_both_sockets_then_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import dinkster_server.auth as auth_module
@@ -279,7 +282,7 @@ def test_freshness_suspends_http_and_both_sockets_then_resumes(
 
     async def scenario() -> None:
         nonlocal freshness_time
-        async with identity() as (key, url), server(tmp_path, url, freshness=2) as client:
+        async with identity() as (key, url), server(tmp_path, url, presence=2) as client:
             human = human_headers(key)
             issued = await mint(client, human)
             agent = {"Authorization": "Bearer " + str(issued["token"])}
@@ -325,18 +328,6 @@ def test_freshness_suspends_http_and_both_sockets_then_resumes(
             response = await client.get("/api/jobs/probe/missing", headers=agent)
             assert response.status == 403
             assert await response.json() == {"error": "user-session-required"}
-            client.app[USER_SESSIONS_KEY].verified(
-                Principal(
-                    PRINCIPAL_ID,
-                    {SCOPE: CAPABILITIES},
-                    kind="agent",
-                    expires_at=time.time() + 60,
-                    verified_jwt=True,
-                )
-            )
-            response = await client.get("/api/jobs/probe/missing", headers=agent)
-            assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 403
             assert (await client.post("/api/auth/ws-ticket", headers=human)).status == 200
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
@@ -352,17 +343,20 @@ def test_freshness_suspends_http_and_both_sockets_then_resumes(
     run_scenario(scenario())
 
 
-def test_fresher_user_jwt_replaces_original_expiry_and_role_ceiling(tmp_path: Path) -> None:
+def test_jwt_owner_grants_until_its_last_jwt_expires_and_caps_the_role(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with identity() as (key, url), server(tmp_path, url, freshness=2) as client:
+        async with identity() as (key, url), server(tmp_path, url) as client:
             expires = int(time.time()) + 2
             original = human_headers(key, exp=expires)
             issued = await mint(client, original)
             agent = {"Authorization": "Bearer " + str(issued["token"])}
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
+            await asyncio.sleep(max(0.0, expires - time.time()) + 0.05)
+            response = await client.get("/api/jobs/probe/missing", headers=agent)
+            assert response.status == 403
+            assert await response.json() == {"error": "user-session-required"}
             human = human_headers(key)
-            while time.time() <= expires:
-                assert (await client.get("/api/jobs/probe/missing", headers=human)).status == 404
-                await asyncio.sleep(0.1)
+            assert (await client.get("/api/jobs/probe/missing", headers=human)).status == 404
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             reduced = {
                 "Authorization": "Bearer " + _sign(key, _claims(grants={SCOPE: ["jobs:read"]}))
@@ -413,7 +407,7 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
             with sqlite3.connect(tmp_path / "principals.sqlite") as db:
                 db.executemany(
                     "INSERT INTO delegations SELECT ?, ?, ?, ?, scope, session_id,"
-                    " display_name, created_at, expires_at, revoked_at FROM delegations"
+                    " display_name, created_at, expires_at, revoked_at, owner_kind FROM delegations"
                     " WHERE id = ?",
                     (
                         (
@@ -463,7 +457,7 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_auth_off_agents_do_not_need_a_fresh_jwt(
+def test_auth_off_agents_do_not_need_a_present_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import dinkster_server.app as app_module
@@ -488,8 +482,13 @@ def test_auth_off_agents_do_not_need_a_fresh_jwt(
             return principal
 
         monkeypatch.setattr(app_module, "principal_for", observe_recheck)
-        async with server(tmp_path, None, freshness=0.01) as client:
-            freshness_time += 0.02
+        async with server(tmp_path, None, presence=1) as client:
+            response = await client.post(
+                "/api/auth/delegations", json={"scope": "local", "displayName": "Agent"}
+            )
+            assert response.status == 403
+            assert (await response.json())["error"] == "sign-in-required"
+            freshness_time += 1.02
             agent = {"X-Dinkster-Actor-Kind": "agent"}
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             response = await client.post("/api/auth/ws-ticket", headers=agent)
