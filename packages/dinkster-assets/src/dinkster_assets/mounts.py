@@ -59,10 +59,9 @@ from dinkster_values.asset_folders import current_asset_folders, use_asset_folde
 
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, require_digest
-from .integrity import AssetVerificationRecord, verified_local_path
+from .integrity import AssetVerificationRecord
 from .kind import KIND_MODEL_EMBEDDING, canonical_asset_kind, file_asset_kind, require_asset_kind
 from .library import (
-    INDEX_NAME,
     WRITES_SIDECAR_NAME,
     AssetScanProgress,
     IndexedAssetResolver,
@@ -372,9 +371,6 @@ class ModelFileSelection:
         try:
             if path.resolve(strict=True) != path or not path.is_file():
                 return None
-            if self.verification.scheme == "windows-v1":
-                verified_local_path(path, self.ref.digest)
-                return AssetResolution(path)
             if not self.verification.matches(path):
                 return None
         except (AssetError, OSError, RuntimeError):
@@ -1375,7 +1371,6 @@ class MountTable:
                 row.mount.path,
                 namespace=f"{MOUNT_NAMESPACE}/{row.mount.id}",
                 index_path=index_path,
-                legacy_index_path=row.mount.path / INDEX_NAME if index_path is not None else None,
                 root_writable=row.mount.mode == "readwrite",
             )
         return row.library

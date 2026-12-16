@@ -29,22 +29,10 @@ from .environment_progress import preparation_progress
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f]")
-LEGACY_TOOLS_REFUSAL = "update-dinkster-supervisor-to-0.0.13.json"
-LEGACY_TOOLS_REFUSAL_BYTES = b'"Update dinkster-supervisor to 0.0.13 or newer."\n'
 
 
 def journal_paths(root: Path) -> Iterator[Path]:
-    """Ignore only the exact sentinel that released tools reject before dispatch."""
-    for path in (root / "journal").glob("*.json"):
-        if path.name == LEGACY_TOOLS_REFUSAL:
-            if (
-                path.is_symlink()
-                or path.is_junction()
-                or read_bytes(path) != LEGACY_TOOLS_REFUSAL_BYTES
-            ):
-                raise EnvironmentError("environment tools refusal sentinel changed")
-            continue
-        yield path
+    yield from (root / "journal").glob("*.json")
 
 
 class EnvironmentError(ValueError):

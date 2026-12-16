@@ -91,9 +91,7 @@ session operation to the session's scope. The standalone package keeps
 its implicit local-superuser posture. Session ACL refusals are 403
 {"error": "session-role"}; operations and titles require editor,
 reads and event sockets require viewer, and close/ACL management require
-owner. Legacy persisted sessions without an owner retain open editor
-access, can be closed by editors, expose their ACL, and refuse ACL
-replacement with 409 no-owner.
+owner.
 """
 
 from __future__ import annotations
@@ -125,7 +123,6 @@ from .sessions import (
     ActorPrincipalMismatchError,
     DocumentSession,
     InvalidNumericCorrectionsError,
-    NoSessionOwnerError,
     OpContentMismatchError,
     PatchConflictError,
     ResyncRequiredError,
@@ -1110,15 +1107,9 @@ async def get_acl(request: web.Request, *, params: SessionParams) -> web.Respons
     service = request.app[SESSIONS_KEY]
     session = _get_session(request, params, "sessions:read")
     default_role, entries = service.acl_policy(session.session_id)
-    if "owner" in entries.values() and not _can_access(
-        service, session.session_id, _principal(request).authority_id, "owner"
-    ):
+    if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
         raise _session_role_error()
     return web.json_response({"defaultRole": default_role, "entries": entries})
-
-
-def _no_owner() -> EndpointError:
-    return EndpointError(409, "no-owner", "this session has no owner to manage its access")
 
 
 # Entries map principal ids to roles, so the handler decodes the body.
@@ -1132,9 +1123,6 @@ def _no_owner() -> EndpointError:
 async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
     session = _get_session(request, params, "sessions:write")
-    _default_role, current_entries = service.acl_policy(session.session_id)
-    if "owner" not in current_entries.values():
-        raise _no_owner()
     if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
         raise _session_role_error()
     policy = _object(body)
@@ -1156,8 +1144,6 @@ async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody
             default_role=default_role,
             entries=cast(dict[str, str], raw_entries),
         )
-    except NoSessionOwnerError:
-        raise _no_owner() from None
     except SessionRoleError:
         raise _session_role_error() from None
     except ValueError as exc:

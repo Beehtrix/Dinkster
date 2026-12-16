@@ -1321,7 +1321,7 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
 
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
     if outcome == "reuse-outside":
-        monkeypatch.setattr("dinkster_assets.integrity._stat_scheme", lambda: "windows-v1")
+        monkeypatch.setattr("dinkster_assets.integrity._stat_scheme", lambda: "windows-v2")
     root = tmp_path / "models"
     (tmp_path / "model-settings.json").write_text(
         json.dumps(

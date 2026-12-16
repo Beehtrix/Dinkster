@@ -628,16 +628,11 @@ class MountService:
         *,
         relative: str | None = None,
     ) -> None:
-        legacy: list[str] = []
-        if self._config_path is not None:
-            old_index = self._config_path.parent / "asset-indexes" / output.name
-            legacy.append(str(old_index.absolute()))
         try:
             result = helper.call(
                 "index.scan",
                 root=str(root.absolute()),
                 output=str(output.absolute()),
-                legacy=legacy,
                 relative=relative,
             )
             delay = 0.01

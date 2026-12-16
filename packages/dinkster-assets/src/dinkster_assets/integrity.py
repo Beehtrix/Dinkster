@@ -73,7 +73,7 @@ class AssetVerificationRecord:
     inode: int
     size: int
     mtime_ns: int
-    ctime_ns: int | None
+    ctime_ns: int
 
     def matches(self, stat: os.stat_result | Path) -> bool:
         if self.scheme != _stat_scheme():
@@ -85,7 +85,7 @@ class AssetVerificationRecord:
                 return False
         actual = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         expected = (self.device, self.inode, self.size, self.mtime_ns)
-        return actual == expected and (self.ctime_ns is None or stat.st_ctime_ns == self.ctime_ns)
+        return actual == expected and stat.st_ctime_ns == self.ctime_ns
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -95,7 +95,7 @@ class AssetVerificationRecord:
             "inode": self.inode,
             "size": self.size,
             "mtimeNs": self.mtime_ns,
-            **({"ctimeNs": self.ctime_ns} if self.ctime_ns is not None else {}),
+            "ctimeNs": self.ctime_ns,
         }
 
     @classmethod
@@ -112,12 +112,11 @@ class AssetVerificationRecord:
         ctime_ns = row.get("ctimeNs")
         if (
             recorded_digest != digest
-            or scheme not in ("posix-v1", "windows-v1", "windows-v2")
-            or not all(isinstance(field, int) for field in (device, inode, size, mtime_ns))
-            or (ctime_ns is not None and not isinstance(ctime_ns, int))
+            or scheme not in ("posix-v1", "windows-v2")
+            or not all(
+                isinstance(field, int) for field in (device, inode, size, mtime_ns, ctime_ns)
+            )
         ):
-            return None
-        if scheme in ("posix-v1", "windows-v2") and not isinstance(ctime_ns, int):
             return None
         return cls(
             digest,
@@ -126,7 +125,7 @@ class AssetVerificationRecord:
             cast("int", inode),
             cast("int", size),
             cast("int", mtime_ns),
-            ctime_ns,
+            cast("int", ctime_ns),
         )
 
 
@@ -275,10 +274,6 @@ def open_verified(
     this interpreter (missing blake3) - never a silent downgrade.
     Managed produced bytes hold an OS-backed read lease until the handle closes,
     independently of the invocation that originally published them."""
-    # Older Windows records lack a change stamp. Preserve reads by hashing
-    # their descriptors, never by trusting the old metadata as a proof.
-    if record is not None and record.scheme == "windows-v1":
-        record = None
     lease = hold_produced_asset_read(path)
     try:
         handle = (

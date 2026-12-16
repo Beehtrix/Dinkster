@@ -81,13 +81,7 @@ class Scans:
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise LibraryError("invalid", "selected file must be a safe relative path")
-        legacy = arguments.get("legacy", [])
         ignore = arguments.get("ignore", list(DEFAULT_IGNORE))
-        if not isinstance(legacy, list) or any(
-            not isinstance(item, str) or not Path(item).is_absolute()
-            for item in cast("list[object]", legacy)
-        ):
-            raise LibraryError("invalid", "legacy indexes must be absolute paths")
         if not isinstance(ignore, list) or any(
             not isinstance(item, str) for item in cast("list[object]", ignore)
         ):
@@ -116,7 +110,6 @@ class Scans:
                 state,
                 root,
                 output,
-                [Path(item) for item in cast("list[str]", legacy)],
                 cast("list[str]", ignore),
                 relative,
             )
@@ -142,7 +135,6 @@ class Scans:
         state: dict[str, object],
         root: Path,
         output: Path,
-        legacy: list[Path],
         ignore: list[str],
         selected: str | None,
     ) -> None:
@@ -179,7 +171,7 @@ class Scans:
                         continue
                 self._wait_for_execution(state)
                 shipped = _rows(root / INDEX_NAME)
-                seeds = [_rows(path) for path in [output, *legacy]] + [shipped]
+                seeds = [_rows(output), shipped]
                 writes: dict[str, dict[str, object]] = {}
                 try:
                     with open_read(root / WRITES_SIDECAR_NAME, encoding="utf-8") as stream:

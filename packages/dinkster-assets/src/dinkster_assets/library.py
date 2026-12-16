@@ -186,7 +186,6 @@ class LocalAssetLibrary:
         *,
         namespace: str = "models",
         index_path: Path | str | None = None,
-        legacy_index_path: Path | str | None = None,
         ignore: Iterable[str] = DEFAULT_IGNORE,
         root_writable: bool = True,
     ) -> None:
@@ -196,7 +195,6 @@ class LocalAssetLibrary:
         self._root_writable = root_writable
         self._namespace = namespace
         self._index_path = Path(index_path) if index_path is not None else self._root / INDEX_NAME
-        self._legacy_index_path = Path(legacy_index_path) if legacy_index_path is not None else None
         self._ignore = IgnoreRules(ignore)
         self._lock = threading.RLock()
         self._index_write_lock = threading.RLock()
@@ -797,15 +795,8 @@ class LocalAssetLibrary:
             return self._catalog.list_folder(prefix)
 
     def _load_index(self) -> dict[str, object]:
-        source = self._index_path
-        if (
-            not source.exists()
-            and self._legacy_index_path is not None
-            and self._legacy_index_path != source
-        ):
-            source = self._legacy_index_path
         try:
-            with open_read(source, encoding="utf-8") as handle:
+            with open_read(self._index_path, encoding="utf-8") as handle:
                 loaded: object = json.load(handle)
         except (OSError, ValueError):
             return {}

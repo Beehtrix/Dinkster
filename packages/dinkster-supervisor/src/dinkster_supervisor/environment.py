@@ -2084,26 +2084,6 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
                     engines=list(engine_status(root)),
                 )
                 return 0
-    if (
-        args.operation == "stop"
-        and (root / "project.json").is_file()
-        and not (root / "environment.json").exists()
-    ):
-        current = read_current(root)
-        if current is None:
-            raise EnvironmentError("environment has no active snapshot; run setup first")
-        plan = [f"stop engine {args.engine} in snapshot {current}"]
-        result.update(current=current, plan=plan, engines=list(engine_status(root)))
-        if not _confirmed(args, plan):
-            result["status"] = "planned"
-            return 0
-        with writer_lock(root):
-            stop_engine(root, args.engine, generation=current)
-        from .environment_migration import migrate_environment
-
-        migrate_environment(root)
-        result.update(status="applied", engines=list(engine_status(root)))
-        return 0
     settings = _settings(root)
     current = read_current(root)
     result["current"] = current
@@ -3007,16 +2987,6 @@ def _run(args: argparse.Namespace) -> int:
                         f"This library moved to {moved_library}. Use that path instead."
                     )
             raise EnvironmentError(f"environment moved to {destination}")
-        if args.operation not in {
-            "stop",
-            "library-list",
-            "project-get",
-            "project-check",
-            "project-select",
-        }:
-            from .environment_migration import migrate_environment
-
-            migrate_environment(args.root)
         if args.operation == "run":
             from .environment_runtime import run_generation
 

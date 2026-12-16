@@ -137,10 +137,6 @@ class SessionRoleError(Exception):
     """The principal's session role does not permit the operation."""
 
 
-class NoSessionOwnerError(Exception):
-    """A legacy session without an owner cannot have its ACL replaced."""
-
-
 class InvalidNumericCorrectionsError(ValueError):
     """Correction provenance is malformed or does not describe changed numbers."""
 
@@ -557,8 +553,6 @@ class SessionService:
         entries: Mapping[str, str],
     ) -> DocumentSession:
         session = self._get_authoritative(session_id)
-        if "owner" not in session.acl.values():
-            raise NoSessionOwnerError(session_id)
         self.require_role(session_id, principal_id, "owner")
         if default_role not in ("viewer", "editor"):
             raise ValueError("defaultRole must be 'viewer' or 'editor'")
@@ -576,9 +570,7 @@ class SessionService:
         return _copy(session)
 
     def close(self, session_id: str, *, principal_id: str = "local") -> DocumentSession:
-        session = self._get_authoritative(session_id)
-        minimum_role = "owner" if "owner" in session.acl.values() else "editor"
-        self.require_role(session_id, principal_id, minimum_role)
+        self.require_role(session_id, principal_id, "owner")
         return self._remove(session_id)
 
     def close_scope(
