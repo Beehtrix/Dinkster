@@ -46,6 +46,7 @@ _LIBRARY_LINK_PREFIXES = (
 
 _CATALOG_PREFIXES = (
     *_SHARED_TRIGGERS,
+    ".github/ci-siblings.json",
     ".github/workflows/full-validation.yml",
     "packages/dinkster-schema/",
     "packages/dinkster-api/",

@@ -388,21 +388,12 @@ jobs:
           DINKSTER_TEST_FULL_PROBE: "1"
       - name: Read the pinned catalog revisions
         if: matrix.shard == 'catalog'
-        id: frontend
-        run: |
-          python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"
-          from pathlib import Path
-          import yaml
-
-          workflow = yaml.safe_load(Path('.github/workflows/full-validation.yml').read_text())
-          print(f"ref={workflow['env']['FRONTEND_REF']}")
-          print(f"packs={workflow['env']['DEFAULT_PACKS_REF']}")
-          PY
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/dinkster-nodes
-          ref: ${{ steps.frontend.outputs.packs }}
+          ref: ${{ env.DEFAULT_PACKS_REF }}
           path: .run/catalog-packs
           persist-credentials: false
       - name: Export the checkout's source default pack catalog
@@ -415,7 +406,7 @@ jobs:
         if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/Dinkster-Frontend
-          ref: ${{ steps.frontend.outputs.ref }}
+          ref: ${{ env.FRONTEND_REF }}
           path: .frontend-validation
           persist-credentials: false
       - uses: actions/setup-node@v4

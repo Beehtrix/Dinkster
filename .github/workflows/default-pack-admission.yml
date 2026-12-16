@@ -4,6 +4,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
       - scripts/prepare_admission_engine.py
@@ -20,6 +21,7 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
       - scripts/prepare_admission_engine.py
@@ -31,9 +33,6 @@ on:
 
 permissions:
   contents: read
-
-env:
-  DECLARATION_PACKS_REF: 10a9d61a2e2e74ee2e8fb03da31873ea31a42c5d
 
 concurrency:
   group: default-pack-admission-${{ github.ref }}
@@ -64,11 +63,13 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+      - name: Read the pinned sibling revisions
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         if: github.base_ref == 'feature/node-declaration' || github.ref_name == 'feature/node-declaration'
         with:
           repository: Kosinkadink/dinkster-nodes
-          ref: ${{ env.DECLARATION_PACKS_REF }}
+          ref: ${{ env.DEFAULT_PACKS_REF }}
           path: .run/admission-packs
           persist-credentials: false
       - name: Prepare contributor admission tooling
@@ -99,7 +100,7 @@ jobs:
               --output "$PWD/admission-wheels" --variant linux-cpu --snapshot-python "$python" \
               --constraints "$constraints" --index https://pypi.org/simple \
               --find-links "$PWD/admission-runtime/wheelhouse" --accelerator cpu
-            arguments+=(--source-wheels admission-wheels --nodes-commit "$DECLARATION_PACKS_REF")
+            arguments+=(--source-wheels admission-wheels --nodes-commit "$DEFAULT_PACKS_REF")
           fi
           python scripts/develop.py run -- python -m scripts.check_default_pack_admission \
             --engine-version "$version" --runtime admission-runtime \

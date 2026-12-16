@@ -15,10 +15,6 @@ permissions:
   contents: read
 
 env:
-  # Additive wire changes land backend-first; move this pin in a routine PR.
-  # Removed, renamed or retyped fields require a wire-version bump and frontend-first landing.
-  FRONTEND_REF: 7f9f0de596d00fdbe2283b2563a781f673454674
-  DEFAULT_PACKS_REF: 33fc0891697f5774108f195c9f29147be20f06fb
   # Jobs already run in parallel; shared catalogs and process-state fixtures require serial shards.
   PYTEST_ADDOPTS: "-n0"
 
@@ -181,6 +177,9 @@ jobs:
         if: matrix.run_checks
       - run: python scripts/develop.py run -- dinkster-isolated
         if: matrix.run_checks
+      - name: Read the pinned sibling revisions
+        if: matrix.os == 'linux' && matrix.run_checks
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         if: matrix.os == 'linux' && matrix.run_checks
         with:
@@ -204,17 +203,17 @@ jobs:
       - uses: pnpm/action-setup@v4
         if: matrix.os == 'linux' && matrix.run_checks
         with:
-          version: 10.31.0
+          package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
       - uses: actions/setup-node@v4
         if: matrix.os == 'linux' && matrix.run_checks
         with:
-          node-version: 22
+          node-version: 26.12.1
       - name: Decode real registries with pinned frontend
         if: matrix.os == 'linux' && matrix.run_checks
         working-directory: .frontend-validation
         run: |
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --filter @dinkster/core... --filter .
           node --test ../tools/validate_default_catalog.test.mjs
           pnpm exec tsx ../tools/validate_default_catalog.mjs "$CATALOG" .
         env:
