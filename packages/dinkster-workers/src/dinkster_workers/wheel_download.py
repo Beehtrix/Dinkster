@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dinkster_store import object_path, readable_label
+from dinkster_store.primitives import replace_file
 from dinkster_values import MEBIBYTE
 
 if TYPE_CHECKING:
@@ -55,7 +56,7 @@ def fetch_wheel(wheel: LockedWheel, store: Path, *, offline: bool = False) -> Pa
         download_wheel(wheel.url, staging, max_size=wheel.size)
         if not verify_wheel(staging, wheel):
             raise ProvisionError(f"wheel hash or size mismatch: {wheel.filename}")
-        os.replace(staging, target)
+        replace_file(staging, target, durable=False)
     finally:
         staging.unlink(missing_ok=True)
     return target

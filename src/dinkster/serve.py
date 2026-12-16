@@ -1628,7 +1628,7 @@ def main(argv: list[str] | None = None) -> None:
                             )
                             stream.flush()
                             os.fsync(stream.fileno())
-                        os.replace(staged, owner)
+                        replace_file(staged, owner, durable=False)
                         if os.name != "nt":
                             descriptor = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
                             try:
@@ -2305,7 +2305,7 @@ def _serve(
                 return
             pending.write_bytes(bearer)
             pending.chmod(0o600)
-            pending.replace(target)
+            replace_file(pending, target, durable=False)
         except OSError:
             # Never keep a retired bearer when the selected source becomes unavailable.
             target.unlink(missing_ok=True)

@@ -66,6 +66,7 @@ from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
+from dinkster_store.primitives import replace_file
 from dinkster_workers import (
     PackManifest,
     detect_accelerator,
@@ -666,7 +667,7 @@ class Installer:
             fd, staged = tempfile.mkstemp(prefix="root-", dir=roots_dir)
             with os.fdopen(fd, "w") as handle:
                 handle.write(f"{resolved}\n")
-            os.replace(staged, entry)
+            replace_file(Path(staged), entry, durable=False)
 
     def _registered_roots(self) -> tuple[tuple[Path, Path], ...]:
         """Every (registry file, install root) the shared store knows.
@@ -728,7 +729,7 @@ class Installer:
             )
             + "\n"
         )
-        os.replace(staged, path)
+        replace_file(staged, path, durable=False)
 
     def _write_groups(self, number: int, groups: Sequence[tuple[str, tuple[str, ...]]]) -> None:
         self._write_hosting(number, _HostingTopology(groups=tuple(groups)))
@@ -981,7 +982,7 @@ class Installer:
                     self.artifacts_dir, digest, label=pack_label(entry.pack, entry.version)
                 )
                 archive.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(candidate, archive)
+                replace_file(candidate, archive, durable=False)
         else:
             raise InstallError(
                 f"cannot re-acquire {entry.pack}: source {source!r} is not "
@@ -1012,7 +1013,7 @@ class Installer:
                 self.artifacts_dir, digest, label=pack_label(entry.pack, entry.version)
             )
             archive.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(candidate, archive)
+            replace_file(candidate, archive, durable=False)
 
     def manifest_of(
         self, entry: LockedPack, *, artifact: Path | None = None
@@ -1468,7 +1469,7 @@ class Installer:
             staged.write_text(target.record_json())
             try:
                 self._write_hosting(number, topology)
-                os.replace(staged, generation_path)
+                replace_file(staged, generation_path, durable=False)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 self._generation_groups_path(number).unlink(missing_ok=True)
@@ -1476,7 +1477,7 @@ class Installer:
             pointer = self.root / "current"
             pointer_staged = self.root / "current.tmp"
             pointer_staged.write_text(f"{number}\n")
-            os.replace(pointer_staged, pointer)  # THE activation
+            replace_file(pointer_staged, pointer, durable=False)  # THE activation
         return number, steps
 
     def rollback(self, *, venvs: bool = True) -> int:

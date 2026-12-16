@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from dinkster.installer import Installer, InstallError
+from dinkster.storelock import hold_lock
 
 MANIFEST_TEMPLATE = '[pack]\nname = "{name}"\n\n[pack.entry]\nnodes = "{name}:NODES"\n'
 
@@ -83,6 +84,17 @@ def test_installer_mutation_times_out_loudly_while_lock_is_held(tmp_path: Path) 
     finally:
         release(child)
     assert installer.gc() == ()  # lock released: gc runs (and finds nothing)
+
+
+def test_store_lock_rejects_a_shared_inode(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = tmp_path / ".lock"
+    lock.hardlink_to(outside)
+    with pytest.raises(OSError, match="regular single-link"):
+        with hold_lock(lock, timeout=0):
+            pytest.fail("a store lock must not borrow another file's inode")
+    assert outside.read_bytes() == b"unrelated"
 
 
 def test_concurrent_cross_process_applies_share_the_store(tmp_path: Path) -> None:

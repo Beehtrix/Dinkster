@@ -28,6 +28,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import replace_file
 
 from .services import Services, resolve_services
 from .setup import default_project
@@ -87,7 +88,7 @@ def _private_write(path: Path, value: str) -> None:
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(Path(temporary), path, durable=False)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

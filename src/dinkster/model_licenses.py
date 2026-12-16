@@ -17,6 +17,7 @@ from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.huggingface import HuggingFaceFile
 from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, model_visibility_ids
 from dinkster_assets.selections import SELECTION_KINDS, resolve_asset_selection
+from dinkster_store.primitives import open_sqlite
 
 Category = Literal["commercial", "non-commercial", "unknown"]
 DEFAULT_RULES: dict[str, str] = {
@@ -77,7 +78,7 @@ class ModelLicenseRules:
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
+        connection = open_sqlite(self.path, timeout=10)
         connection.executescript(
             "CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY CHECK(id=1), "
             "revision INTEGER NOT NULL, actions TEXT NOT NULL);"

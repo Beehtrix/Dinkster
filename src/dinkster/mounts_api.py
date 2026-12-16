@@ -93,6 +93,7 @@ from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
+from dinkster_store.primitives import replace_file
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_settings import (
@@ -597,7 +598,7 @@ class MountService:
                     file.write(text)
                     file.flush()
                     os.fsync(file.fileno())
-                os.replace(tmp, self._config_path)
+                replace_file(tmp, self._config_path, durable=False)
             finally:
                 tmp.unlink(missing_ok=True)
 

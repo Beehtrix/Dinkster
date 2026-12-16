@@ -22,6 +22,7 @@ from dinkster_graph.model import top_level_node_id
 from dinkster_protocol import AccountSecretResolver, MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
+from dinkster_store.primitives import open_sqlite
 
 from .auth import Principal
 from .machines import MachineTrustStore
@@ -176,7 +177,7 @@ class SecretStore:
                 os.fchmod(descriptor, 0o600)
         finally:
             os.close(descriptor)
-        connection = sqlite3.connect(path)
+        connection = open_sqlite(path)
         connection.execute(
             "CREATE TABLE IF NOT EXISTS credentials "
             "(owner TEXT NOT NULL, name TEXT NOT NULL, value BLOB NOT NULL, "

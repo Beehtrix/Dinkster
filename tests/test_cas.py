@@ -354,6 +354,15 @@ def test_cas_concurrent_puts_and_adoptions_share_publication_lock(tmp_path: Path
 # -- DiskCacheStore ----------------------------------------------------------
 
 
+def test_disk_cache_rejects_a_shared_lock_inode(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    (tmp_path / ".lock").hardlink_to(outside)
+    with pytest.raises(OSError, match="regular single-link"):
+        DiskCacheStore(tmp_path, make_registry())
+    assert outside.read_bytes() == b"unrelated"
+
+
 def test_disk_cache_survives_restart(tmp_path: Path) -> None:
     async def scenario() -> None:
         registry = make_registry()

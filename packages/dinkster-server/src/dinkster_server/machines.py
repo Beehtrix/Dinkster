@@ -9,6 +9,7 @@ from typing import Protocol
 
 from aiohttp import web
 from dinkster_protocol import MachineIdentity
+from dinkster_store.primitives import open_sqlite
 
 from .auth import Principal
 
@@ -162,7 +163,7 @@ class MachineTrustStore:
     def _connect(self) -> sqlite3.Connection:
         assert self._path is not None
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self._path)
+        connection = open_sqlite(self._path)
         connection.execute(
             "CREATE TABLE IF NOT EXISTS account_machine_trust (issuer TEXT NOT NULL, "
             "account TEXT NOT NULL, machine TEXT NOT NULL, PRIMARY KEY (issuer, account, machine))"

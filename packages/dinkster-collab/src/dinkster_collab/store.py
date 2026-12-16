@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from typing import Any, cast
 
+from dinkster_store.primitives import open_sqlite
+
 from .sessions import DocumentSession, SessionOp
 
 
@@ -16,7 +18,7 @@ class SessionStore:
 
     def __init__(self, path: str | Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = open_sqlite(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._conn:

@@ -32,12 +32,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import json
 import logging
 import os
 import threading
-import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -45,16 +43,10 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from dinkster_assets import AssetError
-from dinkster_store.primitives import replace_file
-from dinkster_values import GIBIBYTE
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
 from dinkster_protocol import CachedResult, CacheKey, is_transient_cache_write
+from dinkster_store.primitives import lock_file, replace_file
 from dinkster_values import (
+    GIBIBYTE,
     EncodedPayload,
     TypeRegistry,
     UnresolvablePayload,
@@ -86,39 +78,6 @@ def _root_thread_lock(root: Path) -> threading.RLock:
     key = str(root.resolve())
     with _ROOT_LOCKS_GUARD:
         return _ROOT_LOCKS.setdefault(key, threading.RLock())
-
-
-@contextmanager
-def _exclusive_file_lock(path: Path) -> Generator[None, None, None]:
-    """Cross-platform advisory lock for one cache root."""
-    with path.open("a+b") as handle:
-        if handle.seek(0, os.SEEK_END) == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError as exc:
-                    if (
-                        exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
-                        and getattr(exc, "winerror", None) != 33
-                    ):
-                        raise
-                    time.sleep(0.05)
-                else:
-                    break
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def clear_disk_cache(store: DiskCacheStore) -> None:
@@ -281,7 +240,7 @@ class DiskCacheStore:
         This is not a deletion grant: queued publishers and other reference
         owners still require the asset collector's common barrier.
         """
-        with self._thread_lock, _exclusive_file_lock(self._lock_path):
+        with self._thread_lock, lock_file(self._lock_path):
             try:
                 if self._entries_dir.is_symlink():
                     raise AssetError("cache reference directory must not be a symlink")
@@ -316,7 +275,7 @@ class DiskCacheStore:
     # -- blocking internals (called via to_thread) -------------------------
 
     def _with_lock(self, operation: Callable[..., _T], *args: Any) -> _T:
-        with self._thread_lock, _exclusive_file_lock(self._lock_path):
+        with self._thread_lock, lock_file(self._lock_path):
             return operation(*args)
 
     def _get(self, key: CacheKey) -> CachedResult | None:

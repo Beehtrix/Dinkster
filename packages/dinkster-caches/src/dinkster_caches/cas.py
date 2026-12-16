@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dinkster_assets import digest_bytes, digest_file, require_digest
+from dinkster_store.primitives import replace_file
 from dinkster_values import GIBIBYTE
 
 DEFAULT_VALUE_STORE_BYTES = 10 * GIBIBYTE
@@ -166,7 +167,7 @@ class DiskCAS:
     @staticmethod
     def _replace_candidate(candidate: Path, target: Path, digest: str) -> None:
         try:
-            os.replace(candidate, target)
+            replace_file(candidate, target, durable=False)
         except OSError as exc:
             with contextlib.suppress(OSError):
                 candidate.unlink()

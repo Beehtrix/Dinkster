@@ -29,6 +29,7 @@ from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_store.http_endpoints import endpoint_for
+from dinkster_store.primitives import open_sqlite
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
 from .federated_assets_v1 import ErrorResponseV1, ErrorV1, encode_error_response
@@ -316,7 +317,7 @@ class PrincipalPermissionStore:
         self._conn: sqlite3.Connection | None = None
         if path is not None and not isinstance(path, LibraryClient):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(str(path), check_same_thread=False)
+            self._conn = open_sqlite(path, check_same_thread=False)
             with self._lock, self._conn:
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute(
@@ -713,9 +714,7 @@ class DelegationStore:
         if path is not None:
             assert not isinstance(path, LibraryClient)
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(
-            str(path) if path is not None else ":memory:", check_same_thread=False
-        )
+        self._conn = open_sqlite(path if path is not None else ":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")

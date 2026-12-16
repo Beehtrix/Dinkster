@@ -12,6 +12,7 @@ from typing import cast
 
 from dinkster_library import LibraryClient
 from dinkster_protocol import PackSettingsSchema
+from dinkster_store.primitives import replace_file
 
 
 class PackSettingsStore:
@@ -96,7 +97,7 @@ class PackSettingsStore:
                     file.write("\n")
                     file.flush()
                     os.fsync(file.fileno())
-                os.replace(temporary, path)
+                replace_file(Path(temporary), path, durable=False)
             except BaseException:
                 Path(temporary).unlink(missing_ok=True)
                 raise

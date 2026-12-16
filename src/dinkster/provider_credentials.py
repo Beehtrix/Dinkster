@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_assets.fetch import post_huggingface_form
+from dinkster_store.primitives import replace_file
 
 from .storelock import StoreLockTimeout, hold_lock
 
@@ -275,7 +276,7 @@ class ProviderCredentials:
                 json.dump(state, stream, separators=(",", ":"), ensure_ascii=True)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            replace_file(Path(temporary), path, durable=False)
         except OSError:
             raise ProviderCredentialsError("Cannot save private provider credentials") from None
         finally:

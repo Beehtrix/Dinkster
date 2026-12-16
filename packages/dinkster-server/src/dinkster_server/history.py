@@ -77,6 +77,7 @@ from dinkster_assets import AssetError, AssetRef, LibraryStore, require_digest
 from dinkster_assets.value import value_asset_references
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_store.http_endpoints import EndpointError, install_routes
+from dinkster_store.primitives import open_sqlite
 
 from .queue import TERMINAL_STATES, Job
 
@@ -302,7 +303,7 @@ class HistoryStore:
             if accepted_path is None:
                 raise ValueError("helper history requires engine-owned accepted storage")
             accepted_path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(str(accepted_path), check_same_thread=False)
+            self._conn = open_sqlite(accepted_path, check_same_thread=False)
             self._conn.row_factory = sqlite3.Row
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._accepted_conn = self._conn
@@ -310,12 +311,12 @@ class HistoryStore:
             return
         assert not isinstance(path, LibraryClient)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = open_sqlite(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._accepted_conn = self._conn
         if accepted_path is not None and accepted_path.resolve() != Path(path).resolve():
             accepted_path.parent.mkdir(parents=True, exist_ok=True)
-            self._accepted_conn = sqlite3.connect(str(accepted_path), check_same_thread=False)
+            self._accepted_conn = open_sqlite(accepted_path, check_same_thread=False)
             self._accepted_conn.row_factory = sqlite3.Row
             self._accepted_conn.execute("PRAGMA journal_mode=WAL")
         with self._lock, self._conn:

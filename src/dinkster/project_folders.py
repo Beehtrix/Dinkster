@@ -15,6 +15,7 @@ from typing import cast
 from dinkster_assets import MountConfiguration, MountDef, MountsError
 from dinkster_assets.mounts import MOUNT_ID_PATTERN
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import replace_file
 from dinkster_values.asset_folders import AssetFolderContext
 
 
@@ -579,7 +580,7 @@ class ProjectFolders:
                 file.write("\n")
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(temporary, self._path)
+            replace_file(Path(temporary), self._path, durable=False)
             self._revision += 1
         except OSError:
             (

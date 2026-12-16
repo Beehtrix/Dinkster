@@ -18,6 +18,7 @@ from dinkster_schema import (
     LOG_OVERRIDES_ENV,
     configure_logging,
 )
+from dinkster_store.primitives import replace_file
 
 from .queue import JobQueue
 
@@ -741,7 +742,7 @@ class RuntimeSettings:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, self._path)
+            replace_file(temporary, self._path, durable=False)
         finally:
             try:
                 temporary.unlink()

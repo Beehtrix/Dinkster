@@ -121,6 +121,7 @@ from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_store.primitives import replace_file
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
     LATENT_UPLOAD_LIMIT_BYTES,
@@ -1379,7 +1380,7 @@ def _write_asset_observation_journal(journal: Path, payload: Mapping[str, object
             json.dump(dict(payload), handle)
             handle.flush()
             os.fsync(handle.fileno())
-        temporary.replace(journal)
+        replace_file(temporary, journal, durable=False)
     finally:
         temporary.unlink(missing_ok=True)
 

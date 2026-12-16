@@ -20,6 +20,7 @@ from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_library.model_folders import MODEL_FOLDER_ALIASES, MODEL_FOLDERS, model_mounts
+from dinkster_store.primitives import replace_file
 
 from .storelock import hold_lock
 
@@ -554,7 +555,7 @@ class ModelSettings:
                     output.write("\n")
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(temporary, settings)
+                replace_file(Path(temporary), settings, durable=False)
             finally:
                 Path(temporary).unlink(missing_ok=True)
 
@@ -634,7 +635,7 @@ class ModelSettings:
                     json.dump([row.to_wire() for row in rows.values()], output)
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(temporary, path)
+                replace_file(Path(temporary), path, durable=False)
             finally:
                 Path(temporary).unlink(missing_ok=True)
 

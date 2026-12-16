@@ -84,6 +84,7 @@ from dinkster_registry import (
 from dinkster_schema import PackCompatibility, canonical_claim, canonical_name, validate_name
 from dinkster_schema.units import MEBIBYTE
 from dinkster_store import pack_archive_path, pack_label
+from dinkster_store.primitives import replace_file
 from dinkster_workers import ManifestError, load_manifest
 from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
 from dinkster_workers.pack_wheel import pack_manifest_path
@@ -1074,7 +1075,7 @@ def prepare_registry_sources(
                         label=pack_label(selected.pack, selected.version),
                     )
                     cached.parent.mkdir(parents=True, exist_ok=True)
-                    staged.replace(cached)
+                    replace_file(staged, cached, durable=False)
             entries.append(entry)
         except (InstallError, OSError) as exc:
             unavailable[pack] = f"{pack}: {exc}"
