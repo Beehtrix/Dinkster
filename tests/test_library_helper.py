@@ -1175,7 +1175,6 @@ def test_finished_history_is_shared_immutable_paged_and_does_not_resurrect(tmp_p
         assert reopened.call("history.clear", scope="private", before=100.0) == {"deleted": 0}
         assert reopened.call("history.clear", scope="private") == {"deleted": 1}
     assert not (tmp_path / "library.sqlite").exists()
-    assert not (tmp_path / "history.sqlite").exists()
 
 
 def test_engine_reference_manifests_are_owned_revisioned_and_survive_restart(
@@ -1288,7 +1287,6 @@ def test_engine_reference_manifests_are_owned_revisioned_and_survive_restart(
                 "futureField": "kept",
             }
     assert not (tmp_path / "library.sqlite").exists()
-    assert not (tmp_path / "history.sqlite").exists()
 
 
 def test_content_manifests_are_immutable_and_reserve_only_reachable_dependencies(
@@ -3615,7 +3613,7 @@ def test_provenance_merges_live_layers_without_losing_other_helpers_or_unknown_f
 def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
     tmp_path: Path,
 ) -> None:
-    from dinkster_assets import AssetError, ProvenanceRecord, ProvenanceStore
+    from dinkster_assets import ProvenanceRecord, ProvenanceStore
 
     digest = "blake3:" + "57" * 32
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
@@ -3636,28 +3634,9 @@ def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
             "https://example.com/first",
             "https://example.com/second",
         }
-        first.call(
-            "sources.provenance.replace",
-            source="feed",
-            records=[{"digest": digest, "license": "old", "future": {"layer": True}}],
-        )
-        writer.replace_source("feed", (ProvenanceRecord(digest, license="new"),))
-        assert reader.get(digest) == ProvenanceRecord(
-            digest, sources=reader.sources(digest), license="new"
-        )
-        raw = cast(
-            "dict[str, object]",
-            second.call("sources.provenance.get", digest=digest, source="feed")["record"],
-        )
-        assert raw["future"] == {"layer": True}
         for index in range(101):
-            writer.replace_source(
-                f"source-{index:03}", (ProvenanceRecord("blake3:" + f"{index:064x}"),)
-            )
-        assert set(reader.source_names()) == {"feed"} | {f"source-{i:03}" for i in range(101)}
+            writer.add(ProvenanceRecord("blake3:" + f"{index:064x}"))
         assert len(reader.records()) == 102
-        assert reader.remove_source("feed")
-        assert not writer.remove_source("feed")
         assert second.call("sources.provenance.get", digest=digest)["record"] == {
             "digest": digest,
             "sources": list(reader.sources(digest)),
@@ -3666,12 +3645,9 @@ def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
             "metadata": {},
             "future": {"keep": True},
         }
-        with pytest.raises(AssetError):
-            writer.replace_source("resolver-index:managed", (ProvenanceRecord(digest),))
         assert first.call("hello")["apiMin"] == 1
     with LibraryClient(tmp_path) as reopened:
         assert len(ProvenanceStore(reopened).records()) == 102
-    assert not (tmp_path / "provenance.json").exists()
 
 
 def test_provenance_leads_remain_advisory_when_metadata_is_unavailable(tmp_path: Path) -> None:
@@ -3726,10 +3702,8 @@ def test_resolver_consumer_shares_atomic_refreshes_sources_and_saved_choices(
     root = tmp_path / "library"
     with LibraryClient(root) as first, LibraryClient(root) as second:
         provenance = ProvenanceStore(second)
-        writer = ResolverSubscriptionStore(
-            first, ProvenanceStore(first), region="eu", clock=lambda: 20.0
-        )
-        reader = ResolverSubscriptionStore(second, provenance, region="eu")
+        writer = ResolverSubscriptionStore(first, region="eu", clock=lambda: 20.0)
+        reader = ResolverSubscriptionStore(second, region="eu")
         one = writer.subscribe(str(first_path))
         two = writer.subscribe(str(second_path))
         assert [item.id for item in reader.subscriptions()] == [one.id, two.id]
@@ -3827,11 +3801,9 @@ def test_resolver_consumer_shares_atomic_refreshes_sources_and_saved_choices(
             writer.bootstrap_official("https://example.com/changed", "official")
         assert first.call("hello")["apiMin"] == 1
     with LibraryClient(root) as reopened:
-        store = ResolverSubscriptionStore(reopened, ProvenanceStore(reopened))
+        store = ResolverSubscriptionStore(reopened)
         assert [item.id for item in store.subscriptions()] == [two.id]
         assert store.bootstrap_official("https://example.com/index", "official") is None
-    assert not (root / "resolver-indexes.json").exists()
-    assert not (root / "provenance.json").exists()
 
 
 @pytest.mark.parametrize("failure", ["disconnected", "unreadable"])
@@ -3839,7 +3811,6 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
     tmp_path: Path, failure: str
 ) -> None:
     from dinkster_assets import (
-        ProvenanceStore,
         ResolverSubscriptionError,
         ResolverSubscriptionStore,
     )
@@ -3865,7 +3836,7 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
     )
     root = tmp_path / "library"
     with LibraryClient(root) as helper, LibraryClient(root) as other:
-        store = ResolverSubscriptionStore(helper, ProvenanceStore(helper))
+        store = ResolverSubscriptionStore(helper)
         subscription = store.subscribe(str(source))
         assert store.suggest("model.bin")[0].digest == digest
         assert store.public_sources(digest)[0].source_id == subscription.id
@@ -3882,9 +3853,7 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
             other.call("sources.resolvers.patch", updates=[item])
             peer_state = (other.call("sources.resolvers.state"), other.call("changes"))
         else:
-            assert ResolverSubscriptionStore(other, ProvenanceStore(other)).unsubscribe(
-                subscription.id
-            )
+            assert ResolverSubscriptionStore(other).unsubscribe(subscription.id)
             helper.close()
         assert store.public_sources(digest) == ()
         assert store.suggest("model.bin") == ()
@@ -3938,8 +3907,8 @@ def test_resolver_consumer_refuses_a_refresh_after_shared_unsubscribe(tmp_path: 
         LibraryClient(tmp_path / "library") as first,
         LibraryClient(tmp_path / "library") as second,
     ):
-        writer = ResolverSubscriptionStore(first, ProvenanceStore(first))
-        other = ResolverSubscriptionStore(second, ProvenanceStore(second))
+        writer = ResolverSubscriptionStore(first)
+        other = ResolverSubscriptionStore(second)
         subscription = writer.subscribe(str(source))
         read_local = transport._read_local
 

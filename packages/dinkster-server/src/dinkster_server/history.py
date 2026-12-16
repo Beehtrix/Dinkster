@@ -286,114 +286,27 @@ def _published_asset_digests(
 
 
 class HistoryStore:
-    """Scoped terminal history and optionally separate engine accepted work.
+    """Scoped terminal history in the library helper; accepted work in engine state.
 
     Store operations share one lock; callers cross via asyncio.to_thread.
     """
 
-    def __init__(
-        self, path: Path | str | LibraryClient, *, accepted_path: Path | None = None
-    ) -> None:
-        self._helper = path if isinstance(path, LibraryClient) else None
+    def __init__(self, helper: LibraryClient, *, accepted_path: Path) -> None:
+        if "history" not in cast("list[str]", helper.hello["capabilities"]):
+            raise ValueError("library helper does not support history")
+        self._helper = helper
         self._lock = threading.Lock()
         self._invalidate_asset_references: Callable[[], None] | None = None
-        if self._helper is not None:
-            if "history" not in cast("list[str]", self._helper.hello["capabilities"]):
-                raise ValueError("library helper does not support history")
-            if accepted_path is None:
-                raise ValueError("helper history requires engine-owned accepted storage")
-            accepted_path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = open_sqlite(accepted_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._accepted_conn = self._conn
-            self._create_accepted()
-            return
-        assert not isinstance(path, LibraryClient)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = open_sqlite(path, check_same_thread=False)
+        accepted_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = open_sqlite(accepted_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._accepted_conn = self._conn
-        if accepted_path is not None and accepted_path.resolve() != Path(path).resolve():
-            accepted_path.parent.mkdir(parents=True, exist_ok=True)
-            self._accepted_conn = open_sqlite(accepted_path, check_same_thread=False)
-            self._accepted_conn.row_factory = sqlite3.Row
-            self._accepted_conn.execute("PRAGMA journal_mode=WAL")
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS history (
-                    run_id TEXT PRIMARY KEY,
-                    scope TEXT NOT NULL,
-                    principal TEXT NOT NULL DEFAULT 'local',
-                    principal_kind TEXT NOT NULL DEFAULT 'human',
-                    client_id TEXT NOT NULL,
-                    job_id TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    priority INTEGER NOT NULL,
-                    submitted REAL NOT NULL,
-                    started REAL,
-                    finished REAL NOT NULL,
-                    source_document TEXT NOT NULL,
-                    error TEXT,
-                    executed INTEGER NOT NULL,
-                    cached INTEGER NOT NULL,
-                    skipped INTEGER NOT NULL,
-                    attempt INTEGER NOT NULL DEFAULT 1,
-                    node_receipts TEXT NOT NULL DEFAULT '[]'
-                )
-                """
-            )
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(history)")}
-            if "attempt" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1"
-                )
-            if "principal" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN principal TEXT NOT NULL DEFAULT 'local'"
-                )
-            if "principal_kind" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN principal_kind TEXT NOT NULL DEFAULT 'human'"
-                )
-            if "node_receipts" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN node_receipts TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "automatic" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN automatic TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "corrected" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN corrected TEXT NOT NULL DEFAULT '[]'"
-                )
-            if "unmade_outputs" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN unmade_outputs TEXT NOT NULL DEFAULT '{}'"
-                )
-            if "workflow_name" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE history ADD COLUMN workflow_name TEXT NOT NULL DEFAULT ''"
-                )
-            if "asset_digests" not in columns:
-                # Old rows did not record output identities. NULL blocks
-                # collection rather than claiming those outputs had no assets.
-                self._conn.execute("ALTER TABLE history ADD COLUMN asset_digests TEXT")
-            if "thumbnail" not in columns:
-                self._conn.execute("ALTER TABLE history ADD COLUMN thumbnail TEXT")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS history_scope_finished"
-                " ON history(scope, finished DESC, run_id DESC)"
-            )
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._create_accepted()
 
     def _create_accepted(self) -> None:
-        with self._lock, self._accepted_conn:
+        with self._lock, self._conn:
             # Only this engine's accepted rows are swept on its next startup.
-            self._accepted_conn.execute(
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS accepted (
                     run_id TEXT PRIMARY KEY,
@@ -413,31 +326,25 @@ class HistoryStore:
                 )
                 """
             )
-            columns = {
-                row["name"] for row in self._accepted_conn.execute("PRAGMA table_info(accepted)")
-            }
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(accepted)")}
             if "workflow_name" not in columns:
-                self._accepted_conn.execute(
+                self._conn.execute(
                     "ALTER TABLE accepted ADD COLUMN workflow_name TEXT NOT NULL DEFAULT ''"
                 )
             if "corrected" not in columns:
-                self._accepted_conn.execute(
+                self._conn.execute(
                     "ALTER TABLE accepted ADD COLUMN corrected TEXT NOT NULL DEFAULT '[]'"
                 )
             for column, default in (("project", "default"), ("project_uid", "")):
                 if column not in columns:
-                    self._accepted_conn.execute(
+                    self._conn.execute(
                         f"ALTER TABLE accepted ADD COLUMN {column}"
                         f" TEXT NOT NULL DEFAULT '{default}'"
                     )
 
     def close(self) -> None:
         with self._lock:
-            try:
-                self._conn.close()
-            finally:
-                if self._accepted_conn is not self._conn:
-                    self._accepted_conn.close()
+            self._conn.close()
 
     def set_asset_reference_invalidator(
         self, library: LibraryClient, invalidate: Callable[[], None]
@@ -453,52 +360,15 @@ class HistoryStore:
     @contextmanager
     def hold_engine_references(self) -> Generator[tuple[frozenset[str], bool]]:
         """Hold local accepted work; pending jobs may still introduce scratch references."""
-        if self._helper is None or self._invalidate_asset_references is None:
+        if self._invalidate_asset_references is None:
             raise AssetError("engine references require a bound helper history publisher")
         with self._lock:
             try:
-                rows = self._accepted_conn.execute(
-                    "SELECT source_document FROM accepted"
-                ).fetchall()
+                rows = self._conn.execute("SELECT source_document FROM accepted").fetchall()
                 roots = frozenset(require_digest(row[0]) for row in rows if row[0])
                 yield roots, not rows
             except sqlite3.Error as exc:
                 raise AssetError("accepted asset reference state is unavailable") from exc
-
-    @contextmanager
-    def hold_asset_references(self) -> Generator[frozenset[str]]:
-        """Hold every scope's accepted and terminal workflow roots behind their write barrier.
-
-        Terminal target identities are durable; opaque document contents and
-        live preview values still have other owners.
-        """
-        if self._helper is not None:
-            raise AssetError("helper-backed history requires helper-owned collection")
-        if self._accepted_conn is not self._conn:
-            raise AssetError("separate engine accepted storage requires helper-owned collection")
-        with self._lock:
-            try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                rows = self._conn.execute("SELECT source_document FROM history").fetchall()
-                rows += self._accepted_conn.execute(
-                    "SELECT source_document FROM accepted"
-                ).fetchall()
-                roots: set[str] = set()
-                for (digest,) in rows:
-                    if not isinstance(digest, str):
-                        raise AssetError("history asset reference is invalid")
-                    if digest:
-                        roots.add(require_digest(digest))
-                for (manifest,) in self._conn.execute("SELECT asset_digests FROM history"):
-                    try:
-                        roots.update(_asset_digests(json.loads(manifest)))
-                    except (TypeError, ValueError) as exc:
-                        raise AssetError("history asset references are unavailable") from exc
-                yield frozenset(roots)
-            except sqlite3.Error as exc:
-                raise AssetError("history asset reference state is unavailable") from exc
-            finally:
-                self._conn.rollback()
 
     def put(self, record: HistoryRecord) -> None:
         """Idempotent by run_id: recording the same terminal job twice
@@ -515,67 +385,27 @@ class HistoryStore:
         """The one history INSERT, shared by put, job_terminal, and
         recover_interrupted; the caller holds the lock and a transaction.
         Returns False when an immutable row already claimed the run_id."""
-        if self._helper is not None:
-            document = record.to_wire()
-            document["assetDigests"] = (
-                list(_asset_digests(list(record.asset_digests)))
-                if record.asset_digests is not None
-                else None
-            )
-            try:
-                return cast(
-                    bool,
-                    self._helper.call(
-                        "history.append",
-                        scope=record.scope,
-                        project=project,
-                        record=document,
-                        **({"projectUid": project_uid} if project_uid is not None else {}),
-                    )["created"],
-                )
-            except LibraryError as error:
-                if error.code == "missing" and project_uid is not None:
-                    return False
-                raise
-        cursor = self._conn.execute(
-            "INSERT INTO history"
-            " (run_id, scope, principal, principal_kind, client_id, job_id, state,"
-            " priority, submitted,"
-            " started, finished, source_document, error, executed, cached,"
-            " skipped, attempt, node_receipts, asset_digests, thumbnail, automatic,"
-            " workflow_name, corrected, unmade_outputs)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(run_id) DO NOTHING",
-            (
-                record.run_id,
-                record.scope,
-                record.principal_id,
-                record.principal_kind,
-                record.client_id,
-                record.job_id,
-                record.state,
-                record.priority,
-                record.submitted_at,
-                record.started_at,
-                record.finished_at,
-                record.source_document,
-                json.dumps(record.error) if record.error is not None else None,
-                record.executed,
-                record.cached,
-                record.skipped,
-                record.attempt,
-                json.dumps(record.node_receipts, separators=(",", ":")),
-                json.dumps(_asset_digests(list(record.asset_digests)))
-                if record.asset_digests is not None
-                else None,
-                json.dumps(record.thumbnail.to_wire()) if record.thumbnail is not None else None,
-                json.dumps(record.automatic, separators=(",", ":")),
-                record.workflow_name,
-                json.dumps(record.corrected, separators=(",", ":")),
-                json.dumps(record.unmade_outputs, separators=(",", ":")),
-            ),
+        document = record.to_wire()
+        document["assetDigests"] = (
+            list(_asset_digests(list(record.asset_digests)))
+            if record.asset_digests is not None
+            else None
         )
-        return cursor.rowcount > 0
+        try:
+            return cast(
+                bool,
+                self._helper.call(
+                    "history.append",
+                    scope=record.scope,
+                    project=project,
+                    record=document,
+                    **({"projectUid": project_uid} if project_uid is not None else {}),
+                )["created"],
+            )
+        except LibraryError as error:
+            if error.code == "missing" and project_uid is not None:
+                return False
+            raise
 
     # -- QueuePersistence (the queue's durability hook) -------------------
     # These are called synchronously on the event loop by JobQueue - see
@@ -588,15 +418,15 @@ class HistoryStore:
         execution_identity = (
             job.execution.extension_snapshot_digest if job.execution is not None else ""
         )
-        if self._helper is not None and job.project_uid is None:
+        if job.project_uid is None:
             project = self._helper.call("projects.get", id=job.project)["project"]
             if project is None:
                 raise ValueError("history project is unavailable")
             job.project_uid = cast(str, cast("dict[str, object]", project)["uid"])
-        with self._lock, self._accepted_conn:
+        with self._lock, self._conn:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
-            self._accepted_conn.execute(
+            self._conn.execute(
                 "INSERT INTO accepted"
                 " (run_id, scope, principal, principal_kind, client_id, job_id,"
                 " state, priority, submitted, started, fingerprint,"
@@ -630,8 +460,8 @@ class HistoryStore:
     def job_started(self, job: Job) -> None:
         """Mark an accepted job as running so a crash can distinguish
         never-started from was-running."""
-        with self._lock, self._accepted_conn:
-            self._accepted_conn.execute(
+        with self._lock, self._conn:
+            self._conn.execute(
                 "UPDATE accepted SET state = 'running', started = ? WHERE run_id = ?",
                 (job.started_at, job.run_id),
             )
@@ -639,15 +469,13 @@ class HistoryStore:
     def job_terminal(self, job: Job) -> None:
         """Commit immutable history before retiring the accepted row.
 
-        Shared-file stores use one transaction. Separate engine state commits
-        history first, so a crash between commits safely retries the same run.
+        The helper commits history first, so a crash before the accepted row
+        is deleted safely retries the same run.
         """
         record = record_from_job(job)
-        with self._lock, self._accepted_conn, self._conn:
-            if self._accepted_conn is not self._conn:
-                self._accepted_conn.execute("BEGIN IMMEDIATE")
+        with self._lock, self._conn:
             self._put_locked(record, project=job.project, project_uid=job.project_uid)
-            self._accepted_conn.execute("DELETE FROM accepted WHERE run_id = ?", (record.run_id,))
+            self._conn.execute("DELETE FROM accepted WHERE run_id = ?", (record.run_id,))
 
     def recover_interrupted(
         self, *, library: LibraryStore | None = None
@@ -660,12 +488,8 @@ class HistoryStore:
         call finds an empty table."""
         now = time.time()
         records: list[HistoryRecord] = []
-        with self._lock, self._accepted_conn, self._conn:
-            if self._accepted_conn is not self._conn:
-                self._accepted_conn.execute("BEGIN IMMEDIATE")
-            rows = self._accepted_conn.execute(
-                "SELECT * FROM accepted ORDER BY submitted"
-            ).fetchall()
+        with self._lock, self._conn:
+            rows = self._conn.execute("SELECT * FROM accepted ORDER BY submitted").fetchall()
             for row in rows:
                 was_running = row["state"] == "running"
                 phase = "running" if was_running else "queued"
@@ -710,36 +534,24 @@ class HistoryStore:
                     record, project=row["project"], project_uid=row["project_uid"] or None
                 ):
                     records.append(record)
-            self._accepted_conn.execute("DELETE FROM accepted")
+            self._conn.execute("DELETE FROM accepted")
         return tuple(records)
 
     def get(self, scope: str, run_id: str) -> HistoryRecord | None:
         """Scoped lookup: a wrong scope is a miss, never a hint that the
         run exists elsewhere."""
         with self._lock:
-            if self._helper is not None:
-                document = self._helper.call("history.get", scope=scope, id=run_id)["record"]
-                return _from_document(cast("dict[str, object]", document)) if document else None
-            row = self._conn.execute(
-                "SELECT * FROM history WHERE run_id = ? AND scope = ?",
-                (run_id, scope),
-            ).fetchone()
-        return _from_row(row) if row is not None else None
+            document = self._helper.call("history.get", scope=scope, id=run_id)["record"]
+        return _from_document(cast("dict[str, object]", document)) if document else None
 
     def delete(self, scope: str, run_id: str) -> bool:
         """Remove one record - never the asset bytes its sourceDocument
         names (same delete-keeps-bytes stance as the library; vault GC of
         unreferenced digests is a separate, later concern)."""
-        with self._lock, self._conn:
-            if self._helper is not None:
-                return cast(
-                    bool, self._helper.call("history.delete", scope=scope, id=run_id)["deleted"]
-                )
-            cursor = self._conn.execute(
-                "DELETE FROM history WHERE run_id = ? AND scope = ?",
-                (run_id, scope),
+        with self._lock:
+            return cast(
+                bool, self._helper.call("history.delete", scope=scope, id=run_id)["deleted"]
             )
-        return cursor.rowcount > 0
 
     def delete_where(
         self,
@@ -756,32 +568,18 @@ class HistoryStore:
         what makes that a deliberate act. Returns the number removed."""
         if not scope.strip():
             raise ValueError("scope must be a non-empty string")
-        if self._helper is not None:
-            with self._lock:
-                return cast(
-                    int,
-                    self._helper.call(
-                        "history.clear",
-                        scope=scope,
-                        clientId=client_id,
-                        sourceDocument=source_document,
-                        state=state,
-                        before=before,
-                    )["deleted"],
-                )
-        clauses, params = _filter_clauses(
-            scope,
-            client_id=client_id,
-            source_document=source_document,
-            state=state,
-        )
-        if before is not None:
-            clauses.append("finished < ?")
-            params.append(before)
-        sql = "DELETE FROM history WHERE " + " AND ".join(clauses)
-        with self._lock, self._conn:
-            cursor = self._conn.execute(sql, params)
-        return cursor.rowcount
+        with self._lock:
+            return cast(
+                int,
+                self._helper.call(
+                    "history.clear",
+                    scope=scope,
+                    clientId=client_id,
+                    sourceDocument=source_document,
+                    state=state,
+                    before=before,
+                )["deleted"],
+            )
 
     def query(
         self,
@@ -797,71 +595,29 @@ class HistoryStore:
         (finished, run_id) of the previous page's last record. Filters
         are exact matches; fetch limit+1 to learn whether a next page
         exists."""
-        if self._helper is not None:
-            arguments: dict[str, object] = {
-                "scope": scope,
-                "clientId": client_id,
-                "sourceDocument": source_document,
-                "state": state,
-            }
-            if after is not None:
-                arguments["after"] = list(after)
-            selected: list[HistoryRecord] = []
-            with self._lock:
-                while len(selected) < max(1, limit):
-                    page = self._helper.call(
-                        "history.list", **arguments, limit=min(200, max(1, limit) - len(selected))
-                    )
-                    selected.extend(
-                        _from_document(document)
-                        for document in cast("list[dict[str, object]]", page["items"])
-                    )
-                    if page["cursor"] is None:
-                        break
-                    arguments.pop("after", None)
-                    arguments["cursor"] = page["cursor"]
-            return selected
-        clauses, params = _filter_clauses(
-            scope,
-            client_id=client_id,
-            source_document=source_document,
-            state=state,
-        )
+        arguments: dict[str, object] = {
+            "scope": scope,
+            "clientId": client_id,
+            "sourceDocument": source_document,
+            "state": state,
+        }
         if after is not None:
-            clauses.append("(finished < ? OR (finished = ? AND run_id < ?))")
-            params.extend((after[0], after[0], after[1]))
-        sql = (
-            "SELECT * FROM history WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY finished DESC, run_id DESC LIMIT ?"
-        )
-        params.append(max(1, limit))
+            arguments["after"] = list(after)
+        selected: list[HistoryRecord] = []
         with self._lock:
-            rows = self._conn.execute(sql, params).fetchall()
-        return [_from_row(row) for row in rows]
-
-
-def _filter_clauses(
-    scope: str,
-    *,
-    client_id: str,
-    source_document: str,
-    state: str,
-) -> tuple[list[str], list[object]]:
-    """The one definition of history's exact-match filters, shared by
-    query and delete_where so browse and clear can never drift apart."""
-    clauses = ["scope = ?"]
-    params: list[object] = [scope]
-    if client_id:
-        clauses.append("client_id = ?")
-        params.append(client_id)
-    if source_document:
-        clauses.append("source_document = ?")
-        params.append(source_document)
-    if state:
-        clauses.append("state = ?")
-        params.append(state)
-    return clauses, params
+            while len(selected) < max(1, limit):
+                page = self._helper.call(
+                    "history.list", **arguments, limit=min(200, max(1, limit) - len(selected))
+                )
+                selected.extend(
+                    _from_document(document)
+                    for document in cast("list[dict[str, object]]", page["items"])
+                )
+                if page["cursor"] is None:
+                    break
+                arguments.pop("after", None)
+                arguments["cursor"] = page["cursor"]
+        return selected
 
 
 def _from_document(document: dict[str, object]) -> HistoryRecord:
@@ -893,40 +649,6 @@ def _from_document(document: dict[str, object]) -> HistoryRecord:
         unmade_outputs=cast("dict[str, list[str]]", document.get("unmadeOutputs", {})),
         asset_digests=_asset_digests(document["assetDigests"])
         if document["assetDigests"] is not None
-        else None,
-    )
-
-
-def _from_row(row: sqlite3.Row) -> HistoryRecord:
-    error_raw = row["error"]
-    return HistoryRecord(
-        run_id=row["run_id"],
-        scope=row["scope"],
-        principal_id=row["principal"],
-        principal_kind=row["principal_kind"],
-        client_id=row["client_id"],
-        job_id=row["job_id"],
-        state=row["state"],
-        priority=row["priority"],
-        submitted_at=row["submitted"],
-        started_at=row["started"],
-        finished_at=row["finished"],
-        attempt=row["attempt"],
-        source_document=row["source_document"],
-        workflow_name=row["workflow_name"],
-        error=json.loads(error_raw) if error_raw is not None else None,
-        executed=row["executed"],
-        cached=row["cached"],
-        skipped=row["skipped"],
-        node_receipts=tuple(json.loads(row["node_receipts"])),
-        thumbnail=AssetRef.from_wire(json.loads(row["thumbnail"]))
-        if row["thumbnail"] is not None
-        else None,
-        automatic=tuple(json.loads(row["automatic"])),
-        corrected=tuple(json.loads(row["corrected"])),
-        unmade_outputs=json.loads(row["unmade_outputs"]),
-        asset_digests=_asset_digests(json.loads(row["asset_digests"]))
-        if row["asset_digests"] is not None
         else None,
     )
 

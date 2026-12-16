@@ -262,6 +262,7 @@ def test_http_license_authority_follows_current_policy(
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_library import LibraryClient
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -277,9 +278,9 @@ def test_http_license_authority_follows_current_policy(
     (folder / "weights.safetensors").write_bytes(b"local weights")
     table = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
     table.add(MountDef("models", folder, kind="model/checkpoint"))
+    helper = LibraryClient(tmp_path / "library")
     downloads = ModelDownloads(
-        MountService(table, tmp_path / "mounts.toml"),
-        ProvenanceStore(tmp_path / "provenance.json"),
+        MountService(table, tmp_path / "mounts.toml"), ProvenanceStore(helper)
     )
     reader = frozenset({"assets:read", "settings:read", "jobs:submit"})
     operator = reader | {"settings:write"}
@@ -396,7 +397,8 @@ def test_http_license_authority_follows_current_policy(
                 "ownerId": "owner",
             }
 
-    run_scenario(scenario())
+    with helper:
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("change_during_run", [False, True])

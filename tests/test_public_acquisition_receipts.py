@@ -144,7 +144,6 @@ def test_receipt_consumer_uses_current_helper_pages_without_losing_extensions(
         store = PublicAcquisitionReceiptStore(reopened)
         assert len(store.records()) == 102
         assert reopened.call("sources.receipts.get", receiptId="f" * 32) == {"receipt": extended}
-    assert not (root / "public-acquisition-receipts.json").exists()
 
 
 @pytest.mark.parametrize(

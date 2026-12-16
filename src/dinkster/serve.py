@@ -2758,29 +2758,17 @@ def _serve(
         training_sessions = None
         execution_journal = None
         resolver_indexes = None
-        principal_permissions = PrincipalPermissionStore(
-            library_helper
-            if library_helper is not None
-            else Path(args.library_root) / "principals.sqlite"
-            if args.library_root
-            else None
-        )
+        principal_permissions = PrincipalPermissionStore(library_helper)
         if args.library_root:
             root = Path(args.library_root)
             assert vault is not None
             assert engine_root is not None
-            provenance = ProvenanceStore(
-                library_helper if library_helper is not None else root / "provenance.json"
-            )
-            receipts = PublicAcquisitionReceiptStore(
-                library_helper
-                if library_helper is not None
-                else root / "public-acquisition-receipts.json"
-            )
+            # A library root always publishes and attaches its helper before serving.
+            assert library_helper is not None
+            provenance = ProvenanceStore(library_helper)
+            receipts = PublicAcquisitionReceiptStore(library_helper)
             resolver_indexes = ResolverSubscriptionStore(
-                library_helper if library_helper is not None else root / "resolver-indexes.json",
-                provenance,
-                region=args.resolver_region,
+                library_helper, region=args.resolver_region
             )
             import_mount = "imports"
             if mount_service is not None:
@@ -2796,9 +2784,7 @@ def _serve(
                 preview_vaults=preview_vaults,
                 temporary_vaults=(preview_vault,) if preview_vault is not None else (),
                 keep_temporary_files=args.keep_temporary_files,
-                store=LibraryStore(
-                    library_helper if library_helper is not None else root / "library.sqlite"
-                ),
+                store=LibraryStore(library_helper),
                 upload_limits=upload_limits,
                 scratch_root=scratch_root / "packs" if scratch_root else engine_root / "scratch",
                 upload_staging_root=selected_upload_staging,
@@ -2843,10 +2829,7 @@ def _serve(
             )
             # Terminal history shares the library's records while accepted work
             # stays private to the engine, including sourceDocument asset links.
-            history = HistoryStore(
-                library_helper if library_helper is not None else root / "history.sqlite",
-                accepted_path=(engine_root / "accepted.sqlite" if args.engine_state_root else None),
-            )
+            history = HistoryStore(library_helper, accepted_path=engine_root / "accepted.sqlite")
             # Training sessions ride it too: the session ledger and its
             # journal share training.sqlite (one fsync domain), owned by
             # the store and closed by create_app's cleanup.
@@ -3035,7 +3018,6 @@ def _serve(
                 )
         except BaseException as exc:
             close_resolution_store()
-            principal_permissions.close()
             if isinstance(exc, LockIdentityError):
                 raise SystemExit(str(exc)) from None
             raise

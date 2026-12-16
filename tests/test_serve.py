@@ -1285,13 +1285,9 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
             stop_logged_serve(process, log, pending_error)
     from dinkster_library import LibraryClient
 
-    legacy_path = tmp_path / "unrelated-library/history.sqlite"
-    for state, run_id in ((None, "legacy"), (first, "first"), (second, "second")):
+    for state, run_id in ((first, "first"), (second, "second")):
         helper = LibraryClient(library)
-        store = HistoryStore(
-            helper if state else legacy_path,
-            accepted_path=state / "accepted.sqlite" if state else None,
-        )
+        store = HistoryStore(helper, accepted_path=state / "accepted.sqlite")
         try:
             store.job_accepted(
                 Job(
@@ -1409,7 +1405,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                 )
                 assert competitor.returncode != 0
                 assert "Engine state is already in use" in competitor.stderr
-                assert not (tmp_path / "other-library" / "history.sqlite").exists()
         except BaseException as error:
             pending_error = error
             raise
@@ -1447,7 +1442,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     try:
         assert process.wait(timeout=10) != 0
         assert "Engine state belongs to another library" in log.read_text("utf-8")
-        assert not (tmp_path / "other-library" / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1463,11 +1457,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     finally:
         original.close()
         helper.close()
-    legacy = HistoryStore(legacy_path)
-    try:
-        assert [record.run_id for record in legacy.recover_interrupted()] == ["legacy"]
-    finally:
-        legacy.close()
     for name in ("worker-state", "execution.sqlite", "sessions.sqlite", "value-store"):
         assert not (library / name).exists()
 
@@ -1540,7 +1529,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert interrupted.returncode == 73, interrupted.stderr
             if snapshot == 5:
                 assert not (state / "state.json").exists()
-                assert not (library / "history.sqlite").exists()
             else:
                 selected = json.loads((state / "state.json").read_text("utf-8"))
                 assert selected["lastSnapshot"] == 7
@@ -1726,7 +1714,6 @@ main(sys.argv[2:])
         timeout=15,
     )
     assert interrupted.returncode == 73, interrupted.stderr
-    assert not (library / "history.sqlite").exists()
     assert not (state / "accepted.sqlite").exists()
     process, log = start_logged_serve(command, tmp_path)
     pending_error: BaseException | None = None
@@ -1735,7 +1722,6 @@ main(sys.argv[2:])
         assert (state / "accepted.sqlite").is_file()
         assert (state / "sessions.sqlite").is_file()
         assert (library / "records.sqlite").is_file()
-        assert not (library / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1769,7 +1755,6 @@ def test_engine_state_refuses_linked_pending_ownership(
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"must not overwrite this file"
     assert not (state / "owner.json").exists()
-    assert not (library / "history.sqlite").exists()
 
 
 @pytest.mark.parametrize("owner", [None, "not json", "[]"])
@@ -1796,7 +1781,6 @@ def test_engine_state_refuses_unbound_or_invalid_existing_state(
     assert result.returncode != 0
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"keep this engine's state"
-    assert not (library / "history.sqlite").exists()
     assert not (state / "sessions.sqlite").exists()
     if owner is not None:
         assert (state / "owner.json").read_text("utf-8") == owner

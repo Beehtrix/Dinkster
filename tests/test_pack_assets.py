@@ -36,6 +36,7 @@ from dinkster_assets import (
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, TypedLiteral, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_schema import (
     Input,
     Node,
@@ -372,10 +373,11 @@ SCHEMAS = build_schemas(NODES)
 async def make_client(
     tmp_path: Path, catalog: PackAssetCatalog
 ) -> tuple[TestClient, ServerLibrary]:
+    helper = LibraryClient(tmp_path / "library")
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "vault"),
         store=LibraryStore(tmp_path / "library.sqlite"),
-        provenance=ProvenanceStore(tmp_path / "provenance.json"),
+        provenance=ProvenanceStore(helper),
         pack_assets=catalog,
     )
 
@@ -391,6 +393,7 @@ async def make_client(
         )
 
     app = create_app(make_engine, SCHEMAS, library=library)
+    app.on_cleanup.append(lambda _: asyncio.to_thread(helper.close))
     client = TestClient(TestServer(app))
     await client.start_server()
     return client, library

@@ -106,7 +106,8 @@ across requests.
 
 Human users mint scoped agent credentials through `POST /api/auth/delegations`.
 The server persists only credential hashes and delegation metadata in
-`<library-root>/principals.sqlite`, with the permission switches. Tokens
+the library's `records.sqlite` through the library helper, with the
+permission switches. Tokens
 have no default expiry and survive restart; optional `expiresInSeconds` is
 independent of the minting JWT's expiry. Revocation is persisted. Unrevoked
 records are capped transactionally at 32 per owner and 4096 overall.

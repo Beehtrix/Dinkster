@@ -75,7 +75,7 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
         )
         human = {"Authorization": f"Bearer {human_token}"}
         helper = LibraryClient(tmp_path / "library") if helper_backed else None
-        permissions = PrincipalPermissionStore(helper or tmp_path / "permissions.sqlite")
+        permissions = PrincipalPermissionStore(helper)
         store = SessionStore(tmp_path / "sessions.sqlite")
         service = SessionService(store=store)
         app = web.Application()
@@ -245,12 +245,10 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
         finally:
             await client.close()
             await jwks.close()
-            permissions.close()
             store.close()
             if helper is not None:
                 try:
                     assert helper.call("permissions.get", principalId=PRINCIPAL_ID)
-                    assert not (tmp_path / "library" / "principals.sqlite").exists()
                 finally:
                     helper.close()
 
@@ -281,55 +279,56 @@ class _SignedInAccount:
 
 def test_owner_authority_follows_how_the_owner_signed_in(tmp_path: Path) -> None:
     async def scenario() -> None:
-        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
-        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        with LibraryClient(tmp_path / "library") as helper:
+            owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+            permissions = PrincipalPermissionStore(helper)
 
-        async def start(tokens: dict[str, Principal]) -> tuple[TestClient, _SignedInAccount]:
-            app = web.Application()
-            authenticator = StaticBearerAuthenticator(tokens)
-            install_auth(app, authenticator, permission_store=permissions)
-            add_principal_routes(app, authenticator, permissions)
-            account = _SignedInAccount(owner)
-            app[BROWSER_AUTH_KEY] = account
-            client = TestClient(TestServer(app))
-            await client.start_server()
-            return client, account
+            async def start(tokens: dict[str, Principal]) -> tuple[TestClient, _SignedInAccount]:
+                app = web.Application()
+                authenticator = StaticBearerAuthenticator(tokens)
+                install_auth(app, authenticator, permission_store=permissions)
+                add_principal_routes(app, authenticator, permissions)
+                account = _SignedInAccount(owner)
+                app[BROWSER_AUTH_KEY] = account
+                client = TestClient(TestServer(app))
+                await client.start_server()
+                return client, account
 
-        async def agent_error(client: TestClient, token: object) -> str | None:
-            response = await client.post(
-                "/api/auth/ws-ticket", headers={"Authorization": f"Bearer {token}"}
-            )
-            return None if response.status == 200 else (await response.json())["error"]
-
-        client, account = await start({"alice-token": owner})
-        try:
-            static = await (
-                await client.post(
-                    "/api/auth/delegations",
-                    headers={"Authorization": "Bearer alice-token"},
-                    json={"scope": SCOPE, "displayName": "Static owner's agent"},
+            async def agent_error(client: TestClient, token: object) -> str | None:
+                response = await client.post(
+                    "/api/auth/ws-ticket", headers={"Authorization": f"Bearer {token}"}
                 )
-            ).json()
-            signed_in = await (
-                await client.post(
-                    "/api/auth/delegations",
-                    headers={"X-Account": "1"},
-                    json={"scope": SCOPE, "displayName": "Account owner's agent"},
-                )
-            ).json()
-            assert await agent_error(client, static["token"]) is None
-            assert await agent_error(client, signed_in["token"]) is None
-            account.live = False
-            assert await agent_error(client, static["token"]) is None
-            assert await agent_error(client, signed_in["token"]) == "user-session-required"
-        finally:
-            await client.close()
-        client, account = await start({})
-        try:
-            assert await agent_error(client, static["token"]) == "delegation-owner-unknown"
-            assert await agent_error(client, signed_in["token"]) is None
-        finally:
-            await client.close()
+                return None if response.status == 200 else (await response.json())["error"]
+
+            client, account = await start({"alice-token": owner})
+            try:
+                static = await (
+                    await client.post(
+                        "/api/auth/delegations",
+                        headers={"Authorization": "Bearer alice-token"},
+                        json={"scope": SCOPE, "displayName": "Static owner's agent"},
+                    )
+                ).json()
+                signed_in = await (
+                    await client.post(
+                        "/api/auth/delegations",
+                        headers={"X-Account": "1"},
+                        json={"scope": SCOPE, "displayName": "Account owner's agent"},
+                    )
+                ).json()
+                assert await agent_error(client, static["token"]) is None
+                assert await agent_error(client, signed_in["token"]) is None
+                account.live = False
+                assert await agent_error(client, static["token"]) is None
+                assert await agent_error(client, signed_in["token"]) == "user-session-required"
+            finally:
+                await client.close()
+            client, account = await start({})
+            try:
+                assert await agent_error(client, static["token"]) == "delegation-owner-unknown"
+                assert await agent_error(client, signed_in["token"]) is None
+            finally:
+                await client.close()
 
     run_scenario(scenario())
 
@@ -347,7 +346,7 @@ class _OtherName:
 def test_session_binding_and_socket_tickets_follow_the_declarations(tmp_path: Path) -> None:
     async def scenario() -> None:
         owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
-        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        permissions = PrincipalPermissionStore()
         authenticator = StaticBearerAuthenticator({"alice-token": owner})
         app = web.Application()
         install_auth(app, authenticator, permission_store=permissions)
@@ -402,7 +401,7 @@ def test_each_agent_acts_as_itself_with_its_own_switches(
         owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
         authenticator = StaticBearerAuthenticator({"alice-token": owner})
         helper = LibraryClient(tmp_path / "library") if helper_backed else None
-        permissions = PrincipalPermissionStore(helper or tmp_path / "permissions.sqlite")
+        permissions = PrincipalPermissionStore(helper)
         service = SessionService()
         app = web.Application()
         install_auth(app, authenticator, permission_store=permissions)
@@ -501,7 +500,6 @@ def test_each_agent_acts_as_itself_with_its_own_switches(
             assert permissions.categories(ids["first"])["edit"] is True
         finally:
             await client.close()
-            permissions.close()
             if helper is not None:
                 helper.close()
 
@@ -516,52 +514,58 @@ def test_an_owner_handles_its_agents_runs_and_an_agent_reads_only_with_read(
     from test_server import SCHEMAS, echo_graph, make_engine, submit_body
 
     async def scenario() -> None:
-        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
-        authenticator = StaticBearerAuthenticator({"alice-token": owner})
-        history = HistoryStore(tmp_path / "history.sqlite")
-        app = create_app(make_engine, SCHEMAS, authenticator=authenticator, history=history)
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        human = {"Authorization": "Bearer alice-token"}
-        try:
-            minted = await (
-                await client.post(
-                    "/api/auth/delegations",
-                    headers=human,
-                    json={"scope": SCOPE, "displayName": "Runner"},
-                )
-            ).json()
-            agent = {"Authorization": "Bearer " + minted["token"]}
-            assert (await client.post("/api/queue/pause", headers=human)).status == 200
-            for headers, client_id in ((agent, "agent-run"), (human, "alice-run")):
-                body = submit_body(echo_graph(), ["s"], clientId=client_id, scope=SCOPE)
-                assert (await client.post("/api/jobs", headers=headers, json=body)).status == 202
+        with LibraryClient(tmp_path / "library") as helper:
+            owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+            authenticator = StaticBearerAuthenticator({"alice-token": owner})
+            history = HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite")
+            app = create_app(make_engine, SCHEMAS, authenticator=authenticator, history=history)
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            human = {"Authorization": "Bearer alice-token"}
+            try:
+                minted = await (
+                    await client.post(
+                        "/api/auth/delegations",
+                        headers=human,
+                        json={"scope": SCOPE, "displayName": "Runner"},
+                    )
+                ).json()
+                agent = {"Authorization": "Bearer " + minted["token"]}
+                assert (await client.post("/api/queue/pause", headers=human)).status == 200
+                for headers, client_id in ((agent, "agent-run"), (human, "alice-run")):
+                    body = submit_body(echo_graph(), ["s"], clientId=client_id, scope=SCOPE)
+                    assert (
+                        await client.post("/api/jobs", headers=headers, json=body)
+                    ).status == 202
 
-            # The owner sees and cancels its agent's run, then deletes its record.
-            job = await (await client.get("/api/jobs/agent-run/j1", headers=human)).json()
-            assert job["submittedBy"] == {"principalId": "agent:" + minted["id"], "kind": "agent"}
-            assert (await client.delete("/api/jobs/agent-run/j1", headers=human)).status == 200
-            run_id = job["jobRef"]
-            for _ in range(200):
-                if history.get(SCOPE, run_id) is not None:
-                    break
-                await asyncio.sleep(0.01)
-            deleted = await client.delete(f"/api/history/{run_id}?scope={SCOPE}", headers=human)
-            assert deleted.status == 204
+                # The owner sees and cancels its agent's run, then deletes its record.
+                job = await (await client.get("/api/jobs/agent-run/j1", headers=human)).json()
+                assert job["submittedBy"] == {
+                    "principalId": "agent:" + minted["id"],
+                    "kind": "agent",
+                }
+                assert (await client.delete("/api/jobs/agent-run/j1", headers=human)).status == 200
+                run_id = job["jobRef"]
+                for _ in range(200):
+                    if history.get(SCOPE, run_id) is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                deleted = await client.delete(f"/api/history/{run_id}?scope={SCOPE}", headers=human)
+                assert deleted.status == 204
 
-            # The agent reads its owner's run only while its read switch is on.
-            assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 200
-            assert (
-                await client.put(
-                    "/api/principals/agent:" + minted["id"] + "/permissions",
-                    headers=human,
-                    json={"read": False},
-                )
-            ).status == 200
-            assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 403
-        finally:
-            await client.close()
-            history.close()
+                # The agent reads its owner's run only while its read switch is on.
+                assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 200
+                assert (
+                    await client.put(
+                        "/api/principals/agent:" + minted["id"] + "/permissions",
+                        headers=human,
+                        json={"read": False},
+                    )
+                ).status == 200
+                assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 403
+            finally:
+                await client.close()
+                history.close()
 
     run_scenario(scenario())
 
@@ -571,7 +575,7 @@ def test_each_accounts_built_in_agent_is_its_own(tmp_path: Path) -> None:
         accounts = _SignedInAccount(
             Principal("alice", {"local": CAPABILITIES}), Principal("bob", {"local": CAPABILITIES})
         )
-        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        permissions = PrincipalPermissionStore()
         app = web.Application()
         install_auth(app, None, permission_store=permissions)
         add_principal_routes(app, None, permissions)
@@ -640,7 +644,6 @@ def test_each_accounts_built_in_agent_is_its_own(tmp_path: Path) -> None:
             assert len({*listed.values(), "agent:local"}) == 3
         finally:
             await client.close()
-            permissions.close()
 
     run_scenario(scenario())
 
@@ -652,7 +655,7 @@ def test_operate_lets_an_operators_agent_pass_the_operator_check_but_never_perso
         operator = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
         member = Principal("bob", {SCOPE: frozenset({"assets:read", "sessions:read"})})
         authenticator = StaticBearerAuthenticator({"alice-token": operator, "bob-token": member})
-        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        permissions = PrincipalPermissionStore()
         app = web.Application()
         install_auth(app, authenticator, permission_store=permissions)
         add_principal_routes(app, authenticator, permissions)
@@ -709,7 +712,6 @@ def test_operate_lets_an_operators_agent_pass_the_operator_check_but_never_perso
             assert await status("/api/person", {"Authorization": "Bearer bob-token"}, "POST") == 200
         finally:
             await client.close()
-            permissions.close()
 
     run_scenario(scenario())
 
@@ -783,7 +785,6 @@ def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
         helper.close()
         with pytest.raises(web.HTTPServiceUnavailable):
             store.authenticate(str(issued["token"]))
-    assert not (root / "principals.sqlite").exists()
 
 
 @pytest.mark.parametrize("withdrawal", ["revoke", "read-toggle", "expiry"])
@@ -1056,18 +1057,21 @@ def test_agent_run_attribution_and_local_mode(auth_enabled: bool, tmp_path: Path
                     break
                 await asyncio.sleep(0.01)
             assert job.state == "completed"
-            history = HistoryStore(tmp_path / "run-history.sqlite")
-            try:
-                history.put(record_from_job(job))
-                record = history.get(job.scope, job.run_id)
-                assert record is not None
-                assert (record.principal_id, record.principal_kind, record.client_id) == (
-                    principal_id,
-                    "agent",
-                    "agent-run",
+            with LibraryClient(tmp_path / "library") as helper:
+                history = HistoryStore(
+                    helper, accepted_path=tmp_path / "engine" / "accepted.sqlite"
                 )
-            finally:
-                history.close()
+                try:
+                    history.put(record_from_job(job))
+                    record = history.get(job.scope, job.run_id)
+                    assert record is not None
+                    assert (record.principal_id, record.principal_kind, record.client_id) == (
+                        principal_id,
+                        "agent",
+                        "agent-run",
+                    )
+                finally:
+                    history.close()
         finally:
             await client.close()
             await jwks.close()

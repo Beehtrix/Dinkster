@@ -714,10 +714,7 @@ Persistence root. When set, the following live under it:
 | `.imports-initialized` | Records one-time imports initialization so removed grants stay removed |
 | `output/` | Default writable output folder initialized by setup, snapshot serving, or serving with mount changes enabled, unless an output is already configured |
 | `.output-initialized` | Records one-time output initialization so removed grants stay removed |
-| `library.sqlite` | Scoped library records |
-| `history.sqlite` | Persistent execution history |
-| `provenance.json` | Acquisition leads |
-| `resolver-indexes.json` | Resolver-index subscriptions and cached documents |
+| `records.sqlite` | Library records, execution history, agent permissions and delegations, acquisition leads and receipts, and resolver-index subscriptions, written only by the library helper |
 | `mounts.toml` | Durable filesystem mount grants |
 | `asset-indexes/<mount-id>.json` | Per-mount digest indexes used to skip unchanged files |
 | `execution-cache/` | Layered execution-result manifests and content-addressed payloads |
@@ -854,7 +851,7 @@ identity-matching export. Missing configuration, invalid identity, or fetch fail
 `official resolver bootstrap refused` diagnostic and leaves ordinary serving
 available.
 
-Bootstrap is recorded once in `resolver-indexes.json`. Unsubscribe choices
+Bootstrap is recorded once in the library helper's resolver subscriptions. Unsubscribe choices
 survive restart; bootstrap never recreates a removed
 subscription. A different configured URL/ID pair is refused rather than
 silently replacing the recorded choice. Refresh rejects provider identity

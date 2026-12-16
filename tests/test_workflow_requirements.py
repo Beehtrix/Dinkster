@@ -349,6 +349,8 @@ def custom_generation(root: Path, device: str) -> Path:
 def test_public_plan_is_read_only_project_filtered_and_verified(
     tmp_path: Path, engine_variant: str | None, device: str | None
 ) -> None:
+    from dinkster_library import LibraryClient
+
     generation = (
         custom_generation(tmp_path, cast("str", device))
         if engine_variant == "user-target"
@@ -356,7 +358,8 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
     )
     store = LibraryStore(tmp_path / "library.sqlite")
     vault = AssetVault(tmp_path / "vault")
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
+    helper = LibraryClient(tmp_path / "library")
+    provenance = ProvenanceStore(helper)
     first_digest = digest_bytes(b"first")
     second_digest = digest_bytes(b"second")
     url = "https://models.example.test/first.bin"
@@ -538,6 +541,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
         assert provenance.sources(first_digest) == (url,)
     finally:
         store.close()
+        helper.close()
 
 
 def test_project_registered_records_are_scoped_verified_and_read_only(

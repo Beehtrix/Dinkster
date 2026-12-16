@@ -27,6 +27,7 @@ from dinkster_assets import (
     digest_bytes,
     fetch_asset,
 )
+from dinkster_library import LibraryClient
 from dinkster_server import ServerLibrary, create_app
 from test_server import SCHEMAS, make_engine
 
@@ -105,35 +106,36 @@ def test_vault_temp_files_are_ignored_by_library_scans(tmp_path: Path) -> None:
 
 
 def test_provenance_store_merges_and_persists(tmp_path: Path) -> None:
-    store_path = tmp_path / "provenance.json"
-    store = ProvenanceStore(store_path)
-    store.add(
-        ProvenanceRecord(
-            digest=MODEL_DIGEST,
-            sources=("https://hub.example/model.safetensors",),
-            license="apache-2.0",
+    with LibraryClient(tmp_path / "library") as helper:
+        store = ProvenanceStore(helper)
+        store.add(
+            ProvenanceRecord(
+                digest=MODEL_DIGEST,
+                sources=("https://hub.example/model.safetensors",),
+                license="apache-2.0",
+            )
         )
-    )
-    merged = store.add(
-        ProvenanceRecord(
-            digest=MODEL_DIGEST,
-            sources=(
-                "https://mirror.example/model.safetensors",
-                "https://hub.example/model.safetensors",  # duplicate: unioned away
-            ),
-            note="community mirror added",
+        merged = store.add(
+            ProvenanceRecord(
+                digest=MODEL_DIGEST,
+                sources=(
+                    "https://mirror.example/model.safetensors",
+                    "https://hub.example/model.safetensors",  # duplicate: unioned away
+                ),
+                note="community mirror added",
+            )
         )
-    )
-    assert merged.sources == (
-        "https://hub.example/model.safetensors",
-        "https://mirror.example/model.safetensors",
-    )
-    assert merged.license == "apache-2.0"  # earlier scalar survives the merge
+        assert merged.sources == (
+            "https://hub.example/model.safetensors",
+            "https://mirror.example/model.safetensors",
+        )
+        assert merged.license == "apache-2.0"  # earlier scalar survives the merge
 
-    reloaded = ProvenanceStore(store_path)
-    assert reloaded.sources(MODEL_DIGEST) == merged.sources
-    assert reloaded.get(MODEL_DIGEST) is not None
-    assert reloaded.get(MODEL_DIGEST).note == "community mirror added"  # type: ignore[union-attr]
+    with LibraryClient(tmp_path / "library") as helper:
+        reloaded = ProvenanceStore(helper)
+        assert reloaded.sources(MODEL_DIGEST) == merged.sources
+        assert reloaded.get(MODEL_DIGEST) is not None
+        assert reloaded.get(MODEL_DIGEST).note == "community mirror added"  # type: ignore[union-attr]
 
 
 # --- fetch: digest is the only authority --------------------------------------

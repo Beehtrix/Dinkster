@@ -731,6 +731,7 @@ def test_job_result_offers_bind_persisted_roots_before_event_replay(
 ) -> None:
     from dinkster_api.v1 import Expansion, ExpansionBuilder
     from dinkster_assets.value import ASSET_TYPE, register_asset_type
+    from dinkster_library import LibraryClient
     from dinkster_server import HistoryStore
 
     class ProduceAssets(Node):
@@ -811,7 +812,7 @@ def test_job_result_offers_bind_persisted_roots_before_event_replay(
             path = vault.resolve(digest)
             assert path is not None
             library.store.grant_asset("local", digest, path)
-        history = HistoryStore(tmp_path / "history.sqlite")
+        history = HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite")
         client = TestClient(
             TestServer(create_app(engine, schemas, library=library, history=history))
         )
@@ -964,7 +965,8 @@ def test_job_result_offers_bind_persisted_roots_before_event_replay(
         finally:
             await client.close()
 
-    asyncio.run(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("failure", ["", "catalog", "revoked"])

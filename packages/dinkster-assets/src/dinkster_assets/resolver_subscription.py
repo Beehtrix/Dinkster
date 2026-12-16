@@ -6,7 +6,6 @@ import contextlib
 import hashlib
 import json
 import math
-import os
 import socket
 import threading
 import time
@@ -22,12 +21,12 @@ from typing import IO, cast
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import open_read, replace_file
+from dinkster_store.primitives import open_read
 
 from .component_manifest import AssetComponentManifest
 from .identity import AssetError
 from .json_metadata import thaw_json
-from .provenance import ProvenanceRecord, ProvenanceStore
+from .provenance import ProvenanceRecord
 from .public_acquisition import PublicAcquisitionSourceV1
 from .resolver_index import (
     RESOLVER_INDEX_MAX_BYTES,
@@ -43,7 +42,6 @@ from .resolver_index import (
 
 RESOLVER_REVALIDATE_SECONDS = 6 * 60 * 60
 RESOLVER_SUBSCRIPTIONS_MAX = 64
-RESOLVER_SUBSCRIPTIONS_MAX_BYTES = RESOLVER_INDEX_MAX_BYTES * (RESOLVER_SUBSCRIPTIONS_MAX + 1)
 RESOLVER_FETCH_TIMEOUT = 15.0
 RESOLVER_FETCH_MAX_PAGES = 256
 
@@ -606,12 +604,11 @@ def _subscription_from_wire(wire: Mapping[str, object]) -> ResolverSubscription:
 
 
 class ResolverSubscriptionStore:
-    """One durable subscription list feeding a removable provenance layer."""
+    """The library helper's subscription list; each subscription is a provenance layer."""
 
     def __init__(
         self,
-        path: Path | str | LibraryClient,
-        provenance: ProvenanceStore,
+        helper: LibraryClient,
         *,
         region: str = "",
         clock: Callable[[], float] = time.time,
@@ -624,8 +621,7 @@ class ResolverSubscriptionStore:
             raise ValueError("resolver fetch timeout must be finite and positive")
         if not math.isfinite(revalidate_seconds) or revalidate_seconds < 0:
             raise ValueError("resolver revalidation interval must be finite and non-negative")
-        self._helper = path if isinstance(path, LibraryClient) else None
-        self._provenance = provenance
+        self._helper = helper
         self._region = region
         self._clock = clock
         self._fetch_timeout = fetch_timeout
@@ -636,35 +632,17 @@ class ResolverSubscriptionStore:
         self._filename_index: dict[str, tuple[ResolverSuggestion, ...]] = {}
         self._revisions: dict[str, int] = {}
         self._loaded: dict[str, ResolverSubscription] = {}
-        if isinstance(path, LibraryClient):
-            if "sources.resolvers.transactions" not in cast(
-                "list[str]", path.hello["capabilities"]
-            ):
-                raise ResolverSubscriptionError("library helper lacks atomic resolver transactions")
-            self._sync()
-            return
-        self._path = Path(path)
-        self._subscriptions = self._load()
-        active_sources = {
-            self._source_name(subscription.id) for subscription in self._subscriptions
-        }
-        for source_name in self._provenance.source_names():
-            if source_name.startswith(_SOURCE_PREFIX) and source_name not in active_sources:
-                self._provenance.remove_source(source_name)
-        for subscription in self._subscriptions:
-            self._apply(subscription)
-        self._rebuild_filename_index()
+        if "sources.resolvers.transactions" not in cast("list[str]", helper.hello["capabilities"]):
+            raise ResolverSubscriptionError("library helper lacks atomic resolver transactions")
+        self._sync()
 
     def _call(self, operation: str, **arguments: object) -> dict[str, object]:
-        assert self._helper is not None
         try:
             return self._helper.call("sources.resolvers." + operation, **arguments)
         except LibraryError as error:
             raise ResolverSubscriptionError(str(error)) from error
 
     def _sync(self) -> None:
-        if self._helper is None:
-            return
         state = self._call(
             "state",
             revisions={identifier: self._revisions[identifier] for identifier in self._loaded},
@@ -713,179 +691,42 @@ class ResolverSubscriptionStore:
     def _source_name(subscription_id: str) -> str:
         return _SOURCE_PREFIX + subscription_id
 
-    def _load(self) -> list[ResolverSubscription]:
-        try:
-            with open_read(self._path, "rb") as handle:
-                if os.fstat(handle.fileno()).st_size > RESOLVER_SUBSCRIPTIONS_MAX_BYTES:
-                    raise ResolverSubscriptionError(
-                        "resolver subscription file exceeds "
-                        f"{RESOLVER_SUBSCRIPTIONS_MAX_BYTES} bytes"
-                    )
-                data = handle.read(RESOLVER_SUBSCRIPTIONS_MAX_BYTES + 1)
-        except FileNotFoundError:
-            return []
-        except OSError as exc:
-            raise ResolverSubscriptionError(
-                f"cannot load resolver subscriptions from {self._path}: {exc}"
-            ) from exc
-        if len(data) > RESOLVER_SUBSCRIPTIONS_MAX_BYTES:
-            raise ResolverSubscriptionError(
-                f"resolver subscription file exceeds {RESOLVER_SUBSCRIPTIONS_MAX_BYTES} bytes"
-            )
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ResolverSubscriptionError(
-                "resolver subscription file must be valid UTF-8"
-            ) from exc
-
-        def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            result: dict[str, object] = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ResolverSubscriptionError(
-                        f"duplicate resolver subscription JSON field {key!r}"
-                    )
-                result[key] = value
-            return result
-
-        def reject_constant(value: str) -> object:
-            raise ResolverSubscriptionError(f"invalid resolver subscription JSON number {value}")
-
-        try:
-            loaded: object = json.loads(
-                text,
-                object_pairs_hook=object_pairs,
-                parse_constant=reject_constant,
-            )
-        except json.JSONDecodeError as exc:
-            raise ResolverSubscriptionError(
-                "invalid resolver subscription JSON at "
-                f"line {exc.lineno}, column {exc.colno}: {exc.msg}"
-            ) from exc
-        except ValueError as exc:
-            raise ResolverSubscriptionError(f"invalid resolver subscription JSON: {exc}") from exc
-        except RecursionError as exc:
-            raise ResolverSubscriptionError(
-                "resolver subscription JSON is nested too deeply"
-            ) from exc
-        if not isinstance(loaded, Mapping):
-            raise ResolverSubscriptionError("unsupported resolver subscription file format")
-        loaded_wire = cast("Mapping[str, object]", loaded)
-        unknown = set(loaded_wire) - {
-            "dinksterResolverSubscriptions",
-            "subscriptions",
-            "officialBootstrap",
-        }
-        if unknown:
-            raise ResolverSubscriptionError(
-                f"resolver subscription file has unknown fields: {sorted(unknown)}"
-            )
-        if loaded_wire.get("dinksterResolverSubscriptions") != 1:
-            raise ResolverSubscriptionError("unsupported resolver subscription file format")
-        if "officialBootstrap" in loaded_wire:
-            self._official_bootstrap = _OfficialResolverBootstrap.from_wire(
-                loaded_wire["officialBootstrap"]
-            )
-        rows = loaded_wire.get("subscriptions")
-        if not isinstance(rows, list):
-            raise ResolverSubscriptionError("resolver subscription file requires a list")
-        rows_wire = cast("list[object]", rows)
-        if len(rows_wire) > RESOLVER_SUBSCRIPTIONS_MAX:
-            raise ResolverSubscriptionError(
-                f"resolver subscription file exceeds {RESOLVER_SUBSCRIPTIONS_MAX} subscriptions"
-            )
-        subscriptions: list[ResolverSubscription] = []
-        ids: set[str] = set()
-        sources: set[str] = set()
-        for position, row in enumerate(rows_wire):
-            if not isinstance(row, Mapping):
-                raise ResolverSubscriptionError(f"subscriptions[{position}] must be an object")
-            subscription = _subscription_from_wire(cast("Mapping[str, object]", row))
-            if subscription.id in ids or subscription.source in sources:
-                raise ResolverSubscriptionError(
-                    "resolver subscription ids and sources must be unique"
-                )
-            ids.add(subscription.id)
-            sources.add(subscription.source)
-            self._check_official_identity(subscription)
-            subscriptions.append(subscription)
-        return subscriptions
-
     def _save(self) -> None:
-        if self._helper is not None:
-            updates: list[dict[str, object]] = []
-            bootstrap_changed = self._official_bootstrap != self._saved_bootstrap
-            for subscription in self._subscriptions:
-                previous = self._loaded.get(subscription.id)
-                if subscription is previous and not (
-                    bootstrap_changed
-                    and self._official_bootstrap is not None
-                    and self._official_bootstrap.subscription_id == subscription.id
-                ):
-                    continue
-                document = subscription.to_wire()
-                updates.append(
-                    {
-                        "id": subscription.id,
-                        "revision": self._revisions.get(subscription.id, 0),
-                        "snapshot": {
-                            "subscription": document,
-                            "records": [record.to_wire() for record in self._records(subscription)],
-                        },
-                    }
-                )
-            active = {subscription.id for subscription in self._subscriptions}
-            removals = [
-                {"id": identifier, "revision": revision}
-                for identifier, revision in self._revisions.items()
-                if identifier not in active
-            ]
-            arguments: dict[str, object] = {"updates": updates, "remove": removals}
-            if bootstrap_changed and self._official_bootstrap is not None:
-                arguments["officialBootstrap"] = self._official_bootstrap.to_wire()
-            if updates or removals:
-                result = self._call("patch", **arguments)
-                self._revisions.update(cast("dict[str, int]", result["revisions"]))
-                self._loaded = {
-                    subscription.id: subscription for subscription in self._subscriptions
-                }
-                self._saved_bootstrap = self._official_bootstrap
-            return
-        try:
-            serialized = json.dumps(
+        updates: list[dict[str, object]] = []
+        bootstrap_changed = self._official_bootstrap != self._saved_bootstrap
+        for subscription in self._subscriptions:
+            previous = self._loaded.get(subscription.id)
+            if subscription is previous and not (
+                bootstrap_changed
+                and self._official_bootstrap is not None
+                and self._official_bootstrap.subscription_id == subscription.id
+            ):
+                continue
+            document = subscription.to_wire()
+            updates.append(
                 {
-                    "dinksterResolverSubscriptions": 1,
-                    "subscriptions": [
-                        subscription.to_wire() for subscription in self._subscriptions
-                    ],
-                    **(
-                        {"officialBootstrap": self._official_bootstrap.to_wire()}
-                        if self._official_bootstrap is not None
-                        else {}
-                    ),
-                },
-                indent=1,
-                allow_nan=False,
+                    "id": subscription.id,
+                    "revision": self._revisions.get(subscription.id, 0),
+                    "snapshot": {
+                        "subscription": document,
+                        "records": [record.to_wire() for record in self._records(subscription)],
+                    },
+                }
             )
-            encoded = serialized.encode("utf-8")
-        except (TypeError, ValueError, RecursionError) as exc:
-            raise ResolverSubscriptionError(
-                f"cannot serialize resolver subscriptions: {exc}"
-            ) from exc
-        if len(encoded) > RESOLVER_SUBSCRIPTIONS_MAX_BYTES:
-            raise ResolverSubscriptionError(
-                f"resolver subscription file exceeds {RESOLVER_SUBSCRIPTIONS_MAX_BYTES} bytes"
-            )
-        tmp = self._path.with_name(self._path.name + f".tmp-{os.getpid()}")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            tmp.write_bytes(encoded)
-            replace_file(tmp, self._path, durable=False)
-        except OSError:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise
+        active = {subscription.id for subscription in self._subscriptions}
+        removals = [
+            {"id": identifier, "revision": revision}
+            for identifier, revision in self._revisions.items()
+            if identifier not in active
+        ]
+        arguments: dict[str, object] = {"updates": updates, "remove": removals}
+        if bootstrap_changed and self._official_bootstrap is not None:
+            arguments["officialBootstrap"] = self._official_bootstrap.to_wire()
+        if updates or removals:
+            result = self._call("patch", **arguments)
+            self._revisions.update(cast("dict[str, int]", result["revisions"]))
+            self._loaded = {subscription.id: subscription for subscription in self._subscriptions}
+            self._saved_bootstrap = self._official_bootstrap
 
     def _records(self, subscription: ResolverSubscription) -> tuple[ProvenanceRecord, ...]:
         records: list[ProvenanceRecord] = []
@@ -916,13 +757,6 @@ class ResolverSubscriptionStore:
                 )
             )
         return tuple(records)
-
-    def _apply(self, subscription: ResolverSubscription) -> None:
-        if self._helper is not None:
-            return
-        self._provenance.replace_source(
-            self._source_name(subscription.id), self._records(subscription)
-        )
 
     @staticmethod
     def _basename(value: str) -> str:
@@ -1032,14 +866,11 @@ class ResolverSubscriptionStore:
         )
 
     def _add_subscription(self, subscription: ResolverSubscription) -> ResolverSubscription:
-        self._apply(subscription)
         self._subscriptions.append(subscription)
         try:
             self._save()
         except Exception:
             self._subscriptions.pop()
-            if self._helper is None:
-                self._provenance.remove_source(self._source_name(subscription.id))
             raise
         self._rebuild_filename_index()
         return subscription
@@ -1062,9 +893,6 @@ class ResolverSubscriptionStore:
                 raise ResolverSubscriptionError(
                     "official resolver provider identity does not match its bootstrap"
                 )
-
-    def _check_official_identity(self, subscription: ResolverSubscription) -> None:
-        self._require_official_identity(subscription, self._official_bootstrap)
 
     def bootstrap_official(
         self, source: str | None, provider_id: str | None
@@ -1120,14 +948,11 @@ class ResolverSubscriptionStore:
             if position is None:
                 return False
             subscription = self._subscriptions[position]
-            if self._helper is None:
-                self._provenance.remove_source(self._source_name(subscription.id))
             self._subscriptions.pop(position)
             try:
                 self._save()
             except Exception:
                 self._subscriptions.insert(position, subscription)
-                self._apply(subscription)
                 raise
             self._rebuild_filename_index()
             return True
@@ -1246,32 +1071,14 @@ class ResolverSubscriptionStore:
                 subscription.id: position
                 for position, subscription in enumerate(self._subscriptions)
             }
-            applied: list[ResolverSubscription] = []
             try:
                 for original, refreshed, did_attempt in refreshed_targets:
-                    if not did_attempt:
-                        continue
-                    applied.append(original)
-                    self._apply(refreshed)
-                    self._subscriptions[positions[original.id]] = refreshed
+                    if did_attempt:
+                        self._subscriptions[positions[original.id]] = refreshed
                 self._save()
                 self._rebuild_filename_index()
             except Exception:
                 self._subscriptions = subscriptions_before
-                if self._helper is not None:
-                    self._filename_index = filename_index_before
-                    raise
-                try:
-                    # Concrete writers keep a failing override from stranding candidate state.
-                    for previous in reversed(applied):
-                        ProvenanceStore.replace_source(
-                            self._provenance,
-                            self._source_name(previous.id),
-                            self._records(previous),
-                        )
-                    with contextlib.suppress(Exception):
-                        ResolverSubscriptionStore._save(self)
-                finally:
-                    self._filename_index = filename_index_before
+                self._filename_index = filename_index_before
                 raise
             return tuple(attempted)

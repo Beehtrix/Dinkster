@@ -255,7 +255,6 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 403
         finally:
             await client.close()
-            store.close()
 
     run_scenario(scenario())
 
@@ -278,34 +277,31 @@ def test_authority_reports_current_effective_scoped_grants() -> None:
         )
         app = web.Application()
         install_auth(app, authenticator, permission_store=store)
-        try:
-            async with TestClient(TestServer(app)) as client:
-                assert (await client.get("/api/auth/authority")).status == 401
-                agent = {"Authorization": "Bearer agent-token"}
-                response = await client.get("/api/auth/authority", headers=agent)
-                assert response.status == 200
-                assert response.headers["Cache-Control"] == "no-store"
-                assert await response.json() == {
-                    "principalId": "worker",
-                    "local": False,
-                    "grants": {
-                        "writable": ["history:read", "jobs:cancel"],
-                        "readonly": ["history:read"],
-                    },
-                    "sessionId": None,
-                }
-                store.update("worker", {"execute": False})
-                denied = await client.get("/api/auth/authority", headers=agent)
-                assert (await denied.json())["grants"] == {
-                    "writable": ["history:read"],
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/api/auth/authority")).status == 401
+            agent = {"Authorization": "Bearer agent-token"}
+            response = await client.get("/api/auth/authority", headers=agent)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert await response.json() == {
+                "principalId": "worker",
+                "local": False,
+                "grants": {
+                    "writable": ["history:read", "jobs:cancel"],
                     "readonly": ["history:read"],
-                }
-                reader = await client.get(
-                    "/api/auth/authority", headers={"Authorization": "Bearer reader-token"}
-                )
-                assert (await reader.json())["grants"] == {"readonly": ["history:read"]}
-        finally:
-            store.close()
+                },
+                "sessionId": None,
+            }
+            store.update("worker", {"execute": False})
+            denied = await client.get("/api/auth/authority", headers=agent)
+            assert (await denied.json())["grants"] == {
+                "writable": ["history:read"],
+                "readonly": ["history:read"],
+            }
+            reader = await client.get(
+                "/api/auth/authority", headers={"Authorization": "Bearer reader-token"}
+            )
+            assert (await reader.json())["grants"] == {"readonly": ["history:read"]}
 
     run_scenario(scenario())
 
@@ -359,11 +355,9 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
                 assert response.status == 200
                 assert (await response.json())["future"] is True
                 assert (await client.put("/api/settings/probe", headers=agent)).status == 200
-            store.close()
             assert peer.call("permissions.get", principalId="worker") == helper.call(
                 "permissions.get", principalId="worker"
             )
-            assert not (tmp_path / "library" / "principals.sqlite").exists()
 
             unavailable = web.Application()
             install_auth(
@@ -377,24 +371,6 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
                 assert await response.json() == {"error": "authorization-store-unavailable"}
 
     run_scenario(scenario())
-
-
-def test_permission_store_persists_explicit_values_and_memory_matches(tmp_path: Path) -> None:
-    path = tmp_path / "principals.sqlite"
-    first = PrincipalPermissionStore(path)
-    first.update("worker", {"settings": True, "read": False})
-    first.close()
-
-    reopened = PrincipalPermissionStore(path)
-    expected = dict(AGENT_PERMISSION_DEFAULTS)
-    expected.update({"settings": True, "read": False})
-    assert reopened.categories("worker") == expected
-    reopened.close()
-
-    memory = PrincipalPermissionStore()
-    memory.update("worker", {"settings": True, "read": False})
-    assert memory.categories("worker") == expected
-    memory.close()
 
 
 def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> None:
@@ -446,6 +422,5 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
             assert absent_grant.value.status == 403
         finally:
             await client.close()
-            store.close()
 
     run_scenario(scenario())

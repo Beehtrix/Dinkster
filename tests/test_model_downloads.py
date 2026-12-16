@@ -5,24 +5,37 @@ import io
 import json
 import os
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import cast
 
 import pytest
-from dinkster_assets import AssetWriter, MountSnapshotWriter, SaveTarget, digest_bytes
+from dinkster_assets import (
+    AssetWriter,
+    MountSnapshotWriter,
+    ProvenanceStore,
+    SaveTarget,
+    digest_bytes,
+)
 from dinkster_assets.fetch import HTTPSResponse
 from dinkster_assets.huggingface import select_huggingface_file
+from dinkster_library import LibraryClient
 
 from tests.platform_support import symlink_or_skip
 from tests.test_asset_writer import one_mount_snapshot
 
 
+@pytest.fixture
+def provenance(tmp_path: Path) -> Iterator[ProvenanceStore]:
+    with LibraryClient(tmp_path / "library") as helper:
+        yield ProvenanceStore(helper)
+
+
 @pytest.mark.parametrize("oversized", [False, True])
 def test_download_through_kind_symlink_uses_destination_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oversized: bool
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch, oversized: bool
 ) -> None:
     import asyncio
     import shutil
@@ -30,7 +43,6 @@ def test_download_through_kind_symlink_uses_destination_disk(
 
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import create_app
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
@@ -63,7 +75,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
         for mount in shared_model_mounts():
             table.add(mount, source="shared-models")
         mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
-        downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+        downloads = ModelDownloads(mounts, provenance)
         payload = b"model written to the second filesystem"
         size = shutil.disk_usage(destination).total + 1 if oversized else len(payload)
         disk_usage = shutil.disk_usage
@@ -159,6 +171,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
 @pytest.mark.parametrize("hidden_first", [False, True])
 def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     tmp_path: Path,
+    provenance: ProvenanceStore,
     monkeypatch: pytest.MonkeyPatch,
     indexed: bool,
     authenticated: bool,
@@ -169,7 +182,6 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import AssetRef, AssetVault, LibraryStore, LocalAssetRef, MountTable
     from dinkster_assets.model import ModelHidden
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_graph import Graph, GraphNode
     from dinkster_schema import AssetWidget, Input, NodeSchema, TypeExpr
     from dinkster_server import ServerLibrary, create_app
@@ -238,7 +250,7 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     assert isinstance(ref, AssetRef if indexed else LocalAssetRef)
     assert ref is not None
     original = ref.to_wire()
-    downloads = ModelDownloads(service, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(service, provenance)
     store = LibraryStore(tmp_path / "library.sqlite")
     library = ServerLibrary(
         AssetVault(tmp_path / "vault"),
@@ -537,11 +549,10 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
 
 
 def test_declared_model_plan_pins_metadata_without_downloading_and_respects_folders(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -572,7 +583,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
     for mount in shared_model_mounts():
         table.add(mount, source="shared-models")
     mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
-    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(mounts, provenance)
     requests: list[str] = []
 
     @contextmanager
@@ -1131,13 +1142,12 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
 
 
 def test_download_location_is_selected_per_review_and_revalidated_before_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
 
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import STATE_KEY, create_app
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
@@ -1170,7 +1180,7 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
     for mount in shared_model_mounts():
         table.add(mount, source="shared-models")
     mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
-    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(mounts, provenance)
     payload = b"download to the selected location rather than the global default"
     name = "selected.safetensors"
 
@@ -1302,14 +1312,13 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
     ],
 )
 def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     import asyncio
     from threading import Event
 
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import STATE_KEY, create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -1342,7 +1351,6 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
     for mount in shared_model_mounts():
         table.add(mount, source="shared-models")
     mounts = MountService(table, tmp_path / "mounts.toml", allow_changes=True, shared_models=True)
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
     downloads = ModelDownloads(mounts, provenance)
     if outcome == "index":
 
@@ -2302,10 +2310,9 @@ def test_invalid_model_folder_modes_leave_existing_bytes_untouched(
 
 
 def test_explicit_digest_requires_enabled_folder_before_consent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_assets import AssetVault, LibraryStore, MountDef, MountTable
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import ServerLibrary
     from dinkster_server.preflight import asset_preflight
 
@@ -2340,7 +2347,7 @@ def test_explicit_digest_requires_enabled_folder_before_consent(
         table.add(mount, source="shared-models", kind="model/checkpoint")
         table.scan(mount.id)
     service = MountService(table, tmp_path / "mounts.toml", shared_models=True)
-    downloads = ModelDownloads(service, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(service, provenance)
     store = LibraryStore(tmp_path / "library.sqlite")
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "bytes"),
@@ -2498,10 +2505,13 @@ def test_model_group_refresh_preserves_similarly_named_config_grants(
 @pytest.mark.parametrize("sandboxed", [False, True])
 @pytest.mark.parametrize("change", ["remove", "layout", "narrow", "visibility"])
 def test_model_settings_preserve_fixed_project_authority_until_restart(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool, change: str
+    tmp_path: Path,
+    provenance: ProvenanceStore,
+    monkeypatch: pytest.MonkeyPatch,
+    sandboxed: bool,
+    change: str,
 ) -> None:
     from dinkster_assets import MountTable
-    from dinkster_assets.provenance import ProvenanceStore
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
     from dinkster.mounts_api import MountService
@@ -2606,7 +2616,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
                     )
                     assert response.status == 409
                     assert service.project_context(project).mounts == before[project]
-                downloads = ModelDownloads(service, ProvenanceStore(tmp_path / "provenance.json"))
+                downloads = ModelDownloads(service, provenance)
                 digest = digest_bytes(b"keep the original model")
                 assert downloads.disabled_locations(digest, "enabled") == ()
                 assert downloads.disabled_locations(digest, "disabled") == ("studio",)
@@ -3654,7 +3664,7 @@ def test_provider_credentials_are_private_separate_and_forgettable(
 
 @pytest.mark.parametrize("restore", [False, True])
 def test_shared_credential_revocation_stops_stream_before_eof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch, restore: bool
 ) -> None:
     from itertools import count
     from types import SimpleNamespace
@@ -3662,7 +3672,6 @@ def test_shared_credential_revocation_stops_stream_before_eof(
     from dinkster_assets import MountTable, huggingface
     from dinkster_assets.fetch import FetchAborted
     from dinkster_assets.huggingface import HuggingFaceFile
-    from dinkster_assets.provenance import ProvenanceStore
 
     from dinkster import model_downloads
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
@@ -3673,7 +3682,7 @@ def test_shared_credential_revocation_stops_stream_before_eof(
     table = MountTable()
     for mount in shared_model_mounts():
         table.add(mount, source="shared-models")
-    downloads = ModelDownloads(MountService(table), ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(MountService(table), provenance)
     token = "synthetic-stream-revocation-canary"
     downloads.credentials.set_token(token)
     other = ProviderCredentials(downloads.credentials.path.parent)
@@ -3711,7 +3720,7 @@ def test_shared_credential_revocation_stops_stream_before_eof(
         downloads.download_selected(selected, target, "work", lambda *_args: None, progress=revoke)
     assert consumed and consumed[0] <= stream.tell() < len(payload)
     assert not list(target.path.rglob("*.safetensors"))
-    assert not (tmp_path / "provenance.json").exists()
+    assert not provenance.records()
 
 
 def test_provider_oauth_expiry_refresh_and_revision_guard(
@@ -4047,11 +4056,10 @@ def test_provider_credentials_refuse_symlink_destination(tmp_path: Path, filenam
 
 
 def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_consent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, fetch
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -4070,7 +4078,7 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
         table.add(mount, source="shared-models")
     mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
     mounts.update_project("work", [mount.id for mount in shared], None)
-    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(mounts, provenance)
 
     class Response(io.BytesIO):
         status = 200
@@ -4182,13 +4190,12 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
 
 
 def test_model_downloads_publish_change_events(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, provenance: ProvenanceStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
 
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
-    from dinkster_assets.provenance import ProvenanceStore
     from dinkster_server import STATE_KEY, create_app
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
@@ -4213,7 +4220,7 @@ def test_model_downloads_publish_change_events(
     for mount in shared_model_mounts():
         table.add(mount, source="shared-models")
     mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
-    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    downloads = ModelDownloads(mounts, provenance)
     payload = b"event-test-model-bytes"
     sha = hashlib.sha256(payload).hexdigest()
     name = "tiny.safetensors"

@@ -626,6 +626,8 @@ def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
 
 
 def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),
         ("GET", "/api/jobs/client/job", "jobs:read"),
@@ -649,7 +651,7 @@ def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> Non
             make_engine,
             SCHEMAS,
             authenticator=authenticator,
-            history=HistoryStore(tmp_path / "history.sqlite"),
+            history=HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite"),
         )
         add_session_routes(
             app, SessionService(), principal_for=principal_for, resolve_scope=resolve_scope
@@ -670,7 +672,8 @@ def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> Non
         finally:
             await client.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        run_scenario(scenario())
 
 
 def test_generation_routes_require_their_declared_capabilities() -> None:

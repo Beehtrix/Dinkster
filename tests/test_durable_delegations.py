@@ -17,6 +17,7 @@ import pytest
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_collab import SessionService, SessionStore, add_session_routes
+from dinkster_library import LibraryClient
 from dinkster_server.app import create_app
 from dinkster_server.auth import (
     CAPABILITIES,
@@ -63,29 +64,29 @@ def human_headers(key: OKPKey, **claims: object) -> dict[str, str]:
 async def server(
     path: Path, url: str | None, presence: int | None = None
 ) -> AsyncIterator[TestClient]:
-    permissions = PrincipalPermissionStore(path / "principals.sqlite")
-    sessions = SessionStore(path / "sessions.sqlite")
-    app = create_app(
-        make_engine,
-        SCHEMAS,
-        authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE) if url else None,
-        principal_permissions=permissions,
-    )
-    if presence is not None:
-        app[SETTINGS_KEY].update("agent-presence-seconds", presence)
-    add_session_routes(
-        app,
-        SessionService(store=sessions),
-        principal_for=principal_for,
-        resolve_scope=resolve_scope,
-    )
-    client = TestClient(TestServer(app))
-    try:
-        await client.start_server()
-        yield client
-    finally:
-        await client.close()
-        sessions.close()
+    with LibraryClient(path / "library") as helper:
+        sessions = SessionStore(path / "sessions.sqlite")
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE) if url else None,
+            principal_permissions=PrincipalPermissionStore(helper),
+        )
+        if presence is not None:
+            app[SETTINGS_KEY].update("agent-presence-seconds", presence)
+        add_session_routes(
+            app,
+            SessionService(store=sessions),
+            principal_for=principal_for,
+            resolve_scope=resolve_scope,
+        )
+        client = TestClient(TestServer(app))
+        try:
+            await client.start_server()
+            yield client
+        finally:
+            await client.close()
+            sessions.close()
 
 
 async def mint(client: TestClient, human: dict[str, str], **options: object) -> dict[str, object]:
@@ -420,11 +421,10 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                 )
             # Populate the persisted boundary in one transaction rather than
             # requiring thousands of individually flushed HTTP setup writes.
-            with sqlite3.connect(tmp_path / "principals.sqlite") as db:
+            with sqlite3.connect(tmp_path / "library" / "records.sqlite") as db:
                 db.executemany(
-                    "INSERT INTO delegations SELECT ?, ?, ?, ?, scope, session_id,"
-                    " display_name, created_at, expires_at, revoked_at, owner_kind FROM delegations"
-                    " WHERE id = ?",
+                    "INSERT INTO delegation_records SELECT ?, ?, ?, ?, created, document,"
+                    " NULL, revision FROM delegation_records WHERE id = ?",
                     (
                         (
                             f"fixture-{user}-{slot}",
@@ -439,7 +439,7 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                 )
                 assert (
                     db.execute(
-                        "SELECT count(*) FROM delegations WHERE revoked_at IS NULL"
+                        "SELECT count(*) FROM delegation_records WHERE revoked IS NULL"
                     ).fetchone()[0]
                     == 4095
                 )
@@ -462,10 +462,10 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                     )
                 ).status == 200
                 await mint(client, other)
-                with sqlite3.connect(tmp_path / "principals.sqlite") as db:
+                with sqlite3.connect(tmp_path / "library" / "records.sqlite") as db:
                     assert (
                         db.execute(
-                            "SELECT count(*) FROM delegations WHERE revoked_at IS NULL"
+                            "SELECT count(*) FROM delegation_records WHERE revoked IS NULL"
                         ).fetchone()[0]
                         == 4096
                     )

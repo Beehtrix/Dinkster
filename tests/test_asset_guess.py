@@ -137,6 +137,7 @@ def test_guess_suppresses_hidden_project_models_in_every_corpus(tmp_path: Path) 
     from dinkster_assets import ResolverSubscriptionStore
     from dinkster_assets.model import model_visibility_ids
     from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_library import LibraryClient
 
     from dinkster.model_downloads import ModelDownloads
     from dinkster.project_folders import HiddenModelPreference
@@ -180,68 +181,69 @@ def test_guess_suppresses_hidden_project_models_in_every_corpus(tmp_path: Path) 
             )
         ]
     )
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    downloads = ModelDownloads(service, provenance)
-    library = ServerLibrary(
-        vault=AssetVault(tmp_path / "vault"),
-        store=LibraryStore(tmp_path / "library.sqlite"),
-        resolver=table,
-        pack_assets=catalog,
-        hidden_model=downloads.hidden_digest,
-    )
-    source = tmp_path / "index.json"
-    write_document(
-        source,
-        resolver_document(
-            *[
-                resolver_entry(name=f"remote-{name}.safetensors", digest=value)
-                for name, value in (("hidden", digest), ("visible", visible_digest))
-            ]
-        ),
-    )
-    indexes = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
-    indexes.subscribe(str(source))
+    with LibraryClient(tmp_path / "library") as helper:
+        provenance = ProvenanceStore(helper)
+        downloads = ModelDownloads(service, provenance)
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=LibraryStore(tmp_path / "library.sqlite"),
+            resolver=table,
+            pack_assets=catalog,
+            hidden_model=downloads.hidden_digest,
+        )
+        source = tmp_path / "index.json"
+        write_document(
+            source,
+            resolver_document(
+                *[
+                    resolver_entry(name=f"remote-{name}.safetensors", digest=value)
+                    for name, value in (("hidden", digest), ("visible", visible_digest))
+                ]
+            ),
+        )
+        indexes = ResolverSubscriptionStore(helper)
+        indexes.subscribe(str(source))
 
-    async def scenario() -> None:
-        app = create_app(make_engine, SCHEMAS, library=library)
-        add_mount_routes(app, service)
-        add_guess_routes(app)
-        app[RESOLVER_INDEXES_KEY] = indexes
-        client = TestClient(TestServer(app))
-        await client.start_server()
-        try:
-            for project in ("first", "second"):
-                for corpus in ("local", "declared", "remote"):
-                    names = [f"{corpus}-{name}.safetensors" for name in ("hidden", "visible")]
+        async def scenario() -> None:
+            app = create_app(make_engine, SCHEMAS, library=library)
+            add_mount_routes(app, service)
+            add_guess_routes(app)
+            app[RESOLVER_INDEXES_KEY] = indexes
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                for project in ("first", "second"):
+                    for corpus in ("local", "declared", "remote"):
+                        names = [f"{corpus}-{name}.safetensors" for name in ("hidden", "visible")]
+                        response = await client.post(
+                            "/api/assets/guess", json={"names": names, "project": project}
+                        )
+                        assert response.status == 200, await response.text()
+                        hidden, visible = (await response.json())["matches"]
+                        assert bool(hidden["candidates"]) == (project == "second")
+                        assert visible["candidates"][0]["digest"] == visible_digest
                     response = await client.post(
-                        "/api/assets/guess", json={"names": names, "project": project}
+                        "/api/assets/guess",
+                        json={
+                            "names": ["renamed.safetensors"],
+                            "digestHints": {"renamed.safetensors": digest},
+                            "project": project,
+                        },
                     )
-                    assert response.status == 200, await response.text()
-                    hidden, visible = (await response.json())["matches"]
-                    assert bool(hidden["candidates"]) == (project == "second")
-                    assert visible["candidates"][0]["digest"] == visible_digest
+                    assert response.status == 200
+                    matches = (await response.json())["matches"]
+                    assert bool(matches[0]["candidates"]) == (project == "second")
                 response = await client.post(
                     "/api/assets/guess",
-                    json={
-                        "names": ["renamed.safetensors"],
-                        "digestHints": {"renamed.safetensors": digest},
-                        "project": project,
-                    },
+                    json={"names": ["local-visible.safetensors"], "project": "../bad"},
                 )
-                assert response.status == 200
-                matches = (await response.json())["matches"]
-                assert bool(matches[0]["candidates"]) == (project == "second")
-            response = await client.post(
-                "/api/assets/guess",
-                json={"names": ["local-visible.safetensors"], "project": "../bad"},
-            )
-            assert response.status == 400
-        finally:
-            await client.close()
-            await service.close()
-            library.store.close()
+                assert response.status == 400
+            finally:
+                await client.close()
+                await service.close()
+                library.store.close()
 
-    run_scenario(scenario())
+        run_scenario(scenario())
 
 
 def test_guess_endpoint_over_mounts(tmp_path: Path) -> None:

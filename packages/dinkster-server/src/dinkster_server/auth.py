@@ -339,46 +339,23 @@ def _authority_request(
 
 
 class PrincipalPermissionStore:
-    """Explicit agent permission overrides in memory, SQLite or a library helper."""
+    """Explicit agent permission overrides in memory or in a library helper."""
 
-    def __init__(self, path: str | Path | LibraryClient | None = None) -> None:
-        self.path = path
-        self._helper = path if isinstance(path, LibraryClient) else None
-        if self._helper is not None and "permissions" not in cast(
-            "list[str]", self._helper.hello["capabilities"]
+    def __init__(self, helper: LibraryClient | None = None) -> None:
+        self.helper = helper
+        if helper is not None and "permissions" not in cast(
+            "list[str]", helper.hello["capabilities"]
         ):
             raise ValueError("library helper does not support permissions")
         self._lock = threading.Lock()
         self._values: dict[str, dict[str, bool]] = {}
         self._revisions: dict[str, int] = {}
-        self._conn: sqlite3.Connection | None = None
-        if path is not None and not isinstance(path, LibraryClient):
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-            self._conn = open_sqlite(path, check_same_thread=False)
-            with self._lock, self._conn:
-                self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS principal_permissions (
-                        principal_id TEXT NOT NULL,
-                        category TEXT NOT NULL,
-                        enabled INTEGER NOT NULL,
-                        PRIMARY KEY (principal_id, category)
-                    )
-                    """
-                )
-
-    def close(self) -> None:
-        with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
 
     def _read_shared(self, principal_id: str) -> dict[str, bool]:
-        assert self._helper is not None
+        assert self.helper is not None
         record = cast(
             "dict[str, object]",
-            _authority_request(self._helper, "permissions.get", principalId=principal_id)[
+            _authority_request(self.helper, "permissions.get", principalId=principal_id)[
                 "permissions"
             ],
         )
@@ -397,17 +374,10 @@ class PrincipalPermissionStore:
             for key in (owner_id, principal_id):
                 if key is None:
                     continue
-                if self._helper is not None:
+                if self.helper is not None:
                     resolved.update(self._read_shared(key))
-                elif self._conn is None:
-                    resolved.update(self._values.get(key, {}))
                 else:
-                    rows = self._conn.execute(
-                        "SELECT category, enabled FROM principal_permissions"
-                        " WHERE principal_id = ?",
-                        (key,),
-                    ).fetchall()
-                    resolved.update({str(category): bool(enabled) for category, enabled in rows})
+                    resolved.update(self._values.get(key, {}))
         return resolved
 
     def forget(self, principal_id: str) -> None:
@@ -416,26 +386,20 @@ class PrincipalPermissionStore:
         A library helper drops them in the revocation's own transaction.
         """
         with self._lock:
-            if self._helper is not None:
+            if self.helper is not None:
                 self._revisions.pop(principal_id, None)
-            elif self._conn is None:
-                self._values.pop(principal_id, None)
             else:
-                with self._conn:
-                    self._conn.execute(
-                        "DELETE FROM principal_permissions WHERE principal_id = ?",
-                        (principal_id,),
-                    )
+                self._values.pop(principal_id, None)
 
     def update(self, principal_id: str, changes: Mapping[str, bool]) -> None:
         with self._lock:
-            if self._helper is not None:
+            if self.helper is not None:
                 if principal_id not in self._revisions:
                     self._read_shared(principal_id)
                 record = cast(
                     "dict[str, object]",
                     _authority_request(
-                        self._helper,
+                        self.helper,
                         "permissions.patch",
                         principalId=principal_id,
                         revision=self._revisions[principal_id],
@@ -444,19 +408,7 @@ class PrincipalPermissionStore:
                 )
                 self._revisions[principal_id] = cast(int, record["revision"])
                 return
-            if self._conn is None:
-                self._values.setdefault(principal_id, {}).update(changes)
-                return
-            with self._conn:
-                self._conn.executemany(
-                    "INSERT INTO principal_permissions (principal_id, category, enabled)"
-                    " VALUES (?, ?, ?)"
-                    " ON CONFLICT(principal_id, category) DO UPDATE SET enabled = excluded.enabled",
-                    [
-                        (principal_id, category, int(enabled))
-                        for category, enabled in changes.items()
-                    ],
-                )
+            self._values.setdefault(principal_id, {}).update(changes)
 
     def apply(self, principal: Principal) -> Principal:
         """Derive the effective request principal from token grants and toggles."""
@@ -831,21 +783,17 @@ SIGN_IN_REQUIRED_KEY: web.AppKey[bool] = web.AppKey("sign_in_required")
 class DelegationStore:
     """Durable hash-only credentials with owner permissions stored by principal."""
 
-    def __init__(self, path: str | Path | LibraryClient | None = None) -> None:
-        self._helper = path if isinstance(path, LibraryClient) else None
+    def __init__(self, helper: LibraryClient | None = None) -> None:
+        self._helper = helper
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
-        if self._helper is not None:
-            if "delegations" not in cast("list[str]", self._helper.hello["capabilities"]):
+        if helper is not None:
+            if "delegations" not in cast("list[str]", helper.hello["capabilities"]):
                 raise ValueError("library helper does not support delegations")
             return
-        if path is not None:
-            assert not isinstance(path, LibraryClient)
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = open_sqlite(path if path is not None else ":memory:", check_same_thread=False)
+        self._conn = open_sqlite(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS delegations (
                     id TEXT PRIMARY KEY,
@@ -861,10 +809,6 @@ class DelegationStore:
                     owner_kind TEXT
                 )"""
             )
-            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(delegations)")}
-            if "owner_kind" not in columns:
-                # Records from before the owner's sign-in kind was stored keep NULL.
-                self._conn.execute("ALTER TABLE delegations ADD COLUMN owner_kind TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -1106,7 +1050,7 @@ def install_auth(
     store = permission_store or PrincipalPermissionStore()
     app[PRINCIPAL_PERMISSIONS_KEY] = store
     app[KNOWN_PRINCIPALS_KEY] = {}
-    app[DELEGATIONS_KEY] = DelegationStore(store.path)
+    app[DELEGATIONS_KEY] = DelegationStore(store.helper)
     app[OWNER_PRESENCE_KEY] = OwnerPresence()
     app[AGENT_PRESENCE_KEY] = agent_presence_seconds
     app[STATIC_PRINCIPALS_KEY] = (

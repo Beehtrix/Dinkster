@@ -28,6 +28,7 @@ from dinkster_graph import (
     TypedLiteral,
     graph_to_wire,
 )
+from dinkster_library import LibraryClient
 from dinkster_schema import (
     Input,
     Node,
@@ -171,7 +172,8 @@ def image_graph(factor, *, times=None, until=None, limit=None, wired=False):
 
 
 async def main():
-    history = HistoryStore(ARGS.data / "repeat-http-history.sqlite")
+    helper = LibraryClient(ARGS.data / "repeat-http-library")
+    history = HistoryStore(helper, accepted_path=ARGS.data / "repeat-http-accepted.sqlite")
     runner = web.AppRunner(create_app(make_engine, SCHEMAS, history=history))
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", ARGS.port).start()
@@ -347,6 +349,7 @@ async def main():
                     )
     finally:
         await runner.cleanup()
+        helper.close()
 
 
 asyncio.run(main())

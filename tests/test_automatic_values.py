@@ -24,6 +24,7 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_engine.automatic import resolve_automatic, resolve_run_values
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_schema import (
     Input,
     Node,
@@ -398,13 +399,14 @@ def test_a_queued_run_uses_records_and_caches_the_worked_out_value(tmp_path: Pat
 
             job = client.app[STATE_KEY].queue.get("c", "3")
             assert job is not None
-            store = HistoryStore(tmp_path / "history.sqlite")
-            store.put(record_from_job(job))
-            kept = store.get(job.scope, job.run_id)
-            assert kept is not None
-            assert kept.to_wire()["automaticValues"] == [
-                {"nodeId": "n", "inputId": "fps", "value": 40.0, "source": "worked-out"}
-            ]
+            with LibraryClient(tmp_path / "library") as helper:
+                store = HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite")
+                store.put(record_from_job(job))
+                kept = store.get(job.scope, job.run_id)
+                assert kept is not None
+                assert kept.to_wire()["automaticValues"] == [
+                    {"nodeId": "n", "inputId": "fps", "value": 40.0, "source": "worked-out"}
+                ]
 
     run_scenario(scenario())
 
@@ -1855,60 +1857,62 @@ def test_unanswered_numeric_fix_uses_and_keeps_only_the_runs_corrected_value(
         )
 
     async def scenario() -> None:
-        store = HistoryStore(tmp_path / "numeric-history.sqlite")
-        original = Graph({"n": GraphNode("test.limited", {"amount": 7, "grid": 3})})
-        submitted = _submit(original, "corrected")
-        expected = [
-            {"nodeId": "n", "inputId": "amount", "value": 4, "source": "number-outside-limits"},
-            {"nodeId": "n", "inputId": "grid", "value": 1, "source": "number-outside-limits"},
-        ]
-        async with TestClient(TestServer(create_app(engine, schemas, history=store))) as client:
-            response = await client.post("/api/jobs", json=submitted)
-            assert response.status == 202, await response.text()
-            accepted = await response.json()
-            assert accepted["correctedValues"] == expected
-            job = await _finished(client, "corrected")
-            assert job["state"] == "completed", job
-            assert received == [(4, 1, 4, 8)]
-            assert job["correctedValues"] == expected
-            assert job["automaticValues"] == [
-                {"nodeId": "n", "inputId": "cap", "value": 4, "source": "worked-out"},
-                {"nodeId": "n", "inputId": "double", "value": 8, "source": "worked-out"},
+        with LibraryClient(tmp_path / "library") as helper:
+            store = HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite")
+            original = Graph({"n": GraphNode("test.limited", {"amount": 7, "grid": 3})})
+            submitted = _submit(original, "corrected")
+            expected = [
+                {"nodeId": "n", "inputId": "amount", "value": 4, "source": "number-outside-limits"},
+                {"nodeId": "n", "inputId": "grid", "value": 1, "source": "number-outside-limits"},
             ]
-            by_ref = await (await client.get(f"/api/jobs/by-ref/{job['jobRef']}")).json()
-            assert by_ref["correctedValues"] == expected
-            assert original.nodes["n"].inputs == {"amount": 7, "grid": 3}  # type: ignore[union-attr]
-            assert submitted == _submit(original, "corrected")
+            async with TestClient(TestServer(create_app(engine, schemas, history=store))) as client:
+                response = await client.post("/api/jobs", json=submitted)
+                assert response.status == 202, await response.text()
+                accepted = await response.json()
+                assert accepted["correctedValues"] == expected
+                job = await _finished(client, "corrected")
+                assert job["state"] == "completed", job
+                assert received == [(4, 1, 4, 8)]
+                assert job["correctedValues"] == expected
+                assert job["automaticValues"] == [
+                    {"nodeId": "n", "inputId": "cap", "value": 4, "source": "worked-out"},
+                    {"nodeId": "n", "inputId": "double", "value": 8, "source": "worked-out"},
+                ]
+                by_ref = await (await client.get(f"/api/jobs/by-ref/{job['jobRef']}")).json()
+                assert by_ref["correctedValues"] == expected
+                assert original.nodes["n"].inputs == {"amount": 7, "grid": 3}  # type: ignore[union-attr]
+                assert submitted == _submit(original, "corrected")
 
-            # Equivalent valid input reuses the effective value's cache entry,
-            # without claiming a correction that did not occur in this run.
-            await client.post(
-                "/api/jobs",
-                json=_submit(Graph({"n": GraphNode("test.limited", {"amount": 4})}), "valid"),
-            )
-            valid = await _finished(client, "valid")
-            assert valid["state"] == "completed", valid
-            assert "correctedValues" not in valid
-            assert received == [(4, 1, 4, 8)]
+                # Equivalent valid input reuses the effective value's cache entry,
+                # without claiming a correction that did not occur in this run.
+                await client.post(
+                    "/api/jobs",
+                    json=_submit(Graph({"n": GraphNode("test.limited", {"amount": 4})}), "valid"),
+                )
+                valid = await _finished(client, "valid")
+                assert valid["state"] == "completed", valid
+                assert "correctedValues" not in valid
+                assert received == [(4, 1, 4, 8)]
 
-            await client.post(
-                "/api/jobs",
-                json=_submit(Graph({"n": GraphNode("test.limited", {"amount": -2})}), "lower"),
-            )
-            lower = await _finished(client, "lower")
-            assert lower["state"] == "completed", lower
-            assert received == [(4, 1, 4, 8), (1, 1, 4, 2)]
-            assert lower["correctedValues"] == [{**expected[0], "value": 1}]
-            run_id = job["jobRef"]
-            assert isinstance(run_id, str)
+                await client.post(
+                    "/api/jobs",
+                    json=_submit(Graph({"n": GraphNode("test.limited", {"amount": -2})}), "lower"),
+                )
+                lower = await _finished(client, "lower")
+                assert lower["state"] == "completed", lower
+                assert received == [(4, 1, 4, 8), (1, 1, 4, 2)]
+                assert lower["correctedValues"] == [{**expected[0], "value": 1}]
+                run_id = job["jobRef"]
+                assert isinstance(run_id, str)
 
-        reopened = HistoryStore(tmp_path / "numeric-history.sqlite")
-        try:
-            record = reopened.get("local", run_id)
-            assert record is not None
-            assert record.to_wire()["correctedValues"] == expected
-        finally:
-            reopened.close()
+        with LibraryClient(tmp_path / "library") as helper:
+            reopened = HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite")
+            try:
+                record = reopened.get("local", run_id)
+                assert record is not None
+                assert record.to_wire()["correctedValues"] == expected
+            finally:
+                reopened.close()
 
     run_scenario(scenario())
 

@@ -5165,7 +5165,6 @@ def create_app(
             # close lands them (and their finalize pruning) before the
             # store goes away.
             await execution_journal.close()
-        await asyncio.to_thread(permission_store.close)
         if state.leases is not None:
             await state.leases.close()
         if state.ram_relief is not None:
