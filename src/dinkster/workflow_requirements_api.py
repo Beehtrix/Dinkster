@@ -11,10 +11,10 @@ from typing import cast
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, AssetSource, MountsError, RemoteSource
 from dinkster_server import LIBRARY_KEY, STATE_KEY, ServerLibrary, principal_for
-from dinkster_server.http_endpoints import EndpointError, install_routes, invalid_request
 from dinkster_server.preflight import parse_asset_consent
 from dinkster_server.projects import validate_project
 from dinkster_server.routes.execution import PLAN_WORKFLOW_KEY, plan_routes
+from dinkster_store.http_endpoints import EndpointError, install_routes, invalid_request
 from dinkster_workers import PackManifest
 
 from .mounts_api import MOUNTS_KEY, MountService

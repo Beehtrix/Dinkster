@@ -14,7 +14,6 @@ from uuid import UUID
 from aiohttp import web
 from dinkster_library import LibraryError
 from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
-from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
 from dinkster_server.routes.identity import (
@@ -24,6 +23,7 @@ from dinkster_server.routes.identity import (
     AccountProjectParams,
     account_routes,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .account import (
     AccountError,

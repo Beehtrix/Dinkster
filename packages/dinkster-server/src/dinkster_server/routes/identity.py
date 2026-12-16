@@ -13,6 +13,7 @@ from uuid import UUID
 
 from aiohttp import web
 from dinkster_protocol import MachineIdentity
+from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 
 from ..app import STATE_KEY, WorkerInfo
 from ..auth import (
@@ -27,7 +28,6 @@ from ..auth import (
     Principal,
     principal_for,
 )
-from ..http_endpoints import EndpointError, JsonBody, Routes
 from ..machines import INSTALL_ACCOUNT_KEY, MACHINES_KEY, InstallAccount, MachineTrustStore
 from ..secrets import SECRETS_KEY, SecretStoreError
 

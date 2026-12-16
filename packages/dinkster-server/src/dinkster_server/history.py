@@ -76,8 +76,8 @@ from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LibraryStore, require_digest
 from dinkster_assets.value import value_asset_references
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
-from .http_endpoints import EndpointError, install_routes
 from .queue import TERMINAL_STATES, Job
 
 __all__ = [

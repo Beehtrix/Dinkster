@@ -20,9 +20,9 @@ from dinkster_memory import (
     MemoryGovernor,
     ReservationTimeout,
 )
+from dinkster_store.http_endpoints import EndpointError, Routes
 
 from ..app import CACHE_EXPORT_KEY, STATE_KEY, lease_wire, memory_status_payload
-from ..http_endpoints import EndpointError, Routes
 
 routes = Routes("memory")
 cache_exchange = Routes("memory")

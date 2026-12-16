@@ -381,7 +381,8 @@ EXECUTION_JOURNAL_KEY: web.AppKey[ExecutionJournal] = web.AppKey("execution_jour
 def add_execution_journal_routes(app: web.Application, journal: ExecutionJournal) -> None:
     """Routes only - the journal's lifecycle belongs to create_app's
     cleanup, which closes it after the queue drains."""
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.execution import journal_routes
 
     app[EXECUTION_JOURNAL_KEY] = journal

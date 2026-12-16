@@ -489,7 +489,8 @@ class SecretStore:
 
 
 def add_secret_routes(app: web.Application, store: SecretStore) -> None:
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.identity import secret_routes
 
     app[SECRETS_KEY] = store

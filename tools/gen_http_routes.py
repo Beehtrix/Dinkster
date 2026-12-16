@@ -21,8 +21,8 @@ FRONTEND_TABLE = Path("packages") / "client" / "src" / "http-routes.generated.ts
 
 
 def _engine_catalog() -> str:
-    from dinkster_server.http_endpoints import catalog
     from dinkster_server.routes import ENGINE_ROUTES
+    from dinkster_store.http_endpoints import catalog
 
     return json.dumps({"version": 1, "routes": catalog(ENGINE_ROUTES)}, indent=2) + "\n"
 
