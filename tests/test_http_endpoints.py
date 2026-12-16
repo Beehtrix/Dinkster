@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -224,5 +225,75 @@ def test_body_limit_defaults_for_every_route_and_a_route_can_raise_it() -> None:
             response = await client.post("/long-note", json={"text": text * 2})
             assert response.status == 413
             assert (await response.json())["error"] == "note-too-large"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("operator_limit", [None, 32771])
+def test_whole_workflows_share_policy_without_raising_control_limits(
+    tmp_path: Path, operator_limit: int | None
+) -> None:
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_collab import SessionService, add_session_routes
+    from dinkster_server import ServerLibrary, create_app
+
+    from dinkster.workflow_requirements_api import add_workflow_requirement_routes
+    from tests.test_server import SCHEMAS, echo_graph, make_engine, submit_body
+
+    async def scenario() -> None:
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "db"))
+        if operator_limit is None:
+            app = create_app(make_engine, SCHEMAS, library=library)
+        else:
+            app = create_app(
+                make_engine, SCHEMAS, library=library, workflow_body_limit=operator_limit
+            )
+        add_session_routes(app, SessionService())
+        add_workflow_requirement_routes(app, manifests=lambda: {}, engine_variant="linux-cpu")
+        text = "x" * (1024 * 1024 + 19)
+        document = {
+            "format": "dinkster-workflow",
+            "formatVersion": 1,
+            "root": "root",
+            "graphs": {"root": {"nodes": {}}},
+            "view": {"padding": text},
+        }
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.post("/api/queue/pause")).status == 200
+            for path, body, status in (
+                ("/api/jobs", submit_body(echo_graph(text), ["s"]), 202),
+                ("/api/workflows/plan", {"workflows": [document]}, 200),
+                (
+                    "/api/sessions",
+                    {"scope": "local", "documentId": "large", "snapshot": document},
+                    201,
+                ),
+            ):
+                response = await client.post(path, json=body)
+                value = await response.json()
+                if operator_limit is not None:
+                    assert response.status == 413
+                    assert value == {
+                        "error": "request-entity-too-large",
+                        "message": f"The request body is larger than {operator_limit} bytes.",
+                    }
+                else:
+                    assert response.status == status, value
+                    if path == "/api/jobs":
+                        assert value["jobId"] == "j1"
+                    elif path == "/api/workflows/plan":
+                        assert value["packs"] == []
+                    else:
+                        snapshot = await client.get(f"/api/sessions/{value['sessionId']}/snapshot")
+                        assert (await snapshot.json())["document"] == document
+            response = await client.post("/api/queue/clear", json={"clientId": text})
+            assert response.status == 413
+            assert await response.json() == {
+                "error": "request-entity-too-large",
+                "message": "The request body is larger than 1048576 bytes.",
+            }
+            # Lowering the workflow policy must not lower unrelated control limits.
+            response = await client.post("/api/queue/clear", json={"clientId": text[:65536]})
+            assert (response.status, await response.json()) == (200, {"cleared": []})
 
     run_scenario(scenario())

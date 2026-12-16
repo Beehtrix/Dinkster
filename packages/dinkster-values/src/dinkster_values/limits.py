@@ -18,8 +18,6 @@ PACK_WHEEL_EXPANDED_LIMIT_BYTES = 256 * MEBIBYTE
 PACK_WHEEL_MANIFEST_LIMIT_BYTES = MEBIBYTE
 # Explicit saved-file claims accommodate the admitted image batch size.
 SAVED_ARTIFACT_CLAIM_LIMIT = 4096
-# Protect the engine JSON parser from unbounded request materialization.
-ENGINE_JOB_SUBMISSION_LIMIT_BYTES = MEBIBYTE
 # Keep event WebSocket frame parsing bounded at the engine transport tier.
 ENGINE_EVENT_FRAME_LIMIT_BYTES = 4 * MEBIBYTE
 

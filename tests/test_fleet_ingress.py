@@ -12,6 +12,7 @@ import aiohttp
 import pytest
 from aiohttp import WSCloseCode, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_supervisor import (
     EngineLink,
     IngressMember,
@@ -24,9 +25,9 @@ from dinkster_supervisor import ingress as ingress_module
 from dinkster_supervisor.install_manager import _write_config
 from dinkster_supervisor.installs import InstallsError
 from dinkster_supervisor.limits import (
+    INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES,
     INGRESS_CLIENT_MAX_SIZE_BYTES,
     INGRESS_EVENT_FRAME_LIMIT_BYTES,
-    INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
 from dinkster_supervisor.routes.ingress import routes as ingress_routes
 from multidict import CIMultiDict
@@ -35,7 +36,11 @@ from tests.async_scenarios import run_scenario
 
 
 async def _fleet(
-    tmp_path: Path, apps: dict[str, web.Application], *, primary: str | None = None
+    tmp_path: Path,
+    apps: dict[str, web.Application],
+    *,
+    primary: str | None = None,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
 ) -> tuple[TestClient, LeaseStore, list[TestServer]]:
     servers: list[TestServer] = []
     members: dict[str, IngressMember] = {}
@@ -48,7 +53,13 @@ async def _fleet(
         )
     store = LeaseStore(tmp_path / "fleet.sqlite3")
     await store.initialize()
-    client = TestClient(TestServer(create_ingress_app(members, primary or next(iter(apps)), store)))
+    client = TestClient(
+        TestServer(
+            create_ingress_app(
+                members, primary or next(iter(apps)), store, workflow_body_limit=workflow_body_limit
+            )
+        )
+    )
     await client.start_server()
     return client, store, servers
 
@@ -711,7 +722,8 @@ def test_streams_large_bodies_and_strips_hop_headers(tmp_path: Path) -> None:
 
 
 def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
-    limit = INGRESS_JOB_SUBMISSION_LIMIT_BYTES
+    request_limit = 2 * 1024 * 1024 + 137
+    response_limit = INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES
 
     def request_body(job_id: str, size: int) -> bytes:
         prefix = f'{{"clientId":"c","jobId":"{job_id}","padding":"'.encode()
@@ -734,7 +746,7 @@ def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
     async def submit(request: web.Request) -> web.Response:
         body = await request.json()
         job_id = cast("str", body["jobId"])
-        size = limit + 1 if job_id == "response-over" else limit
+        size = response_limit + 1 if job_id == "response-over" else response_limit
         response = web.Response(
             body=accepted_body(job_id, size),
             status=202,
@@ -747,26 +759,28 @@ def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
     app.router.add_post("/api/jobs", submit)
 
     async def scenario() -> None:
-        client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        client, _, servers = await _fleet(
+            tmp_path, {"alpha": app}, workflow_body_limit=request_limit
+        )
         try:
             exact_request = await client.post(
-                "/api/jobs", data=request_body("request-exact", limit)
+                "/api/jobs", data=request_body("request-exact", request_limit)
             )
             assert exact_request.status == 202
             over_request = await client.post(
-                "/api/jobs", data=request_body("request-over", limit + 1)
+                "/api/jobs", data=request_body("request-over", request_limit + 1)
             )
             assert over_request.status == 413
             assert await over_request.json() == {
-                "error": "job-body-too-large",
-                "message": f"The request body is larger than {limit} bytes.",
+                "error": "request-entity-too-large",
+                "message": f"The request body is larger than {request_limit} bytes.",
             }
 
             exact_response = await client.post(
                 "/api/jobs", data=request_body("response-exact", 128)
             )
             assert exact_response.status == 202
-            assert len(await exact_response.read()) == limit
+            assert len(await exact_response.read()) == response_limit
             assert "Connection" not in exact_response.headers
             assert "X-Buffered-Hop" not in exact_response.headers
             assert "X-Buffered-Hop-Two" not in exact_response.headers

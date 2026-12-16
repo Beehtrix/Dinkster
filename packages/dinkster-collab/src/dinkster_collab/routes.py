@@ -110,6 +110,7 @@ from typing import Any, Protocol, cast
 
 from aiohttp import WSMsgType, web
 from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
     EndpointError,
     JsonBody,
     Routes,
@@ -569,7 +570,13 @@ async def _send_frames(subscriber: _Subscriber, subscribers: set[_Subscriber]) -
             subscriber.queue.task_done()
 
 
-@routes.post("/api/sessions", audience={"frontend"}, capability="sessions:write", body=JsonBody)
+@routes.post(
+    "/api/sessions",
+    audience={"frontend"},
+    capability="sessions:write",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
 async def create_session(request: web.Request, *, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
     fields = _object(body)

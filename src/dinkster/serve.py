@@ -133,6 +133,7 @@ from dinkster_server.workflow_facts import (
     node_shape_refusal,
     number_write_refusal,
 )
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
 from dinkster_store.primitives import LockIdentityError, replace_file
 from dinkster_values import MEBIBYTE
@@ -1386,6 +1387,13 @@ def main(argv: list[str] | None = None) -> None:
         default=30.0,
         metavar="DAYS",
         help="drop execution logs of runs that finished more than DAYS ago (default: 30)",
+    )
+    parser.add_argument(
+        "--workflow-body-limit",
+        type=parse_positive_int,
+        default=WORKFLOW_BODY_LIMIT.size,
+        metavar="BYTES",
+        help="maximum whole-workflow request bytes (default: 104857600)",
     )
     parser.add_argument(
         "--no-upload-size-limit",
@@ -2929,6 +2937,7 @@ def _serve(
                 lookup_marks=composer.lookup_marks,
                 frontend_module_read=composer.read_frontend_module,
                 max_running_jobs=max_running_jobs,
+                workflow_body_limit=args.workflow_body_limit,
                 governor=governor,
                 development_description=development_description,
                 services={

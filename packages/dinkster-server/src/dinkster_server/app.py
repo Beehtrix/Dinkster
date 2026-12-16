@@ -318,7 +318,13 @@ from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.replace import rule_to_wire
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
-from dinkster_store.http_endpoints import EndpointError, install_routes, invalid_request
+from dinkster_store.http_endpoints import (
+    DEFAULT_BODY_LIMIT,
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    install_routes,
+    invalid_request,
+)
 from dinkster_store.http_policy import authority_hostname as _authority_hostname
 from dinkster_store.http_policy import cors_origin as cors_origin
 from dinkster_store.http_policy import install_cors as install_http_cors
@@ -331,7 +337,6 @@ from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
-    ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     VIDEO_TYPE,
     DetachedPayload,
@@ -4566,6 +4571,7 @@ def create_app(
     lookup_marks: LookupMarks | None = None,
     frontend_module_read: FrontendModuleRead | None = None,
     max_running_jobs: int = 1,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
     governor: MemoryGovernor | None = None,
     cache_export: CacheExport | None = None,
     asset_export: AssetExport | None = None,
@@ -5086,7 +5092,7 @@ def create_app(
     from .routes import health as health_routes
     from .routes import memory as memory_routes
 
-    app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
+    app = web.Application(client_max_size=DEFAULT_BODY_LIMIT.size)
     if (
         os.environ.get("DINKSTER_MOVE_HEALTH") is not None
         or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
@@ -5162,7 +5168,9 @@ def create_app(
         permission_store=permission_store,
         agent_presence_seconds=lambda: state.settings.agent_presence_seconds,
     )
-    install_routes(app, health_routes.routes)
+    install_routes(
+        app, health_routes.routes, body_limits={WORKFLOW_BODY_LIMIT.name: workflow_body_limit}
+    )
     add_principal_routes(app, authenticator, permission_store)
     install_routes(app, catalog_routes.routes)
     install_routes(app, catalog_routes.choice_routes)

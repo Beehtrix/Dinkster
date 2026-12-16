@@ -81,6 +81,14 @@
   lift through wrappers. Hosts without enumerable validation facts omit this
   metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
+- Whole-workflow bodies on `POST /api/jobs`, `POST /api/workflows/plan` and
+  `POST /api/sessions` share the `workflow` request policy, defaulting to
+  104857600 bytes. Operators set `--workflow-body-limit BYTES` on
+  `dinkster-serve` or `dinkster-station` (for ingress submission); the ingress
+  and its destination engine can have different limits. Declared control
+  bodies retain their 1048576-byte default. A 413 names the effective byte
+  limit; the catalog records the policy name and default, not a host override.
+  JSON bodies above 1048576 bytes decode and parse off the event loop.
 - A development snapshot's node catalog carries `dinkster.development` with
   `mode: development`, `reproducible: false` and an explanation. Captured runtime
   artifacts remain restorable; resolving source ranges again is not reproducible.

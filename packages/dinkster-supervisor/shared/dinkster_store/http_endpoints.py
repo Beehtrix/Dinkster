@@ -33,7 +33,9 @@ Decoding rules, shared by path, query, and body:
   parameters use this field so their domain decoder can reject ambiguous input.
 - A body larger than the route's limit, ``DEFAULT_BODY_LIMIT`` unless the
   route declares ``body_limit``, answers 413. The catalog records the limit
-  as ``bodyLimit`` on every route that takes a body.
+  as ``bodyLimit`` on every route that takes a body. Named policies also
+  record ``bodyLimitPolicy``; an app's ``body_limits`` overrides their
+  effective bytes without changing the catalog's default.
 - A WebSocket route that a browser opens with a single-use ticket in its
   ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
   ``socketTicket``, and only those routes redeem a ticket.
@@ -63,6 +65,7 @@ catalog.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import re
@@ -128,14 +131,21 @@ class EndpointError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class BodyLimit:
-    """The largest body a route reads, in bytes, and the code a larger one answers."""
+    """A default byte limit, refusal code, and optional operator policy name."""
 
     size: int
     code: str = "request-entity-too-large"
+    name: str = ""
 
 
 DEFAULT_BODY_LIMIT = BodyLimit(1024 * 1024)
 """The body limit of every declared route that does not declare its own."""
+
+WORKFLOW_BODY_LIMIT = BodyLimit(100 * 1024 * 1024, name="workflow")
+"""Whole workflow documents and plans share this operator-configurable policy."""
+
+# Control-sized JSON stays inline; larger text decoding and parsing run off-loop.
+_JSON_OFFLOAD_THRESHOLD = DEFAULT_BODY_LIMIT.size
 
 
 def invalid_request(message: str) -> EndpointError:
@@ -181,6 +191,7 @@ class Endpoint:
             "operator": self.operator,
             "socketTicket": self.socket_ticket,
             "bodyLimit": None if self.body is None else self.body_limit.size,
+            **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
         }
 
 
@@ -289,10 +300,21 @@ class Routes:
 
 
 ENDPOINTS_KEY: web.AppKey[dict[tuple[str, str], Endpoint]] = web.AppKey("dinkster_endpoints")
+BODY_LIMITS_KEY: web.AppKey[Mapping[str, int]] = web.AppKey("dinkster_body_limits")
 
 
-def install_routes(app: web.Application, routes: Routes) -> None:
-    """Register every declared route of one group on ``app``."""
+def install_routes(
+    app: web.Application, routes: Routes, *, body_limits: Mapping[str, int] | None = None
+) -> None:
+    """Register a group; optional policy overrides apply to every group on the app.
+
+    Overrides are startup configuration, not catalog facts. The catalog always
+    records the declaration's default bytes and policy name.
+    """
+    if body_limits is not None:
+        if any(type(size) is not int or size < 1 for size in body_limits.values()):
+            raise ValueError("body limits must be positive integer byte counts")
+        app[BODY_LIMITS_KEY] = dict(body_limits)
     endpoints = app.setdefault(ENDPOINTS_KEY, {})
     for endpoint in routes:
         key = (endpoint.method, endpoint.path)
@@ -369,7 +391,10 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             elif endpoint.strict and request.query:
                 raise invalid_request("query fields are not accepted")
             if endpoint.body is not None:
-                request = _limited(request, endpoint.body_limit.size)
+                size = request.app.get(BODY_LIMITS_KEY, dict[str, int]()).get(
+                    endpoint.body_limit.name, endpoint.body_limit.size
+                )
+                request = _limited(request, size)
                 raw = (
                     dict[str, object]()
                     if endpoint.body_optional and not request.can_read_body
@@ -435,12 +460,20 @@ def _limited(request: web.Request, size: int) -> web.Request:
     )
 
 
+def _decode_json(body: bytes, encoding: str) -> object:
+    return cast(object, json.loads(body.decode(encoding)))
+
+
 async def _json_value(request: web.Request, limit: BodyLimit) -> object:
     try:
-        return cast(object, await request.json())
+        body = await request.read()
+        encoding = request.charset or "utf-8"
+        if len(body) > _JSON_OFFLOAD_THRESHOLD:
+            return await asyncio.to_thread(_decode_json, body, encoding)
+        return _decode_json(body, encoding)
     except web.HTTPRequestEntityTooLarge as exc:
         raise EndpointError(
-            413, limit.code, f"The request body is larger than {limit.size} bytes."
+            413, limit.code, f"The request body is larger than {request.client_max_size} bytes."
         ) from exc
     except (ValueError, UnicodeError) as exc:
         raise invalid_request(f"invalid JSON: {exc}") from exc

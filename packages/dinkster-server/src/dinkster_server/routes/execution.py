@@ -7,7 +7,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from aiohttp import web
-from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes, invalid_request
+from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    JsonBody,
+    Routes,
+    invalid_request,
+)
 
 from ..app import STATE_KEY, ServerState, handle_events, handle_submit, handle_value, job_to_wire
 from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
@@ -26,14 +32,22 @@ PLAN_WORKFLOW_KEY: web.AppKey[Callable[[web.Request, object], Awaitable[web.Resp
 
 
 @plan_routes.post(
-    "/api/workflows/plan", audience={"operator"}, capability="assets:read", body=JsonBody
+    "/api/workflows/plan",
+    audience={"operator"},
+    capability="assets:read",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
 )
 async def plan(request: web.Request, *, body: JsonBody) -> web.Response:
     return await request.app[PLAN_WORKFLOW_KEY](request, body.value)
 
 
 @routes.post(
-    "/api/jobs", audience={"frontend", "operator"}, capability="jobs:submit", body=JsonBody
+    "/api/jobs",
+    audience={"frontend", "operator"},
+    capability="jobs:submit",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
 )
 async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
     # The graph, policies, and asset consent use their domain decoders at admission.

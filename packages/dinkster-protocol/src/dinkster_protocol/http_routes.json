@@ -133,7 +133,8 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",
@@ -482,7 +483,8 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",
@@ -543,7 +545,8 @@
       "capability": "jobs:submit",
       "operator": false,
       "socketTicket": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",

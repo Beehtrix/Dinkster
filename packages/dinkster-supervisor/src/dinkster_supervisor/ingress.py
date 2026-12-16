@@ -15,14 +15,19 @@ from typing import cast
 
 import aiohttp
 from aiohttp import WSCloseCode, WSMsgType, web
-from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
+from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    install_fallback,
+    install_routes,
+)
 
 from .leases import LeaseStore, LeaseStoreError
 from .limits import (
+    INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES,
     INGRESS_CLIENT_MAX_SIZE_BYTES,
     INGRESS_EVENT_FRAME_LIMIT_BYTES,
     INGRESS_EVENT_QUEUE_LIMIT_BYTES,
-    INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
 from .routes.ingress import INGRESS_KEY, HistoryQuery, IngressControls, JobKey
 from .routes.ingress import routes as ingress_routes
@@ -204,7 +209,7 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
             allow_redirects=False,
         ) as upstream:
             response_body = await _read_bounded(
-                upstream.content, INGRESS_JOB_SUBMISSION_LIMIT_BYTES
+                upstream.content, INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES
             )
             if response_body is None:
                 raise EndpointError(
@@ -563,6 +568,7 @@ def create_ingress_app(
     host: str = "127.0.0.1",
     allow_hosts: tuple[str, ...] = (),
     allow_origins: tuple[str, ...] = (),
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
 ) -> web.Application:
     if not members or primary not in members:
         raise ValueError("ingress members must be non-empty and contain the primary")
@@ -584,7 +590,7 @@ def create_ingress_app(
         history=_history,
         health=_health,
     )
-    install_routes(app, status_routes)
+    install_routes(app, status_routes, body_limits={WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
     install_routes(app, ingress_routes)
     install_fallback(app, _unknown_supervisor, "/supervisor")
     # Explicit primary-only matrix for catalog, state, and mutation surfaces.

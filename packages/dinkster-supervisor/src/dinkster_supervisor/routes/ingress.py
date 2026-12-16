@@ -15,9 +15,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from aiohttp import web
-from dinkster_store.http_endpoints import BodyLimit, Routes
-
-from ..limits import INGRESS_JOB_SUBMISSION_LIMIT_BYTES
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT, Routes
 
 routes = Routes("ingress")
 
@@ -75,7 +73,7 @@ INGRESS_KEY: web.AppKey[IngressControls] = web.AppKey("ingress_controls")
     audience={"frontend", "operator"},
     capability=None,
     body=JobKey,
-    body_limit=BodyLimit(INGRESS_JOB_SUBMISSION_LIMIT_BYTES, "job-body-too-large"),
+    body_limit=WORKFLOW_BODY_LIMIT,
 )
 async def submit(request: web.Request, *, body: JobKey) -> web.StreamResponse:
     return await request.app[INGRESS_KEY].submit(request, body)

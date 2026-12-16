@@ -54,7 +54,12 @@ from functools import partial
 from pathlib import Path
 
 from aiohttp import web
-from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
+from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    install_fallback,
+    install_routes,
+)
 
 from .ingress import IngressMember, create_ingress_app
 from .installs import (
@@ -222,6 +227,7 @@ async def start_station(
     startup_timeout: float = 600.0,
     default_engine: list[str] | None = None,
     ingress: IngressDef | None = None,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
@@ -296,6 +302,7 @@ async def start_station(
                     host=host,
                     allow_hosts=allow_hosts,
                     allow_origins=allow_origins,
+                    workflow_body_limit=workflow_body_limit,
                 ),
                 ingress.port,
             )
@@ -320,6 +327,7 @@ async def _run_forever(
     allow_origins: tuple[str, ...],
     startup_timeout: float,
     ingress: IngressDef | None,
+    workflow_body_limit: int,
 ) -> None:
     station = await start_station(
         installs,
@@ -329,6 +337,7 @@ async def _run_forever(
         allow_origins=allow_origins,
         startup_timeout=startup_timeout,
         ingress=ingress,
+        workflow_body_limit=workflow_body_limit,
     )
     names = ", ".join(sorted(station.managed)) or "none configured"
     print(f"dinkster station on http://{host}:{port} (installs: {names})")
@@ -352,6 +361,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3649)
     parser.add_argument(
+        "--workflow-body-limit",
+        type=int,
+        default=WORKFLOW_BODY_LIMIT.size,
+        metavar="BYTES",
+        help="maximum whole-workflow request bytes at the ingress (default: 104857600)",
+    )
+    parser.add_argument(
         "--allow-host",
         action="append",
         default=[],
@@ -374,6 +390,8 @@ def main() -> None:
         help="how long each engine may take to become healthy (default: 600)",
     )
     args = parser.parse_args()
+    if args.workflow_body_limit < 1:
+        parser.error("--workflow-body-limit must be positive")
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     config = Path(args.installs) if args.installs else DEFAULT_INSTALLS_FILE
     try:
@@ -391,6 +409,7 @@ def main() -> None:
                 allow_origins=tuple(args.allow_origin),
                 startup_timeout=args.startup_timeout,
                 ingress=station_config.ingress,
+                workflow_body_limit=args.workflow_body_limit,
             )
         )
 
