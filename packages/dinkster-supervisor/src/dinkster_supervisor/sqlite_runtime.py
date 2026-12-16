@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import argparse
 import mmap
+import runpy
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 
 
-def check(expected_base: Path | None = None) -> None:
+def check(expected_base: Path | None = None, *, primitives: Path | None = None) -> None:
     """Read a WAL database while its old 64 KiB shared-memory mapping survives."""
+    if primitives is None:
+        from dinkster_store.primitives import open_sqlite
+    else:
+        # The private base has no tools installed; its caller supplies its own copy.
+        open_sqlite = runpy.run_path(str(primitives))["open_sqlite"]
     if sys.platform != "win32":
         raise RuntimeError("The mapped-shm gate requires native Windows")
     print(f"CPython {sys.version}; SQLite {sqlite3.sqlite_version}", flush=True)
@@ -22,7 +28,7 @@ def check(expected_base: Path | None = None) -> None:
             )
         with tempfile.TemporaryDirectory(prefix="dinkster-sqlite-") as temporary:
             path = Path(temporary) / "wal.sqlite"
-            db = sqlite3.connect(path)
+            db = open_sqlite(path)
             try:
                 if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                     raise RuntimeError("SQLite did not enable WAL")
@@ -38,7 +44,7 @@ def check(expected_base: Path | None = None) -> None:
                         for state in ("mapped", "released"):
                             if state == "released":
                                 mapping.close()
-                            connection = sqlite3.connect(path)
+                            connection = open_sqlite(path)
                             try:
                                 rows = connection.execute("SELECT * FROM items").fetchall()
                                 integrity = connection.execute("PRAGMA integrity_check").fetchall()
@@ -60,4 +66,6 @@ def check(expected_base: Path | None = None) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path)
-    check(parser.parse_args().base)
+    parser.add_argument("--primitives", type=Path)
+    args = parser.parse_args()
+    check(args.base, primitives=args.primitives)

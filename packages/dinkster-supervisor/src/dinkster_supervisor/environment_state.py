@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -14,10 +13,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import BinaryIO, cast
 
 from dinkster_store import StorePathError, relative_path
-from dinkster_store.primitives import _windows_file_api  # pyright: ignore[reportPrivateUsage]
+from dinkster_store.primitives import (
+    _windows_file_api,  # pyright: ignore[reportPrivateUsage]
+    lock_file,
+)
 from dinkster_store.primitives import atomic_write as atomic_write
 
 from .environment_progress import preparation_progress
@@ -71,55 +73,32 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
     operation = operation or writer_operation.get()
     started = time.monotonic()
     deadline = started + _MAINTENANCE_WAIT_SECONDS
-    with (root / ".lock").open("a+b", buffering=0) as handle:
-        if os.name == "nt":
-            import msvcrt
 
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
+    def contended(handle: BinaryIO) -> None:
+        # Windows locks byte zero; metadata starts after it and remains readable.
+        handle.seek(1)
+        holder: dict[str, object] = {}
+        try:
+            value: object = json.loads(handle.read(4096))
+            if isinstance(value, dict) and value:
+                holder = cast("dict[str, object]", value)
+        except (OSError, ValueError):
+            pass
+        if not holder and time.monotonic() < started + 0.1:
+            # A new holder publishes its record immediately after taking the OS lock.
+            return
+        maintenance = operation != "maintenance" and holder.get("operation") == "maintenance"
+        if wait or (maintenance and time.monotonic() < deadline):
+            return
+        detail = (
+            f"operation={holder.get('operation', 'unknown')}, "
+            f"pid={holder.get('pid', 'unknown')}, "
+            f"acquiredAt={holder.get('acquiredAt', 'unknown')}"
+        )
+        reason = "timed out waiting for maintenance; " if maintenance else ""
+        raise EnvironmentError(f"{reason}another environment writer holds {root} ({detail})")
 
-        while True:
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                    raise
-                # Windows locks byte zero; metadata starts after it and remains readable.
-                handle.seek(1)
-                holder: dict[str, object] = {}
-                try:
-                    value: object = json.loads(handle.read(4096))
-                    if isinstance(value, dict) and value:
-                        holder = cast("dict[str, object]", value)
-                except (OSError, ValueError):
-                    pass
-                if not holder and time.monotonic() < started + 0.1:
-                    # A new holder publishes its record immediately after taking the OS lock.
-                    time.sleep(0.01)
-                    continue
-                maintenance = (
-                    operation != "maintenance" and holder.get("operation") == "maintenance"
-                )
-                if wait or (maintenance and time.monotonic() < deadline):
-                    time.sleep(0.05)
-                    continue
-                detail = (
-                    f"operation={holder.get('operation', 'unknown')}, "
-                    f"pid={holder.get('pid', 'unknown')}, "
-                    f"acquiredAt={holder.get('acquiredAt', 'unknown')}"
-                )
-                reason = "timed out waiting for maintenance; " if maintenance else ""
-                raise EnvironmentError(
-                    f"{reason}another environment writer holds {root} ({detail})"
-                ) from exc
+    with lock_file(root / ".lock", on_contention=contended) as handle:
         try:
             handle.seek(1)
             handle.truncate(1)
@@ -141,11 +120,6 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
         finally:
             handle.truncate(1)
             handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def content_digest(path: Path) -> str:
@@ -233,22 +207,11 @@ def library_engine(library: Path) -> str | None:
     name = cast("dict[str, object]", record).get("name")
     if not isinstance(name, str):
         return None
-    with path.open("r+b", buffering=0) as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError as error:
-            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                return name
-            raise
+    try:
+        with lock_file(path, existing=True, timeout=0):
+            pass
+    except TimeoutError:
+        return name
     return None  # left by an engine that ended without releasing
 
 

@@ -7,7 +7,7 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
@@ -211,12 +211,19 @@ def lock_open_file(handle: BinaryIO) -> Generator[None]:
 
 @contextmanager
 def lock_file(
-    path: Path, *, shared: bool = False, timeout: float | None = None, existing: bool = False
+    path: Path,
+    *,
+    shared: bool = False,
+    timeout: float | None = None,
+    existing: bool = False,
+    on_contention: Callable[[BinaryIO], None] | None = None,
 ) -> Generator[BinaryIO]:
     """Hold a native lock on a regular single-link file; never unlink its inode.
 
     Separate opens do not provide recursion. Timeout zero makes one attempt;
     only contention is retried. Existing-only probes never create a file.
+    A contention callback may inspect the retained inode's holder metadata and
+    raise a caller-specific refusal; returning keeps the normal retry policy.
     """
     if os.name == "nt":
         import ctypes
@@ -277,24 +284,36 @@ def lock_file(
         ):
             raise OSError("lock identity must be a regular single-link file")
         deadline = None if timeout is None else time.monotonic() + timeout
+        nonblocking = deadline is not None or on_contention is not None
         while True:
             try:
                 if os.name == "nt":
                     if not kernel.LockFileEx(
-                        native, 1 | (0 if shared else 2), 0, 1, 0, ctypes.byref(overlap)
+                        native,
+                        (1 if nonblocking else 0) | (0 if shared else 2),
+                        0,
+                        1,
+                        0,
+                        ctypes.byref(overlap),
                     ):
                         error = getattr(ctypes, "get_last_error")()  # noqa: B009
                         if error != 33:  # ERROR_LOCK_VIOLATION
                             raise getattr(ctypes, "WinError")(error)  # noqa: B009
                         raise BlockingIOError(errno.EAGAIN, "lock is held")
                 else:
-                    fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                    fcntl.flock(
+                        fd,
+                        (fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+                        | (fcntl.LOCK_NB if nonblocking else 0),
+                    )
                 break
             except OSError as error:
                 if error.errno not in (errno.EAGAIN, errno.EACCES) or (
                     getattr(error, "winerror", None) is not None
                 ):
                     raise
+                if on_contention is not None:
+                    on_contention(handle)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out locking {path}") from error
                 time.sleep(

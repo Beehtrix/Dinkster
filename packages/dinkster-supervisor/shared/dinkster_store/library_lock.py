@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -14,8 +13,15 @@ import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 from uuid import uuid4
+
+if __name__ == "__main__":
+    # Tools must not shadow the selected engine's package or install modules for it.
+    _primitives = runpy.run_path(str(Path(__file__).with_name("primitives.py")))
+    lock_file, replace_file = _primitives["lock_file"], _primitives["replace_file"]
+else:
+    from .primitives import lock_file, replace_file
 
 _held: set[tuple[int, Path]] = set()
 
@@ -35,41 +41,26 @@ def engine_lock(
         yield
         return
     root.mkdir(parents=True, exist_ok=True)
-    with (root / filename).open("a+b", buffering=0) as handle:
-        if os.name == "nt":
-            import msvcrt
+    started = time.monotonic()
 
-        started = time.monotonic()
-        while True:
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+    def contended(handle: BinaryIO) -> None:
+        if time.monotonic() - started < timeout:
+            return
+        handle.seek(1)
+        holder = "another engine"
+        try:
+            record = json.loads(handle.read(8192))
+            holder = str(record["name"])
+        except (OSError, ValueError, KeyError, TypeError):
+            if time.monotonic() - started < 0.1:
+                return
+        raise LibraryInUse(
+            f"Library {root} is already in use by {holder}. "
+            "Stop that engine before starting another; "
+            "all engine and project records are kept."
+        )
 
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                    raise
-                if time.monotonic() - started < timeout:
-                    time.sleep(0.01)
-                    continue
-                handle.seek(1)
-                holder = "another engine"
-                try:
-                    record = json.loads(handle.read(8192))
-                    holder = str(record["name"])
-                except (OSError, ValueError, KeyError, TypeError):
-                    if time.monotonic() - started < 0.1:
-                        time.sleep(0.01)
-                        continue
-                raise LibraryInUse(
-                    f"Library {root} is already in use by {holder}. "
-                    "Stop that engine before starting another; "
-                    "all engine and project records are kept."
-                ) from exc
+    with lock_file(root / filename, on_contention=contended) as handle:
         try:
             handle.seek(1)
             handle.truncate(1)
@@ -79,11 +70,6 @@ def engine_lock(
         finally:
             _held.discard(owner)
             handle.truncate(1)
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager
@@ -176,15 +162,7 @@ def engine_state(
         # its selected empty directory without touching the prior working files.
         with pending.open("w", encoding="utf-8") as stream:
             json.dump(record, stream, ensure_ascii=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, marker)
-        if os.name != "nt":
-            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        replace_file(pending, marker)
         working.mkdir(mode=0o700, exist_ok=True)
         selection.close()
         yield working

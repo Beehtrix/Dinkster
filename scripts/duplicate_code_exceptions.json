@@ -1,17 +1,5 @@
 [
   {
-    "files": ["packages/dinkster-supervisor/shared/dinkster_store/__init__.py", "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"],
-    "sha256": "9af379db4c586887069128ef61a10d5954c549d2f93cb0d234dd386221f24c96",
-    "count": 1,
-    "reason": "Legacy object-store locking uses bounded Windows LK_LOCK; asset locks retry contention indefinitely. Their POSIX unlock tails coincide."
-  },
-  {
-    "files": ["packages/dinkster-supervisor/shared/dinkster_store/library_lock.py", "packages/dinkster-supervisor/src/dinkster_supervisor/environment_state.py"],
-    "sha256": "c309e4849f3b3834f2e80df4bf19427df9dad5c6fecb1bfe33b9e0f6efadc803",
-    "count": 1,
-    "reason": "Engine lifetime and environment transaction locks retain different ownership metadata, contention diagnostics and maintenance wait policies."
-  },
-  {
     "files": ["packages/dinkster-server/src/dinkster_server/app.py", "packages/dinkster-workers/src/dinkster_workers/manifest.py"],
     "sha256": "cfd2957c99fa0f6fe3875215e24c6ade1f5ab9e8e9915e6b8e92ca2ed509f088",
     "count": 1,

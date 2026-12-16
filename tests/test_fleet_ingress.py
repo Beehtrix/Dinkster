@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import cast
@@ -109,6 +110,24 @@ def test_install_writer_preserves_ingress_and_rejects_member_removal(tmp_path: P
     with pytest.raises(InstallsError, match="unknown members"):
         _write_config(path, (beta,))
     assert parse_station_config(path.read_text()) == written
+
+
+def test_install_writer_keeps_previous_config_when_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "installs.toml"
+    original = '[installs.alpha]\nroot="/alpha"\nport=8200\n'
+    path.write_text(original)
+    config = parse_station_config(original)
+    beta = type(config.installs[0])("beta", Path("/beta"), 8201)
+
+    def fail_sync(fd: int) -> None:
+        raise OSError("cannot sync staged configuration")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="cannot sync staged configuration"):
+        _write_config(path, (*config.installs, beta))
+    assert path.read_text() == original
 
 
 @pytest.mark.parametrize(

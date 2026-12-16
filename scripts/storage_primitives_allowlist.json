@@ -32,38 +32,6 @@
   "packages/dinkster-server/src/dinkster_server/settings.py": {
     "replace": 1
   },
-  "packages/dinkster-supervisor/shared/dinkster_store/__init__.py": {
-    "lock": 4,
-    "replace": 1
-  },
-  "packages/dinkster-supervisor/shared/dinkster_store/library_compatibility.py": {
-    "sqlite": 1
-  },
-  "packages/dinkster-supervisor/shared/dinkster_store/library_lock.py": {
-    "lock": 4,
-    "replace": 1
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_downloads.py": {
-    "replace": 2
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_removal.py": {
-    "sqlite": 2
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/environment_state.py": {
-    "lock": 8
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/install_manager.py": {
-    "replace": 1
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/leases.py": {
-    "sqlite": 1
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/security/store.py": {
-    "sqlite": 1
-  },
-  "packages/dinkster-supervisor/src/dinkster_supervisor/sqlite_runtime.py": {
-    "sqlite": 2
-  },
   "packages/dinkster-workers/src/dinkster_workers/legacy_sources.py": {
     "replace": 1
   },

@@ -760,6 +760,57 @@ def test_node_exclusions_refuse_malformed_settings_without_saving(
     assert project.read_bytes() == original
 
 
+@pytest.mark.parametrize("engine_store", [False, True])
+def test_library_launcher_preserves_selected_engine_imports(
+    tmp_path: Path, engine_store: bool
+) -> None:
+    from dinkster_store import library_lock
+
+    engine = tmp_path / "engine"
+    (engine / "dinkster").mkdir(parents=True)
+    (engine / "dinkster/__init__.py").touch()
+    if engine_store:
+        (engine / "dinkster_store").mkdir()
+        (engine / "dinkster_store/__init__.py").write_text("OWNER = 'selected engine'\n")
+        (engine / "dinkster_store/primitives.py").write_text("OWNER = 'selected primitives'\n")
+    (engine / "dinkster/serve.py").write_text(
+        "import sys\n"
+        "assert 'dinkster_store' not in sys.modules\n"
+        "assert 'dinkster_store.primitives' not in sys.modules\n"
+        f"if {engine_store!r}:\n"
+        " import dinkster_store, dinkster_store.primitives\n"
+        " assert dinkster_store.OWNER == 'selected engine'\n"
+        " assert dinkster_store.primitives.OWNER == 'selected primitives'\n"
+        "else:\n"
+        " import importlib.util\n"
+        " assert importlib.util.find_spec('dinkster_store') is None\n"
+        "print('selected engine imports preserved')\n"
+    )
+    library = tmp_path / "library"
+    library.mkdir()
+    with sqlite3.connect(library / "library.sqlite") as connection:
+        connection.execute("CREATE TABLE untouched(value TEXT)")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+            "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')",
+            str(engine),
+            str(Path(library_lock.__file__).resolve()),
+            str(library),
+            "fixture engine",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "selected engine imports preserved"
+
+
 @pytest.mark.parametrize("requirement", ["hidden-models", "unknown-schema", "library-helper"])
 def test_incompatible_library_refuses_before_engine_start(tmp_path: Path, requirement: str) -> None:
     root = tmp_path / "environment"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
-import sqlite3
+import runpy
 import subprocess
 from contextlib import closing
 from pathlib import Path
@@ -86,9 +86,10 @@ def library_requirements(root: Path) -> tuple[tuple[str, ...], bool]:
     revisions: tuple[str, ...] = ()
     database = root / "library.sqlite"
     if database.exists():
-        with closing(
-            sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
-        ) as connection:
+        # This file also runs inside selected engines without tools on sys.path.
+        open_sqlite = runpy.run_path(str(Path(__file__).with_name("primitives.py")))["open_sqlite"]
+
+        with closing(open_sqlite(database.resolve(), mode="ro")) as connection:
             present = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
             ).fetchone()

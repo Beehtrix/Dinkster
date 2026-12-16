@@ -74,6 +74,23 @@ def test_document_reads_coexist_with_replacement_and_keep_complete_snapshots(
         read_document(path)
 
 
+@pytest.mark.parametrize("filename", [".lock", ".engine.lock", ".objects.lock"])
+def test_storage_writers_refuse_shared_lock_identities(tmp_path: Path, filename: str):
+    from dinkster_store import object_path
+    from dinkster_store.library_lock import engine_lock
+
+    other = tmp_path / "unrelated"
+    other.write_bytes(b"unrelated bytes must stay unchanged")
+    (tmp_path / filename).hardlink_to(other)
+    with pytest.raises(OSError, match="regular single-link"):
+        if filename == ".objects.lock":
+            object_path(tmp_path, "sha256:" + "a" * 64, label="model")
+        else:
+            with writer_lock(tmp_path) if filename == ".lock" else engine_lock(tmp_path, "test"):
+                pytest.fail("writer accepted a shared lock identity")
+    assert other.read_bytes() == b"unrelated bytes must stay unchanged"
+
+
 def test_writer_lock_serializes_processes_and_survives_owner_exit(tmp_path: Path):
     command = [
         sys.executable,

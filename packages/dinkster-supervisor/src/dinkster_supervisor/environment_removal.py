@@ -12,6 +12,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_sqlite
 from filelock import FileLock
 
 from .environment_progress import PreparationCancelled, observe_preparation, preparation_progress
@@ -142,7 +143,7 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
                     raise RemovalRefused(
                         "plan-changed", "Folder preferences changed during preview."
                     )
-                with closing(sqlite3.connect(copied)) as db:
+                with closing(open_sqlite(copied)) as db:
                     documents = list(db.execute(query))
                 for (document,) in documents:
                     result.extend(_paths(json.loads(document), root))
@@ -499,7 +500,7 @@ def remove_installation(
             if database.exists():
                 _unlinked(database)
                 connection = locks.enter_context(
-                    closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=3))
+                    closing(open_sqlite(database, mode="rw", timeout=3))
                 )
                 connection.execute("BEGIN IMMEDIATE")
         # Engines may save preferences while stopping; recheck after their confirmed exit.

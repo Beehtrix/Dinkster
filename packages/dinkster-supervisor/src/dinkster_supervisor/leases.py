@@ -9,6 +9,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
+from dinkster_store.primitives import open_sqlite
+
 T = TypeVar("T")
 
 
@@ -26,8 +28,7 @@ class LeaseStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        connection.execute("PRAGMA journal_mode=WAL")
+        connection = open_sqlite(self.path, timeout=30, isolation_level=None, wal=True)
         connection.execute("PRAGMA busy_timeout=30000")
         connection.executescript(
             """

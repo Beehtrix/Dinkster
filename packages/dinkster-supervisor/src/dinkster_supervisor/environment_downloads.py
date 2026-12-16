@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from dinkster_store.primitives import replace_file
+
 from .environment_progress import preparation_progress
 from .limits import ENVIRONMENT_METADATA_LIMIT_BYTES, ENVIRONMENT_STREAM_CHUNK_BYTES
 
@@ -158,7 +160,7 @@ def fetch_artifact(
         partial.unlink()
     if partial.exists() and (size is None or partial.stat().st_size == size):
         if _matches(partial, sha256, size):
-            partial.replace(destination)
+            replace_file(partial, destination, durable=False)
             return destination
         partial.unlink()
 
@@ -168,7 +170,7 @@ def fetch_artifact(
             _download_from_mirror(
                 mirror, relative_path, partial, sha256, size, source_url=source_url
             )
-            partial.replace(destination)
+            replace_file(partial, destination, durable=False)
             return destination
         except (HTTPError, HTTPException, URLError, OSError, ValueError) as exc:
             failures.append(f"{_mirror_label(mirror)}: {_failure_reason(exc)}")

@@ -95,6 +95,11 @@ def prepare(output: Path, uv: str) -> Path:
                 Path(__file__).resolve().parents[1]
                 / "packages/dinkster-supervisor/src/dinkster_supervisor/sqlite_runtime.py"
             ),
+            "--primitives",
+            str(
+                Path(__file__).resolve().parents[1]
+                / "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
+            ),
         ],
         check=True,
         timeout=60,
