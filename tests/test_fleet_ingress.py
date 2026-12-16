@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator
+from importlib.resources import files
 from pathlib import Path
 from typing import cast
 
@@ -26,6 +28,7 @@ from dinkster_supervisor.limits import (
     INGRESS_EVENT_FRAME_LIMIT_BYTES,
     INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
+from dinkster_supervisor.routes.ingress import routes as ingress_routes
 from multidict import CIMultiDict
 
 from tests.async_scenarios import run_scenario
@@ -292,6 +295,7 @@ def test_legacy_by_ref_fallback_unknown_assignment_and_owner_down_state(tmp_path
             assert response.status == 503
             assert await response.json() == {
                 "error": "engine-not-ready",
+                "message": "The engine that owns this is not ready.",
                 "engine": "alpha",
                 "state": "crashed",
             }
@@ -445,6 +449,19 @@ def test_exact_primary_and_local_route_matrix(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_ingress_routes_are_engine_routes() -> None:
+    # A client calls the ingress at the engine's own paths; a route the engine
+    # moved or renamed would otherwise stop being routed by job ownership.
+    catalog = json.loads(files("dinkster_protocol").joinpath("http_routes.json").read_text())
+    engine = {
+        (entry["method"], entry["path"])
+        for entry in catalog["routes"]
+        if entry["listener"] == "engine"
+    }
+    declared = {(endpoint.method, endpoint.path) for endpoint in ingress_routes}
+    assert declared - engine == set()
+
+
 def test_malformed_accepted_wire_and_removed_owner_fail_closed(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = web.Application()
@@ -479,6 +496,7 @@ def test_malformed_accepted_wire_and_removed_owner_fail_closed(tmp_path: Path) -
             assert response.status == 503
             assert await response.json() == {
                 "error": "engine-not-ready",
+                "message": "The engine that owns this is not ready.",
                 "engine": "removed-member",
                 "state": "not-configured",
             }
@@ -506,7 +524,10 @@ def test_accepted_job_store_failure_is_structured_503(tmp_path: Path) -> None:
         try:
             response = await client.post("/api/jobs", json={"clientId": "c", "jobId": "j"})
             assert response.status == 503
-            assert await response.json() == {"error": "ownership-store-unavailable"}
+            assert await response.json() == {
+                "error": "ownership-store-unavailable",
+                "message": "The fleet's job ownership store is unavailable.",
+            }
             assert await store.lookup_key("default", "c", "j") == "alpha"
         finally:
             await client.close()
@@ -736,7 +757,10 @@ def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
                 "/api/jobs", data=request_body("request-over", limit + 1)
             )
             assert over_request.status == 413
-            assert (await over_request.json())["error"] == "job-body-too-large"
+            assert await over_request.json() == {
+                "error": "job-body-too-large",
+                "message": f"The request body is larger than {limit} bytes.",
+            }
 
             exact_response = await client.post(
                 "/api/jobs", data=request_body("response-exact", 128)

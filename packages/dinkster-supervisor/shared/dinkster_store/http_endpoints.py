@@ -31,6 +31,9 @@ Decoding rules, shared by path, query, and body:
 - A query-only ``dict[str, list[str]]`` field marked ``query_extra`` captures
   undeclared selectors, including repeated values. Registry-defined rendition
   parameters use this field so their domain decoder can reject ambiguous input.
+- A body larger than the route's limit, ``DEFAULT_BODY_LIMIT`` unless the
+  route declares ``body_limit``, answers 413. The catalog records the limit
+  as ``bodyLimit`` on every route that takes a body.
 
 Programmatic errors produced by the seam or raised by a handler have one shape::
 
@@ -120,6 +123,18 @@ class EndpointError(Exception):
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class BodyLimit:
+    """The largest body a route reads, in bytes, and the code a larger one answers."""
+
+    size: int
+    code: str = "request-entity-too-large"
+
+
+DEFAULT_BODY_LIMIT = BodyLimit(1024 * 1024)
+"""The body limit of every declared route that does not declare its own."""
+
+
 def invalid_request(message: str) -> EndpointError:
     return EndpointError(400, "invalid-request", message)
 
@@ -138,6 +153,7 @@ class Endpoint:
     body: type | None
     body_optional: bool
     strict: bool
+    body_limit: BodyLimit
     handler: Handler
 
     def catalog_entry(self, listener: Listener) -> dict[str, object]:
@@ -150,6 +166,7 @@ class Endpoint:
             "params": _PLACEHOLDER.findall(self.path),
             "audience": sorted(self.audience),
             "capability": self.capability,
+            "bodyLimit": None if self.body is None else self.body_limit.size,
         }
 
 
@@ -161,6 +178,9 @@ class Routes:
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
     ``strict`` rejects undeclared fields and repeated scalar query fields.
+    ``body_limit`` replaces ``DEFAULT_BODY_LIMIT`` for one route: a larger
+    body answers 413 with its code and a sentence naming the limit. The
+    handler can still read the bytes the seam read, such as to forward them.
     """
 
     def __init__(self, area: str, *, error_headers: Mapping[str, str] | None = None) -> None:
@@ -183,6 +203,7 @@ class Routes:
         body: type | None = None,
         body_optional: bool = False,
         strict: bool = False,
+        body_limit: BodyLimit = DEFAULT_BODY_LIMIT,
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
@@ -194,6 +215,8 @@ class Routes:
                 )
             if body is not None and method in ("GET", "DELETE"):
                 raise TypeError(f"{method} {path}: {method} routes take no body")
+            if body_limit is not DEFAULT_BODY_LIMIT and body is None:
+                raise TypeError(f"{method} {path}: body_limit needs a body model")
             for model in (params, query, body):
                 if model is not None:
                     _fields(model)
@@ -216,6 +239,7 @@ class Routes:
                 body=body,
                 body_optional=body_optional,
                 strict=strict,
+                body_limit=body_limit,
                 handler=handler,
             )
             if not endpoint.audience:
@@ -322,10 +346,11 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             elif endpoint.strict and request.query:
                 raise invalid_request("query fields are not accepted")
             if endpoint.body is not None:
+                request = _limited(request, endpoint.body_limit.size)
                 raw = (
                     dict[str, object]()
                     if endpoint.body_optional and not request.can_read_body
-                    else await _json_value(request)
+                    else await _json_value(request, endpoint.body_limit)
                 )
                 if endpoint.body is JsonBody:
                     arguments["body"] = JsonBody(raw)
@@ -378,9 +403,22 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
     return dispatch
 
 
-async def _json_value(request: web.Request) -> object:
+def _limited(request: web.Request, size: int) -> web.Request:
+    # A clone drops a middleware's peer, host, and scheme unless they are passed again.
+    if request.remote is None:
+        return request.clone(client_max_size=size, host=request.host, scheme=request.scheme)
+    return request.clone(
+        client_max_size=size, host=request.host, scheme=request.scheme, remote=request.remote
+    )
+
+
+async def _json_value(request: web.Request, limit: BodyLimit) -> object:
     try:
         return cast(object, await request.json())
+    except web.HTTPRequestEntityTooLarge as exc:
+        raise EndpointError(
+            413, limit.code, f"The request body is larger than {limit.size} bytes."
+        ) from exc
     except (ValueError, UnicodeError) as exc:
         raise invalid_request(f"invalid JSON: {exc}") from exc
 

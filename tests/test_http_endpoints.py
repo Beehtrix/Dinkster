@@ -7,7 +7,13 @@ from dataclasses import asdict, dataclass, field
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_store.http_endpoints import Routes, install_routes
+from dinkster_store.http_endpoints import (
+    DEFAULT_BODY_LIMIT,
+    BodyLimit,
+    Routes,
+    catalog,
+    install_routes,
+)
 
 from tests.async_scenarios import run_scenario
 
@@ -93,5 +99,52 @@ def test_declared_operations_refuse_extra_fields_only_when_strict(strict: bool) 
                 if strict
                 else {"cleared": True}
             )
+
+    run_scenario(scenario())
+
+
+def test_body_limit_defaults_for_every_route_and_a_route_can_raise_it() -> None:
+    @dataclass(frozen=True)
+    class Note:
+        text: str
+
+    routes = Routes("test")
+    larger = BodyLimit(2 * DEFAULT_BODY_LIMIT.size, "note-too-large")
+
+    @routes.post("/note", audience={"operator"}, capability=None, body=Note)
+    async def note(request: web.Request, *, body: Note) -> web.Response:
+        return web.json_response({"length": len(body.text)})
+
+    @routes.post("/long-note", audience={"operator"}, capability=None, body=Note, body_limit=larger)
+    async def long_note(request: web.Request, *, body: Note) -> web.Response:
+        return web.json_response({"length": len(body.text)})
+
+    @routes.get("/notes", audience={"operator"}, capability=None)
+    async def notes(request: web.Request) -> web.Response:
+        return web.json_response([])
+
+    assert {entry["name"]: entry["bodyLimit"] for entry in catalog({"engine": [routes]})} == {
+        "note": DEFAULT_BODY_LIMIT.size,
+        "longNote": larger.size,
+        "notes": None,
+    }
+
+    async def scenario() -> None:
+        # The app allows more than the default; the seam's default still holds.
+        app = web.Application(client_max_size=4 * DEFAULT_BODY_LIMIT.size)
+        install_routes(app, routes)
+        text = "x" * DEFAULT_BODY_LIMIT.size
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post("/note", json={"text": text})
+            assert response.status == 413
+            assert await response.json() == {
+                "error": "request-entity-too-large",
+                "message": f"The request body is larger than {DEFAULT_BODY_LIMIT.size} bytes.",
+            }
+            response = await client.post("/long-note", json={"text": text})
+            assert (response.status, await response.json()) == (200, {"length": len(text)})
+            response = await client.post("/long-note", json={"text": text * 2})
+            assert response.status == 413
+            assert (await response.json())["error"] == "note-too-large"
 
     run_scenario(scenario())

@@ -15,6 +15,7 @@ from typing import cast
 
 import aiohttp
 from aiohttp import WSCloseCode, WSMsgType, web
+from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
 
 from .leases import LeaseStore, LeaseStoreError
 from .limits import (
@@ -23,6 +24,9 @@ from .limits import (
     INGRESS_EVENT_QUEUE_LIMIT_BYTES,
     INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
+from .routes.ingress import INGRESS_KEY, HistoryQuery, IngressControls, JobKey
+from .routes.ingress import routes as ingress_routes
+from .routes.supervisor import STATUS_KEY, status_routes
 from .supervisor import EngineLink, install_cors, install_host_validation
 
 
@@ -91,17 +95,22 @@ class _FrameQueue:
 
 
 def _not_ready(member: IngressMember) -> web.Response:
-    return web.json_response(
-        {"error": "engine-not-ready", "engine": member.owner_id, "state": member.link.state},
-        status=503,
-    )
+    return _engine_not_ready(member.owner_id, member.link.state)
 
 
 def _owner_unavailable(owner: str) -> web.Response:
-    return web.json_response(
-        {"error": "engine-not-ready", "engine": owner, "state": "not-configured"},
-        status=503,
-    )
+    return _engine_not_ready(owner, "not-configured")
+
+
+def _engine_not_ready(owner: str, state: str) -> web.Response:
+    # Forwarding answers this for declared routes and the primary fallback alike.
+    return EndpointError(
+        503,
+        "engine-not-ready",
+        "The engine that owns this is not ready.",
+        engine=owner,
+        state=state,
+    ).response()
 
 
 def _member_or_response(request: web.Request, owner: str) -> IngressMember | web.Response:
@@ -198,7 +207,9 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
                 upstream.content, INGRESS_JOB_SUBMISSION_LIMIT_BYTES
             )
             if response_body is None:
-                return web.json_response({"error": "accepted-body-too-large"}, status=502)
+                raise EndpointError(
+                    502, "accepted-body-too-large", "The engine's answer is larger than allowed."
+                )
             response = web.Response(body=response_body, status=upstream.status)
             hop_by_hop = _hop_by_hop_names(upstream.headers.items())
             for name, value in upstream.headers.items():
@@ -209,24 +220,13 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
         return _not_ready(member)
 
 
-async def _submit(request: web.Request) -> web.Response:
-    try:
-        raw = await _read_bounded(request.content, INGRESS_JOB_SUBMISSION_LIMIT_BYTES)
-        if raw is None:
-            return web.json_response({"error": "job-body-too-large"}, status=413)
-        value: object = json.loads(raw)
-        if not isinstance(value, dict):
-            raise ValueError
-        body = cast("dict[str, object]", value)
-        client_id, job_id = body["clientId"], body["jobId"]
-        if not isinstance(client_id, str) or not isinstance(job_id, str):
-            raise ValueError
-    except (ValueError, KeyError, json.JSONDecodeError):
-        return web.json_response({"error": "invalid-job-key"}, status=400)
+async def _submit(request: web.Request, key: JobKey) -> web.StreamResponse:
+    client_id, job_id = key.client_id, key.job_id
     owner = await request.app[STORE_KEY].claim_key(
         "default", client_id, job_id, request.app[PRIMARY_KEY]
     )
-    response = await _forward_submit(request, owner, raw)
+    # The owner decodes the whole job from the bytes the seam already read.
+    response = await _forward_submit(request, owner, await request.read())
     if response.status == 202:
         try:
             value = json.loads(cast("bytes", response.body))
@@ -239,50 +239,46 @@ async def _submit(request: web.Request) -> web.Response:
             if not isinstance(job_ref, str) or not job_ref:
                 raise ValueError
             await request.app[STORE_KEY].record_job(job_ref, owner)
-        except LeaseStoreError:
-            return web.json_response({"error": "ownership-store-unavailable"}, status=503)
-        except (ValueError, KeyError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError):
-            return web.json_response({"error": "ownership-persistence-failed"}, status=502)
+        except LeaseStoreError as error:
+            raise _store_unavailable() from error
+        except (
+            ValueError,
+            KeyError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RuntimeError,
+        ) as error:
+            raise EndpointError(
+                502, "ownership-persistence-failed", "The job's owner could not be recorded."
+            ) from error
     return response
 
 
-async def _by_key(request: web.Request) -> web.StreamResponse:
-    owner = await request.app[STORE_KEY].lookup_key(
-        "default", request.match_info["client_id"], request.match_info["job_id"]
+def _no_such_job() -> EndpointError:
+    return EndpointError(404, "no-such-job", "No engine in this fleet owns that job.")
+
+
+def _store_unavailable() -> EndpointError:
+    return EndpointError(
+        503, "ownership-store-unavailable", "The fleet's job ownership store is unavailable."
     )
+
+
+async def _by_key(request: web.Request, key: JobKey) -> web.StreamResponse:
+    owner = await request.app[STORE_KEY].lookup_key("default", key.client_id, key.job_id)
     if owner is None:
-        return web.json_response({"error": "no-such-job"}, status=404)
+        raise _no_such_job()
     return await _forward(request, owner)
 
 
-async def _value_by_key(request: web.Request) -> web.StreamResponse:
-    client_id = request.query.get("clientId")
-    job_id = request.query.get("jobId")
-    if client_id is None or job_id is None:
-        return web.json_response({"error": "invalid-job-key"}, status=400)
-    owner = await request.app[STORE_KEY].lookup_key("default", client_id, job_id)
-    if owner is None:
-        return web.json_response({"error": "no-such-job"}, status=404)
-    return await _forward(request, owner)
-
-
-async def _by_ref(request: web.Request, *, legacy_fallback: bool = False) -> web.StreamResponse:
-    ref = request.match_info["job_ref"]
+async def _by_ref(request: web.Request, ref: str, legacy_fallback: bool) -> web.StreamResponse:
     owner = await request.app[STORE_KEY].lookup_job(ref)
     if owner is None and legacy_fallback:
         # Preserve the engine's literal-route fallback for clientId="by-ref".
         owner = await request.app[STORE_KEY].lookup_key("default", "by-ref", ref)
     if owner is None:
-        return web.json_response({"error": "no-such-job"}, status=404)
+        raise _no_such_job()
     return await _forward(request, owner)
-
-
-async def _by_ref_status(request: web.Request) -> web.StreamResponse:
-    return await _by_ref(request, legacy_fallback=True)
-
-
-async def _by_ref_assignment(request: web.Request) -> web.StreamResponse:
-    return await _by_ref(request)
 
 
 @web.middleware
@@ -293,20 +289,22 @@ async def _ownership_errors(
     try:
         return await handler(request)
     except LeaseStoreError:
-        return web.json_response({"error": "ownership-store-unavailable"}, status=503)
+        return _store_unavailable().response()
 
 
 async def _primary(request: web.Request) -> web.StreamResponse:
     return await _forward(request, request.app[PRIMARY_KEY])
 
 
-def _history_bound(request: web.Request) -> dict[str, str]:
-    return {
-        "s": request.query.get("scope", ""),
-        "c": request.query.get("clientId", ""),
-        "d": request.query.get("sourceDocument", ""),
-        "t": request.query.get("state", ""),
+def _history_filters(query: HistoryQuery) -> dict[str, str]:
+    """The query a member's history is asked with, before its limit and cursor."""
+    filters = {
+        "scope": query.scope,
+        "clientId": query.client_id,
+        "sourceDocument": query.source_document,
+        "state": query.state,
     }
+    return {name: value for name, value in filters.items() if value}
 
 
 def _encode_history_cursor(bound: Mapping[str, str], after: tuple[float, str]) -> str:
@@ -335,11 +333,11 @@ def _decode_history_cursor(cursor: str, bound: Mapping[str, str]) -> tuple[float
 async def _history_member_page(
     request: web.Request,
     member: IngressMember,
+    query: HistoryQuery,
     after: tuple[float, str] | None,
     wanted: int,
 ) -> list[dict[str, object]]:
-    params = dict(request.query)
-    params.pop("cursor", None)
+    params = _history_filters(query)
     params["limit"] = str(min(200, wanted))
     records: list[dict[str, object]] = []
     upstream_cursor: str | None = None
@@ -377,24 +375,18 @@ async def _history_member_page(
     return records
 
 
-async def _history(request: web.Request) -> web.Response:
-    scope = request.query.get("scope")
-    if scope is None or not scope.strip():
-        return web.json_response({"error": "scope is required (single-user: 'local')"}, status=400)
+async def _history(request: web.Request, query: HistoryQuery) -> web.Response:
+    limit = min(200, max(1, query.limit))
+    bound = {
+        "s": query.scope.strip(),
+        "c": query.client_id,
+        "d": query.source_document,
+        "t": query.state,
+    }
     try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        return web.json_response({"error": "limit must be an integer"}, status=400)
-    bound = _history_bound(request)
-    bound["s"] = scope.strip()
-    try:
-        after = (
-            _decode_history_cursor(request.query["cursor"], bound)
-            if "cursor" in request.query
-            else None
-        )
-    except ValueError:
-        return web.json_response({"error": "malformed cursor"}, status=400)
+        after = None if query.cursor is None else _decode_history_cursor(query.cursor, bound)
+    except ValueError as error:
+        raise EndpointError(400, "invalid-request", "malformed cursor") from error
 
     async def fetch(
         owner: str, member: IngressMember
@@ -403,7 +395,7 @@ async def _history(request: web.Request) -> web.Response:
             return [], {"engine": owner, "state": member.link.state}
         try:
             async with asyncio.timeout(_FANOUT_TIMEOUT):
-                return await _history_member_page(request, member, after, limit + 1), None
+                return await _history_member_page(request, member, query, after, limit + 1), None
         except (TimeoutError, aiohttp.ClientError, ValueError):
             return [], {"engine": owner, "state": "unreachable"}
 
@@ -413,7 +405,9 @@ async def _history(request: web.Request) -> web.Response:
     records = [record for member_records, _ in results for record in member_records]
     failures = [failure for _, failure in results if failure is not None]
     if failures:
-        return web.json_response({"error": "fleet-incomplete", "members": failures}, status=503)
+        raise EndpointError(
+            503, "fleet-incomplete", "Not every engine in the fleet answered.", members=failures
+        )
     records.sort(
         key=lambda record: (
             cast("float", record["finishedAt"]),
@@ -544,8 +538,8 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     return downstream
 
 
-async def _status(request: web.Request) -> web.Response:
-    return web.json_response({"protocol": 1, "state": "ready", "role": "ingress"})
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
+    return {"protocol": 1, "state": "ready", "role": "ingress"}
 
 
 async def _unknown_supervisor(request: web.Request) -> web.Response:
@@ -581,23 +575,18 @@ def create_ingress_app(
     app.cleanup_ctx.append(_session)
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
-    app.router.add_get("/supervisor/status", _status)
-    app.router.add_route(
-        "*",
-        "/supervisor/{tail:.*}",
-        _unknown_supervisor,
+    app[STATUS_KEY] = _status
+    app[INGRESS_KEY] = IngressControls(
+        submit=_submit,
+        events=_events,
+        by_key=_by_key,
+        by_ref=_by_ref,
+        history=_history,
+        health=_health,
     )
-    app.router.add_post("/api/jobs", _submit)
-    app.router.add_get("/api/events", _events)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}", _by_ref_status)
-    app.router.add_delete("/api/jobs/by-ref/{job_ref}", _by_ref_status)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}/events", _by_ref_assignment)
-    app.router.add_get("/api/jobs/{client_id}/{job_id}", _by_key)
-    app.router.add_delete("/api/jobs/{client_id}/{job_id}", _by_key)
-    app.router.add_get("/api/values", _value_by_key)
-    app.router.add_get("/api/history/{job_ref}", _by_ref_assignment)
-    app.router.add_get("/api/history", _history)
-    app.router.add_get("/api/health", _health)
+    install_routes(app, status_routes)
+    install_routes(app, ingress_routes)
+    install_fallback(app, _unknown_supervisor, "/supervisor")
     # Explicit primary-only matrix for catalog, state, and mutation surfaces.
     for prefix in (
         "nodes",
@@ -614,9 +603,7 @@ def create_ingress_app(
         "cache",
         "queue",
     ):
-        app.router.add_route("*", f"/api/{prefix}", _primary)
-        app.router.add_route("*", f"/api/{prefix}/{{tail:.*}}", _primary)
+        install_fallback(app, _primary, f"/api/{prefix}")
     for prefix in ("assets", "memory", "cache"):
-        app.router.add_route("*", f"/{prefix}", _primary)
-        app.router.add_route("*", f"/{prefix}/{{tail:.*}}", _primary)
+        install_fallback(app, _primary, f"/{prefix}")
     return app

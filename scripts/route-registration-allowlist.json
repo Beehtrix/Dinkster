@@ -9,7 +9,6 @@
     "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3,
     "packages/dinkster-server/src/dinkster_server/projects.py": 11,
     "packages/dinkster-server/src/dinkster_server/training_sessions.py": 3,
-    "packages/dinkster-supervisor/src/dinkster_supervisor/ingress.py": 17,
     "src/dinkster/activation.py": 2,
     "src/dinkster/frontend.py": 4,
     "src/dinkster/generation_api.py": 9,
