@@ -133,6 +133,7 @@ from dinkster_server.workflow_facts import (
     node_shape_refusal,
     number_write_refusal,
 )
+from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
 from dinkster_store.primitives import replace_file
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
@@ -1273,13 +1274,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--library-root",
-        default=os.environ.get("DINKSTER_LIBRARY_ROOT", "dinkster-library"),
+        default=default_library_root(Path(".")),
         metavar="PATH",
         help="persistence root: uploaded bytes land in PATH/vault "
         "(content-addressed), shared records and finished history use the "
         "library helper; engine working state stays outside the library; "
         "pass '' to disable persistence "
-        "(default: $DINKSTER_LIBRARY_ROOT, else ./dinkster-library)",
+        f"(default: $DINKSTER_LIBRARY_ROOT, else ./{DEFAULT_LIBRARY_DIRECTORY})",
     )
     parser.add_argument(
         "--engine-state-root",

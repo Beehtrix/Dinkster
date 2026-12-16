@@ -282,7 +282,7 @@ def lock_file(
             or info.st_nlink != 1
             or getattr(info, "st_file_attributes", 0) & 0x400
         ):
-            raise OSError("lock identity must be a regular single-link file")
+            raise OSError(f"{path}: lock identity must be a regular single-link file")
         deadline = None if timeout is None else time.monotonic() + timeout
         nonblocking = deadline is not None or on_contention is not None
         while True:

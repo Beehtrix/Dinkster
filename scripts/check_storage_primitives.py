@@ -1,16 +1,14 @@
-"""Ratchet direct storage mechanisms down as their owners adopt primitives."""
+"""Require storage mechanisms to use dinkster_store.primitives."""
 
 from __future__ import annotations
 
 import argparse
 import ast
-import json
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
-ALLOWLIST = ROOT / "scripts/storage_primitives_allowlist.json"
 REMEDIES = {
     "replace": "atomic_write or replace_file",
     "sqlite": "open_sqlite",
@@ -153,22 +151,14 @@ def inventory(root: Path) -> dict[str, dict[str, int]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="regenerate the reviewed allowlist")
-    args = parser.parse_args()
+    parser.parse_args()
     counts = inventory(ROOT)
-    if args.write:
-        ALLOWLIST.write_text(json.dumps(counts, indent=2, sort_keys=True) + "\n", "utf-8")
-    allowed = json.loads(ALLOWLIST.read_text("utf-8"))
-    failed = False
     for path, primitives in counts.items():
         for primitive, count in primitives.items():
-            limit = allowed.get(path, {}).get(primitive, 0)
-            if count > limit:
-                print(
-                    f"{path}: {primitive} has {count} direct calls (allowed {limit}); "
-                    f"use dinkster_store.primitives.{REMEDIES[primitive]}"
-                )
-                failed = True
+            print(
+                f"{path}: {primitive} has {count} direct calls; "
+                f"use dinkster_store.primitives.{REMEDIES[primitive]}"
+            )
     totals: Counter[str] = Counter()
     for primitives in counts.values():
         totals.update(primitives)
@@ -177,7 +167,7 @@ def main() -> int:
         + ", ".join(f"{primitive}={totals[primitive]}" for primitive in REMEDIES)
         + f" in {len(counts)} files"
     )
-    return int(failed)
+    return int(bool(counts))
 
 
 if __name__ == "__main__":

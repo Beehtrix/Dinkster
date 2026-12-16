@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +25,7 @@ from dinkster_registry.artifact import unpack_artifact
 from dinkster_registry.install import Lockfile
 from dinkster_schema import canonical_name
 from dinkster_store import pack_archive_path
+from dinkster_store.library_paths import default_library_root
 from dinkster_workers import PackManifest, load_manifest
 
 from .workflow_requirements import (
@@ -127,7 +127,7 @@ def load_project_requirements(
 
 
 def project_library(root: Path) -> Path:
-    return Path(os.environ.get("DINKSTER_LIBRARY_ROOT", str(root / "dinkster-library")))
+    return Path(default_library_root(root))
 
 
 def plan_project_requirements(

@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
 from dinkster_store import StorePathError, relative_path
+from dinkster_store.library_paths import default_library_root
 from dinkster_store.primitives import (
     _windows_file_api,  # pyright: ignore[reportPrivateUsage]
     lock_file,
@@ -220,7 +221,7 @@ def library_root(root: Path) -> str:
     settings = root / "environment.json"
     document = read_document(settings) if settings.is_file() else {}
     if "libraryRoot" not in document:
-        return os.environ.get("DINKSTER_LIBRARY_ROOT", str(root / "dinkster-library"))
+        return default_library_root(root)
     selected = document["libraryRoot"]
     if not isinstance(selected, str) or not selected or not Path(selected).is_absolute():
         raise EnvironmentError("environment libraryRoot must be an absolute directory")

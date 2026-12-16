@@ -73,6 +73,7 @@ from dinkster_registry import (
 from dinkster_registry.artifact import build_artifact
 from dinkster_schema import canonical_claim, canonical_name
 from dinkster_store import pack_archive_path, pack_label
+from dinkster_store.library_paths import default_library_root
 from dinkster_workers import (
     KNOWN_ACCELERATORS,
     AcceleratorError,
@@ -2075,7 +2076,7 @@ def main() -> None:
         )
         check.add_argument(
             "--library-root",
-            default=os.environ.get("DINKSTER_LIBRARY_ROOT", "dinkster-library"),
+            default=default_library_root(Path(".")),
             metavar="PATH",
             help="serving library root used for default-pack interpreters",
         )

@@ -91,9 +91,10 @@ def test_store_lock_rejects_a_shared_inode(tmp_path: Path) -> None:
     outside.write_bytes(b"unrelated")
     lock = tmp_path / ".lock"
     lock.hardlink_to(outside)
-    with pytest.raises(OSError, match="regular single-link"):
+    with pytest.raises(OSError, match="regular single-link") as refusal:
         with hold_lock(lock, timeout=0):
             pytest.fail("a store lock must not borrow another file's inode")
+    assert str(lock) in str(refusal.value)
     assert outside.read_bytes() == b"unrelated"
 
 

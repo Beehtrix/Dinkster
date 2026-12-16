@@ -189,12 +189,16 @@ def test_additive_registry_preparation_retains_sources_and_only_fetches_new_lock
         server.shutdown()
 
 
+@pytest.mark.parametrize("location", ["default", "relative", "absolute", "outside", "empty"])
 def test_development_capture_ignores_root_library_state_but_checks_library_source(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
 ) -> None:
     from dinkster_supervisor.environment_development import (
         captured_development_sources,
         development_selection,
+        source_files,
         verify_development_sources,
     )
 
@@ -204,16 +208,42 @@ def test_development_capture_ignores_root_library_state_but_checks_library_sourc
     package = engine / "packages/dinkster-library/src/library.py"
     package.parent.mkdir(parents=True)
     package.write_text("VALUE = 17\n")
+    monkeypatch.chdir(engine)
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    runtime = engine / "dinkster-library"
+    working = engine / "working/source.txt"
+    if location == "empty":
+        monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", "")
+        working.parent.mkdir()
+        working.write_text("working source\n")
+        monkeypatch.chdir(working.parent)
+        assert working.relative_to(engine).as_posix() in source_files(engine)
+    elif location != "default":
+        runtime = (
+            tmp_path / "external-library" if location == "outside" else engine / "data/library"
+        )
+        monkeypatch.setenv(
+            "DINKSTER_LIBRARY_ROOT",
+            "data/library" if location == "relative" else str(runtime),
+        )
+        ordinary = engine / "dinkster-library/source.txt"
+        ordinary.parent.mkdir()
+        ordinary.write_text("ordinary source\n")
     selection = development_selection(engine, (), ())
 
-    runtime = engine / "dinkster-library"
-    runtime.mkdir()
-    (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
+    if location != "empty":
+        runtime.mkdir(parents=True)
+        (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
     verify_development_sources(selection)
     store = tmp_path / "store"
     store.mkdir()
     with captured_development_sources(selection, store) as (captured, _, _):
-        assert not (captured / "dinkster-library").exists()
+        if location == "empty":
+            assert (captured / working.relative_to(engine)).read_text() == "working source\n"
+        elif runtime.is_relative_to(engine):
+            assert not (captured / runtime.relative_to(engine)).exists()
+        if location not in {"default", "empty"}:
+            assert (captured / "dinkster-library/source.txt").read_text() == "ordinary source\n"
         assert (captured / package.relative_to(engine)).read_text() == "VALUE = 17\n"
 
     package.write_text("VALUE = 29\n")
