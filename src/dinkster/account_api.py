@@ -13,7 +13,13 @@ from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
+from dinkster_server.auth import (
+    AGENT_ID_PREFIX,
+    BROWSER_AUTH_KEY,
+    BROWSER_ORIGINS_KEY,
+    Principal,
+    principal_for,
+)
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
 from dinkster_server.routes.identity import (
@@ -351,7 +357,9 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                         return_url=return_url,
                     )
                     identity = await asyncio.to_thread(account.authenticated_identity)
-                    if identity is not None and browser.revision == flow.owner:
+                    if identity is not None and identity[1].startswith(AGENT_ID_PREFIX):
+                        flow.error = "account-sign-in-failed"
+                    elif identity is not None and browser.revision == flow.owner:
                         session_id, subject = identity
                         browser.native_session = session_id
                         browser.principal = replace(

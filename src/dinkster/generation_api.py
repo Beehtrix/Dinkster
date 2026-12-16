@@ -33,7 +33,7 @@ from dinkster_inference_wire import (
     GenerationTerminalEvent,
     GenerationTokenEvent,
 )
-from dinkster_server import principal_for
+from dinkster_server import Principal, principal_for
 from dinkster_values import MEBIBYTE
 
 _MAX_REQUEST_BYTES = MEBIBYTE
@@ -87,6 +87,9 @@ class _ModelState:
 @dataclass(frozen=True, slots=True)
 class _OwnedSession:
     owner: str
+    """Who opened the session, and the only one who may continue it."""
+    authority: str
+    """Whose authority opened it: that agent or its owner may close it."""
     model: str
     handle: GenerationSessionHandle
 
@@ -107,6 +110,7 @@ class _ManagedGenerationStream:
         stream: GenerationStream,
         *,
         owner: str,
+        authority: str,
         input_session_id: str | None,
         input_session_handle: GenerationSessionHandle | None,
         open_session: bool,
@@ -117,6 +121,7 @@ class _ManagedGenerationStream:
         self._state = state
         self._stream = stream
         self._owner = owner
+        self._authority = authority
         self._input_session_id = input_session_id
         self._input_session_handle = input_session_handle
         self._open_session = open_session
@@ -183,7 +188,7 @@ class _ManagedGenerationStream:
         if session_id is None:
             return
         try:
-            self._service.close_session(session_id, owner=self._owner)
+            self._service.close_session(session_id, authority=self._authority)
         finally:
             self.public_session_id = None
 
@@ -230,6 +235,7 @@ class GenerationService:
         model: str,
         *,
         owner: str,
+        authority: str,
         prompt: str | None,
         messages: tuple[GenerationMessage, ...],
         sampler: GenerationSamplerChain,
@@ -276,6 +282,7 @@ class GenerationService:
                 state,
                 stream,
                 owner=owner,
+                authority=authority,
                 input_session_id=session_id,
                 input_session_handle=handle,
                 open_session=open_session,
@@ -330,15 +337,15 @@ class GenerationService:
             state.provider = None
             state.model_identity = None
 
-    def close_session(self, session_id: str, *, owner: str) -> None:
+    def close_session(self, session_id: str, *, authority: str) -> None:
         with self._lock:
             claimed = self._claimed_sessions.get(session_id)
             if claimed is not None:
-                if claimed.owner != owner:
+                if claimed.authority != authority:
                     raise GenerationSessionClosedError("unknown generation session")
                 raise GenerationSessionBusyError("generation session is active")
             owned = self._sessions.pop(session_id, None)
-            if owned is None or owned.owner != owner:
+            if owned is None or owned.authority != authority:
                 if owned is not None:
                     self._sessions[session_id] = owned
                 raise GenerationSessionClosedError("unknown generation session")
@@ -531,6 +538,7 @@ class GenerationService:
                     raise RuntimeError("generation stream lost ownership of its input session")
             owned = _OwnedSession(
                 stream._owner,
+                stream._authority,
                 state.registration.name,
                 continuation,
             )
@@ -1017,13 +1025,14 @@ async def _collect(
 async def _open_stream(
     service: GenerationService,
     parsed: _ParsedRequest,
-    owner: str,
+    principal: Principal,
     cancelled: threading.Event,
 ) -> _ManagedGenerationStream:
     return await asyncio.to_thread(
         service.open_stream,
         parsed.model,
-        owner=owner,
+        owner=principal.principal_id,
+        authority=principal.authority_id,
         prompt=parsed.prompt,
         messages=parsed.messages,
         sampler=parsed.sampler,
@@ -1168,7 +1177,7 @@ async def _handle_native(request: web.Request, service: GenerationService) -> we
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         if parsed.stream:
@@ -1330,7 +1339,7 @@ async def _handle_completion(
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         request_id = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
@@ -1595,7 +1604,7 @@ async def _handle_responses(request: web.Request, service: GenerationService) ->
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         public_session_id = await asyncio.to_thread(
@@ -1693,7 +1702,7 @@ def add_generation_routes(
             await asyncio.to_thread(
                 service.close_session,
                 session_id,
-                owner=principal_for(request).principal_id,
+                authority=principal_for(request).authority_id,
             )
             return web.Response(status=204)
         except Exception as error:

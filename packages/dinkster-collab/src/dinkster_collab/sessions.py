@@ -608,15 +608,19 @@ class SessionService:
         base_revision: int,
         patch: Sequence[Mapping[str, Any]],
         principal_id: str = "local",
+        authority_id: str | None = None,
         actor_kind: str = "human",
         admission_check: Callable[[str, str, object], None] | None = None,
         numeric_corrections: object = (),
     ) -> tuple[SessionOp, bool]:
         """Order one op. Returns (op, replayed): replayed=True means the
         opId was already retained and the recorded envelope is returned
-        unchanged (idempotent resubmission, e.g. a retried request)."""
+        unchanged (idempotent resubmission, e.g. a retried request).
+
+        ``principal_id`` writes the op and binds its actor; the session role
+        is checked for ``authority_id`` (an agent's owner), defaulting to it."""
         session = self._get_authoritative(session_id)
-        self.require_role(session_id, principal_id, "editor")
+        self.require_role(session_id, authority_id or principal_id, "editor")
         normalized_patch = tuple(
             cast("dict[str, Any]", _normalize_json(dict(entry), "patch entry")) for entry in patch
         )
@@ -694,10 +698,12 @@ class SessionService:
             del session.ops[: len(session.ops) - RETAINED_TAIL]
         return deepcopy(op), False
 
-    def bind_actor(self, session_id: str, actor_id: str, principal_id: str) -> None:
+    def bind_actor(
+        self, session_id: str, actor_id: str, principal_id: str, *, authority_id: str | None = None
+    ) -> None:
         """Bind an actor id for an accepted ephemeral presence frame."""
         session = self._get_authoritative(session_id)
-        self.require_role(session_id, principal_id, "viewer")
+        self.require_role(session_id, authority_id or principal_id, "viewer")
         self.check_actor_principal(session_id, actor_id, principal_id)
         if actor_id not in session.actor_bindings:
             self._bind_actor(session, actor_id, principal_id)

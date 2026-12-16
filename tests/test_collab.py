@@ -54,8 +54,11 @@ async def make_client(service: SessionService | None = None, **route_options: An
 
 
 class StubPrincipal:
-    def __init__(self, principal_id: str) -> None:
+    def __init__(self, principal_id: str, owner_id: str | None = None) -> None:
         self.principal_id = principal_id
+        self.authority_id = owner_id or principal_id
+        if owner_id is not None:
+            self.kind = "agent"
 
     def allows_in(self, scope: str, capability: str) -> bool:
         return True
@@ -71,7 +74,9 @@ async def make_authenticated_client(
     add_session_routes(
         app,
         service if service is not None else SessionService(),
-        principal_for=lambda request: StubPrincipal(request.headers["X-Principal"]),
+        principal_for=lambda request: StubPrincipal(
+            request.headers["X-Principal"], request.headers.get("X-Owner")
+        ),
         resolve_scope=lambda _principal, _capability, explicit: str(explicit or "team"),
         **route_options,
     )
@@ -820,6 +825,39 @@ def test_op_rate_limit_refills_and_rotating_actors_share_principal_budget(tmp_pa
         finally:
             await client.close()
             store.close()
+
+    run_scenario(scenario())
+
+
+def test_agents_spend_their_owners_op_budget() -> None:
+    async def scenario() -> None:
+        clock = FakeClock()
+        service = SessionService()
+        client = await make_authenticated_client(
+            service, op_rate=1.0, op_burst=2, monotonic_clock=clock
+        )
+        alice = {"X-Principal": "alice"}
+        try:
+            created = await client.post(
+                "/api/sessions",
+                json={"scope": "team", "documentId": "d", "snapshot": None},
+                headers=alice,
+            )
+            sid = (await created.json())["sessionId"]
+            for revision, agent in enumerate(("agent:one", "agent:two")):
+                response = await client.post(
+                    f"/api/sessions/{sid}/ops",
+                    json=op_body(f"op-{revision}", revision, actorId=agent.replace(":", "-")),
+                    headers={"X-Principal": agent, "X-Owner": "alice"},
+                )
+                assert response.status == 200
+            # Each agent had budget left, but together they spent alice's.
+            limited = await client.post(
+                f"/api/sessions/{sid}/ops", json=op_body("mine", 2, actorId="pen"), headers=alice
+            )
+            assert limited.status == 429
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 

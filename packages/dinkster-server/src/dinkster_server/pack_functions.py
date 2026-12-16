@@ -97,7 +97,7 @@ def install_pack_functions(
                         "This dependency base does not support secret execution",
                     )
         try:
-            release = budget.admit(principal.principal_id)
+            release = budget.admit(principal.authority_id)
         except LookupCallError:
             return _refusal(429, "paused", PAUSED_MESSAGE)
         try:

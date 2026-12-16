@@ -215,7 +215,7 @@ class SecretStore:
         self.check_name(name)
         with self._lock:
             try:
-                own = self._get("account:" + principal.principal_id, name)
+                own = self._get("account:" + principal.authority_id, name)
                 deployment = (
                     self._get("deployment", name)
                     if principal.is_operator or principal.allows("secrets:use")
@@ -245,7 +245,7 @@ class SecretStore:
 
     def names(self, principal: Principal) -> list[str]:
         """List only entries this account may resolve, without reading values."""
-        owners = ["account:" + principal.principal_id]
+        owners = ["account:" + principal.authority_id]
         if principal.is_operator or principal.allows("secrets:use"):
             owners.append("deployment")
         with self._lock:
@@ -458,7 +458,7 @@ class SecretStore:
             raise PermissionError("Only an administrator can change deployment secrets")
         if value is not None and (not isinstance(value, str) or not value or len(value) > 8192):
             raise SecretStoreError("Enter a secret of at most 8192 characters")
-        owner = "deployment" if scope == "deployment" else "account:" + principal.principal_id
+        owner = "deployment" if scope == "deployment" else "account:" + principal.authority_id
         with self._lock:
             try:
                 if self._root is None:

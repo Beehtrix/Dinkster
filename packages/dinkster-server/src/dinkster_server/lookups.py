@@ -177,7 +177,7 @@ def install_lookups(
             return failure("lookup-unknown")
         try:
             answer = await calls.call(
-                principal_for(request).principal_id,
+                principal_for(request).authority_id,
                 current,
                 node_pack(parsed.node_type),
                 parsed,

@@ -8,7 +8,7 @@ from typing import cast
 from unittest.mock import ANY
 
 import pytest
-from aiohttp import WSMsgType, web
+from aiohttp import ClientResponse, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_collab import SessionService, SessionStore, add_session_routes
 from dinkster_library import LibraryClient
@@ -28,6 +28,7 @@ from dinkster_server.auth import (
 )
 from dinkster_store.http_endpoints import Routes, install_routes
 from joserfc.jwk import OKPKey
+from test_generation_api import MODEL, PROVIDER_ID, _Provider
 from test_token_authenticator import (
     AUDIENCE,
     ISSUER,
@@ -38,6 +39,7 @@ from test_token_authenticator import (
     _sign,
 )
 
+from dinkster.generation_api import GenerationModel, GenerationService, add_generation_routes
 from tests.async_scenarios import run_scenario
 
 
@@ -159,13 +161,13 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             }
             recorded = service.get(sid).ops[0]
             assert (recorded.principal_id, recorded.actor_id, recorded.actor_kind) == (
-                PRINCIPAL_ID,
+                "agent:" + issued["id"],
                 "agent-one",
                 "agent",
             )
             with sqlite3.connect(tmp_path / "sessions.sqlite") as db:
                 assert db.execute("SELECT principal_id, actor_kind FROM ops").fetchone() == (
-                    PRINCIPAL_ID,
+                    "agent:" + issued["id"],
                     "agent",
                 )
             ticket_response = await client.post("/api/auth/ws-ticket", headers=agent)
@@ -255,21 +257,25 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
 
 
 class _SignedInAccount:
-    """A native account sign-in: one principal, current until it signs out."""
+    """Native account sign-ins: the X-Account header names which principal
+    (the first by default), each current until the accounts sign out."""
 
-    def __init__(self, principal: Principal) -> None:
-        self.principal = replace(principal, browser_session_id="revision-1")
+    def __init__(self, *principals: Principal) -> None:
+        signed = [replace(principal, browser_session_id="revision-1") for principal in principals]
+        self.principal = signed[0]
+        self.accounts = {principal.principal_id: principal for principal in signed}
         self.live = True
 
     def authenticate(self, request: web.Request) -> Principal | None:
-        return self.principal if "X-Account" in request.headers else None
+        if "X-Account" not in request.headers:
+            return None
+        return self.accounts.get(request.headers["X-Account"], self.principal)
 
     def current(self, principal: Principal) -> bool:
         return self.live and principal.browser_session_id == "revision-1"
 
     def signed_in(self, principal_id: str) -> Principal | None:
-        live = self.live and principal_id == self.principal.principal_id
-        return self.principal if live else None
+        return self.accounts.get(principal_id) if self.live else None
 
 
 def test_owner_authority_follows_how_the_owner_signed_in(tmp_path: Path) -> None:
@@ -384,6 +390,257 @@ def test_session_binding_and_socket_tickets_follow_the_declarations(tmp_path: Pa
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("helper_backed", [False, True])
+def test_each_agent_acts_as_itself_with_its_own_switches(
+    tmp_path: Path, helper_backed: bool
+) -> None:
+    async def scenario() -> None:
+        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+        authenticator = StaticBearerAuthenticator({"alice-token": owner})
+        helper = LibraryClient(tmp_path / "library") if helper_backed else None
+        permissions = PrincipalPermissionStore(helper or tmp_path / "permissions.sqlite")
+        service = SessionService()
+        app = web.Application()
+        install_auth(app, authenticator, permission_store=permissions)
+        add_principal_routes(app, authenticator, permissions)
+        add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        human = {"Authorization": "Bearer alice-token"}
+        try:
+            created = await client.post(
+                "/api/sessions",
+                headers=human,
+                json={"scope": SCOPE, "documentId": "d", "snapshot": {}},
+            )
+            path = "/api/sessions/" + (await created.json())["sessionId"]
+            agents: dict[str, dict[str, str]] = {}
+            ids: dict[str, str] = {}
+            for name in ("first", "second"):
+                minted = await (
+                    await client.post(
+                        "/api/auth/delegations",
+                        headers=human,
+                        json={"scope": SCOPE, "displayName": name},
+                    )
+                ).json()
+                agents[name] = {"Authorization": "Bearer " + minted["token"]}
+                ids[name] = "agent:" + minted["id"]
+            assert (
+                await client.post(path + "/actors", headers=human, json={"actorId": "alice-pen"})
+            ).status == 200
+            revision = 0
+
+            async def write(agent: str, actor: str) -> ClientResponse:
+                body = {
+                    "protocolVersion": 1,
+                    "actorId": actor,
+                    "opId": f"op{revision}-{agent}-{actor}",
+                    "baseRevision": revision,
+                    "patch": [{"op": "add", "path": [f"v{revision}"], "value": 1}],
+                }
+                return await client.post(path + "/ops", headers=agents[agent], json=body)
+
+            # An agent cannot write through its owner's actor; its own ops are its own.
+            impersonated = await write("first", "alice-pen")
+            assert impersonated.status == 409
+            assert (await impersonated.json())["error"] == "actor-principal-mismatch"
+            assert (await write("first", "first-pen")).status == 200
+            revision += 1
+            assert service.get(path.rsplit("/", 1)[1]).ops[0].principal_id == ids["first"]
+
+            rows = await (await client.get("/api/principals", headers=human)).json()
+            listed = {row["principalId"]: row for row in rows if row["kind"] == "agent"}
+            assert set(listed) == set(ids.values())
+            assert listed[ids["first"]]["ownerId"] == "alice"
+            assert listed[ids["first"]]["displayName"] == "first"
+            assert (
+                await client.put(
+                    f"/api/principals/{ids['second']}/permissions",
+                    headers=agents["second"],
+                    json={"edit": True},
+                )
+            ).status == 403
+
+            # Switching one agent off leaves the other writing.
+            switched = await client.put(
+                f"/api/principals/{ids['first']}/permissions", headers=human, json={"edit": False}
+            )
+            assert switched.status == 200
+            assert (await switched.json())["edit"] is False
+            assert (await write("first", "first-pen")).status == 403
+            assert (await write("second", "second-pen")).status == 200
+            revision += 1
+
+            # The owner's own row is what every agent starts from; an agent's row overrides it.
+            assert (
+                await client.put(
+                    "/api/principals/alice/permissions", headers=human, json={"edit": False}
+                )
+            ).status == 200
+            assert (await write("second", "second-pen")).status == 403
+            assert (
+                await client.put(
+                    f"/api/principals/{ids['second']}/permissions",
+                    headers=human,
+                    json={"edit": True},
+                )
+            ).status == 200
+            assert (await write("second", "second-pen")).status == 200
+
+            # Revoking a delegation drops its agent's switches with it.
+            assert permissions.categories(ids["first"])["edit"] is False
+            revoked = await client.delete(
+                "/api/auth/delegations/" + ids["first"].removeprefix("agent:"), headers=human
+            )
+            assert revoked.status < 300
+            assert permissions.categories(ids["first"])["edit"] is True
+        finally:
+            await client.close()
+            permissions.close()
+            if helper is not None:
+                helper.close()
+
+    run_scenario(scenario())
+
+
+def test_an_owner_handles_its_agents_runs_and_an_agent_reads_only_with_read(
+    tmp_path: Path,
+) -> None:
+    from dinkster_server.app import create_app
+    from dinkster_server.history import HistoryStore
+    from test_server import SCHEMAS, echo_graph, make_engine, submit_body
+
+    async def scenario() -> None:
+        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+        authenticator = StaticBearerAuthenticator({"alice-token": owner})
+        history = HistoryStore(tmp_path / "history.sqlite")
+        app = create_app(make_engine, SCHEMAS, authenticator=authenticator, history=history)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        human = {"Authorization": "Bearer alice-token"}
+        try:
+            minted = await (
+                await client.post(
+                    "/api/auth/delegations",
+                    headers=human,
+                    json={"scope": SCOPE, "displayName": "Runner"},
+                )
+            ).json()
+            agent = {"Authorization": "Bearer " + minted["token"]}
+            assert (await client.post("/api/queue/pause", headers=human)).status == 200
+            for headers, client_id in ((agent, "agent-run"), (human, "alice-run")):
+                body = submit_body(echo_graph(), ["s"], clientId=client_id, scope=SCOPE)
+                assert (await client.post("/api/jobs", headers=headers, json=body)).status == 202
+
+            # The owner sees and cancels its agent's run, then deletes its record.
+            job = await (await client.get("/api/jobs/agent-run/j1", headers=human)).json()
+            assert job["submittedBy"] == {"principalId": "agent:" + minted["id"], "kind": "agent"}
+            assert (await client.delete("/api/jobs/agent-run/j1", headers=human)).status == 200
+            run_id = job["jobRef"]
+            for _ in range(200):
+                if history.get(SCOPE, run_id) is not None:
+                    break
+                await asyncio.sleep(0.01)
+            deleted = await client.delete(f"/api/history/{run_id}?scope={SCOPE}", headers=human)
+            assert deleted.status == 204
+
+            # The agent reads its owner's run only while its read switch is on.
+            assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 200
+            assert (
+                await client.put(
+                    "/api/principals/agent:" + minted["id"] + "/permissions",
+                    headers=human,
+                    json={"read": False},
+                )
+            ).status == 200
+            assert (await client.get("/api/jobs/alice-run/j1", headers=agent)).status == 403
+        finally:
+            await client.close()
+            history.close()
+
+    run_scenario(scenario())
+
+
+def test_each_accounts_built_in_agent_is_its_own(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        accounts = _SignedInAccount(
+            Principal("alice", {"local": CAPABILITIES}), Principal("bob", {"local": CAPABILITIES})
+        )
+        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        app = web.Application()
+        install_auth(app, None, permission_store=permissions)
+        add_principal_routes(app, None, permissions)
+        app[BROWSER_AUTH_KEY] = accounts
+        service = SessionService()
+        add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
+        add_generation_routes(
+            app, GenerationService((GenerationModel(MODEL, PROVIDER_ID, _Provider),))
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+
+        def agent(account: str) -> dict[str, str]:
+            return {"X-Account": account, "X-Dinkster-Actor-Kind": "agent"}
+
+        try:
+            # Bob's built-in agent cannot continue a generation session Alice's opened.
+            opened = await client.post(
+                "/api/generation",
+                headers=agent("alice"),
+                json={"model": MODEL, "prompt": "Hi", "maxNewTokens": 2, "openSession": True},
+            )
+            session = {
+                "model": MODEL,
+                "prompt": "More",
+                "sessionId": (await opened.json())["sessionId"],
+            }
+            assert (
+                await client.post("/api/generation", headers=agent("bob"), json=session)
+            ).status == 404
+            assert (
+                await client.post("/api/generation", headers=agent("alice"), json=session)
+            ).status == 200
+
+            # In a session both may edit, Bob's agent cannot write through the actor Alice's bound.
+            created = await client.post(
+                "/api/sessions",
+                headers={"X-Account": "alice"},
+                json={"scope": "local", "documentId": "d", "snapshot": {}},
+            )
+            path = "/api/sessions/" + (await created.json())["sessionId"]
+
+            async def write(account: str, revision: int) -> ClientResponse:
+                body = {
+                    "protocolVersion": 1,
+                    "actorId": "alice-agent-pen",
+                    "opId": f"op-{account}",
+                    "baseRevision": revision,
+                    "patch": [{"op": "add", "path": [account], "value": 1}],
+                }
+                return await client.post(path + "/ops", headers=agent(account), json=body)
+
+            assert (await write("alice", 0)).status == 200
+            refused = await write("bob", 1)
+            assert refused.status == 409
+            assert (await refused.json())["error"] == "actor-principal-mismatch"
+
+            # Each account lists its own built-in agent, distinct from the local one.
+            listed: dict[str, str] = {}
+            for account in ("alice", "bob"):
+                rows = await (
+                    await client.get("/api/principals", headers={"X-Account": account})
+                ).json()
+                (row,) = [row for row in rows if row.get("ownerId") == account]
+                listed[account] = row["principalId"]
+            assert len({*listed.values(), "agent:local"}) == 3
+        finally:
+            await client.close()
+            permissions.close()
+
+    run_scenario(scenario())
+
+
 def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -406,7 +663,7 @@ def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
         principal = store.authenticate(str(issued["token"]))
         assert principal is not None
         assert (principal.principal_id, principal.session_id, principal.kind) == (
-            "owner",
+            "agent:" + str(issued["id"]),
             "session",
             "agent",
         )
@@ -696,6 +953,8 @@ def test_agent_run_attribution_and_local_mode(auth_enabled: bool, tmp_path: Path
             assert listed.status == 200
             assert (await listed.json())[0]["local"] is not auth_enabled
             headers = {"X-Dinkster-Actor-Kind": "agent"}
+            # The run is the agent's own, never its owner's.
+            principal_id = "agent:local"
             if auth_enabled:
                 response = await client.post(
                     "/api/auth/delegations",
@@ -703,7 +962,9 @@ def test_agent_run_attribution_and_local_mode(auth_enabled: bool, tmp_path: Path
                     json={"scope": scope, "displayName": "Run agent"},
                 )
                 assert response.status == 201
-                headers["Authorization"] = "Bearer " + (await response.json())["token"]
+                minted = await response.json()
+                headers["Authorization"] = "Bearer " + minted["token"]
+                principal_id = "agent:" + minted["id"]
             response = await client.post(
                 "/api/jobs",
                 headers=headers,
@@ -711,7 +972,6 @@ def test_agent_run_attribution_and_local_mode(auth_enabled: bool, tmp_path: Path
             )
             assert response.status == 202
             wire = await response.json()
-            principal_id = PRINCIPAL_ID if auth_enabled else "local"
             assert wire["submittedBy"] == {"principalId": principal_id, "kind": "agent"}
             assert wire["clientId"] == "agent-run"
             job = client.app[STATE_KEY].queue.get("agent-run", "j1")

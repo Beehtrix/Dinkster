@@ -3514,7 +3514,7 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
         existing = state.queue.get(client_id, job_id)
         if existing is not None and existing.state not in TERMINAL_STATES:
             if (
-                existing.principal_id != principal.principal_id
+                existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
             ):
                 raise EndpointError(
@@ -3731,7 +3731,7 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
                     preflight_graph,
                     execution.schemas,
                     library,
-                    principal.principal_id,
+                    principal.authority_id,
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
@@ -3821,7 +3821,7 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
                     preflight_graph,
                     execution.schemas,
                     library,
-                    principal.principal_id,
+                    principal.authority_id,
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
@@ -3855,6 +3855,7 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
                 project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
+                owner_id=principal.owner_id,
                 source_document=source_document,
                 workflow_name=workflow_name,
                 export_snapshot=export_snapshot,
@@ -4897,7 +4898,7 @@ def create_app(
                     license_graph,
                     job.execution.schemas,
                     library,
-                    job.principal_id,
+                    job.authority_id,
                     job.execution.remote_model_needs(license_graph)
                     if job.execution.remote_model_needs is not None
                     else (),
@@ -4934,7 +4935,7 @@ def create_app(
                         schema,
                         inputs,
                         library,
-                        job.principal_id,
+                        job.authority_id,
                         remote_needs,
                     )
                 if problems:

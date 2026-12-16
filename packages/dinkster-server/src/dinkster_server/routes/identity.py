@@ -17,8 +17,10 @@ from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 
 from ..app import STATE_KEY, WorkerInfo
 from ..auth import (
+    AGENT_ID_PREFIX,
     DELEGATIONS_KEY,
     KNOWN_PRINCIPALS_KEY,
+    LOCAL_AGENT_ID,
     LOCAL_PRINCIPAL,
     PERMISSION_CATEGORIES,
     PRINCIPAL_PERMISSIONS_KEY,
@@ -27,6 +29,7 @@ from ..auth import (
     WS_TICKET_TTL_SECONDS,
     WS_TICKETS_KEY,
     Principal,
+    built_in_agent,
     principal_for,
 )
 from ..machines import INSTALL_ACCOUNT_KEY, MACHINES_KEY, InstallAccount, MachineTrustStore
@@ -52,24 +55,68 @@ def _human(request: web.Request) -> Principal:
     return principal
 
 
+def _own_agents(request: web.Request, caller: Principal) -> dict[str, dict[str, object]]:
+    """The agents whose switches ``caller`` holds, as principal rows.
+
+    Each delegation is its own agent, and so is a signed-in account's built-in
+    agent. Without sign-in the local built-in agent acts for whoever runs the
+    engine, so an operator holds its switches.
+    """
+    agents: dict[str, dict[str, object]] = {}
+    if caller.browser_session_id is not None:
+        own = built_in_agent(caller)
+        agents[own.principal_id] = {
+            "principalId": own.principal_id,
+            "kind": "agent",
+            "local": True,
+            "ownerId": caller.principal_id,
+            "scopes": sorted(caller.grants),
+        }
+    if caller is not LOCAL_PRINCIPAL:
+        for delegation in request.app[DELEGATIONS_KEY].list(caller.principal_id):
+            agent_id = cast(str, delegation["agentPrincipalId"])
+            agents[agent_id] = {
+                "principalId": agent_id,
+                "kind": "agent",
+                "local": False,
+                "ownerId": caller.principal_id,
+                "displayName": delegation["displayName"],
+                "scopes": [delegation["scope"]],
+            }
+    if not request.app[SIGN_IN_REQUIRED_KEY] and (
+        caller.local or caller.allows("principals:manage")
+    ):
+        agents[LOCAL_AGENT_ID] = {
+            "principalId": LOCAL_AGENT_ID,
+            "kind": "agent",
+            "local": True,
+            "ownerId": LOCAL_PRINCIPAL.principal_id,
+            "scopes": sorted(LOCAL_PRINCIPAL.grants),
+        }
+    return agents
+
+
 @principal_routes.get("/api/principals", audience={"frontend", "operator"}, capability=None)
 async def principals(request: web.Request) -> web.Response:
     caller = _human(request)
     store = request.app[PRINCIPAL_PERMISSIONS_KEY]
-    return web.json_response(
-        [
-            {
-                "principalId": principal.principal_id,
-                "kind": principal.kind,
-                "local": principal.local,
-                "categories": store.categories(principal.principal_id),
-                "scopes": sorted(principal.grants),
-                "self": principal.principal_id == caller.principal_id,
-            }
-            for principal in request.app[KNOWN_PRINCIPALS_KEY].values()
-            if principal.principal_id == caller.principal_id or caller.allows("principals:manage")
-        ]
-    )
+    rows: list[dict[str, object]] = [
+        {
+            "principalId": principal.principal_id,
+            "kind": principal.kind,
+            "local": principal.local,
+            "categories": store.categories(principal.principal_id),
+            "scopes": sorted(principal.grants),
+            "self": principal.principal_id == caller.principal_id,
+        }
+        for principal in request.app[KNOWN_PRINCIPALS_KEY].values()
+        if principal.principal_id == caller.principal_id or caller.allows("principals:manage")
+    ]
+    for agent in _own_agents(request, caller).values():
+        owner = cast(str, agent["ownerId"])
+        categories = store.categories(cast(str, agent["principalId"]), owner)
+        rows.append({**agent, "categories": categories, "self": False})
+    return web.json_response(rows)
 
 
 @dataclass(frozen=True)
@@ -89,11 +136,14 @@ async def permissions(
 ) -> web.Response:
     principal_id = params.principal_id
     caller = principal_for(request)
+    agent = _own_agents(request, caller).get(principal_id) if caller.kind == "human" else None
     if caller.kind != "human" or (
-        caller.principal_id != principal_id and not caller.allows("principals:manage")
+        agent is None
+        and caller.principal_id != principal_id
+        and not caller.allows("principals:manage")
     ):
         raise EndpointError(403, "permission-owner-required", "Only the permission owner may edit.")
-    if principal_id not in request.app[KNOWN_PRINCIPALS_KEY]:
+    if agent is None and principal_id not in request.app[KNOWN_PRINCIPALS_KEY]:
         raise EndpointError(404, "unknown-principal", "The principal is not known.")
     value = body.value
     if not isinstance(value, dict):
@@ -115,7 +165,8 @@ async def permissions(
         )
     store = request.app[PRINCIPAL_PERMISSIONS_KEY]
     store.update(principal_id, cast("Mapping[str, bool]", changes))
-    return web.json_response(store.categories(principal_id))
+    owner = cast("str | None", agent["ownerId"]) if agent is not None else None
+    return web.json_response(store.categories(principal_id, owner))
 
 
 def _delegation_owner(request: web.Request) -> Principal:
@@ -148,7 +199,8 @@ class DelegationParams:
 )
 async def revoke_delegation(request: web.Request, *, params: DelegationParams) -> web.Response:
     principal = _delegation_owner(request)
-    request.app[DELEGATIONS_KEY].revoke(principal.principal_id, params.delegation_id)
+    if request.app[DELEGATIONS_KEY].revoke(principal.principal_id, params.delegation_id):
+        request.app[PRINCIPAL_PERMISSIONS_KEY].forget(AGENT_ID_PREFIX + params.delegation_id)
     return web.json_response({"revoked": True})
 
 

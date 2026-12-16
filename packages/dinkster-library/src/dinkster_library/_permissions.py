@@ -200,6 +200,12 @@ def _delegations(
                     "FROM delegation_records WHERE id=?",
                     (identifier,),
                 )
+                # A revoked agent never acts again, so its switches go with it.
+                records.db.execute(
+                    "DELETE FROM permission_records WHERE principal="
+                    "(SELECT agent FROM delegation_records WHERE id=?)",
+                    (identifier,),
+                )
         return {"revoked": bool(changed)}
     lookup = operation == "delegations.lookup"
     key = (

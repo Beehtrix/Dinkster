@@ -65,7 +65,7 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
                         result.extend(
                             {**decision, "kind": model.kind}
                             for decision in rules.review_selection(
-                                model.name, model.kind, principal.principal_id
+                                model.name, model.kind, principal.authority_id
                             )
                         )
                     return result

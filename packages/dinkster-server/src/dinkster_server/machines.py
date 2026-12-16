@@ -41,7 +41,7 @@ _DEPLOYMENT = ("", "deployment")
 
 def _account(principal: Principal) -> tuple[str, str]:
     """Key marks by issuer as well as subject; the same subject elsewhere is another account."""
-    return (principal.issuer or "local", principal.principal_id)
+    return (principal.issuer or "local", principal.authority_id)
 
 
 class MachineTrustStore:
@@ -102,7 +102,7 @@ class MachineTrustStore:
             not deployment
             and approved.machine_class == "account"
             and principal.issuer == approved.issuer
-            and approved.subject == principal.principal_id
+            and approved.subject == principal.authority_id
         ):
             return "account"
         return None

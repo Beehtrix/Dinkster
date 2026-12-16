@@ -147,6 +147,11 @@ class ScopePrincipal(Protocol):
     @property
     def principal_id(self) -> str: ...
 
+    @property
+    def authority_id(self) -> str:
+        """Whose session roles apply: an agent's owner, otherwise the principal."""
+        ...
+
     def allows_in(self, scope: str, capability: str) -> bool: ...
 
     def scopes_for(self, capability: str) -> frozenset[str]: ...
@@ -155,6 +160,10 @@ class ScopePrincipal(Protocol):
 class _LocalPrincipal:
     @property
     def principal_id(self) -> str:
+        return "local"
+
+    @property
+    def authority_id(self) -> str:
         return "local"
 
     def allows_in(self, scope: str, capability: str) -> bool:
@@ -205,6 +214,7 @@ class _Subscriber:
     queue: asyncio.Queue[str]
     sender: asyncio.Task[None]
     principal_id: str
+    authority_id: str
     authorized: Callable[[], bool]
     can_edit: Callable[[], bool]
     authorization_reason: Callable[[], str] = lambda: "authorization-expired"
@@ -311,7 +321,10 @@ class _TokenBucketLimiter:
         self._principal_buckets: dict[str, _Bucket] = {}
         self._agent_buckets: dict[str, _Bucket] = {}
 
-    def consume(self, principal_id: str, actor_kind: str) -> int | None:
+    def consume(self, principal_id: str, agent_id: str | None) -> int | None:
+        """Spend one token from ``principal_id``'s bucket and, for an agent,
+        from ``agent_id``'s half-rate bucket. Agents share their owner's
+        bucket, so adding agents never raises an owner's total."""
         now = self._clock()
         lifetime = self._burst / self._rate * 2
         self._principal_buckets = {
@@ -325,25 +338,30 @@ class _TokenBucketLimiter:
             if now - bucket.updated_at < lifetime
         }
 
-        def bucket(buckets: dict[str, _Bucket], burst: float, rate: float) -> _Bucket | None:
-            found = buckets.get(principal_id)
+        def bucket(
+            buckets: dict[str, _Bucket], key: str, burst: float, rate: float
+        ) -> _Bucket | None:
+            found = buckets.get(key)
             if found is None:
                 if len(buckets) >= 4096:
                     return None
                 found = _Bucket(burst, now)
-                buckets[principal_id] = found
+                buckets[key] = found
             else:
                 elapsed = max(0.0, now - found.updated_at)
                 found.tokens = min(burst, found.tokens + elapsed * rate)
                 found.updated_at = now
             return found
 
-        limits = [(bucket(self._principal_buckets, self._burst, self._rate), self._rate)]
-        if actor_kind == "agent":
+        limits = [
+            (bucket(self._principal_buckets, principal_id, self._burst, self._rate), self._rate)
+        ]
+        if agent_id is not None:
             limits.append(
                 (
                     bucket(
                         self._agent_buckets,
+                        agent_id,
                         max(1.0, self._burst * 0.5),
                         self._rate * 0.5,
                     ),
@@ -430,7 +448,7 @@ def _session_wire(session: DocumentSession, request: web.Request) -> dict[str, o
         "createdAt": session.created_at,
         "canEdit": principal.allows_in(session.scope, "sessions:write")
         and _can_access(
-            request.app[SESSIONS_KEY], session.session_id, principal.principal_id, "editor"
+            request.app[SESSIONS_KEY], session.session_id, principal.authority_id, "editor"
         ),
         **({"title": session.title} if session.title is not None else {}),
     }
@@ -478,7 +496,7 @@ def _get_session(
         raise unknown
     if minimum_role is not None:
         try:
-            service.require_role(session.session_id, _principal(request).principal_id, minimum_role)
+            service.require_role(session.session_id, _principal(request).authority_id, minimum_role)
         except SessionRoleError:
             raise _session_role_error() from None
     return session
@@ -574,7 +592,7 @@ async def create_session(request: web.Request, *, body: JsonBody) -> web.Respons
             document_id=document_id,
             document_kind=document_kind,
             snapshot=fields["snapshot"],
-            principal_id=_principal(request).principal_id,
+            principal_id=_principal(request).authority_id,
             admission_check=_admission_check(request),
             title=fields.get("title"),
         )
@@ -612,7 +630,7 @@ async def list_sessions(request: web.Request, *, query: ListQuery) -> web.Respon
                 _session_wire(session, request)
                 for scope in scopes
                 for session in service.sessions(scope)
-                if _can_access(service, session.session_id, principal.principal_id, "viewer")
+                if _can_access(service, session.session_id, principal.authority_id, "viewer")
             ]
         }
     )
@@ -648,7 +666,7 @@ async def rename_session(
     session = _get_session(request, params, "sessions:write", "editor")
     try:
         updated = service.rename(
-            session.session_id, body.title, principal_id=_principal(request).principal_id
+            session.session_id, body.title, principal_id=_principal(request).authority_id
         )
     except ValueError as exc:
         raise invalid_request(str(exc)) from exc
@@ -668,7 +686,7 @@ async def close_session(request: web.Request, *, params: SessionParams) -> web.R
     service = request.app[SESSIONS_KEY]
     session = _get_session(request, params, "sessions:write")
     try:
-        service.close(session.session_id, principal_id=_principal(request).principal_id)
+        service.close(session.session_id, principal_id=_principal(request).authority_id)
     except SessionRoleError:
         raise _session_role_error() from None
     await _close_subscribers(request.app, session.session_id)
@@ -728,7 +746,13 @@ async def bind_actor(
     service = request.app[SESSIONS_KEY]
     session = _get_session(request, params, "sessions:read", "viewer")
     try:
-        service.bind_actor(session.session_id, body.actor_id, _principal(request).principal_id)
+        principal = _principal(request)
+        service.bind_actor(
+            session.session_id,
+            body.actor_id,
+            principal.principal_id,
+            authority_id=principal.authority_id,
+        )
     except ActorPrincipalMismatchError:
         raise _actor_mismatch() from None
     except ActorLimitError:
@@ -787,7 +811,9 @@ async def append_op(request: web.Request, *, params: SessionParams, body: JsonBo
         raise _actor_limit() from None
     principal = _principal(request)
     kind = getattr(principal, "kind", "human")
-    retry_after_ms = request.app[_OPS_LIMITER_KEY].consume(principal.principal_id, kind)
+    retry_after_ms = request.app[_OPS_LIMITER_KEY].consume(
+        principal.authority_id, principal.principal_id if kind == "agent" else None
+    )
     if retry_after_ms is not None:
         raise EndpointError(
             429, "rate-limited", "too many ops; retry later", retryAfterMs=retry_after_ms
@@ -799,7 +825,8 @@ async def append_op(request: web.Request, *, params: SessionParams, body: JsonBo
             actor_id=actor_id,
             base_revision=base_revision,
             patch=cast(list[dict[str, Any]], patch),
-            principal_id=_principal(request).principal_id,
+            principal_id=principal.principal_id,
+            authority_id=principal.authority_id,
             actor_kind=kind,
             admission_check=_admission_check(request),
             numeric_corrections=envelope.get("numericCorrections", ()),
@@ -858,7 +885,7 @@ async def ops_after(
     session = _get_session(request, params, "sessions:read", "viewer")
     try:
         ops = service.ops_after(
-            session.session_id, query.after, principal_id=_principal(request).principal_id
+            session.session_id, query.after, principal_id=_principal(request).authority_id
         )
     except ResyncRequiredError as exc:
         raise EndpointError(
@@ -900,6 +927,7 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
     service = request.app[SESSIONS_KEY]
     session = _get_session(request, params, "sessions:read", "viewer")
     principal_id = _principal(request).principal_id
+    authority_id = _principal(request).authority_id
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
     # Capture before registration. Appends may run while ws.prepare
@@ -927,11 +955,12 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
         queue=queue,
         sender=placeholder,
         principal_id=principal_id,
+        authority_id=authority_id,
         session_id=session.session_id,
         authorized=lambda: _principal(request).allows_in(session.scope, "sessions:read"),
         can_edit=lambda: (
             _principal(request).allows_in(session.scope, "sessions:write")
-            and _can_access(service, session.session_id, principal_id, "editor")
+            and _can_access(service, session.session_id, authority_id, "editor")
         ),
         authorization_reason=lambda: (
             (
@@ -949,7 +978,7 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
     try:
         try:
             for op in service.ops_after(
-                session.session_id, captured_revision, principal_id=principal_id
+                session.session_id, captured_revision, principal_id=authority_id
             ):
                 queue.put_nowait(json.dumps({"type": "op", **_op_wire(session.session_id, op)}))
         except UnknownSessionError:
@@ -989,7 +1018,7 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
                 # like any other malformed frame, never relayed.
                 continue
             try:
-                service.require_role(session.session_id, principal_id, "viewer")
+                service.require_role(session.session_id, authority_id, "viewer")
                 service.check_actor_principal(session.session_id, actor_id, principal_id)
             except (ActorPrincipalMismatchError, ActorLimitError):
                 continue
@@ -1000,10 +1029,13 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
                 await ws.close(code=1008)
                 break
             kind = getattr(principal, "kind", "human")
-            if request.app[_PRESENCE_LIMITER_KEY].consume(principal_id, kind) is not None:
+            agent_id = principal_id if kind == "agent" else None
+            if request.app[_PRESENCE_LIMITER_KEY].consume(authority_id, agent_id) is not None:
                 continue
             try:
-                service.bind_actor(session.session_id, actor_id, principal_id)
+                service.bind_actor(
+                    session.session_id, actor_id, principal_id, authority_id=authority_id
+                )
             except (ActorPrincipalMismatchError, SessionRoleError, UnknownSessionError):
                 continue
             relay: dict[str, object] = {"type": "presence", "actorId": actor_id}
@@ -1024,7 +1056,7 @@ async def session_events(request: web.Request, *, params: SessionParams) -> web.
                     )
                     identity.pop("guestNumber", None)
                     identity.pop("guestCount", None)
-                    identity.update(kind=kind, owner=principal_id)
+                    identity.update(kind=kind, owner=authority_id)
                     name = getattr(principal, "display_name", None)
                     if isinstance(name, str) and name.strip():
                         identity["displayName"] = name
@@ -1072,7 +1104,7 @@ async def get_acl(request: web.Request, *, params: SessionParams) -> web.Respons
     session = _get_session(request, params, "sessions:read")
     default_role, entries = service.acl_policy(session.session_id)
     if "owner" in entries.values() and not _can_access(
-        service, session.session_id, _principal(request).principal_id, "owner"
+        service, session.session_id, _principal(request).authority_id, "owner"
     ):
         raise _session_role_error()
     return web.json_response({"defaultRole": default_role, "entries": entries})
@@ -1096,7 +1128,7 @@ async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody
     _default_role, current_entries = service.acl_policy(session.session_id)
     if "owner" not in current_entries.values():
         raise _no_owner()
-    if not _can_access(service, session.session_id, _principal(request).principal_id, "owner"):
+    if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
         raise _session_role_error()
     policy = _object(body)
     default_role = policy.get("defaultRole")
@@ -1113,7 +1145,7 @@ async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody
     try:
         updated = service.replace_acl(
             session.session_id,
-            principal_id=_principal(request).principal_id,
+            principal_id=_principal(request).authority_id,
             default_role=default_role,
             entries=cast(dict[str, str], raw_entries),
         )
@@ -1125,7 +1157,7 @@ async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody
         raise EndpointError(409, "acl-invalid", str(exc)) from exc
     subscribers = request.app[_SUBSCRIBERS_KEY].get(session.session_id, set())
     for subscriber in list(subscribers):
-        if _can_access(service, session.session_id, subscriber.principal_id, "viewer"):
+        if _can_access(service, session.session_id, subscriber.authority_id, "viewer"):
             try:
                 subscriber.queue.put_nowait(
                     json.dumps({"type": "session_permissions", "canEdit": subscriber.can_edit()})

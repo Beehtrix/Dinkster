@@ -126,6 +126,9 @@ class Job:
     project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
+    owner_id: str | None = field(default=None, kw_only=True)
+    """The human an agent submitted for; their secrets run the job and their
+    other submissions share its job keys."""
     source_document: str = ""
     """Optional canonical asset digest ("blake3:<hex>") of the workflow
     document this job was compiled from - an execution-OPAQUE provenance
@@ -180,6 +183,10 @@ class Job:
     artifacts_publication_started: bool = False
     artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
+
+    @property
+    def authority_id(self) -> str:
+        return self.owner_id or self.principal_id
 
 
 JobListener = Callable[[Job], None]
@@ -315,6 +322,7 @@ class JobQueue:
         project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
+        owner_id: str | None = None,
         source_document: str = "",
         workflow_name: str = "",
         fingerprint: str = "",
@@ -347,7 +355,7 @@ class JobQueue:
             execution,
             publish_image_documents=self._publish_image_documents,
             require_image_document_publication=True,
-            secret_account_id=principal_id,
+            secret_account_id=owner_id or principal_id,
         )
         assert execution.schemas is not None
         schemas = execution.schemas
@@ -414,7 +422,10 @@ class JobQueue:
         key = JobKey(client_id, job_id)
         existing = self._jobs.get(key)
         if existing is not None and existing.state not in TERMINAL_STATES:
-            if existing.principal_id == principal_id and existing.fingerprint == fingerprint:
+            if (
+                existing.authority_id == (owner_id or principal_id)
+                and existing.fingerprint == fingerprint
+            ):
                 return existing
             raise ValueError(
                 f"job key {key} is in use by {existing.state} job with different content"
@@ -432,6 +443,7 @@ class JobQueue:
             project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
+            owner_id=owner_id,
             source_document=source_document,
             workflow_name=workflow_name,
             export_snapshot=export_snapshot,

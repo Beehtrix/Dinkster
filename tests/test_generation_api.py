@@ -287,6 +287,32 @@ def test_native_generation_sessions_are_principal_owned_and_lifecycle_managed() 
     run_scenario(scenario())
 
 
+def test_an_owner_closes_the_session_its_agent_opened() -> None:
+    async def scenario() -> None:
+        client, _service, provider, _made = await _client()
+        agent = {"X-Dinkster-Actor-Kind": "agent"}
+        try:
+            opened = await client.post(
+                "/api/generation",
+                headers=agent,
+                json={"model": MODEL, "prompt": "Hi", "maxNewTokens": 2, "openSession": True},
+            )
+            session_id = (await opened.json())["sessionId"]
+            # The agent that opened the session is the one that continues it ...
+            borrowed = await client.post(
+                "/api/generation", json={"model": MODEL, "prompt": "Mine", "sessionId": session_id}
+            )
+            assert borrowed.status == 404
+            # ... and its owner may stop it without revoking the agent.
+            closed = await client.delete(f"/api/generation/sessions/{session_id}")
+            assert closed.status == 204
+            assert provider.closed_sessions == ["00000000000000000000000000000001"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_native_generation_stream_uses_protocol_events() -> None:
     async def scenario() -> None:
         client, _, provider, _ = await _client()

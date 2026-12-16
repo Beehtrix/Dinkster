@@ -106,7 +106,7 @@ across requests.
 
 Human users mint scoped agent credentials through `POST /api/auth/delegations`.
 The server persists only credential hashes and delegation metadata in
-`<library-root>/principals.sqlite`, with the owner's permission toggles. Tokens
+`<library-root>/principals.sqlite`, with the permission switches. Tokens
 have no default expiry and survive restart; optional `expiresInSeconds` is
 independent of the minting JWT's expiry. Revocation is persisted. Unrevoked
 records are capped transactionally at 32 per owner and 4096 overall.
@@ -142,7 +142,46 @@ While the owner holds no authority, agent HTTP requests return 403 with
 with code 1008 and the same reason within the one-second authorization recheck.
 The owner's next qualifying request reactivates the same unrevoked delegation.
 Permission, role and revocation refusals remain definitive. Auth-off local
-agents send `X-Dinkster-Actor-Kind: agent` and need no delegation.
+agents send `X-Dinkster-Actor-Kind: agent` and need no delegation; they act as
+the built-in agent `agent:local`, owned by `local`.
+
+### Who an agent is, and whose authority it uses
+
+Each delegation is its own principal, `agent:<delegationId>`, and its owner is
+the human who minted it. Each owner also has one built-in agent, for an agent
+that says so on the owner's own requests (`X-Dinkster-Actor-Kind: agent`, or a
+socket ticket minted that way): `agent:local` for the local operator and
+`agent:built-in:<ownerId>` for a signed-in account. No two owners share an
+agent id, and principal ids starting with `agent:` are reserved for these: a
+static `--auth` principal named that way is refused at startup, and an
+identity-service JWT or native account whose subject starts with it is not
+signed in. What the
+agent does is recorded and owned under the agent's id: collaboration ops and
+actor bindings, job and history attribution (`submittedBy.principalId`),
+generation sessions it may continue, uploads and asset cursors. An agent
+cannot bind or write through an actor its owner or another agent holds.
+
+Whose authority it draws on is its owner's: session roles and ACLs (a session
+an agent creates is owned by its owner), secrets, model-license approvals,
+machine-trust approvals, job-key admission (an agent and its owner resubmit the
+same job key as one submitter), and rate limits. The collaboration op and
+presence limiters charge an owner's bucket for its agents' traffic, plus a
+half-rate bucket per agent, and the pack-function and lookup call budgets
+(8 under way, 60 per minute) are per owner, so adding agents (up to 32 per
+owner) never raises an owner's total. An owner may close a generation session
+its agent opened.
+
+Each agent has its own permission switches (`edit`, `execute`, `read`,
+`assets`, `settings`, `queue`). A new agent starts with `settings` and `queue`
+off and the rest on, and its owner may turn any of them on or off for that one
+agent. An agent starts from its owner's own row, which
+holds the switches for all of that owner's agents, and its own row overrides
+them. `GET /api/principals` lists the caller's agents, including its built-in
+agent (and, without sign-in, the local built-in agent for an operator), with
+`ownerId` and `displayName`; the caller changes them through
+`PUT /api/principals/{principalId}/permissions`. An agent never changes
+switches. Revoking a delegation removes its agent's row; an expired delegation
+keeps its row until its owner revokes it.
 
 See [collaboration integration](collaboration-integration.md#delegated-agents)
 for client credentials, actor attribution and refusal recovery.

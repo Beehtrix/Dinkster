@@ -108,6 +108,10 @@ class AuthError(ValueError):
     """An inbound authentication configuration is malformed."""
 
 
+AGENT_ID_PREFIX = "agent:"
+"""Starts every id the engine makes for an agent acting for an owner."""
+
+
 @dataclass(frozen=True, slots=True)
 class Principal:
     """An authenticated identity with immutable capabilities per scope."""
@@ -125,10 +129,25 @@ class Principal:
     browser_session_id: str | None = None
     issuer: str | None = None
     """The identity issuer that verified ``principal_id``; None when an operator named it."""
+    owner_id: str | None = None
+    """The human an agent acts for; None for a human."""
+
+    @property
+    def authority_id(self) -> str:
+        """Whose roles, secrets, approvals and limits a request draws on.
+
+        An agent acts as itself (``principal_id``) but under its owner's
+        authority, so ACLs, owned resources and per-user ceilings key by this.
+        """
+        return self.owner_id or self.principal_id
 
     def __post_init__(self) -> None:
         if not self.principal_id:
             raise ValueError("principal_id must be non-empty")
+        if self.principal_id.startswith(AGENT_ID_PREFIX) and self.owner_id is None:
+            # agent: ids name the agents the engine makes for an owner; anyone
+            # else holding one would share that agent's switches and actors.
+            raise ValueError("principal ids starting with 'agent:' are reserved for agents")
         if self.kind not in {"human", "agent"}:
             raise ValueError("kind must be 'human' or 'agent'")
         frozen = {scope: frozenset(capabilities) for scope, capabilities in self.grants.items()}
@@ -237,7 +256,7 @@ class TokenAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         verified = await self._verifier.verify(token)
-        if verified is None:
+        if verified is None or verified.principal_id.startswith(AGENT_ID_PREFIX):
             return None
         # Read expiry only after the verifier has checked this exact JWT.
         payload = token.split(".")[1]
@@ -351,20 +370,47 @@ class PrincipalPermissionStore:
         self._revisions[principal_id] = cast(int, record["revision"])
         return cast("dict[str, bool]", record["values"])
 
-    def categories(self, principal_id: str) -> dict[str, bool]:
+    def categories(self, principal_id: str, owner_id: str | None = None) -> dict[str, bool]:
+        """An agent's switches: the defaults, then its owner's row, then its own.
+
+        A human's row holds the switches every agent of theirs starts from,
+        so a switch saved for all agents before per-agent rows existed keeps
+        applying until that agent's own row says otherwise.
+        """
         resolved = dict(AGENT_PERMISSION_DEFAULTS)
         with self._lock:
-            if self._helper is not None:
-                resolved.update(self._read_shared(principal_id))
-            elif self._conn is None:
-                resolved.update(self._values.get(principal_id, {}))
-            else:
-                rows = self._conn.execute(
-                    "SELECT category, enabled FROM principal_permissions WHERE principal_id = ?",
-                    (principal_id,),
-                ).fetchall()
-                resolved.update({str(category): bool(enabled) for category, enabled in rows})
+            for key in (owner_id, principal_id):
+                if key is None:
+                    continue
+                if self._helper is not None:
+                    resolved.update(self._read_shared(key))
+                elif self._conn is None:
+                    resolved.update(self._values.get(key, {}))
+                else:
+                    rows = self._conn.execute(
+                        "SELECT category, enabled FROM principal_permissions"
+                        " WHERE principal_id = ?",
+                        (key,),
+                    ).fetchall()
+                    resolved.update({str(category): bool(enabled) for category, enabled in rows})
         return resolved
+
+    def forget(self, principal_id: str) -> None:
+        """Drop a revoked agent's switches; it can never act again.
+
+        A library helper drops them in the revocation's own transaction.
+        """
+        with self._lock:
+            if self._helper is not None:
+                self._revisions.pop(principal_id, None)
+            elif self._conn is None:
+                self._values.pop(principal_id, None)
+            else:
+                with self._conn:
+                    self._conn.execute(
+                        "DELETE FROM principal_permissions WHERE principal_id = ?",
+                        (principal_id,),
+                    )
 
     def update(self, principal_id: str, changes: Mapping[str, bool]) -> None:
         with self._lock:
@@ -401,7 +447,7 @@ class PrincipalPermissionStore:
         """Derive the effective request principal from token grants and toggles."""
         if principal.kind == "human":
             return principal
-        categories = self.categories(principal.principal_id)
+        categories = self.categories(principal.principal_id, principal.owner_id)
         allowed = frozenset(
             capability
             for category, capabilities in PERMISSION_CATEGORIES.items()
@@ -421,6 +467,25 @@ LOCAL_PRINCIPAL = Principal(
     grants={"local": CAPABILITIES},
     local=True,
 )
+LOCAL_AGENT_ID = "agent:local"
+"""The built-in agent: an agent that says so on a request no credential names."""
+
+
+def built_in_agent(principal: Principal) -> Principal:
+    """The built-in agent acting for ``principal`` with its grants.
+
+    Each owner has its own: ``agent:local`` for the local operator and
+    ``agent:built-in:<owner>`` for a signed-in account. A delegation's
+    ``agent:<delegationId>`` never contains a colon, so neither can equal one.
+    """
+    agent_id = (
+        LOCAL_AGENT_ID
+        if principal.local
+        else AGENT_ID_PREFIX + "built-in:" + principal.principal_id
+    )
+    return replace(principal, principal_id=agent_id, kind="agent", owner_id=principal.principal_id)
+
+
 PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_principal")
 RAW_PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_raw_principal")
 
@@ -447,7 +512,8 @@ def principal_for(request: web.Request) -> Principal:
             if authorization_error is not None:
                 return replace(principal, grants={}, authorization_error=authorization_error)
             if not principal.local:
-                owner = _owner_authority(request.app, principal.principal_id, owner_kind)
+                assert principal.owner_id is not None
+                owner = _owner_authority(request.app, principal.owner_id, owner_kind)
                 if isinstance(owner, str):
                     return replace(principal, grants={}, authorization_error=owner)
                 principal = replace(
@@ -456,6 +522,7 @@ def principal_for(request: web.Request) -> Principal:
                         scope: owner.grants.get(scope, frozenset()) - {"principals:manage"}
                         for scope in principal.grants
                     },
+                    issuer=owner.issuer,
                 )
         return request.app[PRINCIPAL_PERMISSIONS_KEY].apply(principal)
     except web.HTTPServiceUnavailable:
@@ -643,6 +710,8 @@ def load_authenticator(path: Path) -> StaticBearerAuthenticator:
             or principal_id != principal_id.strip()
         ):
             raise AuthError(f"{where}.principalId must be a non-empty trimmed string")
+        if principal_id.startswith(AGENT_ID_PREFIX):
+            raise AuthError(f"{where}.principalId must not start with {AGENT_ID_PREFIX!r}")
         if kind not in {"human", "agent"}:
             raise AuthError(f"{where}.kind must be 'human' or 'agent'")
         previous_kind = principal_kinds.setdefault(principal_id, cast(str, kind))
@@ -793,7 +862,8 @@ class DelegationStore:
                 )
             assert self._conn is not None
             row = self._conn.execute(
-                "SELECT id, principal_id AS principalId, scope, session_id AS sessionId, "
+                "SELECT id, principal_id AS principalId, agent_principal_id AS agentPrincipalId, "
+                "scope, session_id AS sessionId, "
                 "display_name AS displayName, expires_at AS expiresAt, revoked_at AS revokedAt, "
                 "owner_kind AS ownerKind FROM delegations WHERE "
                 + ("credential_hash" if credential else "id")
@@ -817,9 +887,10 @@ class DelegationStore:
         if row is None or (expiry is not None and expiry <= time.time()):
             return None
         return Principal(
-            cast(str, row["principalId"]),
+            cast(str, row["agentPrincipalId"]),
             {cast(str, row["scope"]): frozenset()},
             kind="agent",
+            owner_id=cast(str, row["principalId"]),
             delegation_id=cast(str, row["id"]),
             session_id=cast("str | None", row.get("sessionId")),
             display_name=cast(str, row["displayName"]),
@@ -869,19 +940,27 @@ class DelegationStore:
             for row in rows
         ]
 
-    def revoke(self, principal_id: str, delegation_id: str) -> None:
+    def revoke(self, principal_id: str, delegation_id: str) -> bool:
+        """Revoke ``principal_id``'s delegation; whether this call revoked it."""
         with self._lock:
             if self._helper is not None:
-                _authority_request(
-                    self._helper, "delegations.revoke", principalId=principal_id, id=delegation_id
+                return bool(
+                    _authority_request(
+                        self._helper,
+                        "delegations.revoke",
+                        principalId=principal_id,
+                        id=delegation_id,
+                    )["revoked"]
                 )
-                return
             assert self._conn is not None
             with self._conn:
-                self._conn.execute(
-                    "UPDATE delegations SET revoked_at = ? WHERE principal_id = ? AND id = ?"
-                    " AND revoked_at IS NULL",
-                    (time.time(), principal_id, delegation_id),
+                return (
+                    self._conn.execute(
+                        "UPDATE delegations SET revoked_at = ? WHERE principal_id = ? AND id = ?"
+                        " AND revoked_at IS NULL",
+                        (time.time(), principal_id, delegation_id),
+                    ).rowcount
+                    > 0
                 )
 
     def mint(
@@ -904,7 +983,7 @@ class DelegationStore:
                     record={
                         "id": delegation_id,
                         "principalId": principal.principal_id,
-                        "agentPrincipalId": "agent:" + delegation_id,
+                        "agentPrincipalId": AGENT_ID_PREFIX + delegation_id,
                         "credentialHash": hashlib.sha256(token.encode()).hexdigest(),
                         "scope": scope,
                         "sessionId": session_id,
@@ -938,7 +1017,7 @@ class DelegationStore:
                 (
                     delegation_id,
                     principal.principal_id,
-                    "agent:" + delegation_id,
+                    AGENT_ID_PREFIX + delegation_id,
                     hashlib.sha256(token.encode()).hexdigest(),
                     scope,
                     session_id,
@@ -1070,21 +1149,26 @@ def install_auth(
             if ticket is not None:
                 ticket_principal = request.app[WS_TICKETS_KEY].redeem(ticket)
                 if ticket_principal is None or (
-                    ticket_principal.principal_id != browser_principal.principal_id
+                    ticket_principal.authority_id != browser_principal.principal_id
                     or ticket_principal.browser_session_id != browser_principal.browser_session_id
                 ):
                     return web.json_response({"error": "account-session-ended"}, status=401)
                 # The ticket carries what the browser's request said it was, such
                 # as an agent running in the page, which a socket cannot say itself.
-                browser_principal = replace(browser_principal, kind=ticket_principal.kind)
-            if authenticator is None and request.headers.get("X-Dinkster-Actor-Kind") == "agent":
-                browser_principal = replace(browser_principal, kind="agent")
+                if ticket_principal.kind == "agent":
+                    browser_principal = built_in_agent(browser_principal)
+            if (
+                authenticator is None
+                and browser_principal.kind == "human"
+                and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
+            ):
+                browser_principal = built_in_agent(browser_principal)
             request[RAW_PRINCIPAL_KEY] = browser_principal
             request[PRINCIPAL_KEY] = store.apply(browser_principal)
         elif authenticator is None:
             local = LOCAL_PRINCIPAL
             if request.headers.get("X-Dinkster-Actor-Kind") == "agent":
-                local = replace(LOCAL_PRINCIPAL, kind="agent")
+                local = built_in_agent(LOCAL_PRINCIPAL)
             if ticket is not None:
                 local = request.app[WS_TICKETS_KEY].redeem(ticket) or local
             request[PRINCIPAL_KEY] = local
@@ -1142,7 +1226,9 @@ def install_auth(
             return web.json_response({"error": "agent-delegation-required"}, status=403)
         if raw.kind == "human" and not raw.local and raw.delegation_id is None:
             request.app[OWNER_PRESENCE_KEY].seen(raw)
-        if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
+        if raw.kind == "human" or (
+            not raw.local and raw.delegation_id is None and raw.owner_id is None
+        ):
             known = request.app[KNOWN_PRINCIPALS_KEY]
             if len(known) >= 4096 and raw.principal_id not in known:
                 known.pop(next(iter(known)))

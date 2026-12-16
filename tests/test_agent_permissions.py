@@ -117,6 +117,14 @@ workspace = ["jobs:read"]
     with pytest.raises(AuthError, match="must match other tokens"):
         load_authenticator(path)
 
+    # agent: ids name the engine's own agents; an operator-named principal cannot take one.
+    _write_auth(path)
+    path.write_text(path.read_text().replace('"worker"', '"agent:worker"'), encoding="utf-8")
+    with pytest.raises(AuthError, match="must not start with 'agent:'"):
+        load_authenticator(path)
+    with pytest.raises(ValueError, match="reserved for agents"):
+        Principal("agent:worker", {}, kind="agent")
+
 
 def test_agent_mask_defaults_intersect_token_grants_and_humans_are_unmasked() -> None:
     store = PrincipalPermissionStore()
