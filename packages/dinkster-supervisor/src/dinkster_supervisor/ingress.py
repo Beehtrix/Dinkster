@@ -300,58 +300,6 @@ async def _primary(request: web.Request) -> web.StreamResponse:
     return await _forward(request, request.app[PRIMARY_KEY])
 
 
-async def _aggregate(request: web.Request) -> web.Response:
-    async def fetch(
-        owner: str, member: IngressMember
-    ) -> tuple[dict[str, object] | None, dict[str, str] | None]:
-        if member.link.state != "ready":
-            return None, {"engine": owner, "state": member.link.state}
-        try:
-            async with asyncio.timeout(_FANOUT_TIMEOUT):
-                async with request.app[SESSION_KEY].get(
-                    member.link.base_url + request.rel_url.path_qs
-                ) as response:
-                    if response.status != 200:
-                        return None, {"engine": owner, "state": f"http-{response.status}"}
-                    value: object = await response.json()
-                    if not isinstance(value, dict):
-                        raise ValueError
-                    body = cast("dict[str, object]", value)
-                    if not _valid_aggregate(request.path, body):
-                        raise ValueError
-                    return body, None
-        except (TimeoutError, aiohttp.ClientError, ValueError):
-            return None, {"engine": owner, "state": "unreachable"}
-
-    members = request.app[MEMBERS_KEY].items()
-    results = await asyncio.gather(*(fetch(owner, member) for owner, member in members))
-    bodies = [body for body, _ in results if body is not None]
-    failures = [failure for _, failure in results if failure is not None]
-    if failures:
-        return web.json_response({"error": "fleet-incomplete", "members": failures}, status=503)
-    if request.path == "/api/jobs":
-        jobs = [
-            job for body in bodies for job in cast("list[dict[str, object]]", body.get("jobs", []))
-        ]
-        jobs.sort(
-            key=lambda job: (
-                cast("float", job["submittedAt"]),
-                cast("str", job["jobRef"]),
-            )
-        )
-        return web.json_response({"jobs": jobs})
-    queued = [job for body in bodies for job in cast("list[object]", body["queued"])]
-    running = [job for body in bodies for job in cast("list[object]", body.get("running", []))]
-    return web.json_response(
-        {
-            "queued": queued,
-            "running": running,
-            "maxRunningJobs": sum(cast("int", body["maxRunningJobs"]) for body in bodies),
-            "paused": all(cast("bool", body["paused"]) for body in bodies),
-        }
-    )
-
-
 def _history_bound(request: web.Request) -> dict[str, str]:
     return {
         "s": request.query.get("scope", ""),
@@ -491,20 +439,6 @@ def _valid_job_row(item: object, timestamp: str) -> bool:
         isinstance(submitted, (int, float))
         and not isinstance(submitted, bool)
         and isinstance(row.get("jobRef"), str)
-    )
-
-
-def _valid_aggregate(path: str, value: dict[str, object]) -> bool:
-    if path == "/api/jobs":
-        return isinstance(value.get("jobs"), list) and all(
-            _valid_job_row(item, "submittedAt") for item in cast("list[object]", value["jobs"])
-        )
-    return (
-        isinstance(value.get("queued"), list)
-        and isinstance(value.get("running"), list)
-        and isinstance(value.get("maxRunningJobs"), int)
-        and not isinstance(value.get("maxRunningJobs"), bool)
-        and isinstance(value.get("paused"), bool)
     )
 
 
@@ -662,8 +596,6 @@ def create_ingress_app(
     app.router.add_delete("/api/jobs/{client_id}/{job_id}", _by_key)
     app.router.add_get("/api/values", _value_by_key)
     app.router.add_get("/api/history/{job_ref}", _by_ref_assignment)
-    app.router.add_get("/api/jobs", _aggregate)
-    app.router.add_get("/api/queue", _aggregate)
     app.router.add_get("/api/history", _history)
     app.router.add_get("/api/health", _health)
     # Explicit primary-only matrix for catalog, state, and mutation surfaces.

@@ -765,7 +765,7 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
             assert await hidden_list.json() == {"records": []}
             hidden_get = await client.get("/api/history/run-c?scope=c", headers=multi)
             assert hidden_get.status == 404
-            assert await hidden_get.json() == {"error": "no such run"}
+            assert await hidden_get.json() == {"error": "unknown-run", "message": "no such run"}
         finally:
             await client.close()
 
@@ -1095,7 +1095,10 @@ def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, fail
                 ):
                     refused = await method(path, params={"scope": "local"})
                     assert refused.status == 503
-                    assert await refused.json() == {"error": "history store unavailable"}
+                    assert await refused.json() == {
+                        "error": "history-unavailable",
+                        "message": "history store unavailable",
+                    }
                 if failure == "migration":
                     assert (root / "history.sqlite").read_bytes() == b"legacy history"
             finally:
@@ -1275,9 +1278,7 @@ def test_restart_surfaces_interrupted_history_and_empty_queue(
                 assert error["kind"] == "interrupted"
                 assert error["phase"] == "running"
                 assert "resubmit" in error["message"]
-                status = await (await client.get("/api/queue")).json()
-                assert status["queued"] == []
-                assert status["running"] == []
+                assert await (await client.get("/api/queue/idle")).json() == {"idle": True}
                 graph = Graph(nodes={"e": GraphNode("test.echo", {"text": "after restart"})})
                 response = await client.post("/api/jobs", json=submit_body(graph, ["e"]))
                 assert response.status == 202, await response.text()

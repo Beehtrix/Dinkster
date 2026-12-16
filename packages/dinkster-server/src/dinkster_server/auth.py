@@ -931,10 +931,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
         return _AUTHENTICATED
-    if path == "/api/jobs":
-        return "jobs:submit" if method == "POST" else "jobs:read"
-    if path.startswith("/api/jobs/"):
-        return "jobs:cancel" if method == "DELETE" else "jobs:read"
     if path in {"/api/generation/models", "/v1/models"}:
         return _AUTHENTICATED
     if path in {"/api/generation/models/load", "/api/generation/models/unload"}:
@@ -947,12 +943,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         "/v1/responses",
     }:
         return "jobs:submit"
-    if path == "/api/values" or path == "/api/events":
-        return "jobs:read"
-    if path.startswith("/api/runs/"):
-        return "jobs:read"
-    if path.startswith("/api/history"):
-        return "history:read"
     if path.startswith("/api/training"):
         return "training:read"
     if path == "/api/environment":
@@ -961,8 +951,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         if path.endswith("/actors") and method == "POST":
             return "sessions:read"
         return "sessions:read" if read else "sessions:write"
-    if path.startswith("/api/queue"):
-        return "queue:control"
     if path.startswith("/api/install/activation"):
         return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
@@ -984,7 +972,6 @@ def required_capability(method: str, path: str) -> str | object | None:
     if path in {
         "/api/assets/guess",
         "/api/models/presence",
-        "/api/workflows/plan",
         "/api/mounts/locations",
         "/api/mounts/resolve-path",
     }:

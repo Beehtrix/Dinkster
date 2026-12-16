@@ -414,7 +414,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
             )
             if engine_variant is None:
                 assert response.status == 400
-                assert "engine variant is undeclared" in (await response.json())["error"]
+                assert "engine variant is undeclared" in (await response.json())["message"]
             else:
                 assert response.status == 200
                 assert await response.json() == {"packs": [], "assets": [], "errors": []}
@@ -518,7 +518,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
                     "/api/workflows/plan", json={"workflows": [workflow()]}
                 )
                 assert response.status == 400
-                assert "differs from its inventory" in (await response.json())["error"]
+                assert "differs from its inventory" in (await response.json())["message"]
                 metadata.write_bytes(original_metadata)
                 base_path = generation / "base-manifest.json"
                 base = json.loads(base_path.read_bytes())
@@ -529,7 +529,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
                 )
                 assert response.status == 400
                 assert (
-                    "base manifest differs from its inventory" in (await response.json())["error"]
+                    "base manifest differs from its inventory" in (await response.json())["message"]
                 )
 
     try:

@@ -2,6 +2,225 @@
   "version": 1,
   "routes": [
     {
+      "area": "execution",
+      "name": "cancel",
+      "method": "DELETE",
+      "path": "/api/jobs/{clientId}/{jobId}",
+      "params": [
+        "clientId",
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:cancel"
+    },
+    {
+      "area": "execution",
+      "name": "cancelByRef",
+      "method": "DELETE",
+      "path": "/api/jobs/by-ref/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:cancel"
+    },
+    {
+      "area": "execution",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/queue/clear",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control"
+    },
+    {
+      "area": "execution",
+      "name": "clearHistory",
+      "method": "DELETE",
+      "path": "/api/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read"
+    },
+    {
+      "area": "execution",
+      "name": "deleteHistoryRecord",
+      "method": "DELETE",
+      "path": "/api/history/{runId}",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read"
+    },
+    {
+      "area": "execution",
+      "name": "events",
+      "method": "GET",
+      "path": "/api/jobs/by-ref/{jobRef}/events",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "jobs:read"
+    },
+    {
+      "area": "execution",
+      "name": "history",
+      "method": "GET",
+      "path": "/api/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read"
+    },
+    {
+      "area": "execution",
+      "name": "historyRecord",
+      "method": "GET",
+      "path": "/api/history/{runId}",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read"
+    },
+    {
+      "area": "execution",
+      "name": "job",
+      "method": "GET",
+      "path": "/api/jobs/{clientId}/{jobId}",
+      "params": [
+        "clientId",
+        "jobId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:read"
+    },
+    {
+      "area": "execution",
+      "name": "jobByRef",
+      "method": "GET",
+      "path": "/api/jobs/by-ref/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:read"
+    },
+    {
+      "area": "execution",
+      "name": "journal",
+      "method": "GET",
+      "path": "/api/runs/{runId}/journal",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read"
+    },
+    {
+      "area": "execution",
+      "name": "pause",
+      "method": "POST",
+      "path": "/api/queue/pause",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control"
+    },
+    {
+      "area": "execution",
+      "name": "plan",
+      "method": "POST",
+      "path": "/api/workflows/plan",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "area": "execution",
+      "name": "queueIdle",
+      "method": "GET",
+      "path": "/api/queue/idle",
+      "params": [],
+      "audience": [
+        "supervisor"
+      ],
+      "capability": "queue:control"
+    },
+    {
+      "area": "execution",
+      "name": "resume",
+      "method": "POST",
+      "path": "/api/queue/resume",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control"
+    },
+    {
+      "area": "execution",
+      "name": "stream",
+      "method": "GET",
+      "path": "/api/events",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read"
+    },
+    {
+      "area": "execution",
+      "name": "submit",
+      "method": "POST",
+      "path": "/api/jobs",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:submit"
+    },
+    {
+      "area": "execution",
+      "name": "value",
+      "method": "GET",
+      "path": "/api/values",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read"
+    },
+    {
       "area": "identity",
       "name": "account",
       "method": "GET",

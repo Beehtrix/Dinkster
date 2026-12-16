@@ -237,7 +237,8 @@ def test_file3d_submission_rejects_missing_companions_as_client_error(
             )
             assert response.status == 400
             assert await response.json() == {
-                "error": "selected file is outside its grant or unavailable"
+                "error": "invalid-request",
+                "message": "selected file is outside its grant or unavailable",
             }
         finally:
             await client.close()

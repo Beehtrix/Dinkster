@@ -365,7 +365,12 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
         authenticator = _authenticator(include_limited=True)
         store = PrincipalPermissionStore()
         app = web.Application()
-        install_auth(app, authenticator, permission_store=store)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=store,
+            route_capabilities={("GET", "/api/events"): "jobs:read"},
+        )
 
         async def websocket(request: web.Request) -> web.WebSocketResponse:
             response = web.WebSocketResponse()

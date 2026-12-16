@@ -284,20 +284,14 @@ def test_legacy_by_ref_fallback_unknown_assignment_and_owner_down_state(tmp_path
     run_scenario(scenario())
 
 
-def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_path: Path) -> None:
+def test_history_merge_fails_closed_on_bad_member(tmp_path: Path) -> None:
     def aggregate_engine(marker: str, order: float, malformed: bool = False) -> web.Application:
         app = web.Application()
 
         async def reply(request: web.Request) -> web.Response:
             if malformed:
                 return web.json_response({"wrong": []})
-            if request.path == "/api/jobs":
-                return web.json_response({"jobs": [{"jobRef": marker, "submittedAt": order}]})
-            if request.path == "/api/history":
-                return web.json_response({"records": [{"jobRef": marker, "finishedAt": order}]})
-            return web.json_response(
-                {"queued": [marker], "running": [], "maxRunningJobs": 1, "paused": True}
-            )
+            return web.json_response({"records": [{"jobRef": marker, "finishedAt": order}]})
 
         app.router.add_get("/{tail:.*}", reply)
         return app
@@ -308,16 +302,6 @@ def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_pat
             {"alpha": aggregate_engine("a", 1), "beta": aggregate_engine("b", 2)},
         )
         try:
-            assert [
-                item["jobRef"] for item in (await (await client.get("/api/jobs")).json())["jobs"]
-            ] == ["a", "b"]
-            queue = await (await client.get("/api/queue")).json()
-            assert queue == {
-                "queued": ["a", "b"],
-                "running": [],
-                "maxRunningJobs": 2,
-                "paused": True,
-            }
             assert {
                 item["jobRef"]
                 for item in (await (await client.get("/api/history?scope=local")).json())["records"]
@@ -333,10 +317,9 @@ def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_pat
             },
         )
         try:
-            for route in ("/api/jobs", "/api/queue", "/api/history?scope=local"):
-                response = await bad.get(route)
-                assert response.status == 503
-                assert (await response.json())["error"] == "fleet-incomplete"
+            response = await bad.get("/api/history?scope=local")
+            assert response.status == 503
+            assert (await response.json())["error"] == "fleet-incomplete"
         finally:
             await _close(bad, bad_servers)
 
@@ -817,7 +800,7 @@ def test_oversized_upstream_ws_frame_loudly_closes_downstream(tmp_path: Path) ->
     run_scenario(scenario())
 
 
-def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
+def test_history_fanout_is_concurrent_and_times_out_by_member(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = asyncio.Event()
@@ -827,7 +810,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
     def engine(*, hangs: bool = False, prove_concurrency: bool = False) -> web.Application:
         app = web.Application()
 
-        async def jobs(_: web.Request) -> web.Response:
+        async def history(_: web.Request) -> web.Response:
             nonlocal concurrent_requests
             if hangs:
                 await release.wait()
@@ -836,9 +819,9 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
                 if concurrent_requests == 2:
                     concurrent_release.set()
                 await concurrent_release.wait()
-            return web.json_response({"jobs": []})
+            return web.json_response({"records": []})
 
-        app.router.add_get("/api/jobs", jobs)
+        app.router.add_get("/api/history", history)
         return app
 
     async def scenario() -> None:
@@ -850,7 +833,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
             },
         )
         try:
-            response = await asyncio.wait_for(client.get("/api/jobs"), 2)
+            response = await asyncio.wait_for(client.get("/api/history?scope=local"), 2)
             assert response.status == 200
             assert concurrent_requests == 2
         finally:
@@ -859,7 +842,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
         monkeypatch.setattr(ingress_module, "_FANOUT_TIMEOUT", 0.15)
         client, _, servers = await _fleet(tmp_path, {"alpha": engine(), "beta": engine(hangs=True)})
         try:
-            response = await asyncio.wait_for(client.get("/api/jobs"), 2)
+            response = await asyncio.wait_for(client.get("/api/history?scope=local"), 2)
             assert response.status == 503
             assert not release.is_set()
             assert (await response.json())["members"] == [

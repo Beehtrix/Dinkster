@@ -2,9 +2,7 @@
   "files": {
     "packages/dinkster-collab/src/dinkster_collab/routes.py": 13,
     "packages/dinkster-server/src/dinkster_server/_federated_asset_catalog.py": 2,
-    "packages/dinkster-server/src/dinkster_server/app.py": 37,
-    "packages/dinkster-server/src/dinkster_server/execution_journal.py": 1,
-    "packages/dinkster-server/src/dinkster_server/history.py": 4,
+    "packages/dinkster-server/src/dinkster_server/app.py": 23,
     "packages/dinkster-server/src/dinkster_server/library.py": 29,
     "packages/dinkster-server/src/dinkster_server/local_uploads.py": 4,
     "packages/dinkster-server/src/dinkster_server/lookups.py": 1,
@@ -13,7 +11,7 @@
     "packages/dinkster-server/src/dinkster_server/projects.py": 11,
     "packages/dinkster-server/src/dinkster_server/training_sessions.py": 3,
     "packages/dinkster-supervisor/src/dinkster_supervisor/home.py": 52,
-    "packages/dinkster-supervisor/src/dinkster_supervisor/ingress.py": 19,
+    "packages/dinkster-supervisor/src/dinkster_supervisor/ingress.py": 17,
     "packages/dinkster-supervisor/src/dinkster_supervisor/station.py": 7,
     "packages/dinkster-supervisor/src/dinkster_supervisor/supervisor.py": 5,
     "src/dinkster/activation.py": 2,
@@ -28,7 +26,6 @@
     "src/dinkster/provider_sign_in.py": 4,
     "src/dinkster/reload_api.py": 2,
     "src/dinkster/resolver_api.py": 4,
-    "src/dinkster/serve.py": 1,
-    "src/dinkster/workflow_requirements_api.py": 1
+    "src/dinkster/serve.py": 1
   }
 }

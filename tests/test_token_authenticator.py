@@ -19,6 +19,7 @@ from dinkster_server import (
     create_app,
     principal_for,
 )
+from dinkster_server.http_endpoints import Routes, install_routes
 from joserfc import jwt
 from joserfc.jwk import OctKey, OKPKey
 from test_server import SCHEMAS, make_engine
@@ -201,7 +202,9 @@ def test_identity_bearer_reaches_protected_endpoint_with_verified_principal() ->
                 }
             )
 
-        app.router.add_get("/api/history/whoami", whoami)
+        routes = Routes("test")
+        routes.get("/api/history/whoami", audience={"external"}, capability="history:read")(whoami)
+        install_routes(app, routes)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -258,6 +261,7 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                     authenticator,
                     permission_store=permissions,
                     federated_asset_paths=frozenset({"/api/assets/probe"}),
+                    route_capabilities={("GET", "/api/history/probe"): "history:read"},
                 )
 
                 async def probe(request: web.Request) -> web.Response:

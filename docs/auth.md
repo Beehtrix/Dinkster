@@ -169,7 +169,7 @@ router-generated 404 and 405 responses remain available after authentication.
 | Capability | Routes |
 | --- | --- |
 | `jobs:submit` | `POST /api/jobs` |
-| `jobs:read` | job list/status/event replay, `/api/values`, and `/api/events` |
+| `jobs:read` | job status/event replay, `/api/values`, `/api/events`, and run journals |
 | `jobs:cancel` | job `DELETE` routes, keyed or by `jobRef` |
 | `history:read` | all `/api/history` routes, including delete; v1 has no separate history mutation verb |
 | `assets:read` | asset/library/mount reads, `POST /api/assets/guess`, `POST /api/models/presence`, and peer `/assets` reads |
@@ -178,7 +178,7 @@ router-generated 404 and 405 responses remain available after authentication.
 | `settings:write` | settings writes, install activation, and dev pack reload/removal |
 | `sessions:read` | session GET and session WebSocket routes |
 | `sessions:write` | session create, op, snapshot, and close routes |
-| `queue:control` | queue status, pause, resume, and clear |
+| `queue:control` | queue idle, pause, and resume |
 | `memory:read` | all `/memory` routes, including shed and lease mutation; v1 has no separate memory control verb |
 | `cache:read` | all `/cache` routes, including trim; v1 has no separate cache control verb |
 

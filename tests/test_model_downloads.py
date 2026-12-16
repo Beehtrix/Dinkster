@@ -1247,7 +1247,6 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
             assert not (tmp_path / "studio/diffusion_models" / name).exists()
             settings = mounts.model_settings()
             assert settings is not None and settings.download_location == "studio"
-            assert (await (await client.get("/api/jobs")).json())["jobs"] == []
         finally:
             await client.close()
             await mounts.close()
@@ -1626,7 +1625,6 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                     await asyncio.sleep(0.01)
             assert old.read_bytes() == preserved
             assert not list(root.rglob(".dinkster-save-*"))
-            assert (await (await client.get("/api/jobs")).json())["jobs"] == []
             if outcome in {
                 "complete",
                 "index",

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import time
 from collections.abc import Mapping
@@ -40,10 +39,8 @@ from typing import cast
 from aiohttp import web
 from dinkster_schema import LOG_EVENT, PROGRESS_EVENT
 
-from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .events import BINARY_BLOB_KEY
 from .journal import JournalPage, JournalStore, JournalTransaction
-from .paging import journal_page_parameters
 from .queue import TERMINAL_STATES
 
 __all__ = [
@@ -381,65 +378,11 @@ class ExecutionJournal:
 EXECUTION_JOURNAL_KEY: web.AppKey[ExecutionJournal] = web.AppKey("execution_journal")
 
 
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
-
-
-def _run_scope(request: web.Request) -> str:
-    principal = principal_for(request)
-    value = request.query.get("scope")
-    if principal.local:
-        if value is None or not value.strip():
-            raise web.HTTPBadRequest(
-                text=json.dumps({"error": "scope is required (single-user: 'local')"}),
-                content_type="application/json",
-            )
-        return value.strip()
-    if value is None:
-        return resolve_scope(principal, "jobs:read", None)
-    if not value or value != value.strip() or any(ch.isspace() for ch in value):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "scope must be a non-empty whitespace-free string"}),
-            content_type="application/json",
-        )
-    return value
-
-
-def _run_scope_allowed(request: web.Request, scope: str) -> bool:
-    principal = principal_for(request)
-    return principal is LOCAL_PRINCIPAL or principal.allows_in(scope, "jobs:read")
-
-
-async def handle_run_journal(request: web.Request) -> web.Response:
-    """GET /api/runs/{run_id}/journal?scope=&after=&limit= - one replay
-    page of the run's journaled wire events, oldest first. Mirrors the
-    training replay shape; a wrong scope is indistinguishable from a
-    miss."""
-    journal = request.app[EXECUTION_JOURNAL_KEY]
-    scope = _run_scope(request)
-    run_id = request.match_info["run_id"]
-    try:
-        after, limit = journal_page_parameters(request.query)
-    except ValueError as error:
-        return _json_error(400, str(error))
-    page = (
-        await asyncio.to_thread(journal.read_scoped, run_id, scope, after=after, limit=limit)
-        if _run_scope_allowed(request, scope)
-        else None
-    )
-    if page is None:
-        return _json_error(404, "no such run")
-    return web.json_response(
-        {
-            "records": [record.to_wire() for record in page.records],
-            "latestSeq": page.latest_seq,
-            "coalescedBelow": page.coalesced_below,
-        }
-    )
-
-
 def add_execution_journal_routes(app: web.Application, journal: ExecutionJournal) -> None:
     """Routes only - the journal's lifecycle belongs to create_app's
     cleanup, which closes it after the queue drains."""
+    from .http_endpoints import install_routes
+    from .routes.execution import journal_routes
+
     app[EXECUTION_JOURNAL_KEY] = journal
-    app.router.add_get("/api/runs/{run_id}/journal", handle_run_journal)
+    install_routes(app, journal_routes)

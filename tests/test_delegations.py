@@ -411,7 +411,7 @@ def test_job_event_stream_closes_when_delegate_authority_is_withdrawn(
             else:
                 authority_time = delegation["expiresAt"]
             expected_status = 401 if withdrawal == "expiry" else 403
-            response = await client.get("/api/jobs", headers=agent)
+            response = await client.get("/api/jobs/probe/missing", headers=agent)
             assert response.status == expected_status
             if withdrawal == "revoke":
                 assert await response.json() == {

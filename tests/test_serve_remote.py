@@ -696,6 +696,7 @@ file = "assets/preview.bin"
                 assert refused.status == 409, refused_body
                 assert refused_body == {
                     "error": "assets-missing",
+                    "message": "Required assets are unavailable.",
                     "assets": [
                         {
                             "digest": model_digest,

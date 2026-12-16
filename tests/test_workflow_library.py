@@ -2721,7 +2721,7 @@ def test_queued_project_run_rechecks_association_before_execution(
             assert submitted.status == 202
             assert (await (await client.get("/api/projects/film")).json())["project"] == project
             if change == "cancel":
-                assert (await client.post("/api/queue/clear")).status == 200
+                assert (await client.delete("/api/jobs/client/run")).status == 200
             elif change == "delete":
                 deleted = await client.delete("/api/projects/film", json={"revision": 1})
                 assert deleted.status == 200

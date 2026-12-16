@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -12,8 +11,10 @@ from typing import cast
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, AssetSource, MountsError, RemoteSource
 from dinkster_server import LIBRARY_KEY, STATE_KEY, ServerLibrary, principal_for
+from dinkster_server.http_endpoints import EndpointError, install_routes, invalid_request
 from dinkster_server.preflight import parse_asset_consent
 from dinkster_server.projects import validate_project
+from dinkster_server.routes.execution import PLAN_WORKFLOW_KEY, plan_routes
 from dinkster_workers import PackManifest
 
 from .mounts_api import MOUNTS_KEY, MountService
@@ -72,19 +73,14 @@ def add_workflow_requirement_routes(
     engine_variant: str | None = None,
     generation: Path | None = None,
 ) -> None:
-    async def handle_plan(request: web.Request) -> web.Response:
+    async def handle_plan(request: web.Request, body: object) -> web.Response:
         principal = principal_for(request)
         if not principal.local or principal.kind != "human" or principal.delegation_id is not None:
-            raise web.HTTPForbidden(
-                text='{"error":"local-operator-required"}', content_type="application/json"
-            )
+            raise EndpointError(403, "local-operator-required", "A local operator is required.")
         library = request.app.get(LIBRARY_KEY)
         if library is None:
-            raise web.HTTPServiceUnavailable(
-                text='{"error":"library-required"}', content_type="application/json"
-            )
+            raise EndpointError(503, "library-required", "A library is required.")
         try:
-            body: object = await request.json()
             if not isinstance(body, dict):
                 raise RequirementError("request body must be an object")
             raw = cast("dict[str, object]", body)
@@ -119,9 +115,7 @@ def add_workflow_requirement_routes(
             _, hinted = consent
             requirements = project_requirements(cast("list[object]", workflows))
         except (ValueError, OSError, AssetError, MountsError) as exc:
-            raise web.HTTPBadRequest(
-                text=json.dumps({"error": str(exc)}), content_type="application/json"
-            ) from exc
+            raise invalid_request(str(exc)) from exc
         state = request.app[STATE_KEY]
         installed = {pack: info.version or None for pack, info in state.packs.items()}
         declared = manifests()
@@ -159,4 +153,5 @@ def add_workflow_requirement_routes(
         )
         return web.json_response(plan.to_wire(), headers={"Cache-Control": "no-store"})
 
-    app.router.add_post("/api/workflows/plan", handle_plan)
+    app[PLAN_WORKFLOW_KEY] = handle_plan
+    install_routes(app, plan_routes)

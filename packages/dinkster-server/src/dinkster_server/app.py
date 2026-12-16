@@ -225,7 +225,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Never, Protocol, cast
 
 from aiohttp import WSMsgType, web
 from dinkster_assets import (
@@ -348,7 +348,6 @@ from .asset_stream import open_verified_sized, stream_verified
 from .auth import (
     BROWSER_ORIGINS_KEY,
     Authenticator,
-    Principal,
     PrincipalPermissionStore,
     add_principal_routes,
     authorization_reason,
@@ -367,7 +366,7 @@ from .events import (
 )
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
-from .http_endpoints import install_routes
+from .http_endpoints import EndpointError, install_routes, invalid_request
 from .library import (
     ASSET_GRANTS_KEY,
     LIBRARY_KEY,
@@ -416,6 +415,9 @@ from .secrets import (
 )
 from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TrainingSessionStore, add_training_routes
+
+if TYPE_CHECKING:
+    from .routes.execution import EventsQuery, ValueQuery
 
 _log = core_logger("server")
 
@@ -2387,24 +2389,23 @@ def _bad_request(message: str) -> web.HTTPBadRequest:
     return web.HTTPBadRequest(text=json.dumps({"error": message}), content_type="application/json")
 
 
-def _provider_resolution_response(error: ProviderResolutionError) -> web.Response:
-    return web.json_response(
-        {
-            "error": "capability-unavailable",
-            "diagnostics": [
-                {
-                    "severity": "error",
-                    "code": "capability-unavailable",
-                    "message": str(error),
-                    "nodeId": error.node_id,
-                    "nodeType": error.node_type,
-                    "title": error.title,
-                    "capability": error.capability,
-                    "remedy": error.remedy,
-                }
-            ],
-        },
-        status=400,
+def _provider_resolution_response(error: ProviderResolutionError) -> Never:
+    raise EndpointError(
+        400,
+        "capability-unavailable",
+        str(error),
+        diagnostics=[
+            {
+                "severity": "error",
+                "code": "capability-unavailable",
+                "message": str(error),
+                "nodeId": error.node_id,
+                "nodeType": error.node_type,
+                "title": error.title,
+                "capability": error.capability,
+                "remedy": error.remedy,
+            }
+        ],
     )
 
 
@@ -3499,9 +3500,11 @@ async def _with_source_document(
     )
 
 
-async def handle_submit(request: web.Request) -> web.Response:
+async def handle_submit(request: web.Request, payload: object) -> web.Response:
     state = request.app[STATE_KEY]
-    body = await _json_body(request)
+    if not isinstance(payload, dict):
+        raise invalid_request("request body must be an object")
+    body = cast("dict[str, Any]", payload)
     principal = principal_for(request)
     scope = resolve_scope(
         principal,
@@ -3512,32 +3515,32 @@ async def handle_submit(request: web.Request) -> web.Response:
     client_id = body.get("clientId")
     job_id = body.get("jobId")
     if not isinstance(client_id, str) or not client_id:
-        raise _bad_request("'clientId' must be a non-empty string")
+        raise invalid_request("'clientId' must be a non-empty string")
     if not isinstance(job_id, str) or not job_id:
-        raise _bad_request("'jobId' must be a non-empty string")
+        raise invalid_request("'jobId' must be a non-empty string")
     raw_targets = body.get("targets")
     if (
         not isinstance(raw_targets, list)
         or not raw_targets
         or not all(isinstance(t, str) for t in cast(list[Any], raw_targets))
     ):
-        raise _bad_request("'targets' must be a non-empty list of node ids")
+        raise invalid_request("'targets' must be a non-empty list of node ids")
     targets = cast(list[str], raw_targets)
     priority = body.get("priority", 0)
     if not isinstance(priority, int) or isinstance(priority, bool):
-        raise _bad_request("'priority' must be an integer")
+        raise invalid_request("'priority' must be an integer")
     cache_enabled = body.get("cacheEnabled", True)
     if type(cache_enabled) is not bool:
-        raise _bad_request("'cacheEnabled' must be a boolean")
+        raise invalid_request("'cacheEnabled' must be a boolean")
     image_storage_float16 = body.get("imageStorageFloat16", False)
     if type(image_storage_float16) is not bool:
-        raise _bad_request("'imageStorageFloat16' must be a boolean")
+        raise invalid_request("'imageStorageFloat16' must be a boolean")
     try:
         submitted_attention = (
             attention_policy_config_from_wire(body["attention"]) if "attention" in body else None
         )
     except (TypeError, ValueError) as exc:
-        raise _bad_request(f"'attention' is invalid: {exc}") from exc
+        raise invalid_request(f"'attention' is invalid: {exc}") from exc
     attention_config = submitted_attention or state.attention_default
     try:
         single_job_multi_gpu = (
@@ -3546,33 +3549,35 @@ async def handle_submit(request: web.Request) -> web.Response:
             else None
         )
     except (TypeError, ValueError) as exc:
-        raise _bad_request(f"'singleJobMultiGpu' is invalid: {exc}") from exc
+        raise invalid_request(f"'singleJobMultiGpu' is invalid: {exc}") from exc
     # Execution-opaque provenance (frontend contract 2026-07): the canonical
     # asset digest of the workflow document this job was compiled from.
     # Syntax-checked only - it never joins execution or cache identity, so
     # whether the asset exists is not this endpoint's business.
     source_document = body.get("sourceDocument", "")
     if not isinstance(source_document, str) or (source_document and not is_digest(source_document)):
-        raise _bad_request("'sourceDocument' must be a canonical asset digest ('blake3:<64 hex>')")
+        raise invalid_request(
+            "'sourceDocument' must be a canonical asset digest ('blake3:<64 hex>')"
+        )
     # The name the person sees for the workflow, kept for the run's record. Like
     # sourceDocument it never joins execution or cache identity.
     workflow_name = body.get("workflowName", "")
     if not isinstance(workflow_name, str) or len(workflow_name) > 1024:
-        raise _bad_request("'workflowName' must be a string of at most 1024 characters")
+        raise invalid_request("'workflowName' must be a string of at most 1024 characters")
     workflow_name = workflow_name.strip()
     export_snapshot = None
     if "exportSnapshot" in body:
         raw_snapshot = body["exportSnapshot"]
         if not isinstance(raw_snapshot, dict):
-            raise _bad_request("'exportSnapshot' must be an object")
+            raise invalid_request("'exportSnapshot' must be an object")
         snapshot_fields = cast("dict[str, object]", raw_snapshot)
         if set(snapshot_fields) - {"prompt", "extraPnginfo"}:
-            raise _bad_request("'exportSnapshot' has unknown fields")
+            raise invalid_request("'exportSnapshot' has unknown fields")
         prompt = snapshot_fields.get("prompt")
         extra_pnginfo = snapshot_fields.get("extraPnginfo")
         for field_name in ("prompt", "extraPnginfo"):
             if field_name in snapshot_fields and not isinstance(snapshot_fields[field_name], dict):
-                raise _bad_request(f"'exportSnapshot.{field_name}' must be an object")
+                raise invalid_request(f"'exportSnapshot.{field_name}' must be an object")
         export_snapshot = ExportSnapshot(
             prompt=cast("dict[str, object] | None", prompt),
             extra_pnginfo=cast("dict[str, object] | None", extra_pnginfo),
@@ -3580,19 +3585,19 @@ async def handle_submit(request: web.Request) -> web.Response:
     try:
         graph = graph_from_wire(body.get("graph"))
     except GraphWireError as exc:
-        raise _bad_request(str(exc)) from exc
+        raise invalid_request(str(exc)) from exc
     raw_placement = body.get("placement", {})
     if not isinstance(raw_placement, Mapping):
-        raise _bad_request("'placement' must be an object mapping node ids to worker names")
+        raise invalid_request("'placement' must be an object mapping node ids to worker names")
     if any(
         not isinstance(node_id, str) or not node_id or not isinstance(worker, str) or not worker
         for node_id, worker in cast("Mapping[object, object]", raw_placement).items()
     ):
-        raise _bad_request("'placement' keys and values must be non-empty strings")
+        raise invalid_request("'placement' keys and values must be non-empty strings")
     placement = dict(cast("Mapping[str, str]", raw_placement))
     raw_previews = body.get("previews")
     if "previews" in body and raw_previews is None:
-        raise _bad_request(
+        raise invalid_request(
             "'previews' must be an object with 'mode', optional 'nodes', and optional 'animation'"
         )
     previews = _parse_previews(
@@ -3601,7 +3606,7 @@ async def handle_submit(request: web.Request) -> web.Response:
         default_animation=state.preview_animation,
     )
     if isinstance(previews, str):
-        raise _bad_request(previews)
+        raise invalid_request(previews)
     library = request.app.get(LIBRARY_KEY)
     project = body.get("project", "default")
     from .projects import validate_project
@@ -3610,7 +3615,7 @@ async def handle_submit(request: web.Request) -> web.Response:
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
-        raise _bad_request(parsed)
+        raise invalid_request(parsed)
     consented, hinted_sources = parsed
 
     observations_recovered = False
@@ -3724,17 +3729,13 @@ async def handle_submit(request: web.Request) -> web.Response:
                 existing.principal_id != principal.principal_id
                 or existing.fingerprint != fingerprint
             ):
-                return web.json_response(
-                    {
-                        "error": "job-key-in-use",
-                        "message": (
-                            f"job key {existing.key} is in use by {existing.state} job "
-                            "with different content"
-                        ),
-                        "clientId": client_id,
-                        "jobId": job_id,
-                    },
-                    status=409,
+                raise EndpointError(
+                    409,
+                    "job-key-in-use",
+                    f"job key {existing.key} is in use by {existing.state} job "
+                    "with different content",
+                    clientId=client_id,
+                    jobId=job_id,
                 )
             wire = job_to_wire(
                 existing,
@@ -3748,23 +3749,22 @@ async def handle_submit(request: web.Request) -> web.Response:
         try:
             graph = migrate_node_replacements(graph, execution.schemas)
         except ValueError as exc:
-            return web.json_response({"error": "node-replacement", "message": str(exc)}, status=400)
+            raise EndpointError(400, "node-replacement", str(exc)) from exc
         lowered = lower_selectors(graph, targets, execution.schemas)
         if lowered.problems:
-            return web.json_response(
-                {
-                    "error": "selector-lowering",
-                    "problems": [
-                        {
-                            "code": p.code,
-                            "message": p.message,
-                            "nodeId": p.node_id,
-                            **({"inputId": p.input_id} if p.input_id else {}),
-                        }
-                        for p in lowered.problems
-                    ],
-                },
-                status=400,
+            raise EndpointError(
+                400,
+                "selector-lowering",
+                lowered.problems[0].message,
+                problems=[
+                    {
+                        "code": p.code,
+                        "message": p.message,
+                        "nodeId": p.node_id,
+                        **({"inputId": p.input_id} if p.input_id else {}),
+                    }
+                    for p in lowered.problems
+                ],
             )
         try:
             state.validate_placement(
@@ -3773,17 +3773,19 @@ async def handle_submit(request: web.Request) -> web.Response:
                 submitted_graph=graph,
             )
         except ValueError as exc:
-            raise _bad_request(str(exc)) from exc
+            raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
         except AssetError as error:
-            raise _bad_request(str(error)) from error
+            raise invalid_request(str(error)) from error
         early_plan = await preflight_assets(referenced, graph)
         if early_plan:
-            return web.json_response({"error": "assets-missing", "assets": early_plan}, status=409)
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=early_plan
+            )
         file_facts: dict[str, Mapping[str, object]] = {}
         if library is not None:
             for digest, name in referenced.items():
@@ -3812,10 +3814,10 @@ async def handle_submit(request: web.Request) -> web.Response:
                     bind_model_names, graph, execution.schemas, library, allow_local=allow_local
                 )
             except (AssetError, OSError, ValueError) as error:
-                raise _bad_request(str(error)) from error
+                raise invalid_request(str(error)) from error
         if missing_names:
-            return web.json_response(
-                {"error": "assets-missing", "assets": missing_names}, status=409
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=missing_names
             )
         execution = state.place_execution(execution, placement)
         if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
@@ -3847,10 +3849,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             except ProviderResolutionError as exc:
                 return _provider_resolution_response(exc)
             except ValueError as exc:
-                return web.json_response(
-                    {"error": "vision-provider-unavailable", "message": str(exc)},
-                    status=400,
-                )
+                raise EndpointError(400, "vision-provider-unavailable", str(exc)) from exc
         compiled_graph = None
         if execution.graph_compiler_registry.contributions:
             try:
@@ -3860,10 +3859,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution=execution,
                 )
             except GraphCompileError as exc:
-                return web.json_response(
-                    {"error": exc.code, "message": str(exc)},
-                    status=400,
-                )
+                raise EndpointError(400, exc.code, str(exc)) from exc
             preflight_graph = compiled_graph.graph
             if execution.resolve_providers is not None:
                 try:
@@ -3871,10 +3867,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 except ProviderResolutionError as exc:
                     return _provider_resolution_response(exc)
                 except ValueError as exc:
-                    return web.json_response(
-                        {"error": "vision-provider-unavailable", "message": str(exc)},
-                        status=400,
-                    )
+                    raise EndpointError(400, "vision-provider-unavailable", str(exc)) from exc
                 compiled_graph = CompiledGraph(
                     preflight_graph,
                     compiled_graph.targets,
@@ -3892,18 +3885,23 @@ async def handle_submit(request: web.Request) -> web.Response:
                 execution.schemas,
                 placement,
             )
-        except SecretStoreError:
-            return web.json_response(
-                {"error": "secrets-unavailable", "message": "Cannot check secrets. Try again"},
-                status=503,
-                headers={"Cache-Control": "no-store"},
+        except SecretStoreError as error:
+            failure = EndpointError(
+                503,
+                "secrets-unavailable",
+                "Cannot check secrets. Try again",
             )
+            failure.headers = {"Cache-Control": "no-store"}
+            raise failure from error
         if secret_problems:
-            return web.json_response(
-                {"error": "secrets-not-ready", "problems": secret_problems},
-                status=409,
-                headers={"Cache-Control": "no-store"},
+            failure = EndpointError(
+                409,
+                "secrets-not-ready",
+                "Required secrets are unavailable.",
+                problems=secret_problems,
             )
+            failure.headers = {"Cache-Control": "no-store"}
+            raise failure
         pending = [("", preflight_graph)]
         while pending:
             prefix, level = pending.pop()
@@ -3912,15 +3910,11 @@ async def handle_submit(request: web.Request) -> web.Response:
                 if isinstance(node, RegionNode):
                     pending.append((path, node.body))
                 elif reason := execution.node_unavailability.get(node.node_type):
-                    return web.json_response(
-                        {
-                            "error": "node-unavailable",
-                            "message": reason,
-                            "problems": [
-                                {"code": "node-unavailable", "message": reason, "nodeId": path}
-                            ],
-                        },
-                        status=400,
+                    raise EndpointError(
+                        400,
+                        "node-unavailable",
+                        reason,
+                        problems=[{"code": "node-unavailable", "message": reason, "nodeId": path}],
                     )
         if execution.resident_topology is not None:
             assert execution.schemas is not None
@@ -3928,21 +3922,19 @@ async def handle_submit(request: web.Request) -> web.Response:
                 preflight_graph, execution.schemas, execution.placement_worker
             )
             if residency_problems:
-                return web.json_response(
-                    {
-                        "error": "resident-process-boundary",
-                        "message": residency_problems[0].message,
-                        "problems": [
-                            {
-                                "code": problem.code,
-                                "message": problem.message,
-                                "nodeId": problem.node_id,
-                                "inputId": problem.input_id,
-                            }
-                            for problem in residency_problems
-                        ],
-                    },
-                    status=400,
+                raise EndpointError(
+                    400,
+                    "resident-process-boundary",
+                    residency_problems[0].message,
+                    problems=[
+                        {
+                            "code": problem.code,
+                            "message": problem.message,
+                            "nodeId": problem.node_id,
+                            "inputId": problem.input_id,
+                        }
+                        for problem in residency_problems
+                    ],
                 )
         if library is not None:
             with use_asset_folders(asset_folders):
@@ -3957,8 +3949,11 @@ async def handle_submit(request: web.Request) -> web.Response:
                     else (),
                 )
             if license_problems:
-                return web.json_response(
-                    {"error": "model-license-required", "models": license_problems}, status=409
+                raise EndpointError(
+                    409,
+                    "model-license-required",
+                    "Required model licenses need approval.",
+                    models=license_problems,
                 )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
@@ -3988,7 +3983,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 preflight_graph, execution.schemas, allow_local=allow_local
             )
         except AssetError as error:
-            raise _bad_request(str(error)) from error
+            raise invalid_request(str(error)) from error
         if library is not None:
             # Node-declared requirements ([[pack.assets]] nodes = [...]): a
             # fixed internal model a node type needs joins the preflight set
@@ -4028,8 +4023,8 @@ async def handle_submit(request: web.Request) -> web.Response:
                 seen_missing.add(digest)
             missing_assets.append(entry)
         if missing_assets:
-            return web.json_response(
-                {"error": "assets-missing", "assets": missing_assets}, status=409
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=missing_assets
             )
         if library is not None and (acquired_any_assets or consented):
             with use_asset_folders(asset_folders):
@@ -4044,8 +4039,11 @@ async def handle_submit(request: web.Request) -> web.Response:
                     else (),
                 )
             if license_problems:
-                return web.json_response(
-                    {"error": "model-license-required", "models": license_problems}, status=409
+                raise EndpointError(
+                    409,
+                    "model-license-required",
+                    "Required model licenses need approval.",
+                    models=license_problems,
                 )
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
@@ -4056,7 +4054,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
         if await validate_project(request, project) != project_uid:
-            raise _bad_request("project is unavailable")
+            raise invalid_request("project is unavailable")
         try:
             job = state.queue.submit(
                 client_id,
@@ -4084,104 +4082,29 @@ async def handle_submit(request: web.Request) -> web.Response:
                 image_storage_float16=image_storage_float16,
             )
         except JobGraphAdmissionError as exc:
-            return web.json_response(
-                {"error": "selector-admission", "message": str(exc)},
-                status=400,
-            )
+            raise EndpointError(400, "selector-admission", str(exc)) from exc
         return web.json_response(
             job_to_wire(job, None, state.engine.registry),
             status=202,
         )
 
 
-async def handle_job_status(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = state.queue.get(request.match_info["client_id"], request.match_info["job_id"])
-    if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-def _job_by_ref(
-    state: ServerState,
-    job_ref: str,
-    *,
-    principal: Principal | None = None,
-    preserve_keyed_route: bool = False,
-) -> Job:
-    job = state.queue.job_for_run(job_ref)
-    if job is None and preserve_keyed_route:
-        # `/api/jobs/by-ref/{jobRef}` overlaps the pre-existing keyed route
-        # for clientId="by-ref". Preserve those legacy keys when the segment
-        # does not resolve as a global reference.
-        job = state.queue.get("by-ref", job_ref)
-    if job is None or (principal is not None and not principal.allows_in(job.scope, "jobs:read")):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    return job
-
-
-async def handle_job_status_by_ref(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(
-        state,
-        request.match_info["job_ref"],
-        principal=principal_for(request),
-        preserve_keyed_route=True,
-    )
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_job_events(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(state, request.match_info["job_ref"], principal=principal_for(request))
-    raw_after = request.query.get("after", "0")
-    if not raw_after.isdigit():
-        return web.json_response({"error": "after must be a non-negative integer"}, status=400)
-    after = int(raw_after)
-    events = state.replay_events(job.run_id, after)
-    if events is None:
-        return web.json_response({"error": "resync-required"}, status=410)
-    return web.json_response({"events": events, "latestSeq": state.latest_seq(job.run_id)})
-
-
 class _ResidentValueGone(Exception):
     """The worker that held a value no longer has it."""
 
 
-def _value_unavailable(status: int, reason: str, message: str) -> web.Response:
+def _value_unavailable(status: int, reason: str, message: str) -> Never:
     """The peek contract's safety half (DESIGN 3.5): a value that cannot be
     served resolves to a structured refusal - never silently to a
     different/newer value."""
-    return web.json_response(
-        {"available": False, "reason": reason, "error": message}, status=status
-    )
+    raise EndpointError(status, reason, message, available=False, reason=reason)
 
 
-def _rendition_problem(status: int, reason: str, message: str) -> web.Response:
-    return web.json_response(
-        {"available": False, "reason": reason, "error": message},
-        status=status,
-        content_type="application/problem+json",
-    )
+def _rendition_problem(status: int, reason: str, message: str) -> Never:
+    raise EndpointError(status, reason.replace("_", "-"), message, available=False, reason=reason)
 
 
-async def handle_value(request: web.Request) -> web.Response:
+async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Response:
     """GET /api/values - completed-run output value retrieval (DESIGN 3.5).
 
     Query: clientId, jobId, nodeId (runtime id, region iteration paths
@@ -4196,14 +4119,10 @@ async def handle_value(request: web.Request) -> web.Response:
     reported - which is content-derived, so it can only yield the exact
     value this run saw, or nothing."""
     state = request.app[STATE_KEY]
-    query = request.rel_url.query
-    missing = [p for p in ("clientId", "jobId", "nodeId", "outputId") if p not in query]
-    if missing:
-        raise _bad_request(f"missing query parameter(s): {', '.join(missing)}")
-    node_id = query["nodeId"]
-    output_id = query["outputId"]
+    node_id = query.node_id
+    output_id = query.output_id
 
-    job = state.queue.get(query["clientId"], query["jobId"])
+    job = state.queue.get(query.client_id, query.job_id)
     if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
         return _value_unavailable(404, "unknown-job", "no such job")
     if job.state not in TERMINAL_STATES:
@@ -4236,13 +4155,13 @@ async def handle_value(request: web.Request) -> web.Response:
     offer = job.result_offers.get(node_id, {}).get(output_id)
 
     element_path: list[int] = []
-    for index_text in [e for e in query.get("element", "").split(",") if e]:
+    for index_text in [e for e in query.element.split(",") if e]:
         try:
             index = int(index_text)
         except ValueError:
             # Malformed query, not a data condition: 400 regardless of what
             # the value turned out to be.
-            raise _bad_request(f"element indices must be integers: {index_text!r}") from None
+            raise invalid_request(f"element indices must be integers: {index_text!r}") from None
         children = list_children(value)
         if children is None:
             return _value_unavailable(404, "bad-element", f"{value.type_id} is not a list")
@@ -4268,7 +4187,7 @@ async def handle_value(request: web.Request) -> web.Response:
         value = held
 
     registry = state.engine.registry
-    kind = query.get("rendition")
+    kind = query.rendition
     renditions: list[tuple[Any, str]] = []
     for rendition_spec in registry.renditions_of(value.type_id):
         try:
@@ -4314,23 +4233,15 @@ async def handle_value(request: web.Request) -> web.Response:
         None,
     )
     if spec is None:
-        return web.json_response(
-            {
-                "available": False,
-                "reason": "no-rendition",
-                "error": f"{value.type_id} has no rendition {kind!r}",
-                "renditions": [s.kind for s, _mime in renditions],
-            },
-            status=406,
+        raise EndpointError(
+            406,
+            "no-rendition",
+            f"{value.type_id} has no rendition {kind!r}",
+            available=False,
+            reason="no-rendition",
+            renditions=[s.kind for s, _mime in renditions],
         )
-    request_parameters = set(query) - {
-        "clientId",
-        "jobId",
-        "nodeId",
-        "outputId",
-        "element",
-        "rendition",
-    }
+    request_parameters = set(query.parameters)
     unsupported = request_parameters - set(spec.parameters)
     if unsupported:
         return _rendition_problem(
@@ -4340,7 +4251,7 @@ async def handle_value(request: web.Request) -> web.Response:
         )
     raw_parameters: dict[str, str] = {}
     for name in spec.parameters:
-        values = query.getall(name, [])
+        values = query.parameters.get(name, [])
         if len(values) > 1:
             return _rendition_problem(
                 400, "invalid_rendition_request", f"rendition parameter {name!r} is repeated"
@@ -4508,15 +4419,14 @@ async def handle_value(request: web.Request) -> web.Response:
     except _ResidentValueGone:
         return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
     except UnresolvablePayload:
-        return web.json_response(
-            {
-                "available": False,
-                "reason": "type-not-loadable",
-                "error": f"{value.type_id} is not loadable in this process "
-                "(pack type registered only in an isolated worker)",
-            },
-            status=406,
-        )
+        raise EndpointError(
+            406,
+            "type-not-loadable",
+            f"{value.type_id} is not loadable in this process "
+            "(pack type registered only in an isolated worker)",
+            available=False,
+            reason="type-not-loadable",
+        ) from None
     if not_modified:
         return web.Response(
             status=304,
@@ -4548,142 +4458,9 @@ async def handle_value(request: web.Request) -> web.Response:
     )
 
 
-async def handle_cancel(request: web.Request) -> web.Response:
+async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebSocketResponse:
     state = request.app[STATE_KEY]
-    principal = principal_for(request)
-    job = state.queue.get(request.match_info["client_id"], request.match_info["job_id"])
-    if job is None or not (
-        principal.allows_in(job.scope, "jobs:read")
-        and principal.allows_in(job.scope, "jobs:cancel")
-    ):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    job = state.queue.cancel(job.key.client_id, job.key.job_id)
-    assert job is not None
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_cancel_by_ref(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(
-        state,
-        request.match_info["job_ref"],
-        principal=principal_for(request),
-        preserve_keyed_route=True,
-    )
-    if not principal_for(request).allows_in(job.scope, "jobs:cancel"):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    cancelled = state.queue.cancel(job.key.client_id, job.key.job_id)
-    assert cancelled is job
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_jobs_list(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    client_id = request.query.get("clientId")  # absent -> every client's jobs
-    jobs = state.queue.jobs(client_id)
-    principal = principal_for(request)
-    return web.json_response(
-        {
-            "jobs": [
-                job_to_wire(
-                    job,
-                    None,
-                    state.engine.registry,
-                )
-                for job in jobs
-                if principal.allows_in(job.scope, "jobs:read")
-            ]
-        }
-    )
-
-
-def _queue_wire(state: ServerState) -> dict[str, object]:
-    status = state.queue.status()
-    status["queued"] = [
-        job_to_wire(
-            job,
-            None,
-            state.engine.registry,
-        )
-        for job in state.queue.pending()
-    ]
-    status["running"] = [
-        job_to_wire(
-            job,
-            None,
-            state.engine.registry,
-        )
-        for job in state.queue.running()
-    ]
-    return status
-
-
-def _publish_queue_state(state: ServerState) -> None:
-    # Control-state changes are rare and load-bearing (a paused queue that
-    # looks live is a support ticket): broadcast, never shed.
-    wire: dict[str, object] = {"type": "queue_state"}
-    wire.update(state.queue.status())
-    state.hub.publish(wire, client_id=None, droppable=False)
-
-
-async def handle_queue_idle(request: web.Request) -> web.Response:
-    queue = request.app[STATE_KEY].queue
-    return web.json_response({"idle": not queue.pending() and not queue.running()})
-
-
-async def handle_queue_status(request: web.Request) -> web.Response:
-    return web.json_response(_queue_wire(request.app[STATE_KEY]))
-
-
-async def handle_queue_pause(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    state.queue.pause()
-    _publish_queue_state(state)
-    return web.json_response(state.queue.status())
-
-
-async def handle_queue_resume(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    try:
-        state.queue.resume()
-    except RuntimeError as exc:
-        return web.json_response({"error": str(exc)}, status=409)
-    _publish_queue_state(state)
-    return web.json_response(state.queue.status())
-
-
-async def handle_queue_clear(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    body = await _json_body(request) if request.can_read_body else {}
-    client_id = body.get("clientId")
-    if client_id is not None and (not isinstance(client_id, str) or not client_id):
-        raise _bad_request("'clientId' must be a non-empty string when present")
-    cleared = state.queue.clear(client_id)
-    # Each cleared job already emitted its cancelled job_state transition.
-    return web.json_response(
-        {"cleared": [{"clientId": j.key.client_id, "jobId": j.key.job_id} for j in cleared]}
-    )
-
-
-async def handle_events(request: web.Request) -> web.WebSocketResponse:
-    state = request.app[STATE_KEY]
-    client_id = request.query.get("clientId")  # absent -> observe all clients
+    client_id = query.client_id  # absent -> observe all clients
     ws = web.WebSocketResponse(
         heartbeat=30,
         max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES,
@@ -4764,16 +4541,6 @@ def lease_wire(lease: Lease) -> dict[str, object]:
         "bytes": lease.nbytes,
         "expiresInSeconds": round(lease.ttl_remaining(), 3),
     }
-
-
-async def _json_body(request: web.Request) -> dict[str, Any]:
-    try:
-        raw = cast(object, await request.json())
-    except json.JSONDecodeError as exc:
-        raise _bad_request(f"invalid JSON: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise _bad_request("request body must be an object")
-    return cast(dict[str, Any], raw)
 
 
 def memory_status_payload(state: ServerState) -> dict[str, object]:
@@ -5526,6 +5293,7 @@ def create_app(
         publish_image_documents=publish_image_documents if has_library else None,
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
+    from .routes import execution as execution_routes
     from .routes import memory as memory_routes
 
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
@@ -5629,20 +5397,7 @@ def create_app(
     app.router.add_get("/api/packs/{pack_id}/docs/pages/{digest}", handle_pack_doc_page)
     app.router.add_get("/api/packs/{pack_id}/docs/assets/{digest}", handle_pack_doc_asset)
     app.router.add_get("/api/packs/{pack_id}/locales/{digest}", handle_pack_locale_catalog)
-    app.router.add_post("/api/jobs", handle_submit)
-    app.router.add_get("/api/jobs", handle_jobs_list)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}/events", handle_job_events)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}", handle_job_status_by_ref)
-    app.router.add_delete("/api/jobs/by-ref/{job_ref}", handle_cancel_by_ref)
-    app.router.add_get("/api/jobs/{client_id}/{job_id}", handle_job_status)
-    app.router.add_delete("/api/jobs/{client_id}/{job_id}", handle_cancel)
-    app.router.add_get("/api/values", handle_value)
-    app.router.add_get("/api/queue/idle", handle_queue_idle)
-    app.router.add_get("/api/queue", handle_queue_status)
-    app.router.add_post("/api/queue/pause", handle_queue_pause)
-    app.router.add_post("/api/queue/resume", handle_queue_resume)
-    app.router.add_post("/api/queue/clear", handle_queue_clear)
-    app.router.add_get("/api/events", handle_events)
+    install_routes(app, execution_routes.routes)
     machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,

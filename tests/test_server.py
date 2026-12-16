@@ -76,6 +76,7 @@ from dinkster_server import (
     principal_for,
     resolve_scope,
 )
+from dinkster_server.history import HistoryStore
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_values import (
     COST_META_KEY,
@@ -621,10 +622,10 @@ def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
     run_scenario(scenario())
 
 
-def test_missing_capability_is_403_for_every_route_family() -> None:
+def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> None:
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),
-        ("GET", "/api/jobs", "jobs:read"),
+        ("GET", "/api/jobs/client/job", "jobs:read"),
         ("DELETE", "/api/jobs/client/job", "jobs:cancel"),
         ("GET", "/api/history", "history:read"),
         ("GET", "/api/assets/digest", "assets:read"),
@@ -634,7 +635,6 @@ def test_missing_capability_is_403_for_every_route_family() -> None:
         ("PUT", "/api/packs/missing/settings", "settings:write"),
         ("GET", "/api/sessions", "sessions:read"),
         ("POST", "/api/sessions", "sessions:write"),
-        ("GET", "/api/queue", "queue:control"),
         ("GET", "/api/queue/idle", "queue:control"),
         ("GET", "/memory/status", "memory:read"),
         ("POST", "/cache/trim", "cache:read"),
@@ -642,7 +642,12 @@ def test_missing_capability_is_403_for_every_route_family() -> None:
 
     async def scenario() -> None:
         authenticator = StubAuthenticator(Principal("reader", {"scope": frozenset()}))
-        app = create_app(make_engine, SCHEMAS, authenticator=authenticator)
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=authenticator,
+            history=HistoryStore(tmp_path / "history.sqlite"),
+        )
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -859,14 +864,6 @@ def test_submit_scope_resolution_stamps_jobs_and_lists_readable_scope_union() ->
             )
             assert unique_response.status == 202
             assert (await unique_response.json())["scope"] == "a"
-            state.queue.submit("c2", "hidden", echo_graph("hidden"), ["s"], scope="b")
-            state.queue.submit("c3", "visible", echo_graph("visible"), ["s"], scope="c")
-            listed = await (await client.get("/api/jobs", headers=headers)).json()
-            assert {(job["clientId"], job["scope"]) for job in listed["jobs"]} == {
-                ("c1", "a"),
-                ("c3", "c"),
-                ("unique", "a"),
-            }
         finally:
             await client.close()
 
@@ -1357,7 +1354,11 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
             }
             refused = await submit("alice")
             assert refused.status == 409
-            assert await refused.json() == {"error": "secrets-not-ready", "problems": [refusal]}
+            assert await refused.json() == {
+                "error": "secrets-not-ready",
+                "message": "Required secrets are unavailable.",
+                "problems": [refusal],
+            }
             assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
             await trust(True)
             accepted = await submit("alice")
@@ -1593,6 +1594,7 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             absent = await missing.json()
             assert absent == {
                 "error": "secrets-not-ready",
+                "message": "Required secrets are unavailable.",
                 "problems": [
                     {
                         "code": "secret-not-set",
@@ -2260,7 +2262,7 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
             body = await response.json()
             assert body["error"] == "node-replacement"
             assert "value" in body["message"] and "numeric" in body["message"]
-            assert (await (await client.get("/api/jobs")).json())["jobs"] == []
+            assert (await client.get("/api/jobs/c1/j1")).status == 404
 
     run_scenario(scenario())
 
@@ -2810,33 +2812,20 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
 
         monkeypatch.setattr(queue._wakeup, "clear", clear_wakeup)
         try:
-            # Baseline shape: nothing queued, nothing running, not paused.
-            status = await (await client.get("/api/queue")).json()
-            assert status == {
-                "queued": [],
-                "running": [],
-                "maxRunningJobs": 1,
-                "paused": False,
-            }
-
             assert await (await client.get("/api/queue/idle")).json() == {"idle": True}
             assert (await client.post("/api/queue/pause")).status == 200
             dispatch_checked.clear()
             graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
             assert (await client.post("/api/jobs", json=submit_body(graph, ["n"]))).status == 202
             await asyncio.wait_for(dispatch_checked.wait(), 5)
-            status = await (await client.get("/api/queue")).json()
-            assert status["paused"] is True
-            assert [j["jobId"] for j in status["queued"]] == ["j1"]
-            assert status["running"] == []
+            status = await (await client.get("/api/jobs/c1/j1")).json()
+            assert status["state"] == "queued"
             assert await (await client.get("/api/queue/idle")).json() == {"idle": False}
 
             assert (await client.post("/api/queue/resume")).status == 200
             await Sleeper.entered.wait()
-            status = await (await client.get("/api/queue")).json()
-            assert status["paused"] is False
-            assert status["queued"] == []
-            assert [j["jobId"] for j in status["running"]] == ["j1"]
+            status = await (await client.get("/api/jobs/c1/j1")).json()
+            assert status["state"] == "running"
             assert await (await client.get("/api/queue/idle")).json() == {"idle": False}
 
             Sleeper.gate.set()
@@ -2844,13 +2833,6 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
                 while (await (await client.get("/api/jobs/c1/j1")).json())["state"] != "completed":
                     await asyncio.sleep(0.01)
 
-            # Job listing: every client's, then filtered to one.
-            body = submit_body(echo_graph(), ["s"], clientId="c2", jobId="other")
-            assert (await client.post("/api/jobs", json=body)).status == 202
-            jobs = (await (await client.get("/api/jobs")).json())["jobs"]
-            assert {(j["clientId"], j["jobId"]) for j in jobs} == {("c1", "j1"), ("c2", "other")}
-            jobs = (await (await client.get("/api/jobs?clientId=c2")).json())["jobs"]
-            assert [(j["clientId"], j["jobId"]) for j in jobs] == [("c2", "other")]
         finally:
             await client.close()
 
@@ -2863,7 +2845,6 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
         client = await make_client()
         try:
             async with client.ws_connect("/api/events?clientId=someone-else") as ws:
-                # Occupy the single slot, then queue two more jobs.
                 graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
                 assert (
                     await client.post("/api/jobs", json=submit_body(graph, ["n"]))
@@ -2872,14 +2853,22 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
                 for job_id in ("q1", "q2"):
                     body = submit_body(echo_graph(), ["s"], jobId=job_id)
                     assert (await client.post("/api/jobs", json=body)).status == 202
+                other = submit_body(echo_graph(), ["s"], clientId="other", jobId="q3")
+                assert (await client.post("/api/jobs", json=other)).status == 202
 
-                resp = await client.post("/api/queue/clear", json={"clientId": "c1"})
-                assert resp.status == 200
-                cleared = (await resp.json())["cleared"]
-                assert {c["jobId"] for c in cleared} == {"q1", "q2"}
-                # The running job survived the clear.
-                status = await (await client.get("/api/queue")).json()
-                assert [j["jobId"] for j in status["running"]] == ["j1"]
+                response = await client.post("/api/queue/clear", json={"clientId": "c1"})
+                assert response.status == 200
+                assert await response.json() == {
+                    "cleared": [
+                        {"clientId": "c1", "jobId": "q1"},
+                        {"clientId": "c1", "jobId": "q2"},
+                    ]
+                }
+                assert (await (await client.get("/api/jobs/c1/j1")).json())["state"] == "running"
+                assert (await (await client.get("/api/jobs/other/q3")).json())["state"] == "queued"
+                response = await client.post("/api/queue/clear")
+                assert response.status == 200
+                assert await response.json() == {"cleared": [{"clientId": "other", "jobId": "q3"}]}
 
                 # Pause/resume state changes are instance-wide broadcasts:
                 # even a subscriber filtered to an unrelated client sees them.
@@ -2892,10 +2881,12 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
                 assert event["paused"] is True
                 assert (await client.post("/api/queue/resume")).status == 200
 
-                # Validation: clientId must be a non-empty string when given.
-                resp = await client.post("/api/queue/clear", json={"clientId": 42})
-                assert resp.status == 400
-
+                for invalid in ({"clientId": 42}, {"clientId": ""}, []):
+                    response = await client.post("/api/queue/clear", json=invalid)
+                    assert response.status == 400
+                    refusal = await response.json()
+                    assert refusal["error"] == "invalid-request"
+                    assert refusal["message"]
                 Sleeper.gate.set()
         finally:
             await client.close()
@@ -3782,7 +3773,8 @@ def test_values_endpoint_element_traversal() -> None:
             resp = await client.get(values_url("sp", output_id="words", element="5"))
             data = await resp.json()
             assert (resp.status, data["reason"]) == (404, "bad-element")
-            assert "length 3" in data["error"]
+            assert data["error"] == "bad-element"
+            assert "length 3" in data["message"]
         finally:
             await client.close()
 
@@ -3929,7 +3921,8 @@ def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -
                 False,
                 "rendition_unavailable",
             )
-            assert "preview exceeds 4096" in refusal["error"]
+            assert refusal["error"] == "rendition-unavailable"
+            assert "preview exceeds 4096" in refusal["message"]
         finally:
             await client.close()
 
@@ -4315,7 +4308,8 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
                 response = await client.get(audio_url + query)
                 data = await response.json()
                 assert response.status == 400
-                assert response.headers["Content-Type"].startswith("application/problem+json")
+                assert response.headers["Content-Type"].startswith("application/json")
+                assert data["error"] == "invalid-rendition-request"
                 assert data["reason"] == "invalid_rendition_request"
 
             import dinkster_values.audio_codec as codec
@@ -4335,12 +4329,13 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
             response = await client.get(audio_url + "&rendition=waveform&waveform=3x5")
             data = await response.json()
             assert response.status == 404
-            assert response.headers["Content-Type"].startswith("application/problem+json")
+            assert response.headers["Content-Type"].startswith("application/json")
+            assert data["error"] == "rendition-unavailable"
             assert data["reason"] == "rendition_unavailable"
 
             response = await client.get(values_url("av", output_id="mp4") + "&rendition=preview")
             assert response.status == 404
-            assert (await response.json())["error"] == reason
+            assert (await response.json())["message"] == reason
             async with asyncio.timeout(5):
                 while True:
                     response = await client.get(f"/api/runs/{job['jobRef']}/journal?scope=local")

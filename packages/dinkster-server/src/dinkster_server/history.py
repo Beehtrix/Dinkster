@@ -62,7 +62,6 @@ Surface (present only when create_app got a HistoryStore):
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 import threading
@@ -78,8 +77,7 @@ from dinkster_assets import AssetError, AssetRef, LibraryStore, require_digest
 from dinkster_assets.value import value_asset_references
 from dinkster_library import LibraryClient, LibraryError
 
-from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
-from .paging import decode_cursor, encode_cursor
+from .http_endpoints import EndpointError, install_routes
 from .queue import TERMINAL_STATES, Job
 
 __all__ = [
@@ -938,135 +936,6 @@ def _from_row(row: sqlite3.Row) -> HistoryRecord:
 HISTORY_KEY: web.AppKey[HistoryStore] = web.AppKey("history_store")
 
 
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
-
-
-def _history_scope(request: web.Request) -> str:
-    principal = principal_for(request)
-    value = request.query.get("scope")
-    if principal.local:
-        if value is None or not value.strip():
-            raise web.HTTPBadRequest(
-                text=json.dumps({"error": "scope is required (single-user: 'local')"}),
-                content_type="application/json",
-            )
-        return value.strip()
-    if value is None:
-        return resolve_scope(principal, "history:read", None)
-    if not value or value != value.strip() or any(ch.isspace() for ch in value):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "scope must be a non-empty whitespace-free string"}),
-            content_type="application/json",
-        )
-    return value
-
-
-def _history_scope_allowed(request: web.Request, scope: str) -> bool:
-    principal = principal_for(request)
-    return principal is LOCAL_PRINCIPAL or principal.allows_in(scope, "history:read")
-
-
-async def handle_history_list(request: web.Request) -> web.Response:
-    store = request.app[HISTORY_KEY]
-    scope = _history_scope(request)
-    client_id = request.query.get("clientId", "")
-    source_document = request.query.get("sourceDocument", "")
-    state = request.query.get("state", "")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
-    bound = {
-        "s": scope,
-        "c": client_id,
-        "d": source_document,
-        "t": state,
-    }
-    after = None
-    cursor = request.query.get("cursor")
-    if cursor:
-        after = decode_cursor(cursor, bound)
-    records = (
-        await asyncio.to_thread(
-            lambda: store.query(
-                scope,
-                client_id=client_id,
-                source_document=source_document,
-                state=state,
-                limit=limit + 1,
-                after=after,
-            )
-        )
-        if _history_scope_allowed(request, scope)
-        else []
-    )
-    wire: dict[str, object] = {"records": [record.to_wire() for record in records[:limit]]}
-    if len(records) > limit:
-        last = records[limit - 1]
-        wire["cursor"] = encode_cursor(bound, (last.finished_at, last.run_id))
-    return web.json_response(wire)
-
-
-async def handle_history_get(request: web.Request) -> web.Response:
-    store = request.app[HISTORY_KEY]
-    scope = _history_scope(request)
-    record = (
-        await asyncio.to_thread(store.get, scope, request.match_info["run_id"])
-        if _history_scope_allowed(request, scope)
-        else None
-    )
-    if record is None:
-        return _json_error(404, "no such run")
-    return web.json_response(record.to_wire())
-
-
-async def handle_history_delete(request: web.Request) -> web.Response:
-    """Remove one record; never the workflow asset its sourceDocument
-    names. Wrong scope stays a plain 404 - deletion leaks no more about
-    other scopes than lookup does."""
-    store = request.app[HISTORY_KEY]
-    scope = _history_scope(request)
-    deleted = (
-        await asyncio.to_thread(store.delete, scope, request.match_info["run_id"])
-        if _history_scope_allowed(request, scope)
-        else False
-    )
-    if not deleted:
-        return _json_error(404, "no such run")
-    return web.Response(status=204)
-
-
-async def handle_history_clear(request: web.Request) -> web.Response:
-    """Bulk clear with exactly the list endpoint's filters plus before=
-    (finished earlier than the given epoch timestamp). No filters clears
-    the scope entirely - the required explicit scope makes that a
-    deliberate act. Returns how many rows went."""
-    store = request.app[HISTORY_KEY]
-    scope = _history_scope(request)
-    before_raw = request.query.get("before")
-    before = None
-    if before_raw is not None:
-        try:
-            before = float(before_raw)
-        except ValueError:
-            return _json_error(400, "before must be an epoch timestamp")
-    deleted = (
-        await asyncio.to_thread(
-            lambda: store.delete_where(
-                scope,
-                client_id=request.query.get("clientId", ""),
-                source_document=request.query.get("sourceDocument", ""),
-                state=request.query.get("state", ""),
-                before=before,
-            )
-        )
-        if _history_scope_allowed(request, scope)
-        else 0
-    )
-    return web.json_response({"deleted": deleted})
-
-
 @web.middleware
 async def _history_errors(
     request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
@@ -1076,19 +945,19 @@ async def _history_errors(
     except LibraryError as error:
         if request.path != "/api/history" and not request.path.startswith("/api/history/"):
             raise
-        return _json_error(
+        return EndpointError(
             400 if error.code == "invalid" else 503,
+            "invalid-request" if error.code == "invalid" else "history-unavailable",
             str(error) if error.code == "invalid" else "history store unavailable",
-        )
+        ).response()
 
 
 def add_history_routes(app: web.Application, store: HistoryStore) -> None:
     """Routes only - the store's lifecycle belongs to whoever records into
     it (create_app closes it AFTER the queue drains: shutdown cancellations
     are terminal transitions, and their writes must land in an open store)."""
+    from .routes.execution import history_routes
+
     app[HISTORY_KEY] = store
     app.middlewares.append(_history_errors)
-    app.router.add_get("/api/history", handle_history_list)
-    app.router.add_delete("/api/history", handle_history_clear)
-    app.router.add_get("/api/history/{run_id}", handle_history_get)
-    app.router.add_delete("/api/history/{run_id}", handle_history_delete)
+    install_routes(app, history_routes)
