@@ -19,6 +19,8 @@ Decoding rules, shared by path, query, and body:
   field must not break an older server.
 - Absent or null optional fields take their default. Domain rules belong in
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
+- ``field(metadata={"required": True})`` requires a key to be present even
+  when its value may be null, such as a secret's explicit delete value.
 
 Every error the seam or a handler produces has one shape::
 
@@ -96,7 +98,8 @@ class Endpoint:
     method: Method
     path: str
     audience: frozenset[Audience]
-    capability: str
+    capability: str | None
+    error_headers: Mapping[str, str]
     params: type | None
     query: type | None
     body: type | None
@@ -115,10 +118,16 @@ class Endpoint:
 
 
 class Routes:
-    """One area's declared routes, registered together by ``install_routes``."""
+    """One area's declared routes, registered together by ``install_routes``.
 
-    def __init__(self, area: str) -> None:
+    ``capability=None`` declares authenticated-only access. Handlers may
+    further restrict ownership. ``error_headers`` preserves area privacy
+    policy on both decoding and handler errors.
+    """
+
+    def __init__(self, area: str, *, error_headers: Mapping[str, str] | None = None) -> None:
         self.area = area
+        self.error_headers = dict(error_headers or {})
         self._endpoints: list[Endpoint] = []
 
     def __iter__(self) -> Iterator[Endpoint]:
@@ -130,7 +139,7 @@ class Routes:
         path: str,
         *,
         audience: Iterable[Audience],
-        capability: str,
+        capability: str | None,
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
@@ -157,6 +166,7 @@ class Routes:
                 path=path,
                 audience=frozenset(audience),
                 capability=capability,
+                error_headers=self.error_headers,
                 params=params,
                 query=query,
                 body=body,
@@ -241,7 +251,9 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
                     arguments["body"] = _decode(endpoint.body, cast(dict[str, object], raw))
             return await endpoint.handler(request, **arguments)
         except EndpointError as error:
-            return error.response()
+            response = error.response()
+            response.headers.update(endpoint.error_headers)
+            return response
 
     return dispatch
 
@@ -288,6 +300,8 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
     values: dict[str, object] = {}
     for field in dataclasses.fields(model):
         wire = _wire(field.name)
+        if field.metadata.get("required") and wire not in raw:
+            raise invalid_request(f"'{wire}' is required")
         kind, optional = _field_kind(hints[field.name], field.name)
         value = raw.get(wire)
         if value is None:

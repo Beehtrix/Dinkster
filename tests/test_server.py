@@ -520,13 +520,17 @@ def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() ->
                 assert (await stop(who)).status == 403
             changed = await stop("alice", "tls-sha256:replacement")
             assert changed.status == 409
-            assert (await changed.json())["error"] == (
-                "The machine changed. Refresh before changing trust"
-            )
+            assert await changed.json() == {
+                "error": "machine-changed",
+                "message": "The machine changed. Refresh before changing trust",
+            }
             account.reachable = False
             unreachable = await stop("alice")
             assert unreachable.status == 503
-            assert await unreachable.json() == {"error": "Cannot reach your account. Try again"}
+            assert await unreachable.json() == {
+                "error": "account-unreachable",
+                "message": "Cannot reach your account. Try again",
+            }
             assert account.revoked == []
             assert (await row("alice"))["trustSource"] == "account"
 
@@ -543,7 +547,8 @@ def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() ->
             again = await stop("alice")
             assert again.status == 409
             assert await again.json() == {
-                "error": "This machine is no longer signed in to your account"
+                "error": "machine-account-ended",
+                "message": "This machine is no longer signed in to your account",
             }
             assert account.revoked == [enrollment]
 

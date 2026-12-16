@@ -19,7 +19,6 @@ from dinkster_server.auth import (
     StaticBearerAuthenticator,
     TokenAuthenticator,
     add_principal_routes,
-    handle_ws_ticket,
     install_auth,
     principal_for,
     resolve_scope,
@@ -77,7 +76,6 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
         install_auth(app, authenticator, permission_store=permissions)
         add_principal_routes(app, authenticator, permissions)
         add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
-        app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:

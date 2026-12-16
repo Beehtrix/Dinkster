@@ -2,6 +2,247 @@
   "version": 1,
   "routes": [
     {
+      "area": "identity",
+      "name": "account",
+      "method": "GET",
+      "path": "/api/account",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "area": "identity",
+      "name": "accountProjects",
+      "method": "GET",
+      "path": "/api/account/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "area": "identity",
+      "name": "accountSignInCode",
+      "method": "POST",
+      "path": "/api/account/sign-in/code",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "identity",
+      "name": "cancelAccountSignIn",
+      "method": "DELETE",
+      "path": "/api/account/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "identity",
+      "name": "createDelegation",
+      "method": "POST",
+      "path": "/api/auth/delegations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "delegations",
+      "method": "GET",
+      "path": "/api/auth/delegations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "deleteSecret",
+      "method": "DELETE",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "linkAccountProject",
+      "method": "PUT",
+      "path": "/api/account/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "identity",
+      "name": "machines",
+      "method": "GET",
+      "path": "/api/machines",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "permissions",
+      "method": "PUT",
+      "path": "/api/principals/{principalId}/permissions",
+      "params": [
+        "principalId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "principals",
+      "method": "GET",
+      "path": "/api/principals",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "revokeDelegation",
+      "method": "DELETE",
+      "path": "/api/auth/delegations/{delegationId}",
+      "params": [
+        "delegationId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "secret",
+      "method": "GET",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "secretNames",
+      "method": "GET",
+      "path": "/api/secrets",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "signOutAccount",
+      "method": "POST",
+      "path": "/api/account/sign-out",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "identity",
+      "name": "startAccountSignIn",
+      "method": "POST",
+      "path": "/api/account/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "identity",
+      "name": "stopMachineTrust",
+      "method": "POST",
+      "path": "/api/machines/{name}/stop-trust",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "trustMachine",
+      "method": "PUT",
+      "path": "/api/machines/{name}/trust",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "writeSecret",
+      "method": "PUT",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "area": "identity",
+      "name": "wsTicket",
+      "method": "POST",
+      "path": "/api/auth/ws-ticket",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
       "area": "memory",
       "name": "cacheBlob",
       "method": "GET",

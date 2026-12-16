@@ -14,8 +14,16 @@ from uuid import UUID
 from aiohttp import web
 from dinkster_library import LibraryError
 from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
+from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
+from dinkster_server.routes.identity import (
+    ACCOUNT_KEY,
+    AccountControls,
+    AccountLinkBody,
+    AccountProjectParams,
+    account_routes,
+)
 
 from .account import (
     AccountError,
@@ -29,6 +37,28 @@ from .storelock import StoreLockTimeout
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _COOKIE = "dinkster_account"
+
+
+def _account_error(status: int, code: str) -> EndpointError:
+    messages = {
+        "same-origin-required": "Account controls require the same browser origin.",
+        "operator-required": "Account controls require operator authority.",
+        "account-session-ended": "The account session ended. Sign in again.",
+        "account-status-unavailable": "Cannot read account status. Try again.",
+        "account-sign-in-owner-required": "Only the browser that started sign-in may control it.",
+        "account-sign-in-requires-engine-machine": "Sign in from the machine running this engine.",
+        "account-unavailable": "Account sign-in is not configured for this engine.",
+        "account-sign-in-code-unavailable": "No account sign-in code is available.",
+        "account-sign-out-failed": "Account sign-out failed. Try again.",
+        "account-sign-in-pending": "Finish account sign-in before changing projects.",
+        "account-projects-unavailable": "Cannot read account projects. Try again.",
+        "project-library-unavailable": "The project library is unavailable.",
+        "project-unavailable": "The project is unavailable.",
+        "project-changed": "The project changed. Refresh before saving.",
+        "account-project-unavailable": "The account project is unavailable.",
+        "account-project-save-failed": "The account project link could not be saved.",
+    }
+    return EndpointError(status, code, messages[code])
 
 
 def _same_origin(request: web.Request) -> bool:
@@ -89,7 +119,9 @@ class _BrowserAccount:
             return None
         if not _same_origin(request):
             raise web.HTTPForbidden(
-                text='{"error":"same-origin-required"}', content_type="application/json"
+                body=_account_error(403, "same-origin-required").response().body,
+                content_type="application/json",
+                headers=_HEADERS,
             )
         if self.owns(request) and self.principal is not None and self.current(self.principal):
             return self.principal
@@ -99,7 +131,9 @@ class _BrowserAccount:
         if request.path in {"/api/account", "/api/account/sign-in", "/api/account/sign-out"}:
             return None
         raise web.HTTPUnauthorized(
-            text='{"error":"account-session-ended"}', content_type="application/json"
+            body=_account_error(401, "account-session-ended").response().body,
+            content_type="application/json",
+            headers=_HEADERS,
         )
 
     def cookie(self, response: web.Response, request: web.Request) -> None:
@@ -163,16 +197,10 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
 
     def authority(request: web.Request) -> str:
         if request.method not in {"GET", "HEAD"} and not _same_origin(request):
-            raise web.HTTPForbidden(
-                text='{"error":"same-origin-required"}', content_type="application/json"
-            )
+            raise _account_error(403, "same-origin-required")
         principal = principal_for(request)
         if not principal.is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"operator-required"}',
-                content_type="application/json",
-                headers=_HEADERS,
-            )
+            raise _account_error(403, "operator-required")
         if browser is not None:
             if principal == browser.initiator and (not principal.local or browser.owns(request)):
                 return browser.revision
@@ -181,6 +209,8 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         return principal.principal_id
 
     def reply(value: dict[str, object], status: int = 200) -> web.Response:
+        if status >= 400 and isinstance(value.get("error"), str):
+            raise _account_error(status, cast(str, value["error"]))
         return web.json_response(value, status=status, headers=_HEADERS)
 
     def local_browser(request: web.Request) -> bool:
@@ -234,11 +264,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 else {"signedIn": False, "profile": None}
             )
         except (AccountError, OSError):
-            raise web.HTTPServiceUnavailable(
-                text='{"error":"account-status-unavailable"}',
-                content_type="application/json",
-                headers=_HEADERS,
-            ) from None
+            raise _account_error(503, "account-status-unavailable") from None
         state: dict[str, object] = {"state": "idle"}
         if pending is not None and pending.error is not None:
             state = {"state": "failed", "error": pending.error}
@@ -268,11 +294,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             and flow.task is not None
             and not flow.task.done()
         ):
-            raise web.HTTPForbidden(
-                text='{"error":"account-sign-in-owner-required"}',
-                content_type="application/json",
-                headers=_HEADERS,
-            )
+            raise _account_error(403, "account-sign-in-owner-required")
         await asyncio.to_thread(flow.attempt.cancel)
         if flow.task is not None:
             await asyncio.shield(flow.task)
@@ -290,11 +312,6 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         owner = authority(request)
         if not local_browser(request):
             return reply({"error": "account-sign-in-requires-engine-machine"}, 409)
-        try:
-            if await request.json() != {}:
-                return reply({"error": "invalid-account-request"}, 400)
-        except ValueError:
-            return reply({"error": "invalid-account-request"}, 400)
         if account is None:
             return reply({"error": "account-unavailable"}, 409)
         async with control:
@@ -392,11 +409,6 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
 
     async def sign_out(request: web.Request) -> web.Response:
         owner = authority(request)
-        try:
-            if await request.json() != {}:
-                return reply({"error": "invalid-account-request"}, 400)
-        except ValueError:
-            return reply({"error": "invalid-account-request"}, 400)
         async with control:
             await stop(owner)
             if account is not None:
@@ -469,25 +481,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             except (ValueError, OSError, LibraryError):
                 return reply({"error": "account-projects-unavailable"}, 503)
 
-    async def link_project(request: web.Request) -> web.Response:
+    async def link_project(
+        request: web.Request, params: AccountProjectParams, body: AccountLinkBody
+    ) -> web.Response:
         authority(request)
-        try:
-            body = await request.json()
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"revision", "accountProject"}
-                or type(body["revision"]) is not int
-                or (
-                    body["accountProject"] is not None
-                    and not isinstance(body["accountProject"], str)
-                )
-            ):
-                return reply({"error": "invalid-account-request"}, 400)
-            identifier = (
-                str(UUID(body["accountProject"])) if body["accountProject"] is not None else None
-            )
-        except ValueError:
-            return reply({"error": "invalid-account-request"}, 400)
+        identifier = str(UUID(body.account_project)) if body.account_project is not None else None
         client = request.app.get(PROJECTS_KEY)
         if client is None:
             return reply({"error": "project-library-unavailable"}, 503)
@@ -495,11 +493,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             if pending is not None and pending.task is not None and not pending.task.done():
                 return reply({"error": "account-sign-in-pending"}, 409)
             try:
-                result = await client.call("projects.get", id=request.match_info["project"])
+                result = await client.call("projects.get", id=params.project)
                 project = cast("dict[str, object] | None", result["project"])
                 if project is None or project["deleted"]:
                     return reply({"error": "project-unavailable"}, 404)
-                if project["revision"] != body["revision"]:
+                if project["revision"] != body.revision:
                     return reply({"error": "project-changed"}, 409)
                 link = None
                 if identifier is not None:
@@ -510,8 +508,8 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                         return reply({"error": "account-project-unavailable"}, 400)
                 result = await client.call(
                     "projects.patch",
-                    id=request.match_info["project"],
-                    revision=body["revision"],
+                    id=params.project,
+                    revision=body.revision,
                     patch={"accountProject": link},
                 )
                 return reply(result)
@@ -524,11 +522,8 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
     async def cleanup(_: web.Application) -> None:
         await stop(None)
 
-    app.router.add_get("/api/account", status)
-    app.router.add_get("/api/account/projects", project_choices)
-    app.router.add_put("/api/account/projects/{project}", link_project)
-    app.router.add_post("/api/account/sign-in", start)
-    app.router.add_delete("/api/account/sign-in", cancel)
-    app.router.add_post("/api/account/sign-in/code", code)
-    app.router.add_post("/api/account/sign-out", sign_out)
+    app[ACCOUNT_KEY] = AccountControls(
+        status, project_choices, link_project, start, cancel, code, sign_out
+    )
+    install_routes(app, account_routes)
     app.on_cleanup.append(cleanup)

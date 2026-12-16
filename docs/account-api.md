@@ -1,6 +1,6 @@
 # Native account API
 
-These routes control the native install's `AccountSession` and bind its verified account identity to the browser that starts sign-in, as described in [inbound authentication](auth.md#native-browser-accounts). They do not control collaboration sessions. They require the engine's normal API authentication and a nondelegated human operator with settings authority. Host/origin checks still apply. All responses use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+These routes control the native install's `AccountSession` and bind its verified account identity to the browser that starts sign-in, as described in [inbound authentication](auth.md#native-browser-accounts). They do not control collaboration sessions. They require the engine's normal API authentication and a nondelegated human operator with settings authority. Host/origin checks still apply. All responses use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. Endpoint errors contain `error` (a stable code) and `message` (a sentence). Unknown request fields are ignored.
 
 ## Status
 
@@ -25,7 +25,7 @@ These routes control the native install's `AccountSession` and bind its verified
 
 `principalRevision` identifies this request's browser-bound identity without conferring authority; it is `local` when unbound. Account-bound caches and pending operations must be invalidated when it changes. A different browser polling status does not acquire the install's account principal.
 
-`signIn.state` is `idle`, `pending` or `failed`. A pending machine sign-in adds `"machineSignIn": true` and `computerName`, this computer's host name. A failed attempt includes the stable `error` code `account-sign-in-denied` when identity answered `access_denied`, `account-sign-in-expired` when it was not finished in time, or `account-sign-in-failed` otherwise, without provider errors or callback contents. Pending status does not block behind the native callback listener. A status refresh failure returns503 `{"error":"account-status-unavailable"}` rather than claiming the user is signed out.
+`signIn.state` is `idle`, `pending` or `failed`. A pending machine sign-in adds `"machineSignIn": true` and `computerName`, this computer's host name. A failed attempt includes the stable `error` code `account-sign-in-denied` when identity answered `access_denied`, `account-sign-in-expired` when it was not finished in time, or `account-sign-in-failed` otherwise, without provider errors or callback contents. Pending status does not block behind the native callback listener. A status refresh failure returns503 `account-status-unavailable` rather than claiming the user is signed out.
 
 ## Project links
 
@@ -92,7 +92,7 @@ With a machine client configured (`DINKSTER_ACCOUNT_MACHINE_CLIENT_ID`, or `--ac
 
 ## Sign out
 
-`POST /api/account/sign-out` with `{}` cancels the caller's pending attempt, asks identity to revoke the session's refresh family and every machine enrollment bound to it (best effort, up to 5 seconds), removes the existing local account session and gateway bearer even when identity cannot be reached, then returns signed-out status. It is not identity-provider global logout. Failure returns503 `account-sign-out-failed`, without filesystem paths. Malformed/nonempty start or sign-out bodies return400 `invalid-account-request`.
+`POST /api/account/sign-out` with `{}` cancels the caller's pending attempt, asks identity to revoke the session's refresh family and every machine enrollment bound to it (best effort, up to 5 seconds), removes the existing local account session and gateway bearer even when identity cannot be reached, then returns signed-out status. It is not identity-provider global logout. Failure returns503 `account-sign-out-failed`, without filesystem paths. Malformed JSON and nonobject start or sign-out bodies return400 `invalid-request`.
 
 Sign-out removes active run-token files and stops their refresh. It does not cancel engine runs, send a gateway job cancellation, or revoke an already issued bearer. An account-backed remote operation requires the run's current token file, so a later upload, submission, poll or cancellation is refused after sign-out; an HTTP request already in flight may still complete. New account-backed runs require sign-in again. Explicit external token overrides are not account sessions and are not removed by these routes.
 

@@ -31,7 +31,6 @@ from dinkster_library import AsyncLibraryClient, LibraryClient
 from dinkster_server.auth import (
     BROWSER_ORIGINS_KEY,
     Principal,
-    handle_ws_ticket,
     install_auth,
     principal_for,
 )
@@ -1286,7 +1285,6 @@ async def _browser_account_native_flow(identity, tmp_path):
 
     app.router.add_get("/who", who)
     app.router.add_get("/api/events", events)
-    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
     async with TestClient(TestServer(app)) as client:
         out = await client.get("/api/account")
         assert await out.json() == {
@@ -1304,7 +1302,10 @@ async def _browser_account_native_flow(identity, tmp_path):
         assert pending["signIn"] == {"state": "pending"}
         choices = await client.get("/api/account/projects")
         assert choices.status == 409
-        assert await choices.json() == {"error": "account-sign-in-pending"}
+        assert await choices.json() == {
+            "error": "account-sign-in-pending",
+            "message": "Finish account sign-in before changing projects.",
+        }
         code = await client.post("/api/account/sign-in/code")
         assert code.status == 409
         fields = parse_qs(urlsplit(pending["authorizationUrl"]).query)
@@ -1421,7 +1422,10 @@ async def _browser_account_native_flow(identity, tmp_path):
             identity["profile_denied"] = True
             unavailable = await client.get("/api/account")
             assert unavailable.status == 503
-            assert await unavailable.json() == {"error": "account-status-unavailable"}
+            assert await unavailable.json() == {
+                "error": "account-status-unavailable",
+                "message": "Cannot read account status. Try again.",
+            }
         await asyncio.to_thread(
             session.prepare_run, "browser-run", {"issuer": identity["base"], "id": PROJECT}
         )
@@ -1498,7 +1502,10 @@ async def _browser_account_native_flow(identity, tmp_path):
                     session.state_path.write_text(json.dumps(invalid))
                     refused = await client.get("/who")
                     assert refused.status == 401
-                    assert await refused.json() == {"error": "account-session-ended"}
+                    assert await refused.json() == {
+                        "error": "account-session-ended",
+                        "message": "The account session ended. Sign in again.",
+                    }
                     # A later valid native state cannot revive a revoked browser binding.
                     session.state_path.write_text(json.dumps(state))
                     status = await (await client.get("/api/account")).json()
@@ -1698,7 +1705,6 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                     {},
                     {"revision": True, "accountProject": PROJECT},
                     {"revision": 1, "accountProject": "not-a-uuid"},
-                    {"revision": 1, "accountProject": PROJECT, "issuer": "https://wrong.test"},
                 ):
                     assert (await client.put(path, json=body)).status == 400
                 unknown = "ffffffff-ffff-4fff-bfff-ffffffffffff"
@@ -1720,7 +1726,10 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                     },
                 )
                 assert direct.status == 400
-                response = await client.put(path, json={"revision": 1, "accountProject": PROJECT})
+                response = await client.put(
+                    path,
+                    json={"revision": 1, "accountProject": PROJECT, "issuer": "https://wrong.test"},
+                )
                 assert response.status == 200
                 linked = (await response.json())["project"]
                 assert linked["accountProject"] == remembered
@@ -1786,7 +1795,10 @@ def test_unconfigured_account_routes_do_not_offer_sign_in():
             }
             response = await client.post("/api/account/sign-in", json={})
             assert response.status == 409
-            assert await response.json() == {"error": "account-unavailable"}
+            assert await response.json() == {
+                "error": "account-unavailable",
+                "message": "Account sign-in is not configured for this engine.",
+            }
 
     run_scenario(scenario())
 

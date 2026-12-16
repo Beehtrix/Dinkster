@@ -397,6 +397,17 @@ def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
                     "/api/secrets/api-key", json={"value": "own-value"}, headers=other
                 )
                 assert (await response.json())["source"] == "account"
+                response = await client.put("/api/secrets/api-key", json={}, headers=other)
+                assert response.status == 400
+                assert (await response.json())["error"] == "invalid-request"
+                assert response.headers["Cache-Control"] == "no-store"
+                response = await client.get("/api/secrets/api-key", headers=other)
+                assert (await response.json())["source"] == "account"
+                response = await client.put(
+                    "/api/secrets/api-key", json={"value": None}, headers=other
+                )
+                assert response.status == 200
+                assert (await response.json())["set"] is False
                 response = await client.post("/api/jobs", json={}, headers=other)
                 assert response.status == 400
         finally:

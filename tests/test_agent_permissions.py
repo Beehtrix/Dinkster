@@ -17,7 +17,6 @@ from dinkster_server import (
 from dinkster_server.auth import (
     AGENT_PERMISSION_DEFAULTS,
     add_principal_routes,
-    handle_ws_ticket,
     install_auth,
 )
 
@@ -374,7 +373,6 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
             await response.close()
             return response
 
-        app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
         app.router.add_get("/api/events", websocket)
         client = TestClient(TestServer(app))
         await client.start_server()

@@ -418,7 +418,7 @@ LOCAL_PRINCIPAL = Principal(
     local=True,
 )
 PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_principal")
-_RAW_PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_raw_principal")
+RAW_PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_raw_principal")
 
 
 def principal_for(request: web.Request) -> Principal:
@@ -426,9 +426,9 @@ def principal_for(request: web.Request) -> Principal:
     principal = request[PRINCIPAL_KEY]
     if principal is LOCAL_PRINCIPAL:
         return principal
-    if _RAW_PRINCIPAL_KEY not in request:
+    if RAW_PRINCIPAL_KEY not in request:
         return principal
-    principal = request[_RAW_PRINCIPAL_KEY]
+    principal = request[RAW_PRINCIPAL_KEY]
     if principal.browser_session_id is not None:
         browser = request.app.get(BROWSER_AUTH_KEY)
         if browser is None or not browser.current(principal):
@@ -545,11 +545,6 @@ class WebSocketTicketStore:
 WS_TICKETS_KEY: web.AppKey[WebSocketTicketStore] = web.AppKey("ws_tickets")
 
 
-async def handle_ws_ticket(request: web.Request) -> web.Response:
-    ticket = request.app[WS_TICKETS_KEY].mint(request[_RAW_PRINCIPAL_KEY])
-    return web.json_response({"ticket": ticket, "expiresInSeconds": WS_TICKET_TTL_SECONDS})
-
-
 def _object(value: object, where: str) -> dict[str, object]:
     if not isinstance(value, Mapping):
         raise AuthError(f"{where} must be a table")
@@ -637,63 +632,10 @@ def load_authenticator(path: Path) -> StaticBearerAuthenticator:
     return StaticBearerAuthenticator(principals)
 
 
-async def handle_principals(request: web.Request) -> web.Response:
-    store = request.app[PRINCIPAL_PERMISSIONS_KEY]
-    caller = principal_for(request)
-    if caller.kind != "human":
-        return web.json_response({"error": "human-session-required"}, status=403)
-    principals = request.app[_KNOWN_PRINCIPALS_KEY].values()
-    return web.json_response(
-        [
-            {
-                "principalId": principal.principal_id,
-                "kind": principal.kind,
-                "local": principal.local,
-                "categories": store.categories(principal.principal_id),
-                "scopes": sorted(principal.grants),
-                "self": principal.principal_id == caller.principal_id,
-            }
-            for principal in principals
-            if principal.principal_id == caller.principal_id or caller.allows("principals:manage")
-        ]
-    )
-
-
-async def handle_principal_permissions(request: web.Request) -> web.Response:
-    principal_id = request.match_info["principal_id"]
-    caller = principal_for(request)
-    if caller.kind != "human" or (
-        caller.principal_id != principal_id and not caller.allows("principals:manage")
-    ):
-        return web.json_response({"error": "permission-owner-required"}, status=403)
-    principal = request.app[_KNOWN_PRINCIPALS_KEY].get(principal_id)
-    if principal is None:
-        return web.json_response({"error": "unknown-principal"}, status=404)
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, web.HTTPBadRequest):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    if not isinstance(body, Mapping):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    body_mapping = cast("Mapping[object, object]", body)
-    changes = {str(category): enabled for category, enabled in body_mapping.items()}
-    unknown = set(changes) - set(PERMISSION_CATEGORIES)
-    if unknown:
-        return web.json_response(
-            {"error": "unknown-permission-category", "categories": sorted(unknown)},
-            status=400,
-        )
-    if not all(type(enabled) is bool for enabled in changes.values()):
-        return web.json_response({"error": "invalid-permissions"}, status=400)
-    store = request.app[PRINCIPAL_PERMISSIONS_KEY]
-    store.update(principal_id, cast("Mapping[str, bool]", changes))
-    return web.json_response(store.categories(principal_id))
-
-
 PRINCIPAL_PERMISSIONS_KEY: web.AppKey[PrincipalPermissionStore] = web.AppKey(
     "principal_permissions"
 )
-_KNOWN_PRINCIPALS_KEY: web.AppKey[dict[str, Principal]] = web.AppKey("known_principals")
+KNOWN_PRINCIPALS_KEY: web.AppKey[dict[str, Principal]] = web.AppKey("known_principals")
 
 
 def add_principal_routes(
@@ -708,15 +650,14 @@ def add_principal_routes(
     elif isinstance(authenticator, CompositeAuthenticator):
         static_authenticator = authenticator.static_authenticator
     if static_authenticator is not None:
-        app[_KNOWN_PRINCIPALS_KEY].update(
+        app[KNOWN_PRINCIPALS_KEY].update(
             (principal.principal_id, principal)
             for principal in static_authenticator.known_principals()
         )
-    app.router.add_get("/api/principals", handle_principals)
-    app.router.add_put(
-        "/api/principals/{principal_id}/permissions",
-        handle_principal_permissions,
-    )
+    from .http_endpoints import install_routes
+    from .routes.identity import principal_routes
+
+    install_routes(app, principal_routes)
 
 
 class VerifiedUserSessions:
@@ -968,46 +909,6 @@ class DelegationStore:
 DELEGATIONS_KEY: web.AppKey[DelegationStore] = web.AppKey("delegations")
 
 
-async def handle_delegations(request: web.Request) -> web.Response:
-    principal = principal_for(request)
-    if principal.kind != "human" or principal is LOCAL_PRINCIPAL:
-        return web.json_response({"error": "authenticated-human-session-required"}, status=403)
-    store = request.app[DELEGATIONS_KEY]
-    if request.method == "GET":
-        return web.json_response(store.list(principal.principal_id))
-    if request.method == "DELETE":
-        store.revoke(principal.principal_id, request.match_info["delegation_id"])
-        return web.json_response({"revoked": True})
-    try:
-        body = await request.json()
-    except (ValueError, web.HTTPBadRequest):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    if not isinstance(body, dict):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    data = cast("dict[str, object]", body)
-    scope, name = data.get("scope"), data.get("displayName")
-    session_id, lifetime = data.get("sessionId"), data.get("expiresInSeconds")
-    if (
-        not isinstance(scope, str)
-        or scope not in principal.grants
-        or not isinstance(name, str)
-        or not 1 <= len(name.strip()) <= 64
-        or (session_id is not None and (not isinstance(session_id, str) or not session_id))
-        or (lifetime is not None and (type(lifetime) is not int or lifetime < 1))
-    ):
-        return web.json_response({"error": "invalid-delegation"}, status=400)
-    if lifetime is not None:
-        try:
-            if not math.isfinite(time.time() + lifetime):
-                raise OverflowError
-        except OverflowError:
-            return web.json_response({"error": "invalid-delegation"}, status=400)
-    return web.json_response(
-        store.mint(principal, scope, name.strip(), session_id, lifetime),
-        status=201,
-    )
-
-
 _CATALOG_PATHS = frozenset(
     {
         "/api/nodes",
@@ -1029,14 +930,6 @@ def required_capability(method: str, path: str) -> str | object | None:
     if read and (
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
-        return _AUTHENTICATED
-    if path == "/api/auth/ws-ticket" or path.startswith("/api/auth/delegations"):
-        return _AUTHENTICATED
-    if path == "/api/principals" or path.startswith("/api/principals/"):
-        return _AUTHENTICATED
-    if path == "/api/secrets" or path.startswith("/api/secrets/"):
-        return _AUTHENTICATED
-    if path == "/api/machines" or path.startswith("/api/machines/"):
         return _AUTHENTICATED
     if path == "/api/jobs":
         return "jobs:submit" if method == "POST" else "jobs:read"
@@ -1064,8 +957,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "training:read"
     if path == "/api/environment":
         return "assets:read"
-    if path == "/api/account" or path.startswith("/api/account/"):
-        return "settings:read" if read else "settings:write"
     if path.startswith("/api/sessions"):
         if path.endswith("/actors") and method == "POST":
             return "sessions:read"
@@ -1118,7 +1009,7 @@ def install_auth(
     app[WS_TICKETS_KEY] = WebSocketTicketStore()
     store = permission_store or PrincipalPermissionStore()
     app[PRINCIPAL_PERMISSIONS_KEY] = store
-    app[_KNOWN_PRINCIPALS_KEY] = {}
+    app[KNOWN_PRINCIPALS_KEY] = {}
     app[DELEGATIONS_KEY] = DelegationStore(store.path)
     app[USER_SESSIONS_KEY] = VerifiedUserSessions(user_session_freshness_seconds)
 
@@ -1126,9 +1017,10 @@ def install_auth(
         app[DELEGATIONS_KEY].close()
 
     app.on_cleanup.append(close_delegations)
-    app.router.add_get("/api/auth/delegations", handle_delegations)
-    app.router.add_post("/api/auth/delegations", handle_delegations)
-    app.router.add_delete("/api/auth/delegations/{delegation_id}", handle_delegations)
+    from .http_endpoints import install_routes
+    from .routes.identity import auth_routes
+
+    install_routes(app, auth_routes)
 
     @web.middleware
     async def authenticate(
@@ -1158,7 +1050,7 @@ def install_auth(
                     return web.json_response({"error": "account-session-ended"}, status=401)
             if authenticator is None and request.headers.get("X-Dinkster-Actor-Kind") == "agent":
                 browser_principal = replace(browser_principal, kind="agent")
-            request[_RAW_PRINCIPAL_KEY] = browser_principal
+            request[RAW_PRINCIPAL_KEY] = browser_principal
             request[PRINCIPAL_KEY] = store.apply(browser_principal)
         elif authenticator is None:
             local = LOCAL_PRINCIPAL
@@ -1167,7 +1059,7 @@ def install_auth(
             if request.headers.get("Upgrade", "").lower() == "websocket":
                 local = request.app[WS_TICKETS_KEY].redeem(request.query.get("ticket", "")) or local
             request[PRINCIPAL_KEY] = local
-            request[_RAW_PRINCIPAL_KEY] = local
+            request[RAW_PRINCIPAL_KEY] = local
         elif request.path == "/api/health":
             return await handler(request)
         else:
@@ -1219,10 +1111,10 @@ def install_auth(
                     status=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            request[_RAW_PRINCIPAL_KEY] = principal
+            request[RAW_PRINCIPAL_KEY] = principal
             request[PRINCIPAL_KEY] = store.apply(principal)
 
-        raw = request[_RAW_PRINCIPAL_KEY]
+        raw = request[RAW_PRINCIPAL_KEY]
         if raw.browser_session_id is not None and browser_principal is None:
             return web.json_response({"error": "account-session-ended"}, status=401)
         if (
@@ -1232,7 +1124,7 @@ def install_auth(
         ):
             return web.json_response({"error": "agent-delegation-required"}, status=403)
         if raw.kind == "human" or (not raw.local and raw.delegation_id is None):
-            known = request.app[_KNOWN_PRINCIPALS_KEY]
+            known = request.app[KNOWN_PRINCIPALS_KEY]
             if len(known) >= 4096 and raw.principal_id not in known:
                 known.pop(next(iter(known)))
             known[raw.principal_id] = raw
@@ -1244,10 +1136,12 @@ def install_auth(
 
         endpoint = endpoint_for(request)
         capability = (
-            endpoint.capability
+            (endpoint.capability if endpoint.capability is not None else _AUTHENTICATED)
             if endpoint is not None
-            else (route_capabilities or {}).get((request.method, cast(str, canonical)))
-            or required_capability(request.method, request.path)
+            else (
+                (route_capabilities or {}).get((request.method, cast(str, canonical)))
+                or required_capability(request.method, request.path)
+            )
         )
         principal = principal_for(request)
         if principal.authorization_error is not None:
