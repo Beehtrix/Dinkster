@@ -134,7 +134,7 @@ from dinkster_server.workflow_facts import (
     number_write_refusal,
 )
 from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import LockIdentityError, replace_file
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
@@ -3007,9 +3007,11 @@ def _serve(
                     threshold=args.event_loop_stall_threshold,
                     logger=log,
                 )
-        except BaseException:
+        except BaseException as exc:
             close_resolution_store()
             principal_permissions.close()
+            if isinstance(exc, LockIdentityError):
+                raise SystemExit(str(exc)) from None
             raise
 
         if args.library_root:

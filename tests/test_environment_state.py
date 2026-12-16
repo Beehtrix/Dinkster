@@ -82,7 +82,9 @@ def test_storage_writers_refuse_shared_lock_identities(tmp_path: Path, filename:
     other = tmp_path / "unrelated"
     other.write_bytes(b"unrelated bytes must stay unchanged")
     (tmp_path / filename).hardlink_to(other)
-    with pytest.raises(OSError, match="regular single-link"):
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ):
         if filename == ".objects.lock":
             object_path(tmp_path, "sha256:" + "a" * 64, label="model")
         else:

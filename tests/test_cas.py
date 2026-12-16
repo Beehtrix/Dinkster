@@ -358,7 +358,9 @@ def test_disk_cache_rejects_a_shared_lock_inode(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.write_bytes(b"unrelated")
     (tmp_path / ".lock").hardlink_to(outside)
-    with pytest.raises(OSError, match="regular single-link"):
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ):
         DiskCacheStore(tmp_path, make_registry())
     assert outside.read_bytes() == b"unrelated"
 

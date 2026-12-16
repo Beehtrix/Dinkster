@@ -353,7 +353,7 @@ def captured_development_sources(
         work = Path(directory)
         roots: dict[str, list[Path]] = {"engine": [], "pack": [], "library": [], "frontend": []}
         for number, row in enumerate(selection["sources"]):
-            source = Path(row["path"])
+            source = Path(row["path"]).resolve()
             target = work / str(number)
             if source.is_file():
                 target.mkdir()

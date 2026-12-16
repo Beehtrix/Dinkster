@@ -230,6 +230,8 @@ def test_development_capture_ignores_root_library_state_but_checks_library_sourc
         ordinary.parent.mkdir()
         ordinary.write_text("ordinary source\n")
     selection = development_selection(engine, (), ())
+    if location == "default":
+        selection["sources"][0]["path"] = "."
 
     if location != "empty":
         runtime.mkdir(parents=True)

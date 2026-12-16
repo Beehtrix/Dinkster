@@ -66,7 +66,7 @@ from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import LockIdentityError, replace_file
 from dinkster_workers import (
     PackManifest,
     detect_accelerator,
@@ -691,7 +691,7 @@ class Installer:
         try:
             with hold_lock(self._content_root / ".lock", self._lock_timeout):
                 yield
-        except StoreLockTimeout as exc:
+        except (StoreLockTimeout, LockIdentityError) as exc:
             raise InstallError(str(exc)) from None
 
     @property

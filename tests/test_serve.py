@@ -609,6 +609,29 @@ def serve_with_library_command(port: int, library_root: Path, *extra: str) -> li
     ]
 
 
+def test_startup_explains_a_linked_cache_lock_without_a_traceback(tmp_path: Path) -> None:
+    cache = tmp_path / "execution-cache"
+    cache.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = cache / ".lock"
+    lock.hardlink_to(outside)
+    expected = (
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
+        "or has a second name. Close Dinkster, delete that file, and try again."
+    )
+    result = subprocess.run(
+        serve_command(free_port(), "--no-default-packs", "--execution-cache-dir", str(cache)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert result.stderr.splitlines()[-1] == expected
+    assert "Traceback" not in result.stdout + result.stderr
+    assert outside.read_bytes() == b"unrelated" and lock.stat().st_nlink == 2
+
+
 @pytest.mark.parametrize("frontend", ["absent", "bundle", "dev", "explicit"])
 def test_upload_proof_requires_a_served_or_explicitly_trusted_frontend(
     tmp_path: Path, published_library: Path, frontend: str

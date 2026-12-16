@@ -105,7 +105,9 @@ def test_sidecar_append_refuses_shared_lock_identity(tmp_path: Path) -> None:
     identity = tmp_path / "other-lock"
     identity.touch()
     os.link(identity, tmp_path / f"{WRITES_SIDECAR_NAME}.lock")
-    with pytest.raises(OSError, match="regular single-link file"):
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ):
         append_write_record(tmp_path, "output.bin", digest_bytes(b"output"), 6, 1)
     assert load_write_records(tmp_path) == {}
 
