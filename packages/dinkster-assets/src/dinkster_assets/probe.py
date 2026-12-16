@@ -125,12 +125,11 @@ def probe_cached(
         with open_verified(path, digest, effective_record) as handle:
             try:
                 stored: object = json.loads(target.read_text("utf-8"))
-            except FileNotFoundError:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
             else:
-                if not isinstance(stored, dict):
-                    raise AssetError("invalid cached asset metadata")
-                return cast(dict[str, object], stored)
+                if isinstance(stored, dict):
+                    return cast(dict[str, object], stored)
             metadata = probe_handle(handle)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as pending:
             temporary = Path(pending.name)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import struct
 import threading
 import wave
@@ -212,3 +213,19 @@ def test_concurrent_and_later_reads_share_decoded_answer(
         probe_cached(path, digest, cache)
     assert probe_cached(moved, digest, cache)["facts"] == expected
     assert count == 1
+
+
+@pytest.mark.parametrize("damaged", [b'{"format":', b"[]", b"\xff"])
+def test_damaged_probe_cache_is_recomputed(tmp_path: Path, damaged: bytes) -> None:
+    path = tmp_path / "source"
+    Image.new("RGB", (19, 11), "blue").save(path, format="PNG")
+    digest = digest_bytes(path.read_bytes())
+    cache = tmp_path / "metadata"
+    probe_cached(path, digest, cache)
+    (entry,) = cache.rglob("*.json")
+    entry.write_bytes(damaged)
+
+    metadata = probe_cached(path, digest, cache)
+
+    assert metadata["facts"] == {"width": 19, "height": 11, "frames": 1}
+    assert json.loads(entry.read_text("utf-8")) == metadata
