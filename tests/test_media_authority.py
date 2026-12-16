@@ -1991,7 +1991,10 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                     "/api/sessions?scope=a", json=body, headers=headers("both")
                 )
                 assert denied.status == 404, await denied.text()
-                assert await denied.json() == {"error": "asset not held here"}
+                assert await denied.json() == {
+                    "error": "not-found",
+                    "message": "asset not held here",
+                }
                 listed = await client.get("/api/sessions?scope=b", headers=headers("b"))
                 assert await listed.json() == {"sessions": []}
                 no_read = await client.post(
@@ -2051,7 +2054,10 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                     headers=headers("b"),
                 )
                 assert checkpoint.status == 404, await checkpoint.text()
-                assert await checkpoint.json() == {"error": "asset not held here"}
+                assert await checkpoint.json() == {
+                    "error": "not-found",
+                    "message": "asset not held here",
+                }
                 snapshot = await client.get(path + "/snapshot", headers=headers("b"))
                 assert await snapshot.json() == {"revision": 0, "document": empty}
                 operations = await client.get(path + "/ops?after=0", headers=headers("b"))

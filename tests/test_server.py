@@ -648,6 +648,9 @@ def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> Non
             authenticator=authenticator,
             history=HistoryStore(tmp_path / "history.sqlite"),
         )
+        add_session_routes(
+            app, SessionService(), principal_for=principal_for, resolve_scope=resolve_scope
+        )
         client = TestClient(TestServer(app))
         await client.start_server()
         try:

@@ -13,3 +13,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dinkster_collab"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../dinkster-supervisor/shared/dinkster_store" = "dinkster_store"

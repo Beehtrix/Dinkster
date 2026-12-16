@@ -3,6 +3,184 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "collab",
+      "name": "appendOp",
+      "method": "POST",
+      "path": "/api/sessions/{sessionId}/ops",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "bindActor",
+      "method": "POST",
+      "path": "/api/sessions/{sessionId}/actors",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "closeSession",
+      "method": "DELETE",
+      "path": "/api/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "createSession",
+      "method": "POST",
+      "path": "/api/sessions",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getAcl",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/acl",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getSession",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getSnapshot",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/snapshot",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "listSessions",
+      "method": "GET",
+      "path": "/api/sessions",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "opsAfter",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/ops",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "putAcl",
+      "method": "PUT",
+      "path": "/api/sessions/{sessionId}/acl",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "putSnapshot",
+      "method": "PUT",
+      "path": "/api/sessions/{sessionId}/snapshot",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "renameSession",
+      "method": "PUT",
+      "path": "/api/sessions/{sessionId}/title",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "sessionEvents",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/events",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read"
+    },
+    {
+      "listener": "engine",
       "area": "execution",
       "name": "cancel",
       "method": "DELETE",
