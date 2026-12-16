@@ -1,7 +1,10 @@
-"""Declared HTTP endpoints: the one way to add a route to the engine.
+"""Declared HTTP endpoints: the one way to add a route to the engine or the supervisor.
 
 An area module declares its routes on a ``Routes`` group; ``install_routes``
-registers them. A declaration owns the method and path template, the
+registers them. A group belongs to the listener whose root list names it:
+the engine's ``dinkster_server.routes.ENGINE_ROUTES`` or the supervisor's
+``dinkster_supervisor.routes.SUPERVISOR_ROUTES``. The route catalog records
+that listener with each route. A declaration owns the method and path template, the
 audience that calls it, the capability the auth middleware enforces, and
 dataclass models for path parameters, query, and JSON body. The seam decodes
 those models before the handler runs, so handlers never read
@@ -38,7 +41,13 @@ Successful streams and WebSocket responses pass through unchanged.
 
 ``endpoint_for(request)`` gives any middleware the declaration behind the
 matched route, so per-principal access, quotas, and metering hook every
-declared route in one place; the auth middleware is the first such hook.
+declared route in one place. The engine's auth middleware and the
+supervisor's gate middleware enforce ``capability`` this way.
+
+``install_fallback`` answers every path under a prefix that no declared route
+claims, such as a proxy to the engine or a reserved namespace's 404. A
+fallback forwards or refuses; it declares no route and stays out of the
+catalog.
 """
 
 from __future__ import annotations
@@ -63,6 +72,10 @@ a third-party API client. Only ``frontend`` routes need a frontend client
 method; the cross-repository check enforces that."""
 
 Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+Listener = Literal["engine", "supervisor"]
+"""The process that answers a route at the address a client holds: the
+engine, or the supervisor in front of it (Home, a plain supervisor, a station,
+or an ingress), which answers ``/supervisor/*`` and its own routes itself."""
 Handler = Callable[..., Awaitable[web.StreamResponse]]
 
 _PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
@@ -118,8 +131,9 @@ class Endpoint:
     body_optional: bool
     handler: Handler
 
-    def catalog_entry(self) -> dict[str, object]:
+    def catalog_entry(self, listener: Listener) -> dict[str, object]:
         return {
+            "listener": listener,
             "area": self.area,
             "name": _wire(self.name),
             "method": self.method,
@@ -241,9 +255,29 @@ def endpoint_for(request: web.Request) -> Endpoint | None:
     return endpoints.get((method, route.resource.canonical))
 
 
-def catalog(groups: Iterable[Routes]) -> list[dict[str, object]]:
-    """The route catalog entries for ``groups``, sorted by area and name."""
-    entries = [endpoint.catalog_entry() for group in groups for endpoint in group]
+def install_fallback(app: web.Application, handler: Handler, prefix: str = "") -> None:
+    """Answer ``prefix`` and every path under it that no declared route claims.
+
+    Install after the routes it falls back from: the first registered route
+    whose path matches answers, and a method a declared route does not take
+    falls through to the fallback.
+    """
+    if prefix:
+        app.router.add_route("*", prefix, handler)
+    app.router.add_route("*", f"{prefix}/{{tail:.*}}", handler)
+
+
+def catalog(listeners: Mapping[Listener, Iterable[Routes]]) -> list[dict[str, object]]:
+    """The route catalog entries for each listener's groups, sorted by area and name.
+
+    An area and route name pair names one route across every listener.
+    """
+    entries = [
+        endpoint.catalog_entry(listener)
+        for listener, groups in listeners.items()
+        for group in groups
+        for endpoint in group
+    ]
     seen: set[tuple[object, object]] = set()
     for entry in entries:
         key = (entry["area"], entry["name"])
