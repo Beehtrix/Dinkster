@@ -48,6 +48,23 @@ async def ws_ticket(request: web.Request) -> web.Response:
     return web.json_response({"ticket": ticket, "expiresInSeconds": WS_TICKET_TTL_SECONDS})
 
 
+@auth_routes.get("/api/auth/authority", audience={"frontend", "operator"}, capability=None)
+async def authority(request: web.Request) -> web.Response:
+    """The caller's effective grants, never another principal's configured switches."""
+    principal = principal_for(request)
+    return web.json_response(
+        {
+            "principalId": principal.principal_id,
+            "local": principal.local,
+            "grants": {
+                scope: sorted(capabilities) for scope, capabilities in principal.grants.items()
+            },
+            "sessionId": principal.session_id,
+        },
+        headers=_HEADERS,
+    )
+
+
 def _human(request: web.Request) -> Principal:
     principal = principal_for(request)
     if principal.kind != "human":

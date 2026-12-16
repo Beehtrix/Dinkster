@@ -504,6 +504,11 @@
 - Inbound authentication with operator-managed static Bearer credentials,
   identity-service Ed25519 JWTs verified against cached JWKS, or both with
   static credentials tried first
+- GET `/api/auth/authority` returns only the current caller's `principalId`,
+  effective scoped `grants`, `local` scope semantics and nullable `sessionId`.
+  The no-store response reflects permission switches and current delegation
+  authority on each request. It is a snapshot for control visibility, not an
+  authorization lease; mutation routes still enforce current authority.
 - User-delegated agents retain credentials across restarts with optional
   expiry and explicit revocation. A delegation acts while its owner holds
   authority: a static credential always, a native account while signed in, an

@@ -863,6 +863,23 @@
     {
       "listener": "engine",
       "area": "identity",
+      "name": "authority",
+      "method": "GET",
+      "path": "/api/auth/authority",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
       "name": "cancelAccountSignIn",
       "method": "DELETE",
       "path": "/api/account/sign-in",

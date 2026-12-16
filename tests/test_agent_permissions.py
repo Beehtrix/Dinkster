@@ -260,6 +260,56 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
     run_scenario(scenario())
 
 
+def test_authority_reports_current_effective_scoped_grants() -> None:
+    async def scenario() -> None:
+        store = PrincipalPermissionStore()
+        authenticator = StaticBearerAuthenticator(
+            {
+                "agent-token": Principal(
+                    "worker",
+                    {
+                        "writable": frozenset({"history:read", "jobs:cancel"}),
+                        "readonly": frozenset({"history:read"}),
+                    },
+                    kind="agent",
+                ),
+                "reader-token": Principal("reader", {"readonly": frozenset({"history:read"})}),
+            }
+        )
+        app = web.Application()
+        install_auth(app, authenticator, permission_store=store)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                assert (await client.get("/api/auth/authority")).status == 401
+                agent = {"Authorization": "Bearer agent-token"}
+                response = await client.get("/api/auth/authority", headers=agent)
+                assert response.status == 200
+                assert response.headers["Cache-Control"] == "no-store"
+                assert await response.json() == {
+                    "principalId": "worker",
+                    "local": False,
+                    "grants": {
+                        "writable": ["history:read", "jobs:cancel"],
+                        "readonly": ["history:read"],
+                    },
+                    "sessionId": None,
+                }
+                store.update("worker", {"execute": False})
+                denied = await client.get("/api/auth/authority", headers=agent)
+                assert (await denied.json())["grants"] == {
+                    "writable": ["history:read"],
+                    "readonly": ["history:read"],
+                }
+                reader = await client.get(
+                    "/api/auth/authority", headers={"Authorization": "Bearer reader-token"}
+                )
+                assert (await reader.json())["grants"] == {"readonly": ["history:read"]}
+        finally:
+            store.close()
+
+    run_scenario(scenario())
+
+
 def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
     tmp_path: Path,
 ) -> None:
