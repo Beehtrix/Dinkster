@@ -2372,6 +2372,48 @@
       "bodyLimit": null
     },
     {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/library/storage/clear",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "policy",
+      "method": "PUT",
+      "path": "/api/library/storage/policy",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/library/storage",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "bodyLimit": null
+    },
+    {
       "listener": "supervisor",
       "area": "supervisor",
       "name": "restartEngine",

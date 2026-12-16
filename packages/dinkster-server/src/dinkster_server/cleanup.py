@@ -30,7 +30,6 @@ from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_protocol import CacheStore
 from dinkster_values import MEBIBYTE, TypeRegistry
 
-from .auth import principal_for
 from .history import HistoryStore
 from .library import run_owned_thread
 
@@ -487,23 +486,3 @@ def _recover_publication(vault: AssetVault, scratch: Path, digest: str, size: in
                 raise AssetError("recoverable publication is truncated")
             writer.commit()
             inventory.adopted(digest, size)
-
-
-async def handle_cleanup_status(request: web.Request) -> web.Response:
-    from .library import LIBRARY_KEY
-
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup accounting requires an operator")
-    if request.query:
-        raise web.HTTPBadRequest(text="cleanup accounting accepts no filesystem targets")
-    library = request.app[LIBRARY_KEY]
-    status = inspect_engine_temporary(request.app)
-    status["lastPublicationRecovery"] = request.app.get(RECOVERY_KEY)
-    status["lastPolicyCollection"] = request.app[POLICY_KEY] or None
-    try:
-        status["limitBytes"] = await run_owned_thread(library.storage_policy.cleanup_limit)
-        status["policyAvailable"] = True
-    except (AssetError, sqlite3.Error, LibraryError):
-        status["limitBytes"] = None
-        status["policyAvailable"] = False
-    return web.json_response(status, headers={"Cache-Control": "no-store"})

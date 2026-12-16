@@ -118,6 +118,11 @@ def test_storage_routes_are_operator_only_and_reject_paths(tmp_path: Path) -> No
             assert (await client.get("/api/library/storage", headers=headers)).status == 403
             response = await client.post("/api/library/storage/clear", json={}, headers=headers)
             assert response.status == 403
+            assert await response.json() == {
+                "error": "operator-required",
+                "message": "A local operator is required.",
+            }
+            assert response.headers["Cache-Control"] == "no-store"
         finally:
             await client.close()
 
@@ -137,6 +142,19 @@ def test_storage_routes_reject_filesystem_targets(tmp_path: Path) -> None:
             assert (
                 await client.put("/api/library/storage/policy?path=/", json={"limitBytes": None})
             ).status == 400
+            for body in ({}, {"limitBytes": True}, {"limitBytes": 0}, {"limitBytes": 2**53}):
+                response = await client.put("/api/library/storage/policy", json=body)
+                assert response.status == 400
+                assert (await response.json())["error"] == "invalid-request"
+                assert response.headers["Cache-Control"] == "no-store"
+            for limit in (1, 2**53 - 1, None):
+                response = await client.put(
+                    "/api/library/storage/policy", json={"limitBytes": limit}
+                )
+                assert response.status == 200
+                assert await response.json() == {"limitBytes": limit, "collectionEnabled": False}
+                response = await client.get("/api/library/storage")
+                assert (await response.json())["limitBytes"] == limit
         finally:
             await client.close()
 

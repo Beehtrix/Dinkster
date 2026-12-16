@@ -2444,72 +2444,23 @@ async def handle_terminal_result(request: web.Request) -> web.Response:
     return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
-async def handle_cleanup_policy(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup policy requires an operator")
-    if request.query:
-        raise web.HTTPBadRequest(text="cleanup policy accepts no filesystem targets")
-    body = await json_body(request)
-    if set(body) != {"limitBytes"}:
-        raise web.HTTPBadRequest(text="cleanup policy requires only limitBytes")
-    limit = body["limitBytes"]
-    if limit is not None and (type(limit) is not int or not 0 < limit <= 2**53 - 1):
-        raise web.HTTPBadRequest(text="limitBytes must be a positive safe integer or null")
-    from dinkster_library import LibraryError
-
-    try:
-        await run_owned_thread(
-            lambda: request.app[LIBRARY_KEY].storage_policy.set_cleanup_limit(limit)
-        )
-    except LibraryError as exc:
-        if exc.code == "stale":
-            raise web.HTTPConflict(
-                text="cleanup policy changed; read it again before saving"
-            ) from None
-        raise web.HTTPServiceUnavailable(text="asset cleanup policy is unavailable") from None
-    except (AssetError, sqlite3.Error):
-        raise web.HTTPServiceUnavailable(text="asset cleanup policy is unavailable") from None
-    from .cleanup import POLICY_KEY, POLICY_WAKE_KEY
-
-    request.app[POLICY_KEY].clear()
-    request.app[POLICY_WAKE_KEY].set()
-    return web.json_response(
-        {"limitBytes": limit, "collectionEnabled": False}, headers={"Cache-Control": "no-store"}
-    )
-
-
-async def handle_cleanup_clear(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup requires an operator")
-    if request.query or await json_body(request):
-        raise web.HTTPBadRequest(text="asset cleanup accepts only an empty object")
-    from .cleanup import inspect_engine_temporary
-
-    result = inspect_engine_temporary(request.app, collect=True)
-    if result.get("reclaimedFiles"):
-        announce_asset_kinds(request.app, None)
-    return web.json_response(
-        result,
-        status=200 if result["collectionEnabled"] else 409,
-        headers={"Cache-Control": "no-store"},
-    )
-
-
 def add_library_routes(
     app: web.Application,
     library: ServerLibrary,
     *,
     trusted_origins: Callable[[], Sequence[str]] = lambda: (),
 ) -> None:
+    from dinkster_store.http_endpoints import install_routes
+
     from .cleanup import (
         POLICY_KEY,
         POLICY_WAKE_KEY,
         RECOVERY_KEY,
-        handle_cleanup_status,
         maintain_cleanup_policy,
         recover_produced_publications,
     )
     from .image_document import handle_dependencies, handle_image_document, handle_render
+    from .routes.storage_cleanup import routes as storage_cleanup_routes
 
     async def cleanup_policy(app: web.Application) -> AsyncIterator[None]:
         task = asyncio.create_task(maintain_cleanup_policy(app))
@@ -2561,9 +2512,7 @@ def add_library_routes(
         app.router.add_post("/api/assets/{digest}/sources", handle_asset_sources_add)
     app.router.add_post("/api/library", handle_library_create)
     app.router.add_get("/api/library", handle_library_list)
-    app.router.add_get("/api/library/storage", handle_cleanup_status)
-    app.router.add_put("/api/library/storage/policy", handle_cleanup_policy)
-    app.router.add_post("/api/library/storage/clear", handle_cleanup_clear)
+    install_routes(app, storage_cleanup_routes)
     app.router.add_get("/api/library/result-offers/{token}", handle_result_asset_offer)
     app.router.add_get("/api/library/terminal-results/{job_ref}", handle_terminal_result)
     app.router.add_get("/api/library/{record_id}", handle_library_get)
