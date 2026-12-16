@@ -19,6 +19,7 @@ from dinkster_server.auth import (
     add_principal_routes,
     install_auth,
 )
+from dinkster_store.http_endpoints import Routes, install_routes
 
 from tests.async_scenarios import run_scenario
 
@@ -365,20 +366,19 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
         authenticator = _authenticator(include_limited=True)
         store = PrincipalPermissionStore()
         app = web.Application()
-        install_auth(
-            app,
-            authenticator,
-            permission_store=store,
-            route_capabilities={("GET", "/api/events"): "jobs:read"},
-        )
+        install_auth(app, authenticator, permission_store=store)
 
-        async def websocket(request: web.Request) -> web.WebSocketResponse:
+        async def websocket(request: web.Request, **_: object) -> web.WebSocketResponse:
             response = web.WebSocketResponse()
             await response.prepare(request)
             await response.close()
             return response
 
-        app.router.add_get("/api/events", websocket)
+        probe = Routes("probe")
+        probe.get("/api/events", audience={"frontend"}, capability="jobs:read", socket_ticket=True)(
+            websocket
+        )
+        install_routes(app, probe)
         client = TestClient(TestServer(app))
         await client.start_server()
         agent_headers = {"Authorization": "Bearer agent-token"}

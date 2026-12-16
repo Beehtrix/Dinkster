@@ -34,6 +34,9 @@ Decoding rules, shared by path, query, and body:
 - A body larger than the route's limit, ``DEFAULT_BODY_LIMIT`` unless the
   route declares ``body_limit``, answers 413. The catalog records the limit
   as ``bodyLimit`` on every route that takes a body.
+- A WebSocket route that a browser opens with a single-use ticket in its
+  ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
+  ``socketTicket``, and only those routes redeem a ticket.
 
 Programmatic errors produced by the seam or raised by a handler have one shape::
 
@@ -156,6 +159,14 @@ class Endpoint:
     body_limit: BodyLimit
     handler: Handler
     operator: bool = False
+    socket_ticket: bool = False
+
+    def path_value(self, request: web.Request, field: str) -> str | None:
+        """The matched path value of the params model's ``field``, or None when
+        the route declares no such field."""
+        if self.params is None or field not in {f.name for f in _fields(self.params)}:
+            return None
+        return request.match_info[_wire(field)]
 
     def catalog_entry(self, listener: Listener) -> dict[str, object]:
         return {
@@ -168,6 +179,7 @@ class Endpoint:
             "audience": sorted(self.audience),
             "capability": self.capability,
             "operator": self.operator,
+            "socketTicket": self.socket_ticket,
             "bodyLimit": None if self.body is None else self.body_limit.size,
         }
 
@@ -182,6 +194,7 @@ class Routes:
     ``strict`` rejects undeclared fields and repeated scalar query fields.
     ``operator`` requires the engine's nondelegated human settings authority
     after capability checks and before decoding.
+    ``socket_ticket`` lets a GET WebSocket route authenticate with a ticket.
     ``body_limit`` replaces ``DEFAULT_BODY_LIMIT`` for one route: a larger
     body answers 413 with its code and a sentence naming the limit. The
     handler can still read the bytes the seam read, such as to forward them.
@@ -203,6 +216,7 @@ class Routes:
         audience: Iterable[Audience],
         capability: str | None,
         operator: bool = False,
+        socket_ticket: bool = False,
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
@@ -222,6 +236,8 @@ class Routes:
                 raise TypeError(f"{method} {path}: {method} routes take no body")
             if body_limit is not DEFAULT_BODY_LIMIT and body is None:
                 raise TypeError(f"{method} {path}: body_limit needs a body model")
+            if socket_ticket and method != "GET":
+                raise TypeError(f"{method} {path}: only a GET WebSocket route takes a ticket")
             for model in (params, query, body):
                 if model is not None:
                     _fields(model)
@@ -247,6 +263,7 @@ class Routes:
                 body_limit=body_limit,
                 handler=handler,
                 operator=operator,
+                socket_ticket=socket_ticket,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")

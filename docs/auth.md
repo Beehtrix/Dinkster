@@ -110,6 +110,9 @@ The server persists only credential hashes and delegation metadata in
 have no default expiry and survive restart; optional `expiresInSeconds` is
 independent of the minting JWT's expiry. Revocation is persisted. Unrevoked
 records are capped transactionally at 32 per owner and 4096 overall.
+A delegation minted with a `sessionId` reaches only routes whose declared path
+model carries that session (`sessionId`), plus `POST /api/auth/ws-ticket`;
+every other route answers 403 `{"error":"delegation-session-required"}`.
 
 Minting needs sign-in: without `--auth` or an identity service every local
 caller already has full access, so `POST /api/auth/delegations` returns 403
@@ -254,8 +257,10 @@ but no capability and returns:
 ```
 
 The opaque ticket is held only in process, expires against a monotonic clock,
-and is consumed at the first upgrade attempt. Only `/api/events` and
-`/api/sessions/{sessionId}/events` accept it as `?ticket=`. Unknown, expired, or
+and is consumed at the first upgrade attempt. Only WebSocket routes declared
+with `socket_ticket=True` accept it as `?ticket=`: `/api/events` and
+`/api/sessions/{sessionId}/events`, marked `"socketTicket": true` in the route
+catalog. Unknown, expired, or
 reused tickets receive the standard 401 before upgrade. Plain HTTP routes never
 accept tickets. Bearer header authentication remains supported for non-browser
 WebSocket clients. Long-lived Bearer credentials must never be placed in URLs;

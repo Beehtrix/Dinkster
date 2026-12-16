@@ -1,7 +1,7 @@
 import asyncio
 import sqlite3
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -26,6 +26,7 @@ from dinkster_server.auth import (
     principal_for,
     resolve_scope,
 )
+from dinkster_store.http_endpoints import Routes, install_routes
 from joserfc.jwk import OKPKey
 from test_token_authenticator import (
     AUDIENCE,
@@ -320,6 +321,63 @@ def test_owner_authority_follows_how_the_owner_signed_in(tmp_path: Path) -> None
         try:
             assert await agent_error(client, static["token"]) == "delegation-owner-unknown"
             assert await agent_error(client, signed_in["token"]) is None
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@dataclass(frozen=True)
+class _BoundSession:
+    session_id: str
+
+
+@dataclass(frozen=True)
+class _OtherName:
+    session: str
+
+
+def test_session_binding_and_socket_tickets_follow_the_declarations(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        owner = Principal("alice", {SCOPE: CAPABILITIES - {"principals:manage"}})
+        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        authenticator = StaticBearerAuthenticator({"alice-token": owner})
+        app = web.Application()
+        install_auth(app, authenticator, permission_store=permissions)
+        add_principal_routes(app, authenticator, permissions)
+        probe = Routes("probe")
+
+        async def answer(request: web.Request, **_: object) -> web.Response:
+            return web.json_response(principal_for(request).principal_id)
+
+        probe.get(
+            "/api/probe/{sessionId}", audience={"frontend"}, capability=None, params=_BoundSession
+        )(answer)
+        probe.get(
+            "/api/renamed/{session}", audience={"frontend"}, capability=None, params=_OtherName
+        )(answer)
+        probe.get("/api/plain-socket", audience={"frontend"}, capability=None)(answer)
+        install_routes(app, probe)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            human = {"Authorization": "Bearer alice-token"}
+            response = await client.post(
+                "/api/auth/delegations",
+                headers=human,
+                json={"scope": SCOPE, "displayName": "Bound", "sessionId": "s1"},
+            )
+            agent = {"Authorization": f"Bearer {(await response.json())['token']}"}
+            assert (await client.get("/api/probe/s1", headers=agent)).status == 200
+            for path in ("/api/probe/s2", "/api/renamed/s1"):
+                refused = await client.get(path, headers=agent)
+                assert refused.status == 403
+                assert await refused.json() == {"error": "delegation-session-required"}
+            ticket = await (await client.post("/api/auth/ws-ticket", headers=human)).json()
+            response = await client.get(
+                "/api/plain-socket?ticket=" + ticket["ticket"], headers={"Upgrade": "websocket"}
+            )
+            assert response.status == 401
         finally:
             await client.close()
 

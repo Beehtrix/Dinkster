@@ -36,6 +36,7 @@ from dinkster_server.auth import (
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
+from dinkster_store.http_endpoints import Routes, install_routes
 
 from dinkster.account import (
     AccountError,
@@ -1273,7 +1274,7 @@ async def _browser_account_native_flow(identity, tmp_path):
     async def who(request):
         return web.json_response({"principal": principal_for(request).principal_id})
 
-    async def events(request):
+    async def events(request, **_):
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         async for _ in socket:
@@ -1284,7 +1285,11 @@ async def _browser_account_native_flow(identity, tmp_path):
         return socket
 
     app.router.add_get("/who", who)
-    app.router.add_get("/api/events", events)
+    probe = Routes("probe")
+    probe.get("/api/events", audience={"frontend"}, capability="jobs:read", socket_ticket=True)(
+        events
+    )
+    install_routes(app, probe)
     async with TestClient(TestServer(app)) as client:
         out = await client.get("/api/account")
         assert await out.json() == {

@@ -894,6 +894,7 @@ async def get_snapshot(request: web.Request, *, params: SessionParams) -> web.Re
     audience={"frontend"},
     capability="sessions:read",
     params=SessionParams,
+    socket_ticket=True,
 )
 async def session_events(request: web.Request, *, params: SessionParams) -> web.WebSocketResponse:
     service = request.app[SESSIONS_KEY]

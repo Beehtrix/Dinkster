@@ -63,7 +63,13 @@ class EventsQuery:
     client_id: str | None = None
 
 
-@routes.get("/api/events", audience={"frontend"}, capability="jobs:read", query=EventsQuery)
+@routes.get(
+    "/api/events",
+    audience={"frontend"},
+    capability="jobs:read",
+    query=EventsQuery,
+    socket_ticket=True,
+)
 async def stream(request: web.Request, *, query: EventsQuery) -> web.WebSocketResponse:
     return await handle_events(request, query=query)
 

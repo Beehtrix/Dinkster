@@ -1051,6 +1051,15 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
+        endpoint = endpoint_for(request)
+        # Only a route declared to take a socket ticket redeems one.
+        ticket = (
+            request.query.get("ticket")
+            if endpoint is not None
+            and endpoint.socket_ticket
+            and request.headers.get("Upgrade", "").lower() == "websocket"
+            else None
+        )
         browser = request.app.get(BROWSER_AUTH_KEY)
         browser_principal = (
             browser.authenticate(request)
@@ -1058,11 +1067,8 @@ def install_auth(
             else None
         )
         if browser_principal is not None:
-            if (
-                request.headers.get("Upgrade", "").lower() == "websocket"
-                and "ticket" in request.query
-            ):
-                ticket_principal = request.app[WS_TICKETS_KEY].redeem(request.query["ticket"])
+            if ticket is not None:
+                ticket_principal = request.app[WS_TICKETS_KEY].redeem(ticket)
                 if ticket_principal is None or (
                     ticket_principal.principal_id != browser_principal.principal_id
                     or ticket_principal.browser_session_id != browser_principal.browser_session_id
@@ -1079,8 +1085,8 @@ def install_auth(
             local = LOCAL_PRINCIPAL
             if request.headers.get("X-Dinkster-Actor-Kind") == "agent":
                 local = replace(LOCAL_PRINCIPAL, kind="agent")
-            if request.headers.get("Upgrade", "").lower() == "websocket":
-                local = request.app[WS_TICKETS_KEY].redeem(request.query.get("ticket", "")) or local
+            if ticket is not None:
+                local = request.app[WS_TICKETS_KEY].redeem(ticket) or local
             request[PRINCIPAL_KEY] = local
             request[RAW_PRINCIPAL_KEY] = local
         elif request.path == "/api/health":
@@ -1093,18 +1099,8 @@ def install_auth(
                     principal = request.app[DELEGATIONS_KEY].authenticate(token)
                 if principal is None:
                     principal = await authenticator.authenticate(token)
-            is_ws_route = request.method == "GET" and canonical in (
-                "/api/events",
-                "/api/sessions/{sessionId}/events",
-            )
-            if (
-                principal is None
-                and is_ws_route
-                and request.headers.get("Upgrade", "").lower() == "websocket"
-            ):
-                ticket = request.query.get("ticket")
-                if ticket is not None:
-                    principal = request.app[WS_TICKETS_KEY].redeem(ticket)
+            if principal is None and ticket is not None:
+                principal = request.app[WS_TICKETS_KEY].redeem(ticket)
             if principal is None:
                 if canonical in federated_asset_paths:
                     return _federated_error(
@@ -1151,13 +1147,14 @@ def install_auth(
             if len(known) >= 4096 and raw.principal_id not in known:
                 known.pop(next(iter(known)))
             known[raw.principal_id] = raw
+        # A session-bound delegation reaches only routes whose path model
+        # declares the session it is bound to.
         if raw.session_id is not None and (
             request.path != "/api/auth/ws-ticket"
-            and request.match_info.get("sessionId") != raw.session_id
+            and (endpoint is None or endpoint.path_value(request, "session_id") != raw.session_id)
         ):
             return web.json_response({"error": "delegation-session-required"}, status=403)
 
-        endpoint = endpoint_for(request)
         capability = (
             (endpoint.capability if endpoint.capability is not None else _AUTHENTICATED)
             if endpoint is not None
