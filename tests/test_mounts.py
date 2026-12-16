@@ -21,6 +21,7 @@ from threading import Event
 from typing import cast
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_api.v1 import mount_roots_for_kind
 from dinkster_assets import (
@@ -67,6 +68,27 @@ from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
 
 STRING = TypeExpr.concrete("STRING")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux native watcher descriptors")
+def test_unused_mount_tables_do_not_hold_native_watchers() -> None:
+    def watchers() -> set[Path]:
+        result: set[Path] = set()
+        for descriptor in Path("/proc/self/fd").iterdir():
+            try:
+                if descriptor.readlink() == Path("anon_inode:inotify"):
+                    result.add(descriptor)
+            except FileNotFoundError:
+                pass
+        return result
+
+    before = watchers()
+    tables = [MountTable() for _ in range(8)]
+    try:
+        assert not watchers() - before
+    finally:
+        for table in tables:
+            table.close()
 
 
 def test_engine_relative_selection_keeps_exact_root_and_project_authority(tmp_path: Path) -> None:
@@ -936,6 +958,11 @@ def test_failed_folder_persistence_preserves_live_and_saved_settings(
 async def make_client(service: MountService) -> TestClient:
     app = create_app(make_engine, SCHEMAS)
     add_mount_routes(app, service)
+
+    async def close_service(app: web.Application) -> None:
+        await service.close()
+
+    app.on_cleanup.append(close_service)
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
@@ -3932,6 +3959,7 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
                 assert response.status == 500
                 assert await response.json() == {"error": "mount-resolution-failed"}
         finally:
+            await service.close()
             await client.close()
 
     run_scenario(scenario())

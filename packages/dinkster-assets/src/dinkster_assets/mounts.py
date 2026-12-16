@@ -687,8 +687,14 @@ class _DirectoryWatcher:
         self._lock = threading.Lock()
         self._fd: int | None = None
         self._libc: ctypes.CDLL | None = None
+        self._initialized = False
         self._wd_to_roots: dict[int, set[tuple[int, int]]] = {}
         self._root_to_wds: dict[tuple[int, int], set[int]] = {}
+
+    def _initialize_locked(self) -> None:
+        if self._initialized:
+            return
+        self._initialized = True
         if sys.platform == "linux":
             try:
                 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -708,10 +714,13 @@ class _DirectoryWatcher:
 
     @property
     def active(self) -> bool:
-        return self._fd is not None and self._libc is not None
+        with self._lock:
+            self._initialize_locked()
+            return self._fd is not None and self._libc is not None
 
     def watch_root(self, root_identity: tuple[int, int], dirs: Sequence[Path]) -> bool:
         with self._lock:
+            self._initialize_locked()
             if self._fd is None or self._libc is None:
                 return False
             if not dirs or len(dirs) > _MAX_WATCHES_PER_ROOT:
@@ -807,6 +816,7 @@ class _DirectoryWatcher:
 
     def close(self) -> None:
         with self._lock:
+            self._initialized = True
             fd = self._fd
             if fd is not None:
                 self._fd = None
