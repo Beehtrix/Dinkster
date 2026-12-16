@@ -18,9 +18,9 @@ Decoding rules, shared by path, query, and body:
   ``bool``, dataclasses, lists of these, or one of those ``| None``. ``JsonBody``
   fields carry domain-defined JSON values without imposing a schema. Query values are
   strings; a query bool is ``1``/``true`` or ``0``/``false``.
-- Unknown body and query fields are ignored, never rejected: peers and
-  clients on different versions talk to each other, and an added optional
-  field must not break an older server.
+- Unknown body and query fields are ignored by default so peers on different
+  versions can talk. A route with ``strict=True`` rejects undeclared fields
+  and repeated scalar query fields, including queries without a model.
 - Absent or null optional fields take their default. Domain rules belong in
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
 - Query ``list[str]`` fields preserve repeated values, including empty strings,
@@ -136,6 +136,7 @@ class Endpoint:
     query: type | None
     body: type | None
     body_optional: bool
+    strict: bool
     handler: Handler
 
     def catalog_entry(self, listener: Listener) -> dict[str, object]:
@@ -158,6 +159,7 @@ class Routes:
     further restrict ownership. ``error_headers`` preserves area privacy
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
+    ``strict`` rejects undeclared fields and repeated scalar query fields.
     """
 
     def __init__(self, area: str, *, error_headers: Mapping[str, str] | None = None) -> None:
@@ -179,6 +181,7 @@ class Routes:
         query: type | None = None,
         body: type | None = None,
         body_optional: bool = False,
+        strict: bool = False,
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
@@ -211,6 +214,7 @@ class Routes:
                 query=query,
                 body=body,
                 body_optional=body_optional,
+                strict=strict,
                 handler=handler,
             )
             if not endpoint.audience:
@@ -311,7 +315,11 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             if endpoint.params is not None:
                 arguments["params"] = _decode(endpoint.params, request.match_info, strings=True)
             if endpoint.query is not None:
-                arguments["query"] = _decode(endpoint.query, request.query, strings=True)
+                arguments["query"] = _decode(
+                    endpoint.query, request.query, strings=True, strict=endpoint.strict
+                )
+            elif endpoint.strict and request.query:
+                raise invalid_request("query fields are not accepted")
             if endpoint.body is not None:
                 raw = (
                     dict[str, object]()
@@ -323,7 +331,9 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
                 else:
                     if not isinstance(raw, dict):
                         raise invalid_request("request body must be an object")
-                    arguments["body"] = _decode(endpoint.body, cast(dict[str, object], raw))
+                    arguments["body"] = _decode(
+                        endpoint.body, cast(dict[str, object], raw), strict=endpoint.strict
+                    )
             return await endpoint.handler(request, **arguments)
         except EndpointError as error:
             response = error.response()
@@ -410,9 +420,15 @@ def _field_kind(hint: object, where: str) -> tuple[type, bool]:
     raise TypeError(f"{where}: unsupported field type {hint!r}")
 
 
-def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) -> object:
+def _decode(
+    model: type, raw: Mapping[str, object], *, strings: bool = False, strict: bool = False
+) -> object:
     hints = typing.get_type_hints(model)
     values: dict[str, object] = {}
+    if strict and not any(f.metadata.get("query_extra") for f in dataclasses.fields(model)):
+        unknown = set(raw) - {_wire(f.name) for f in dataclasses.fields(model)}
+        if unknown:
+            raise invalid_request(f"unknown field: {sorted(unknown)[0]}")
     for field in dataclasses.fields(model):
         if field.metadata.get("query_extra"):
             known = {
@@ -428,6 +444,14 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
         if field.metadata.get("required") and wire not in raw:
             raise invalid_request(f"'{wire}' is required")
         kind, optional = _field_kind(hints[field.name], field.name)
+        if (
+            strict
+            and strings
+            and isinstance(raw, MultiMapping)
+            and get_origin(kind) is not list
+            and len(raw.getall(wire, [])) > 1
+        ):
+            raise invalid_request(f"'{wire}' must not be repeated")
         value = raw.get(wire)
         if strings and isinstance(raw, MultiMapping) and get_origin(kind) is list:
             value = cast("MultiMapping[str]", raw).getall(wire, None)
@@ -445,26 +469,26 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
                 values[field.name] = None
                 continue
             raise invalid_request(f"'{wire}' is required")
-        values[field.name] = _value(kind, value, wire, strings=strings)
+        values[field.name] = _value(kind, value, wire, strings=strings, strict=strict)
     try:
         return model(**values)
     except ValueError as exc:
         raise invalid_request(str(exc)) from exc
 
 
-def _value(kind: type, value: object, wire: str, *, strings: bool) -> object:
+def _value(kind: type, value: object, wire: str, *, strings: bool, strict: bool) -> object:
     if kind is JsonBody:
         return JsonBody(value)
     if dataclasses.is_dataclass(kind):
         if not isinstance(value, dict):
             raise invalid_request(f"'{wire}' must be an object")
-        return _decode(kind, cast("dict[str, object]", value))
+        return _decode(kind, cast("dict[str, object]", value), strict=strict)
     if get_origin(kind) is list:
         if not isinstance(value, list):
             raise invalid_request(f"'{wire}' must be a list")
         element, _ = _field_kind(get_args(kind)[0], wire)
         return [
-            _value(element, item, f"{wire}[{index}]", strings=strings)
+            _value(element, item, f"{wire}[{index}]", strings=strings, strict=strict)
             for index, item in enumerate(cast("list[object]", value))
         ]
     if strings and isinstance(value, str):
