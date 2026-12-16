@@ -614,7 +614,8 @@ class BoundarySession:
         self._soft_handles = False
         self._handle_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
         self._handle_request_index = 0
-        self._pending_handle_releases: set[str] = set()
+        # One entry per released descriptor: descriptors can share a handle.
+        self._pending_handle_releases: list[str] = []
         self._handle_release_scheduled = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stage_event_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
@@ -1558,7 +1559,7 @@ class BoundarySession:
         def schedule() -> None:
             if not self._alive or self._instance_token != owner:
                 return
-            self._pending_handle_releases.add(handle_id)
+            self._pending_handle_releases.append(handle_id)
             if not self._handle_release_scheduled:
                 self._handle_release_scheduled = True
                 task = asyncio.create_task(self._flush_handle_releases())
@@ -1580,7 +1581,7 @@ class BoundarySession:
         if not self._pending_handle_releases or not self._alive:
             self._pending_handle_releases.clear()
             return
-        batch = sorted(self._pending_handle_releases)
+        batch = list(self._pending_handle_releases)
         self._pending_handle_releases.clear()
         with contextlib.suppress(Exception):
             await self.send({"type": "releaseHandles", "handleIds": batch}, [])

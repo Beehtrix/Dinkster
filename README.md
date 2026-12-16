@@ -128,10 +128,11 @@ on the contributor setup command.
   on other machines into the same surface, executing their node types
   remotely; see [docs/remote-workers.md](docs/remote-workers.md).
 
-  Execution results use layered memory and persistent disk caching by default
+  Execution results are cached in memory, shed by ComfyUI's available-RAM
+  rule. Pass `--execution-cache-mode layered` to add persistent disk caching
   under `<library-root>/execution-cache`, so persistable idempotent nodes can
-  hit after a server restart. Pass `--execution-cache-mode memory` to opt out;
-  cache budgets and paths are documented in [docs/serve-cli.md](docs/serve-cli.md).
+  hit after a server restart; cache thresholds, budgets and paths are
+  documented in [docs/serve-cli.md](docs/serve-cli.md).
 
   Memory budgets may be declared as repeatable command-line entries
   (`--memory-budget ram=24G --memory-budget vram:cuda:0=20G`) or persisted

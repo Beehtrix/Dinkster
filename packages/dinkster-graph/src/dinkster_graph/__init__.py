@@ -20,7 +20,7 @@ from .model import (
     snapshot_graph,
     top_level_node_id,
 )
-from .plan import GraphCycleError, dependency_map, plan
+from .plan import GraphCycleError, dependency_map, node_identities, plan
 from .residency import (
     BoundaryCrossing,
     ResidentRoute,
@@ -64,6 +64,7 @@ __all__ = [
     "TypedLiteral",
     "canonical_document_path",
     "dependency_map",
+    "node_identities",
     "elaborate_graph",
     "graph_from_wire",
     "graph_output_types",

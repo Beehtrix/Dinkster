@@ -27,7 +27,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetRef
 from dinkster_assets.scratch import claim_inactive_produced_job
-from dinkster_caches import LayeredCache, MemoryLRUCache
+from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import EngineEvent, ExecutionError, GraphValidationError
 from dinkster_graph import (
     Graph,
@@ -61,6 +61,7 @@ from dinkster_workers.doctor import prepare_catalog
 
 from dinkster.compose import (
     CompositionError,
+    ExecutionCacheMode,
     PackSpec,
     ServingComposer,
     compose_serving,
@@ -516,12 +517,12 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
         graph = Graph(nodes={"g": GraphNode("dev.image.gradient", {"width": 8, "height": 4})})
         cache_dir = tmp_path / "execution-cache"
 
-        async def compose():
+        async def compose(cache_mode: ExecutionCacheMode = "layered"):
             return await compose_serving(
                 [PackSpec(DEV_PACK_MANIFEST, trust_reserved=True)],
                 include_default_packs=False,
                 dev=True,
-                cache_mode="layered",
+                cache_mode=cache_mode,
                 cache_memory_entries=1,
                 cache_dir=cache_dir,
                 cache_disk_budget=1024**2,
@@ -552,6 +553,23 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
             assert memory_hit.detail["cacheLayer"] == "memory"
         finally:
             await restarted.close()
+
+        # Starting with the disk layer off removes what it held and keeps
+        # it empty.
+        disk_off = await compose("memory")
+        try:
+            engine = disk_off.make_engine(lambda _event: None)
+            disk = next(
+                layer
+                for layer in cast(LayeredCache, engine.cache).layers
+                if isinstance(layer, DiskCacheStore)
+            )
+            assert disk.used_bytes() == 0
+            assert (await engine.run(graph, ["g"])).executed == ("g",)
+            await disk_off.flush_caches()
+            assert disk.used_bytes() == 0
+        finally:
+            await disk_off.close()
 
     run_scenario(scenario())
 

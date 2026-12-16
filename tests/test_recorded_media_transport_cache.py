@@ -54,6 +54,7 @@ from dinkster_assets import AssetError, AssetRef, AssetVault
 from dinkster_caches import BudgetedDiskCAS, DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
+from dinkster_memory import PressureSignal
 from dinkster_protocol import CacheKey, Invocation
 from dinkster_schema import elaborate, schema_from_wire, schema_to_wire
 from dinkster_values import EncodedPayload, TypeRegistry, Value, register_core_types
@@ -421,11 +422,11 @@ def test_memory_cache_deduplicates_shared_source_ram_and_tracks_asset_refs(
         assert fp < 2 * source_bytes  # Never 8 * source_bytes!
 
         # Evicting 7 of 8 frees only recipe overhead; source stays resident until the 8th leaves.
-        for i in range(7):
-            await cache._evict(CacheKey(f"k{i}"))
+        for _ in range(7):
+            await cache.shed(PressureSignal("ram", 1))
         assert cache.footprint("ram") == source_bytes + derived[7].recipe_ram_bytes()
 
-        await cache._evict(CacheKey("k7"))
+        await cache.shed(PressureSignal("ram", 1))
         assert cache.footprint("ram") == 0
 
     run_scenario(scenario_in_mem())

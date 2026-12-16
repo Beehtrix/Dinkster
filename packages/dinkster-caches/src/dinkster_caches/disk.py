@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 import errno
 import json
+import logging
 import os
 import threading
 import time
@@ -63,9 +64,8 @@ from dinkster_values import (
     value_resource_ids,
 )
 
-from .cas import DiskCAS
+from .cas import DiskCAS, StagedBlob
 from .wire import (
-    EncodedEntry,
     encode_entry,
     entry_from_wire_sync,
     entry_to_wire,
@@ -74,6 +74,7 @@ from .wire import (
 )
 
 DEFAULT_DISK_CACHE_BYTES = 10 * GIBIBYTE
+_log = logging.getLogger("dinkster.caches.disk")
 DEFAULT_MAX_BYTES = DEFAULT_DISK_CACHE_BYTES
 
 _ROOT_LOCKS_GUARD = threading.Lock()
@@ -120,6 +121,13 @@ def _exclusive_file_lock(path: Path) -> Generator[None, None, None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def clear_disk_cache(store: DiskCacheStore) -> None:
+    """Remove everything ``store`` holds and log how much that was."""
+    removed = store.used_bytes()
+    store.clear()
+    _log.info("removed %d bytes of execution cache from %s", removed, store.root)
+
+
 class DiskCacheStore:
     cache_layer = "disk"
 
@@ -141,6 +149,9 @@ class DiskCacheStore:
         self._lock_path = root / ".lock"
         self._pending_writes: dict[CacheKey, object] = {}
         self._invalidate_asset_references: Callable[[], None] | None = None
+        # Bytes on disk as of the last write or removal; every write trims
+        # and every removal collects blobs, and both measure the directory.
+        self._used = 0
         self.hits = 0
         self.misses = 0
         self._with_lock(self._recover)
@@ -159,6 +170,18 @@ class DiskCacheStore:
     @property
     def max_bytes(self) -> int:
         return self._max_bytes
+
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change the budget; a lower budget evicts down to it at once."""
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
+        self._max_bytes = max_bytes
+        self._with_lock(self._trim)
+
+    def used_bytes(self) -> int:
+        """Bytes the store's entries and payloads occupied after its last
+        write or removal."""
+        return self._used
 
     def _entry_path(self, key: CacheKey) -> Path:
         return self._entries_dir / (stable_hash([key.encode("utf-8")]) + ".json")
@@ -210,14 +233,29 @@ class DiskCacheStore:
         encoded = encode_entry(outputs, self._registry, resident)
         if encoded is None:
             return  # structurally unpersistable (stubs / no bytes); not an error
-        self._with_lock(self._put_pending, key, encoded, token)
+        # Payload bytes are written before taking the store lock, so lookups
+        # and other publications wait only for the renames and the manifest.
+        staged: list[StagedBlob] = []
 
-    def _put_pending(self, key: CacheKey, encoded: EncodedEntry, token: object) -> None:
+        def stage(data: bytes) -> str:
+            staged.append(blob := self._cas.stage(data))
+            return blob.digest
+
+        try:
+            manifest = entry_to_wire(key, encoded, stage)
+            self._with_lock(self._put_pending, key, manifest, staged, token)
+        finally:
+            for blob in staged:
+                blob.discard()
+
+    def _put_pending(
+        self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob], token: object
+    ) -> None:
         # This store's invalidation can precede a queued writer taking the lock.
         if self._pending_writes.get(key) is token:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
-            self._put(key, encoded)
+            self._put(key, manifest, staged)
 
     # -- invalidation (ReleaseGuard contract) -----------------------------
 
@@ -305,9 +343,11 @@ class DiskCacheStore:
             os.utime(path)  # LRU clock
         return entry
 
-    def _put(self, key: CacheKey, encoded: EncodedEntry) -> None:
+    def _put(self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob]) -> None:
         try:
-            self._write_entry(key, encoded)
+            for blob in staged:
+                self._cas.publish(blob)
+            self._write_entry(key, manifest)
         except BaseException:
             self._gc_blobs()
             raise
@@ -337,8 +377,7 @@ class DiskCacheStore:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
 
-    def _write_entry(self, key: CacheKey, encoded: EncodedEntry) -> None:
-        manifest = entry_to_wire(key, encoded, self._cas.put)
+    def _write_entry(self, key: CacheKey, manifest: dict[str, Any]) -> None:
         path = self._entry_path(key)
         tmp = self._entries_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
         try:
@@ -354,7 +393,7 @@ class DiskCacheStore:
     def _trim(self) -> None:
         """Evict LRU manifests until under budget, then GC orphaned blobs in O(M + B)."""
         manifests = self._manifests()
-        total = self._disk_usage(manifests)
+        total = self._used = self._disk_usage(manifests)
         if total <= self._max_bytes:
             return
         manifest_info: list[tuple[float, int, Path, tuple[str, ...]]] = []
@@ -395,9 +434,7 @@ class DiskCacheStore:
             blob_sizes[digest] = size
             cas_bytes += size
 
-        total = manifest_bytes + cas_bytes
-        if total <= self._max_bytes:
-            return
+        total = self._used = manifest_bytes + cas_bytes
         manifest_info.sort(key=lambda item: item[0])
         for _mtime, entry_size, path, digests in manifest_info:
             if total <= self._max_bytes:
@@ -412,6 +449,7 @@ class DiskCacheStore:
                     total -= blob_sizes.pop(digest, 0)
                 else:
                     refcounts[digest] = remaining
+        self._used = total
 
     def _recover(self) -> None:
         """Remove interrupted publications and enforce the current budget."""
@@ -448,3 +486,4 @@ class DiskCacheStore:
         for digest in self._cas.digests():
             if digest not in referenced:
                 self._cas.delete(digest)
+        self._used = self._disk_usage(self._manifests())

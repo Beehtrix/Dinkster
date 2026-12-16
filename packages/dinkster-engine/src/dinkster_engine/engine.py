@@ -51,6 +51,7 @@ from dinkster_graph import (
     graph_output_types,
     has_errors,
     migrate_node_replacements,
+    node_identities,
     region_interface,
     snapshot_graph,
     top_level_node_id,
@@ -69,6 +70,7 @@ from dinkster_protocol import (
     AttentionRouteToken,
     BlockedOutput,
     CachedResult,
+    CacheKey,
     CacheStore,
     CurrentOutputRef,
     ErrorHint,
@@ -737,6 +739,7 @@ class Engine:
         ] = {}
         self._run_expansion_origins: dict[str, dict[str, tuple[str, str]]] = {}
         self._run_top_targets: dict[str, frozenset[str]] = {}
+        self._run_cache_use: dict[str, Callable[[str, CacheKey], None]] = {}
         self._compiling_run_ids: set[str] = set()
 
     def announce_schemas(self, schemas: Mapping[str, NodeSchema]) -> None:
@@ -2279,6 +2282,8 @@ class Engine:
             and not schema.execution_context
             and (not lazy_consumer or schema.idempotent)
         )
+        if use_cache and (note_use := self._run_cache_use.get(run_id)) is not None:
+            note_use(label, key)
 
         while use_cache and (inflight := self._inflight.get(key)) is not None:
             try:
@@ -4315,6 +4320,25 @@ class Engine:
         try:
             if runtime.run_context is not None:
                 run_context.enter_context(runtime.run_context(run_id))
+            # This run's nodes' results are shed after idle ones from now on.
+            run_scope = getattr(self._cache, "run_scope", None)
+            if callable(run_scope):
+                identities = node_identities(graph)
+                note = run_context.enter_context(
+                    cast(
+                        "AbstractContextManager[Callable[[str, CacheKey], None]]",
+                        run_scope(identities.values()),
+                    )
+                )
+                origins = self._run_expansion_origins[run_id]
+
+                def note_use(label: str, key: CacheKey) -> None:
+                    # Region iterations and expansion children count as the
+                    # document node they come from.
+                    node_id = top_level_node_id(origins.get(label, ("", label))[1])
+                    note(identities.get(node_id, node_id), key)
+
+                self._run_cache_use[run_id] = note_use
             # One elaboration pass per run (hazard H10): the SAME effective map
             # feeds validation, cache keys, and invocations, so what validation
             # approved is exactly what executes - no re-elaboration anywhere.
@@ -4535,6 +4559,7 @@ class Engine:
             self._run_network_problems.pop(run_id, None)
             self._run_expansion_origins.pop(run_id, None)
             self._run_top_targets.pop(run_id, None)
+            self._run_cache_use.pop(run_id, None)
             _execution_runtime.reset(runtime_token)
             try:
                 try:

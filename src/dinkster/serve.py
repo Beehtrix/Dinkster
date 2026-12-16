@@ -72,7 +72,7 @@ from dinkster_assets import (
 )
 from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_assets.resolution import ResolutionStore
-from dinkster_caches import DEFAULT_DISK_CACHE_BYTES, BudgetedDiskCAS
+from dinkster_caches import BudgetedDiskCAS
 from dinkster_engine import Engine
 from dinkster_inference_wire import (
     OpenAICompatibility,
@@ -100,6 +100,7 @@ from dinkster_schema import (
 )
 from dinkster_security.host import SecurityHost
 from dinkster_server import (
+    SETTING_DEFAULTS,
     SETTINGS_CATEGORIES,
     STATE_KEY,
     AuthError,
@@ -120,6 +121,7 @@ from dinkster_server import (
     load_authenticator,
     load_settings,
     principal_for,
+    ram_headroom,
     resolve_scope,
     validate_comfy_args,
     write_node_table_record,
@@ -156,6 +158,7 @@ from .benchmark import (
 )
 from .compose import (
     CompositionError,
+    ExecutionCacheMode,
     PackDelta,
     PackSpec,
     RemoveResult,
@@ -1291,8 +1294,9 @@ def main(argv: list[str] | None = None) -> None:
         "--execution-cache-mode",
         choices=("memory", "layered"),
         default=None,
-        help="execution result cache: memory only, or memory in front of persistent disk "
-        "(default: layered when a cache directory is available, else memory)",
+        help="execution result cache: memory only, or memory in front of persistent disk; "
+        "starting with memory removes what the cache directory held "
+        "(default: the persisted setting, else memory)",
     )
     parser.add_argument(
         "--execution-cache-memory-entries",
@@ -1310,10 +1314,33 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--execution-cache-disk-budget",
         type=parse_positive_size,
-        default=DEFAULT_DISK_CACHE_BYTES,
+        default=None,
         metavar="BYTES",
         help="maximum persistent execution cache bytes, with an optional binary suffix "
-        "(default: 10G)",
+        "(default: the persisted setting, else 10G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-headroom",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="available RAM below which cached results a running job uses are shed, then "
+        "other memory (default: a tenth of RAM, 2G to 10G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-inactive-headroom",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="available RAM below which cached results no running job uses are shed "
+        "(default: all of RAM up to 128G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-cap",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="maximum RAM the execution cache keeps results in (default: no cap)",
     )
     parser.add_argument(
         "--resolver-region",
@@ -1625,6 +1652,17 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(exc)) from exc
 
 
+def _setting_with_flags(
+    persisted: Mapping[str, object], category: str, flags: Mapping[str, object | None]
+) -> tuple[dict[str, object], SettingsSource]:
+    """A field-object setting: its persisted or default fields, then the flags given."""
+    value = dict(cast("Mapping[str, object]", persisted.get(category, SETTING_DEFAULTS[category])))
+    given = {name: flag for name, flag in flags.items() if flag is not None}
+    value.update(given)
+    source: SettingsSource = "cli" if given else "persisted" if category in persisted else "default"
+    return value, source
+
+
 def _serve(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -1854,12 +1892,6 @@ def _serve(
         if args.library_root
         else None
     )
-    cache_mode = args.execution_cache_mode or ("layered" if cache_dir is not None else "memory")
-    if cache_mode == "layered" and cache_dir is None:
-        parser.error(
-            "--execution-cache-mode layered requires --execution-cache-dir "
-            "when --library-root is disabled"
-        )
     try:
         persisted_settings = (
             load_settings(library_helper, environment=environment)
@@ -1964,6 +1996,32 @@ def _serve(
         )
         dtype_policy_source = "cli"
 
+    cache_ram, cache_ram_source = _setting_with_flags(
+        persisted_settings,
+        "execution-cache-ram",
+        {
+            "activeHeadroomBytes": args.execution_cache_ram_headroom,
+            "inactiveHeadroomBytes": args.execution_cache_ram_inactive_headroom,
+            "capBytes": args.execution_cache_ram_cap,
+        },
+    )
+    cache_disk, cache_disk_source = _setting_with_flags(
+        persisted_settings,
+        "execution-cache-disk",
+        {
+            "enabled": None
+            if args.execution_cache_mode is None
+            else args.execution_cache_mode == "layered",
+            "budgetBytes": args.execution_cache_disk_budget,
+        },
+    )
+    cache_mode: ExecutionCacheMode = "layered" if cache_disk["enabled"] else "memory"
+    if cache_mode == "layered" and cache_dir is None:
+        parser.error(
+            "the execution cache disk layer requires --execution-cache-dir "
+            "when --library-root is disabled"
+        )
+
     reserve_vram = cast("int", persisted_settings.get("memory-headroom", 256 * MEBIBYTE))
     reserve_source: SettingsSource = (
         "persisted" if "memory-headroom" in persisted_settings else "default"
@@ -2041,6 +2099,8 @@ def _serve(
             "worker-comfy-args": comfy_args,
             "jobs": {"maxRunningJobs": max_running_jobs},
             "logging": {"level": log_level, "overrides": effective_overrides},
+            "execution-cache-ram": cache_ram,
+            "execution-cache-disk": cache_disk,
         },
         {
             "memory-budgets": memory_source,
@@ -2051,6 +2111,8 @@ def _serve(
             "worker-comfy-args": comfy_args_source,
             "jobs": jobs_source,
             "logging": logging_source,
+            "execution-cache-ram": cache_ram_source,
+            "execution-cache-disk": cache_disk_source,
         },
         granted=granted_settings,
         path=library_helper if library_helper is not None else settings_path,
@@ -2422,6 +2484,7 @@ def _serve(
             memory_budgets,
             telemetry=reported.probe,
             telemetry_devices=reported.devices,
+            ram_headroom=ram_headroom(cache_ram),
         )
         selected_upload_staging = upload_staging_root
         vault: AssetVault | None = None
@@ -2569,8 +2632,9 @@ def _serve(
             on_schema_reload=request_schema_reload,
             cache_mode=cache_mode,
             cache_memory_entries=args.execution_cache_memory_entries,
+            cache_memory_bytes=cast("int | None", cache_ram["capBytes"]),
             cache_dir=cache_dir,
-            cache_disk_budget=args.execution_cache_disk_budget,
+            cache_disk_budget=cast(int, cache_disk["budgetBytes"]),
             composition_mode="development" if development else "production",
         )
         specs[:resolved_default_pack_count] = list(

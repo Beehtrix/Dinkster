@@ -50,6 +50,7 @@ from dinkster_library.produced_scratch import (
     ProducedScratchLease,
     claim_inactive_produced_scratch,
 )
+from dinkster_memory import PressureSignal
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import Invocation
 from dinkster_schema import (
@@ -91,7 +92,7 @@ from dinkster_workers import (
     InProcessWorker,
     IsolatedWorker,
 )
-from dinkster_workers.boundary import ValueCodec
+from dinkster_workers.boundary import ValueCodec, WorkerHandleStore
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -519,7 +520,22 @@ class MeanImage(Node):
         arr = np.asarray(image, dtype=np.float32)
         return cls.outputs(mean=float(arr.mean()))
 
-NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
+class ForwardImage(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="testiso.forward_image",
+            body=(
+                Input("image", TypeExpr.concrete(ISO_IMAGE)),
+                Output("image", TypeExpr.concrete(ISO_IMAGE)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, image: object) -> Mapping[str, object]:
+        return cls.outputs(image=image)
+
+NODES = [MakeLargeImage, InvertLargeImage, MeanImage, ForwardImage]
 """
 
 
@@ -786,6 +802,69 @@ def test_a_worker_keeps_every_value_the_cache_still_holds(tmp_path: Path) -> Non
             await worker.close()
 
     run_scenario(scenario())
+
+
+def test_a_value_passed_through_unchanged_is_held_and_charged_once(tmp_path: Path) -> None:
+    """A node that returns its input hands back the stored value's handle: the
+    cache charges the value once, and dropping one holder keeps it for the other."""
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
+
+    async def scenario() -> None:
+        diagnostics: list[BoundaryDiagnostic] = []
+        registry = iso_registry()
+        worker = IsolatedWorker(manifest, registry, on_diagnostic=diagnostics.append)
+        await worker.start()
+        try:
+            memory = MemoryLRUCache()
+            engine = Engine(
+                schemas=dict(worker.schemas), registry=registry, worker=worker, cache=memory
+            )
+
+            def graph(fill: float) -> Graph:
+                return Graph(
+                    nodes={
+                        "make": GraphNode("testiso.make_image", {"fill": fill}),
+                        "forward": GraphNode(
+                            "testiso.forward_image", {"image": Link("make", "image")}
+                        ),
+                        "mean": GraphNode(
+                            "testiso.mean_image", {"image": Link("forward", "image")}
+                        ),
+                    }
+                )
+
+            await engine.run(graph(0.25), ["mean"])
+            made = next(d for d in diagnostics if d.node_id == "make").outputs[0]
+            assert made.transport == "handle"
+            assert memory.footprint("ram") == made.size_bytes
+            # The producer's entry goes first; the forwarded entry still holds the bytes.
+            assert await memory.shed(PressureSignal("ram", 1)) == 0
+            forwarded = next(
+                entry["image"] for entry in memory._entries.values() if "image" in entry
+            )
+            gc.collect()
+            # A round trip to the worker after the producer's handle was released.
+            await engine.run(graph(0.5), ["mean"])
+            await cast(EncodedPayload, forwarded.payload).materialize_async()
+            assert float(np.asarray(forwarded.resolve()).mean()) == pytest.approx(0.25)
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
+
+
+def test_worker_handles_never_alias_distinct_values_that_share_a_fingerprint() -> None:
+    """A type may fingerprint a value's recipe rather than its bytes: two
+    different arrays under one fingerprint keep their own handles, and only
+    a view of a stored array shares its handle."""
+    store = WorkerHandleStore()
+    zeros, ones = np.zeros(4), np.ones(4)
+    first = store.put("t", "recipe", zeros, 32)
+    second = store.put("t", "recipe", ones, 32)
+    assert first != second
+    assert store.put("t", "recipe", ones[:], 32) == second
+    assert store.get(first).obj is zeros and store.get(second).obj is ones
+    assert store.retained_bytes == 64
 
 
 def test_a_finished_job_reads_a_worker_held_final_output_through_the_cache(

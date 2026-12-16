@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Literal, cast
 
 from aiohttp import web
+from dinkster_caches import DEFAULT_DISK_CACHE_BYTES
 from dinkster_library import LibraryClient
-from dinkster_memory import MemoryGovernor, parse_size
+from dinkster_memory import MemoryGovernor, RamHeadroom, parse_size
 from dinkster_schema import (
     LOG_LEVEL_ENV,
     LOG_OVERRIDES_ENV,
@@ -31,12 +32,16 @@ SETTINGS_CATEGORIES = (
     "worker-comfy-args",
     "jobs",
     "logging",
+    "execution-cache-ram",
+    "execution-cache-disk",
 )
 _CATEGORY_SET = frozenset(SETTINGS_CATEGORIES)
 _SETTING_FIELDS = {
     "dtype-policy": {"diffusion", "textEncoder", "vae"},
     "jobs": {"maxRunningJobs"},
     "logging": {"level", "overrides"},
+    "execution-cache-ram": {"activeHeadroomBytes", "inactiveHeadroomBytes", "capBytes"},
+    "execution-cache-disk": {"enabled", "budgetBytes"},
 }
 SETTING_DEFAULTS: dict[str, object] = {
     "memory-budgets": {},
@@ -47,6 +52,13 @@ SETTING_DEFAULTS: dict[str, object] = {
     "worker-comfy-args": (),
     "jobs": {"maxRunningJobs": 1},
     "logging": {"level": "info", "overrides": {}},
+    # None: the host default (RamHeadroom) for headroom, no cap for the cache.
+    "execution-cache-ram": {
+        "activeHeadroomBytes": None,
+        "inactiveHeadroomBytes": None,
+        "capBytes": None,
+    },
+    "execution-cache-disk": {"enabled": False, "budgetBytes": DEFAULT_DISK_CACHE_BYTES},
 }
 _MUTABILITY = {
     "memory-budgets": "live",
@@ -57,6 +69,8 @@ _MUTABILITY = {
     "worker-comfy-args": "on-worker-restart",
     "jobs": "live",
     "logging": "live",
+    "execution-cache-ram": "live",
+    "execution-cache-disk": "live",
 }
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
 _DTYPE_MODES = frozenset({"auto", "float16", "bfloat16", "float32"})
@@ -251,6 +265,35 @@ def _logging(value: object) -> dict[str, object]:
     return {"level": level.strip().lower(), "overrides": overrides}
 
 
+def _execution_cache_ram(value: object) -> dict[str, int | None]:
+    body = _object(value, "execution-cache-ram")
+    _exact_keys(body, _SETTING_FIELDS["execution-cache-ram"], "execution-cache-ram")
+    return {
+        name: None if raw is None else _size(raw, f"execution-cache-ram.{name}")
+        for name, raw in body.items()
+    }
+
+
+def _execution_cache_disk(value: object) -> dict[str, object]:
+    body = _object(value, "execution-cache-disk")
+    _exact_keys(body, _SETTING_FIELDS["execution-cache-disk"], "execution-cache-disk")
+    budget = _size(body["budgetBytes"], "execution-cache-disk.budgetBytes")
+    if budget < 1:
+        raise SettingsError("execution-cache-disk.budgetBytes must be >= 1")
+    return {
+        "enabled": _boolean(body["enabled"], "execution-cache-disk.enabled"),
+        "budgetBytes": budget,
+    }
+
+
+def ram_headroom(value: Mapping[str, object]) -> RamHeadroom:
+    """The governor's RAM thresholds for an execution-cache-ram setting."""
+    return RamHeadroom(
+        active_bytes=cast("int | None", value["activeHeadroomBytes"]),
+        inactive_bytes=cast("int | None", value["inactiveHeadroomBytes"]),
+    )
+
+
 def normalize_setting(category: str, value: object) -> object:
     if category == "memory-budgets":
         return _memory_budgets(value)
@@ -268,6 +311,10 @@ def normalize_setting(category: str, value: object) -> object:
         return _jobs(value)
     if category == "logging":
         return _logging(value)
+    if category == "execution-cache-ram":
+        return _execution_cache_ram(value)
+    if category == "execution-cache-disk":
+        return _execution_cache_disk(value)
     raise SettingsError(f"unknown settings category: {category!r}")
 
 
@@ -441,6 +488,7 @@ class RuntimeSettings:
         self._governor: MemoryGovernor | None = None
         self._queue: JobQueue | None = None
         self._memory_headroom_changed: Callable[[int], None] | None = None
+        self._execution_cache_changed: Callable[[str, dict[str, object]], None] | None = None
 
     def _read_shared(self) -> None:
         assert self._helper is not None
@@ -503,6 +551,14 @@ class RuntimeSettings:
         return cast("dict[str, int]", deepcopy(self._values["memory-budgets"]))
 
     @property
+    def execution_cache_ram(self) -> dict[str, int | None]:
+        return cast("dict[str, int | None]", deepcopy(self._values["execution-cache-ram"]))
+
+    @property
+    def execution_cache_disk(self) -> dict[str, object]:
+        return cast("dict[str, object]", deepcopy(self._values["execution-cache-disk"]))
+
+    @property
     def worker_comfy_args(self) -> tuple[str, ...]:
         return cast("tuple[str, ...]", self._values["worker-comfy-args"]) + comfy_dtype_args(
             self.dtype_policy
@@ -518,10 +574,14 @@ class RuntimeSettings:
         queue: JobQueue,
         *,
         memory_headroom_changed: Callable[[int], None] | None = None,
+        execution_cache_changed: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
+        """``execution_cache_changed`` applies an execution-cache-ram or
+        execution-cache-disk value to the engine's cache and relieves memory."""
         self._governor = governor
         self._queue = queue
         self._memory_headroom_changed = memory_headroom_changed
+        self._execution_cache_changed = execution_cache_changed
 
     def section(self, category: str) -> dict[str, object]:
         if category not in _CATEGORY_SET:
@@ -659,9 +719,17 @@ class RuntimeSettings:
             else:
                 os.environ.pop(LOG_OVERRIDES_ENV, None)
 
+        elif category == "execution-cache-ram" and self._governor is not None:
+            self._governor.set_ram_headroom(ram_headroom(cast("dict[str, object]", value)))
+
         self._values[category] = value
         if category == "memory-headroom" and self._memory_headroom_changed is not None:
             self._memory_headroom_changed(cast("int", value))
+        if (
+            category in ("execution-cache-ram", "execution-cache-disk")
+            and self._execution_cache_changed is not None
+        ):
+            self._execution_cache_changed(category, cast("dict[str, object]", value))
 
     def _write(self, values: Mapping[str, object]) -> None:
         assert self._path is not None

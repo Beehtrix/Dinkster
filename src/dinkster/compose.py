@@ -79,6 +79,7 @@ from dinkster_caches import (
     DiskCacheStore,
     LayeredCache,
     MemoryLRUCache,
+    clear_disk_cache,
 )
 from dinkster_engine import (
     Engine,
@@ -1378,7 +1379,9 @@ class Composition:
     _owner_alive: Callable[[str], bool]
     _pin_execution: Callable[[], ExecutionRuntime]
     cache_mode: ExecutionCacheMode = "memory"
+    """"layered" starts with the disk layer on; any cache directory gives one."""
     cache_memory_entries: int = 1024
+    cache_memory_bytes: int | None = None
     cache_dir: Path | None = None
     cache_disk_budget: int = DEFAULT_DISK_CACHE_BYTES
     generation: CompositionGeneration = field(
@@ -1415,18 +1418,15 @@ class Composition:
 
     def make_engine(self, on_event: EventListener) -> Engine:
         runtime = self._pin_execution()
-        memory = MemoryLRUCache(self.cache_memory_entries)
+        memory = MemoryLRUCache(self.cache_memory_entries, max_bytes=self.cache_memory_bytes)
         cache: MemoryLRUCache | LayeredCache = memory
-        if self.cache_mode == "layered":
-            assert self.cache_dir is not None
-            cache = LayeredCache(
-                memory,
-                DiskCacheStore(
-                    self.cache_dir,
-                    self._registry,
-                    max_bytes=self.cache_disk_budget,
-                ),
-            )
+        if self.cache_dir is not None:
+            # The disk layer is there to turn on at runtime; while it is off,
+            # nothing earlier engines left in it may be served or kept.
+            disk = DiskCacheStore(self.cache_dir, self._registry, max_bytes=self.cache_disk_budget)
+            if self.cache_mode != "layered":
+                clear_disk_cache(disk)
+            cache = LayeredCache(memory, disk, disk_enabled=self.cache_mode == "layered")
         pins = self._resource_pins
         for pool in (default_pool(), *self._registry.resident_tables):
             if isinstance(pool, ResidentPool):
@@ -2289,6 +2289,7 @@ class ServingComposer:
         on_schema_reload: Callable[[str], None] | None = None,
         cache_mode: ExecutionCacheMode = "memory",
         cache_memory_entries: int = 1024,
+        cache_memory_bytes: int | None = None,
         cache_dir: Path | str | None = None,
         cache_disk_budget: int = DEFAULT_DISK_CACHE_BYTES,
         composition_mode: PackCompositionMode = "development",
@@ -2413,6 +2414,7 @@ class ServingComposer:
             raise ValueError("layered execution cache requires cache_dir")
         self._cache_mode: ExecutionCacheMode = cache_mode
         self._cache_memory_entries = cache_memory_entries
+        self._cache_memory_bytes = cache_memory_bytes
         self._cache_dir = Path(os.path.abspath(str(cache_dir))) if cache_dir is not None else None
         self._cache_disk_budget = cache_disk_budget
         self._private_staging = _private_staging
@@ -2512,6 +2514,7 @@ class ServingComposer:
             _pin_execution=self._runtime_seat.pin,
             cache_mode=self._cache_mode,
             cache_memory_entries=self._cache_memory_entries,
+            cache_memory_bytes=self._cache_memory_bytes,
             cache_dir=self._cache_dir,
             cache_disk_budget=self._cache_disk_budget,
             generation=CompositionGeneration.of(composition_mode, []),
@@ -2566,6 +2569,7 @@ class ServingComposer:
             on_schema_reload=self._on_schema_reload,
             cache_mode=self._cache_mode,
             cache_memory_entries=self._cache_memory_entries,
+            cache_memory_bytes=self._cache_memory_bytes,
             cache_dir=self._cache_dir,
             cache_disk_budget=self._cache_disk_budget,
             composition_mode=selected_mode,

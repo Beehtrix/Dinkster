@@ -636,9 +636,14 @@
   governed shedding, admission waiting, and item details with Aimdo model-weight
   page residency when the active Aimdo build exposes it. The execution cache
   is a governed consumer named `execution-cache`: a reservation that does not
-  fit, RAM pressure and `POST /cache/trim` evict its least recently used
-  results before worker consumers release anything, and a configured disk cache
-  receives each evicted result first.
+  fit and `POST /cache/trim` evict its least recently used results before
+  worker consumers release anything, and an enabled disk layer receives each
+  evicted result first without holding up the run. RAM follows ComfyUI's
+  active and inactive available-RAM thresholds, checked after each node and
+  before RAM reservations; see `execution-cache-ram` in
+  [settings](../settings-api.md). `GET /memory/status` reports the cache's RAM,
+  cap, and disk state and usage under `executionCache`, and the thresholds with the
+  current reading under `ramHeadroom`, on every governed host.
 - Routes listed in the engine route catalog
   (`dinkster_protocol/http_routes.json`, with each route's audience and
   capability) answer every error as `{"error": code, "message": sentence}`;

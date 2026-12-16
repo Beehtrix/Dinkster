@@ -31,7 +31,13 @@ from dinkster_assets import (
     parse_resolver_index,
 )
 from dinkster_assets import resolver_subscription as resolver_transport
-from dinkster_server import RuntimeSettings, ServerLibrary, create_app
+from dinkster_server import (
+    SETTING_DEFAULTS,
+    SETTINGS_CATEGORIES,
+    RuntimeSettings,
+    ServerLibrary,
+    create_app,
+)
 from test_server import SCHEMAS, make_engine
 
 from dinkster.guess_api import add_guess_routes
@@ -55,20 +61,10 @@ def resolver_settings() -> RuntimeSettings:
             "worker-comfy-args": (),
             "jobs": {"maxRunningJobs": 1},
             "logging": {"level": "info", "overrides": {}},
+            "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+            "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
         },
-        {
-            category: "default"
-            for category in (
-                "memory-budgets",
-                "memory-headroom",
-                "aimdo-policy",
-                "dtype-policy",
-                "fp8-matmul",
-                "worker-comfy-args",
-                "jobs",
-                "logging",
-            )
-        },
+        {category: "default" for category in SETTINGS_CATEGORIES},
         features={"resolver": {"enabled": True}},
     )
 

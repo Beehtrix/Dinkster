@@ -243,6 +243,7 @@ from dinkster_assets import (
 from dinkster_assets.acquisition_plan import AcquisitionSource
 from dinkster_assets.resolution import ResolutionStore
 from dinkster_assets.value import value_asset_references
+from dinkster_caches import DiskCacheStore, LayeredCache, clear_disk_cache
 from dinkster_engine import (
     CompiledGraph,
     Engine,
@@ -413,7 +414,7 @@ from .secrets import (
     SecretWorker,
     add_secret_routes,
 )
-from .settings import SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
+from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TrainingSessionStore, add_training_routes
 
 _log = core_logger("server")
@@ -1343,7 +1344,11 @@ class ServerState:
         # The execution cache is a governed consumer: memory pressure evicts
         # its oldest results before worker resource pools give anything up.
         if governor is not None and isinstance(self.engine.cache, Shedder):
-            governor.register_shedder(self.engine.cache, name=EXECUTION_CACHE_CONSUMER)
+            governor.register_shedder(
+                self.engine.cache, name=EXECUTION_CACHE_CONSUMER, results=True
+            )
+        # One RAM relief at a time runs beside the jobs; see on_engine_event.
+        self.ram_relief: asyncio.Task[None] | None = None
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -1381,6 +1386,8 @@ class ServerState:
                 "worker-comfy-args": (),
                 "jobs": {"maxRunningJobs": max_running_jobs},
                 "logging": {"level": "info", "overrides": {}},
+                "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+                "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
             },
             {category: "default" for category in SETTINGS_CATEGORIES},
         )
@@ -1388,6 +1395,7 @@ class ServerState:
             self.governor,
             self.queue,
             memory_headroom_changed=memory_headroom_changed,
+            execution_cache_changed=self._execution_cache_changed,
         )
         self._node_states: dict[str, dict[str, str]] = {}  # run_id -> node -> state
         self._job_events: dict[str, _JobReplay] = {}
@@ -2182,7 +2190,56 @@ class ServerState:
             _, evicted = self._rendition_cache.popitem(last=False)
             self._rendition_cache_bytes -= len(evicted.data)
 
+    def _execution_cache_changed(self, category: str, value: Mapping[str, object]) -> None:
+        self.relieve_ram(self._apply_execution_cache(category, value))
+
+    async def _apply_execution_cache(self, category: str, value: Mapping[str, object]) -> None:
+        cache = self.engine.cache
+        if category == "execution-cache-ram":
+            set_max_bytes = getattr(cache, "set_max_bytes", None)
+            if callable(set_max_bytes):
+                await cast("Awaitable[None]", set_max_bytes(value["capBytes"]))
+            return
+        enabled = cast(bool, value["enabled"])
+        if not isinstance(cache, LayeredCache):
+            if enabled:
+                _log.warning("the execution cache has no directory, so its disk layer stays off")
+            return
+        cache.set_disk_enabled(enabled)
+        for disk in cache.layers:
+            if isinstance(disk, DiskCacheStore):
+                await asyncio.to_thread(disk.set_max_bytes, cast(int, value["budgetBytes"]))
+                if not enabled:
+                    await asyncio.to_thread(clear_disk_cache, disk)
+
+    def relieve_ram(self, first: Awaitable[None] | None = None) -> None:
+        """Shed memory down to the RAM thresholds beside the running jobs,
+        after ``first``. A relief already pending stands in for a node's."""
+        pending = self.ram_relief
+        if first is None and (
+            self.governor is None or (pending is not None and not pending.done())
+        ):
+            return
+        governor = self.governor
+
+        async def relieve() -> None:
+            if pending is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await pending
+            if first is not None:
+                try:
+                    await first
+                except Exception:  # noqa: BLE001 - the setting is recorded; relief still runs
+                    _log.warning("could not apply an execution cache setting", exc_info=True)
+            if governor is not None:
+                await governor.relieve_ram()
+
+        self.ram_relief = asyncio.get_running_loop().create_task(relieve())
+
     def on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
+        if event.kind in ("node_finished", "node_cached"):
+            # ComfyUI's RAM check after each node, without holding the run.
+            self.relieve_ram()
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
             data = event.detail.get("data")
             if isinstance(data, Mapping) and not self.progress_throttle.admit(
@@ -4733,6 +4790,8 @@ def memory_status_payload(state: ServerState) -> dict[str, object]:
         # runs ungoverned - honest, not a placeholder.
         "memoryGovernor": governor_status,
         "acceleratorPolicy": _accelerator_policy_payload(state, governor_status),
+        "ramHeadroom": _ram_headroom_payload(state.governor),
+        "executionCache": _execution_cache_payload(state),
         # Live cross-instance leases, TTLs included: a peer reading
         # status sees exactly what is pinned and for how long.
         "leases": (
@@ -4740,6 +4799,37 @@ def memory_status_payload(state: ServerState) -> dict[str, object]:
             if state.leases is not None
             else None
         ),
+    }
+
+
+def _ram_headroom_payload(governor: MemoryGovernor | None) -> dict[str, int] | None:
+    """The RAM thresholds the governor sheds to, and the reading they apply to."""
+    if governor is None:
+        return None
+    try:
+        active, inactive, snapshot = governor.ram_thresholds()
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    return {
+        "activeBytes": active,
+        "inactiveBytes": inactive,
+        "availableBytes": snapshot.effective_available_bytes,
+        "totalBytes": snapshot.effective_total_bytes,
+    }
+
+
+def _execution_cache_payload(state: ServerState) -> dict[str, object]:
+    """The execution cache's RAM and disk, measured from the cache itself."""
+    cache = state.engine.cache
+    disks = [layer for layer in getattr(cache, "layers", ()) if isinstance(layer, DiskCacheStore)]
+    return {
+        "ramBytes": cache.footprint("ram") if isinstance(cache, Shedder) else 0,
+        "capBytes": state.settings.execution_cache_ram["capBytes"],
+        "disk": {
+            "enabled": isinstance(cache, LayeredCache) and cache.disk_enabled and bool(disks),
+            "budgetBytes": disks[0].max_bytes if disks else None,
+            "usedBytes": disks[0].used_bytes() if disks else None,
+        },
     }
 
 
@@ -5637,6 +5727,10 @@ def create_app(
         await asyncio.to_thread(permission_store.close)
         if state.leases is not None:
             await state.leases.close()
+        if state.ram_relief is not None:
+            state.ram_relief.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await state.ram_relief
         if governor is not None and isinstance(state.engine.cache, Shedder):
             governor.unregister_shedder(state.engine.cache)
         state.hub.close()

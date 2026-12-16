@@ -67,6 +67,7 @@ from .redaction import PathRedactor
 from .secrets import SecretWorker
 from .serve import RunningServer, start_server
 from .settings import (
+    SETTING_DEFAULTS,
     SETTINGS_CATEGORIES,
     ComfyArgumentError,
     RuntimeSettings,
@@ -75,6 +76,7 @@ from .settings import (
     comfy_cpu_args,
     comfy_dtype_args,
     load_settings,
+    ram_headroom,
     validate_comfy_args,
 )
 from .training_sessions import (
@@ -104,6 +106,7 @@ __all__ = [
     "NWPath",
     "NWPathReader",
     "SCHEMA_VERSION",
+    "SETTING_DEFAULTS",
     "SETTINGS_CATEGORIES",
     "STATE_KEY",
     "TERMINAL_STATES",
@@ -179,6 +182,7 @@ __all__ = [
     "engine_event_to_wire",
     "job_to_wire",
     "load_settings",
+    "ram_headroom",
     "load_authenticator",
     "principal_for",
     "resolve_scope",

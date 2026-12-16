@@ -781,12 +781,14 @@ vault or another engine's staging.
 
 ### --execution-cache-mode, --execution-cache-memory-entries, --execution-cache-dir, --execution-cache-disk-budget
 
-The standard server defaults to `--execution-cache-mode layered` when a
-persistent directory is available. The memory LRU fronts a disk store at
-`<library-root>/execution-cache`; a disk hit is promoted so the next lookup in
-the process is a memory hit. Pass `--execution-cache-mode memory` to keep the
-process-local behavior. With `--library-root ''`, the default is memory unless
-`--execution-cache-dir PATH` supplies an independent persistent root.
+The execution cache keeps results in memory only by default. Pass
+`--execution-cache-mode layered`, or turn on the `execution-cache-disk`
+setting, to put a disk store at `<library-root>/execution-cache` (or
+`--execution-cache-dir PATH`) behind the memory LRU; a disk hit is promoted so
+the next lookup in the process is a memory hit. The disk layer needs a
+directory, so with `--library-root ''` it also needs `--execution-cache-dir`.
+Starting with the disk layer off, or turning it off, removes what the
+directory held and logs how many bytes that was.
 
 `--execution-cache-memory-entries N` bounds the memory layer by entry count
 (default `1024`). `--execution-cache-disk-budget BYTES` bounds manifests plus
@@ -798,6 +800,23 @@ without persistable bytes remain memory-only.
 
 `node_cached` event details and benchmark occurrence records include
 `cacheLayer: "memory"` or `cacheLayer: "disk"` for layered-cache hits.
+
+### --execution-cache-ram-headroom, --execution-cache-ram-inactive-headroom, --execution-cache-ram-cap
+
+RAM follows ComfyUI's rule. After each node and before a RAM reservation is
+granted, the memory governor compares the host's effective available RAM
+(cgroup limits included) with two thresholds. Below
+`--execution-cache-ram-inactive-headroom` (default: all of RAM, at most
+`128G`), cached results no running job uses are shed, oldest first. Below
+`--execution-cache-ram-headroom` (default: a tenth of RAM, from `2G` to
+`10G`), results running jobs use are shed too, those of 512 MiB or more first,
+then other consumers such as idle models. A job uses the results of every
+node in its workflow from the moment it starts: each node claims the results
+it produced when it last ran, so a job that is cancelled, fails, or runs part
+of the workflow keeps what the next full run reuses. The last finished job's
+results stay in use until another job finishes.
+`--execution-cache-ram-cap BYTES` optionally limits the RAM cached results may
+cost (default: no cap). All three are the live `execution-cache-ram` setting.
 
 ### --resolver-region
 
@@ -850,8 +869,8 @@ writable.
 
 Grant runtime mutation for one category. The v1 categories are
 `memory-budgets`, `memory-headroom`, `aimdo-policy`, `dtype-policy`,
-`fp8-matmul`, `worker-comfy-args`, `jobs`, and `logging`. Repeat the
-flag to grant a union:
+`fp8-matmul`, `worker-comfy-args`, `jobs`, `logging`, `execution-cache-ram`,
+and `execution-cache-disk`. Repeat the flag to grant a union:
 
 ```
 --allow-settings-changes=memory-budgets --allow-settings-changes=jobs

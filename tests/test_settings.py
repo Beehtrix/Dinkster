@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Mapping
@@ -10,16 +11,24 @@ from typing import cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
+from dinkster_engine import Engine, EventListener
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_memory import MemoryGovernor
+from dinkster_schema import build_node_types
 from dinkster_server import (
+    SETTING_DEFAULTS,
+    STATE_KEY,
     Principal,
     RuntimeSettings,
     SettingsError,
     create_app,
     load_settings,
 )
-from test_server import SCHEMAS, StubAuthenticator, make_engine
+from dinkster_values import TypeRegistry, register_core_types
+from dinkster_workers import InProcessWorker
+from test_cache_budget import entry
+from test_server import NODES, SCHEMAS, StubAuthenticator, make_engine
 
 from tests.async_scenarios import run_scenario
 
@@ -46,6 +55,8 @@ def settings(
             "worker-comfy-args": (),
             "jobs": {"maxRunningJobs": 1},
             "logging": {"level": "info", "overrides": {}},
+            "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+            "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
         },
         {
             "memory-budgets": "config",
@@ -56,6 +67,8 @@ def settings(
             "worker-comfy-args": "default",
             "jobs": "default",
             "logging": "default",
+            "execution-cache-ram": "default",
+            "execution-cache-disk": "default",
         },
         granted=granted,
         path=path,
@@ -444,6 +457,14 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
             {"level": "debug", "overrides": {"dinkster.server": "warning"}},
             {"level": "loud", "overrides": {}},
         ),
+        "execution-cache-ram": (
+            {"activeHeadroomBytes": "2G", "inactiveHeadroomBytes": None, "capBytes": "1G"},
+            {"activeHeadroomBytes": -1, "inactiveHeadroomBytes": None, "capBytes": None},
+        ),
+        "execution-cache-disk": (
+            {"enabled": False, "budgetBytes": "1G"},
+            {"enabled": "yes", "budgetBytes": "1G"},
+        ),
     }
 
     async def scenario() -> None:
@@ -493,6 +514,74 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
             assert governor.status()["ram"]["budgetBytes"] == 2048
         finally:
             await allowed.close()
+
+    run_scenario(scenario())
+
+
+def test_execution_cache_settings_apply_live_without_a_restart(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        memory = MemoryLRUCache()
+        disk = DiskCacheStore(tmp_path / "cache", registry)
+        cache = LayeredCache(memory, disk)
+
+        def engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        granted = frozenset({"execution-cache-ram", "execution-cache-disk"})
+        app = create_app(engine, SCHEMAS, settings=settings(granted=granted))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await cache.put("old", entry(40, text="old"))
+            await cache.put("new", entry(30, text="new"))
+            await cache.flush()
+            on_disk = sum(
+                f.stat().st_size
+                for f in (tmp_path / "cache").rglob("*")
+                if f.is_file() and f.name != ".lock"
+            )
+            assert memory.footprint("ram") == 70 and on_disk > 0
+            status = await (await client.get("/memory/status")).json()
+            assert status["executionCache"]["disk"]["usedBytes"] == on_disk
+
+            # A lower cap evicts down to it at once.
+            response = await client.put(
+                "/api/settings/execution-cache-ram",
+                json={"activeHeadroomBytes": None, "inactiveHeadroomBytes": None, "capBytes": 30},
+            )
+            assert response.status == 200
+            await cast("asyncio.Task[None]", app[STATE_KEY].ram_relief)
+            assert memory.footprint("ram") == 30
+            assert await memory.get("old") is None
+
+            # Off, the disk layer is emptied and nothing more reaches it.
+            response = await client.put(
+                "/api/settings/execution-cache-disk",
+                json={"enabled": False, "budgetBytes": "1G"},
+            )
+            assert response.status == 200
+            await cast("asyncio.Task[None]", app[STATE_KEY].ram_relief)
+            assert disk.used_bytes() == 0
+            assert await cache.get("old") is None
+            await cache.put("later", entry(30, text="later"))
+            await cache.flush()
+            assert disk.used_bytes() == 0
+            status = await (await client.get("/memory/status")).json()
+            assert status["executionCache"]["disk"] == {
+                "enabled": False,
+                "budgetBytes": 1024**3,
+                "usedBytes": 0,
+            }
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 

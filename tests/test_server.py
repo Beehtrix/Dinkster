@@ -31,7 +31,9 @@ from dinkster_memory import (
     MemoryGovernor,
     PageMap,
     PressureSignal,
+    RamHeadroom,
     Shedder,
+    SystemMemorySnapshot,
 )
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
@@ -3226,7 +3228,8 @@ def test_governed_server_sheds_its_execution_cache_under_memory_pressure() -> No
                 on_event=on_event,
             )
 
-        governor = MemoryGovernor({"ram": 100})
+        # No RAM thresholds, so only the budget asks for memory.
+        governor = MemoryGovernor({"ram": 100}, ram_headroom=RamHeadroom(0, 0))
         client = TestClient(TestServer(create_app(governed_engine, SCHEMAS, governor=governor)))
         await client.start_server()
         try:
@@ -3241,6 +3244,68 @@ def test_governed_server_sheds_its_execution_cache_under_memory_pressure() -> No
         finally:
             await client.close()
         assert governor.status()["ram"]["consumers"] == {}
+
+    run_scenario(scenario())
+
+
+GIB = 1024**3
+
+
+def ram_reading(total: int, available: int) -> SystemMemorySnapshot:
+    return SystemMemorySnapshot(total, available, total, available, ("test",))
+
+
+def test_server_sheds_idle_results_after_a_node_and_reports_cache_ram() -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register("test.blob", meta=lambda obj: {COST_META_KEY: {"ram": obj}})
+        cache = MemoryLRUCache()
+
+        def governed_engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        available = 8 * GIB
+        # No budgets and no worker telemetry: nothing else reports RAM.
+        governor = MemoryGovernor(
+            system_memory=lambda: ram_reading(16 * GIB, available),
+            ram_headroom=RamHeadroom(GIB, 4 * GIB),
+        )
+        app = create_app(governed_engine, SCHEMAS, governor=governor)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await cache.put("idle", {"out": registry.wrap("test.blob", 40)})
+            status = await (await client.get("/memory/status")).json()
+            assert status["memoryGovernor"]["ram"]["consumers"] == {"execution-cache": 40}
+            assert status["executionCache"] == {
+                "ramBytes": 40,
+                "capBytes": None,
+                "disk": {"enabled": False, "budgetBytes": None, "usedBytes": None},
+            }
+            assert status["ramHeadroom"] == {
+                "activeBytes": GIB,
+                "inactiveBytes": 4 * GIB,
+                "availableBytes": 8 * GIB,
+                "totalBytes": 16 * GIB,
+            }
+
+            # Under the inactive threshold, a finished node is enough: no
+            # reservation asks for memory.
+            available = 3 * GIB
+            await finish_job(client, echo_graph(), ["s"])
+            relief = app[STATE_KEY].ram_relief
+            assert relief is not None
+            await relief
+            assert cache.footprint("ram") == 0
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 

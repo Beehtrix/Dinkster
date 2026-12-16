@@ -3602,7 +3602,7 @@ async def serve_connection(
                 if handle_store is not None and isinstance(raw_ids, list):
                     for raw_id in cast("list[object]", raw_ids):
                         if isinstance(raw_id, str):
-                            handle_store.release(raw_id)
+                            handle_store.release(raw_id, codec)
             elif kind == "materializeHandle":
                 mat_task = asyncio.create_task(run_materialize_handle(header))
                 shed_tasks.add(mat_task)

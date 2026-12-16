@@ -8,10 +8,12 @@ from .accelerator import (
 from .budgets import BudgetsError, load_budgets, parse_budgets, parse_size
 from .details import ConsumerItem, DetailedConsumer, PageMap
 from .governor import (
+    LARGE_RESULT_BYTES,
     BudgetExceeded,
     MeasuredMemory,
     MemoryGovernor,
     PressureSignal,
+    RamHeadroom,
     Reservation,
     ReservationTimeout,
     Shedder,
@@ -46,6 +48,8 @@ from .tenants import (
 )
 
 __all__ = [
+    "LARGE_RESULT_BYTES",
+    "RamHeadroom",
     "AcceleratorMemoryPolicy",
     "AcceleratorMemoryPolicyError",
     "BudgetExceeded",
