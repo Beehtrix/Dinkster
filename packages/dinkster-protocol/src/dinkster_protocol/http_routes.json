@@ -631,6 +631,301 @@
     },
     {
       "listener": "engine",
+      "area": "models",
+      "name": "cancelDownload",
+      "method": "DELETE",
+      "path": "/api/models/downloads/{jobId}",
+      "params": [
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "cancelProviderSignIn",
+      "method": "DELETE",
+      "path": "/api/models/providers/huggingface/sign-in/{flowId}",
+      "params": [
+        "flowId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "clearProviderCredentials",
+      "method": "DELETE",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "downloadJob",
+      "method": "GET",
+      "path": "/api/models/downloads/{jobId}",
+      "params": [
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "downloads",
+      "method": "GET",
+      "path": "/api/models/downloads",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "hideModel",
+      "method": "PUT",
+      "path": "/api/models/hidden/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "inspectLocation",
+      "method": "POST",
+      "path": "/api/models/inspect",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "licenses",
+      "method": "GET",
+      "path": "/api/models/licenses",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "locationChildren",
+      "method": "GET",
+      "path": "/api/models/locations/{location}/children",
+      "params": [
+        "location"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "modelPresence",
+      "method": "POST",
+      "path": "/api/models/presence",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "planDownload",
+      "method": "POST",
+      "path": "/api/models/downloads/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "pollProviderSignIn",
+      "method": "POST",
+      "path": "/api/models/providers/huggingface/sign-in/{flowId}",
+      "params": [
+        "flowId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "projectLocation",
+      "method": "PUT",
+      "path": "/api/models/locations/{location}/projects/{project}",
+      "params": [
+        "location",
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "providerCallback",
+      "method": "GET",
+      "path": "/oauth/callback/huggingface",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "providerCredentials",
+      "method": "GET",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "reviewLicenses",
+      "method": "POST",
+      "path": "/api/models/licenses/review",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveLicenses",
+      "method": "PUT",
+      "path": "/api/models/licenses",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveProviderCredentials",
+      "method": "PUT",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveSettings",
+      "method": "PUT",
+      "path": "/api/models/settings",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/models/settings",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "startDownload",
+      "method": "POST",
+      "path": "/api/models/downloads/start",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "startProviderSignIn",
+      "method": "POST",
+      "path": "/api/models/providers/huggingface/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "unhideModel",
+      "method": "DELETE",
+      "path": "/api/models/hidden/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "answerSecurity",
       "method": "POST",

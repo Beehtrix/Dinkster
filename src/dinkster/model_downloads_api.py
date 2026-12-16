@@ -24,6 +24,18 @@ from dinkster_assets.mounts import MountsError
 from dinkster_server import STATE_KEY
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.lookups import announce_asset_kinds
+from dinkster_server.routes.models import (
+    MODEL_DOWNLOAD_KEY,
+    ModelCredentialBody,
+    ModelDownloadControls,
+    ModelDownloadParams,
+    ModelDownloadPlanBody,
+    ModelDownloadStartBody,
+    ModelReviewBody,
+    ModelScopeQuery,
+    download_routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_downloads import ModelDownloads, ModelDownloadSpaceError
@@ -141,33 +153,33 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not raw["name"]:
             raise ValueError()
 
-    async def handle_credentials(request: web.Request) -> web.Response:
-        authority(
-            request,
-            "assets:read" if request.method == "GET" else "settings:write",
-            request.query.get("scope"),
-        )
+    async def handle_credentials(request: web.Request, query: ModelScopeQuery) -> web.Response:
+        authority(request, "assets:read", query.scope)
         try:
-            if request.method == "GET":
-                configured = await asyncio.to_thread(downloads.credentials.token)
-                return web.json_response(
-                    {"provider": "huggingface", "configured": configured is not None},
-                    headers={"Cache-Control": "no-store"},
-                )
-            token: str | None = None
-            if request.method == "PUT":
-                raw: object = await request.json()
-                if not isinstance(raw, dict) or set(raw) != {"token"}:
-                    raise ValueError()
-                candidate = raw["token"]
-                if (
-                    not isinstance(candidate, str)
-                    or not candidate
-                    or len(candidate) > 8192
-                    or any(not 33 <= ord(character) <= 126 for character in candidate)
-                ):
-                    raise ValueError()
-                token = candidate
+            configured = await asyncio.to_thread(downloads.credentials.token)
+        except ProviderCredentialsExpired:
+            return web.json_response(
+                {"provider": "huggingface", "configured": False, "expired": True},
+                headers={"Cache-Control": "no-store"},
+            )
+        except (AssetError, ProviderCredentialsError, OSError, HTTPException):
+            raise EndpointError(
+                409, "provider-credentials-unavailable", "Provider credentials are unavailable."
+            ) from None
+        except ValueError:
+            raise EndpointError(
+                400, "invalid-provider-credential", "The provider credential is invalid."
+            ) from None
+        return web.json_response(
+            {"provider": "huggingface", "configured": configured is not None},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def update_credentials(
+        request: web.Request, query: ModelScopeQuery, token: str | None
+    ) -> web.Response:
+        authority(request, "settings:write", query.scope)
+        try:
             async with credential_updates:
                 if token is not None:
                     await asyncio.to_thread(validate_token, token)
@@ -192,21 +204,25 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 headers={"Cache-Control": "no-store"},
             )
         except ModelAccessDenied:
-            return web.json_response(
-                {"error": "credential-invalid"}, status=401, headers={"Cache-Control": "no-store"}
-            )
+            raise EndpointError(
+                401, "credential-invalid", "The provider did not accept this credential."
+            ) from None
         except (AssetError, ProviderCredentialsError, OSError, HTTPException):
-            return web.json_response(
-                {"error": "provider-credentials-unavailable"},
-                status=409,
-                headers={"Cache-Control": "no-store"},
-            )
+            raise EndpointError(
+                409, "provider-credentials-unavailable", "Provider credentials are unavailable."
+            ) from None
         except ValueError:
-            return web.json_response(
-                {"error": "invalid-provider-credential"},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
+            raise EndpointError(
+                400, "invalid-provider-credential", "The provider credential is invalid."
+            ) from None
+
+    async def save_credentials(
+        request: web.Request, query: ModelScopeQuery, body: ModelCredentialBody
+    ) -> web.Response:
+        return await update_credentials(request, query, body.token)
+
+    async def clear_credentials(request: web.Request, query: ModelScopeQuery) -> web.Response:
+        return await update_credentials(request, query, None)
 
     def access_requirement(error: ModelAccessDenied) -> dict[str, object]:
         if error.provider == "civitai":
@@ -231,9 +247,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
     def authority(request: web.Request, capability: str, scope: object) -> tuple[str, str]:
         principal = principal_for(request)
         if not principal.is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"operator-required"}', content_type="application/json"
-            )
+            raise EndpointError(403, "operator-required", "A local operator is required.")
         return principal.principal_id, resolve_scope(principal, capability, scope)
 
     def local_status(
@@ -357,46 +371,20 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             and not any(ord(char) < 32 or ord(char) == 127 or char in "/\\" for char in name)
         )
 
-    async def handle_presence(request: web.Request) -> web.Response:
+    async def handle_presence(request: web.Request, body: ModelReviewBody) -> web.Response:
         """Report whether model names bind for a project, without planning or network."""
         try:
-            raw: object = await request.json()
-            if not isinstance(raw, dict) or set(cast("dict[str, object]", raw)) != {
-                "models",
-                "project",
-                "scope",
-            }:
-                raise ValueError("expected models, project and scope")
-            body = cast("dict[str, object]", raw)
-            project, models = body["project"], body["models"]
-            if not isinstance(project, str) or not isinstance(models, list):
-                raise ValueError("expected a project and a list of models")
-            entries = cast("list[object]", models)
-            if not 0 < len(entries) <= 256:
-                raise ValueError("expected 1 to 256 models")
+            project = body.project
             wanted: list[tuple[str, str]] = []
-            for entry in entries:
-                if not isinstance(entry, dict) or set(cast("dict[str, object]", entry)) != {
-                    "name",
-                    "kind",
-                }:
-                    raise ValueError("each model is a name and a kind")
-                model = cast("dict[str, object]", entry)
-                name, kind = model["name"], model["kind"]
-                if (
-                    not isinstance(name, str)
-                    or not name
-                    or len(name) > 4096
-                    or not isinstance(kind, str)
-                    or not kind.startswith("model/")
-                    or not is_asset_kind(kind)
-                ):
+            for model in body.models:
+                name, kind = model.name, model.kind
+                if not name or len(name) > 4096 or not is_asset_kind(kind):
                     raise ValueError("expected a model name and supported kind")
                 wanted.append((name, kind))
             ProjectFolders.validate_project(project)
-            authority(request, "assets:read", body["scope"])
+            authority(request, "assets:read", body.scope)
         except (ValueError, MountsError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            raise EndpointError(400, "invalid-request", str(exc)) from exc
 
         def read() -> list[dict[str, object]]:
             result: list[dict[str, object]] = []
@@ -419,46 +407,24 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         try:
             models_wire = await asyncio.to_thread(read)
         except (AssetError, OSError):
-            return web.json_response(
-                {"error": "model-folders-unavailable"},
-                status=409,
-                headers={"Cache-Control": "no-store"},
-            )
+            raise EndpointError(
+                409, "model-folders-unavailable", "Model folders are unavailable."
+            ) from None
         return web.json_response({"models": models_wire}, headers={"Cache-Control": "no-store"})
 
-    async def handle_plan(request: web.Request) -> web.Response:
+    async def handle_plan(request: web.Request, body: ModelDownloadPlanBody) -> web.Response:
         if not principal_for(request).is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"operator-required"}', content_type="application/json"
-            )
+            raise EndpointError(403, "operator-required", "A local operator is required.")
         try:
-            raw: object = await request.json()
-            if not isinstance(raw, dict):
-                raise ValueError("expected name, kind, project and scope")
-            body = cast("dict[str, object]", raw)
-            required = {"name", "kind", "project", "scope"}
-            if not required <= set(body) or set(body) - required - {"source", "asset", "location"}:
-                raise ValueError(
-                    "expected name, kind, project, scope and optional source, asset or location"
-                )
-            name, kind, project = body["name"], body["kind"], body["project"]
-            if (
-                not isinstance(name, str)
-                or not plannable(name)
-                or not isinstance(kind, str)
-                or not kind.startswith("model/")
-                or not is_asset_kind(kind)
-                or not isinstance(project, str)
-            ):
+            name, kind, project = body.name, body.kind, body.project
+            if not plannable(name) or not kind.startswith("model/") or not is_asset_kind(kind):
                 raise ValueError("expected a bare model name, supported kind and project")
-            location = body.get("location")
-            if "location" in body and (
-                not isinstance(location, str) or not location or len(location) > 255
-            ):
+            location = body.location
+            if location is not None and (not location or len(location) > 255):
                 raise ValueError("expected a model location identifier")
             asset = None
-            if "asset" in body:
-                wire = body["asset"]
+            if body.asset is not None:
+                wire = body.asset.value
                 if not isinstance(wire, dict):
                     raise ValueError("expected an exact asset reference")
                 try:
@@ -467,9 +433,9 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     raise ValueError("expected an exact asset reference") from exc
                 if asset.name != name:
                     raise ValueError("asset name must match the model name")
-            source = body.get("source")
-            if "source" in body:
-                if not isinstance(source, str) or not source or len(source) > 8192:
+            source = body.source
+            if source is not None:
+                if not source or len(source) > 8192:
                     raise ValueError("expected a model source URL")
                 parsed = urlsplit(source)
                 if (
@@ -484,12 +450,14 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 ):
                     raise ValueError("source must identify a Hugging Face file or Civitai model")
             ProjectFolders.validate_project(project)
-            owner, scope = authority(request, "assets:read", body["scope"])
+            owner, scope = authority(request, "assets:read", body.scope)
         except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            raise EndpointError(400, "invalid-request", str(exc)) from exc
         prune()
         if planning.locked() or len(plans) >= 64:
-            return web.json_response({"error": "model-planning-busy"}, status=429)
+            raise EndpointError(
+                429, "model-planning-busy", "Too many model downloads are being planned."
+            )
         async with planning:
             generation = credential_generation
             try:
@@ -501,9 +469,9 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                         project,
                         owner,
                         scope,
-                        cast("str | None", source),
+                        source,
                         asset,
-                        cast("str | None", location),
+                        location,
                     )
                 )
                 try:
@@ -512,41 +480,39 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     await task
                     raise
             except ProviderCredentialsExpired:
-                return web.json_response(
-                    {
-                        "error": "credential-required",
-                        "provider": "huggingface",
-                        "expired": True,
-                        "requirementId": secrets.token_urlsafe(24),
-                    },
-                    status=409,
-                    headers={"Cache-Control": "no-store"},
-                )
+                raise EndpointError(
+                    409,
+                    "credential-required",
+                    "Sign in to Hugging Face again.",
+                    provider="huggingface",
+                    expired=True,
+                    requirementId=secrets.token_urlsafe(24),
+                ) from None
             except ModelAccessDenied as exc:
-                return web.json_response(
-                    access_requirement(exc),
-                    status=409,
-                    headers={"Cache-Control": "no-store"},
-                )
+                requirement = access_requirement(exc)
+                code = str(requirement.pop("error"))
+                raise EndpointError(
+                    409, code, "The provider requires access to this model.", **requirement
+                ) from exc
             except (AssetError, ProviderCredentialsError, OSError, HTTPException):
-                return web.json_response(
-                    {"error": "model-source-unavailable"},
-                    status=409,
-                    headers={"Cache-Control": "no-store"},
-                )
+                raise EndpointError(
+                    409, "model-source-unavailable", "The model source is unavailable."
+                ) from None
         if (
             generation != credential_generation
             and isinstance(result, _Plan)
             and result.credential_revision is not None
         ):
-            return web.json_response(
-                {"error": "provider-credentials-changed"},
-                status=409,
-                headers={"Cache-Control": "no-store"},
+            raise EndpointError(
+                409,
+                "provider-credentials-changed",
+                "Provider credentials changed. Review the download again.",
             )
         if isinstance(result, _Plan):
             if len(plans) >= 64:
-                return web.json_response({"error": "model-planning-busy"}, status=429)
+                raise EndpointError(
+                    429, "model-planning-busy", "Too many model downloads are being planned."
+                )
             plan_id = secrets.token_urlsafe(24)
             plans[plan_id] = result
             document = {
@@ -637,22 +603,17 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             job.finished = time.monotonic()
             publish_downloads_changed()
 
-    async def handle_start(request: web.Request) -> web.Response:
-        owner, scope = authority(request, "assets:write", request.query.get("scope"))
+    async def handle_start(
+        request: web.Request, query: ModelScopeQuery, body: ModelDownloadStartBody
+    ) -> web.Response:
+        owner, scope = authority(request, "assets:write", query.scope)
         resolve_scope(principal_for(request), "jobs:submit", scope)
-        try:
-            raw: object = await request.json()
-            if not isinstance(raw, dict) or set(raw) != {"planId", "consent"}:
-                raise ValueError("expected planId and explicit consent")
-            body = cast("dict[str, object]", raw)
-            if not isinstance(body["planId"], str) or body["consent"] is not True:
-                raise ValueError("expected planId and explicit consent")
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
         prune()
-        selected = plans.get(body["planId"])
+        selected = plans.get(body.plan_id)
         if selected is None or (selected.owner, selected.scope) != (owner, scope):
-            return web.json_response({"error": "download-plan-unavailable"}, status=404)
+            raise EndpointError(
+                404, "download-plan-unavailable", "This download plan is unavailable."
+            )
         try:
             await asyncio.to_thread(
                 downloads.licenses.require,
@@ -661,53 +622,67 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 owner,
             )
         except ModelLicenseError as error:
-            return web.json_response(
-                {"error": "model-license-required", "models": [error.decision]}, status=409
-            )
+            raise EndpointError(
+                409,
+                "model-license-required",
+                "Review the model license before downloading.",
+                models=[error.decision],
+            ) from error
         with use_asset_folders(downloads.mounts.project_context(selected.project)):
             if (
                 downloads.hidden_digest(selected.digest, selected.project)
                 if selected.digest is not None
                 else downloads.hidden_name(Path(selected.selected.file).name, selected.kind)
             ):
-                return web.json_response({"error": "model-hidden"}, status=409)
+                raise EndpointError(409, "model-hidden", "This model is hidden for this project.")
         try:
             credential_revision = None
             if selected.credential_revision is not None:
                 _, credential_revision = await asyncio.to_thread(downloads.credentials.snapshot)
         except ProviderCredentialsExpired:
-            return web.json_response(
-                {
-                    "error": "credential-required",
-                    "provider": "huggingface",
-                    "expired": True,
-                    "requirementId": secrets.token_urlsafe(24),
-                },
-                status=409,
-            )
+            raise EndpointError(
+                409,
+                "credential-required",
+                "Sign in to Hugging Face again.",
+                provider="huggingface",
+                expired=True,
+                requirementId=secrets.token_urlsafe(24),
+            ) from None
         except (ProviderCredentialsError, AssetError, OSError, HTTPException):
-            return web.json_response({"error": "provider-credentials-unavailable"}, status=409)
-        if plans.get(body["planId"]) is not selected or (
+            raise EndpointError(
+                409, "provider-credentials-unavailable", "Provider credentials are unavailable."
+            ) from None
+        if plans.get(body.plan_id) is not selected or (
             credential_revision != selected.credential_revision
         ):
-            return web.json_response({"error": "provider-credentials-changed"}, status=409)
+            raise EndpointError(
+                409,
+                "provider-credentials-changed",
+                "Provider credentials changed. Review the download again.",
+            )
         for job_id, job in jobs.items():
-            if job.plan_id == body["planId"]:
+            if job.plan_id == body.plan_id:
                 return web.json_response(job.wire(job_id), status=200)
         if (
             downloads.target(selected.kind, selected.project, location=selected.location)
             != selected.target
             or selected.target.path.resolve() != selected.root
         ):
-            return web.json_response({"error": "download-destination-changed"}, status=409)
+            raise EndpointError(
+                409,
+                "download-destination-changed",
+                "The download destination changed. Review it again.",
+            )
         if (
             len(jobs) >= 64
             or len(tasks) >= 4
             or any(job.finished is None and job.plan.root == selected.root for job in jobs.values())
         ):
-            return web.json_response({"error": "model-download-busy"}, status=409)
+            raise EndpointError(
+                409, "model-download-busy", "Another model download is using this destination."
+            )
         job_id = secrets.token_urlsafe(24)
-        job = _Job(body["planId"], selected)
+        job = _Job(body.plan_id, selected)
         jobs[job_id] = job
         task = asyncio.create_task(run(job))
         tasks.add(task)
@@ -717,37 +692,59 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             job.wire(job_id), status=202, headers={"Cache-Control": "no-store"}
         )
 
-    async def handle_jobs(request: web.Request) -> web.Response:
-        owner, scope = authority(request, "assets:read", request.query.get("scope"))
+    def job_authority(request: web.Request, query: ModelScopeQuery) -> tuple[str, str]:
+        owner, scope = authority(request, "assets:read", query.scope)
         resolve_scope(principal_for(request), "jobs:read", scope)
         prune()
-        job_id = request.match_info.get("jobId")
-        if job_id is None:
-            return web.json_response(
-                {
-                    "instance": instance,
-                    "jobs": [
-                        job.wire(key)
-                        for key, job in jobs.items()
-                        if (job.plan.owner, job.plan.scope) == (owner, scope)
-                    ],
-                },
-                headers={"Cache-Control": "no-store"},
-            )
-        job = jobs.get(job_id)
+        return owner, scope
+
+    async def handle_jobs(request: web.Request, query: ModelScopeQuery) -> web.Response:
+        owner, scope = job_authority(request, query)
+        return web.json_response(
+            {
+                "instance": instance,
+                "jobs": [
+                    job.wire(key)
+                    for key, job in jobs.items()
+                    if (job.plan.owner, job.plan.scope) == (owner, scope)
+                ],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def owned_job(
+        request: web.Request, params: ModelDownloadParams, query: ModelScopeQuery
+    ) -> tuple[_Job, str]:
+        owner, scope = job_authority(request, query)
+        job = jobs.get(params.job_id)
         if job is None or (job.plan.owner, job.plan.scope) != (owner, scope):
-            return web.json_response({"error": "download-job-unavailable"}, status=404)
-        if request.method == "DELETE":
-            resolve_scope(principal_for(request), "assets:write", scope)
-            resolve_scope(principal_for(request), "jobs:cancel", scope)
-            with job.lock:
-                if job.status in {"publishing", "indexing", "completed"}:
-                    return web.json_response({"error": "download-publication-started"}, status=409)
-                if job.finished is None:
-                    job.cancel.set()
-                    job.status = "cancelling"
-            publish_downloads_changed()
-        return web.json_response(job.wire(job_id), headers={"Cache-Control": "no-store"})
+            raise EndpointError(
+                404, "download-job-unavailable", "This download job is unavailable."
+            )
+        return job, scope
+
+    async def handle_job(
+        request: web.Request, params: ModelDownloadParams, query: ModelScopeQuery
+    ) -> web.Response:
+        job, _scope = owned_job(request, params, query)
+        return web.json_response(job.wire(params.job_id), headers={"Cache-Control": "no-store"})
+
+    async def cancel_job(
+        request: web.Request, params: ModelDownloadParams, query: ModelScopeQuery
+    ) -> web.Response:
+        job, scope = owned_job(request, params, query)
+        resolve_scope(principal_for(request), "assets:write", scope)
+        resolve_scope(principal_for(request), "jobs:cancel", scope)
+        with job.lock:
+            if job.status in {"publishing", "indexing", "completed"}:
+                raise EndpointError(
+                    409, "download-publication-started", "Download publication has already started."
+                )
+            if job.finished is None:
+                job.cancel.set()
+                job.status = "cancelling"
+        publish_downloads_changed()
+        return web.json_response(job.wire(params.job_id), headers={"Cache-Control": "no-store"})
 
     async def cleanup(_app: web.Application) -> None:
         for job in jobs.values():
@@ -759,12 +756,15 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
 
     app.on_cleanup.append(cleanup)
     add_provider_sign_in_routes(app, downloads.credentials, invalidate_credentials)
-    app.router.add_get("/api/models/providers/huggingface", handle_credentials)
-    app.router.add_put("/api/models/providers/huggingface", handle_credentials)
-    app.router.add_delete("/api/models/providers/huggingface", handle_credentials)
-    app.router.add_post("/api/models/presence", handle_presence)
-    app.router.add_post("/api/models/downloads/plan", handle_plan)
-    app.router.add_post("/api/models/downloads/start", handle_start)
-    app.router.add_get("/api/models/downloads", handle_jobs)
-    app.router.add_get("/api/models/downloads/{jobId}", handle_jobs)
-    app.router.add_delete("/api/models/downloads/{jobId}", handle_jobs)
+    app[MODEL_DOWNLOAD_KEY] = ModelDownloadControls(
+        handle_credentials,
+        save_credentials,
+        clear_credentials,
+        handle_presence,
+        handle_plan,
+        handle_start,
+        handle_jobs,
+        handle_job,
+        cancel_job,
+    )
+    install_routes(app, download_routes)

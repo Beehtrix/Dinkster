@@ -16,12 +16,8 @@
     "src/dinkster/frontend.py": 4,
     "src/dinkster/generation_api.py": 9,
     "src/dinkster/guess_api.py": 1,
-    "src/dinkster/model_downloads_api.py": 9,
-    "src/dinkster/model_licenses_api.py": 3,
-    "src/dinkster/model_settings_api.py": 7,
     "src/dinkster/mounts_api.py": 18,
     "src/dinkster/pack_install_api.py": 5,
-    "src/dinkster/provider_sign_in.py": 4,
     "src/dinkster/reload_api.py": 2,
     "src/dinkster/resolver_api.py": 4,
     "src/dinkster/serve.py": 1

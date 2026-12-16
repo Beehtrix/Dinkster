@@ -371,8 +371,9 @@
   source suggestions, even before hashing.
   Operators can PUT `{asset, kind}` to `/api/models/hidden/{project}` to hide
   an admitted individual model without deleting its bytes or changing folder grants.
-  Model settings return the hidden names and opaque identities; DELETE `{identity}`
-  on the same route unhides an existing preference, including an unavailable file.
+  Model settings return the hidden names and opaque identities; DELETE with an
+  `identity` query parameter and no body on the same route unhides an existing
+  preference, including an unavailable file.
   Verified content identities hide matching copies; unhashed files use their current
   file revision, surviving restart and hash enrichment but not replacement bytes.
   Hiding applies only to the selected project, suppresses browse/picker entries and

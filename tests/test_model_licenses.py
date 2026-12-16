@@ -328,6 +328,24 @@ def test_http_license_authority_follows_current_policy(
 
             initial = await review("alice")
             assert initial["permitted"] is True
+            for payload in ("{", "{}", '{"rules": {}, "revision": true}'):
+                invalid = await client.put(
+                    "/api/models/licenses",
+                    data=payload,
+                    headers={
+                        "Authorization": "Bearer operator",
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert invalid.status == 400
+                assert (await invalid.json())["error"] == "invalid-request"
+            refused_rules = await client.put(
+                "/api/models/licenses",
+                json={"rules": None, "revision": 0},
+                headers={"Authorization": "Bearer operator"},
+            )
+            assert refused_rules.status == 409
+            assert (await refused_rules.json())["error"] == "model-license-rules-refused"
             assert await save("operator", 0, "warn") == 409
             assert await save("operator", 0, "refuse") == 200
             assert (await review("alice"))["permitted"] is False

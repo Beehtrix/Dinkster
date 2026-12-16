@@ -402,7 +402,12 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             if authenticated:
                 denied = await client.post(
                     "/api/models/downloads/plan",
-                    json={"name": path.name, "kind": "model/checkpoint", "project": "first"},
+                    json={
+                        "name": path.name,
+                        "kind": "model/checkpoint",
+                        "project": "first",
+                        "scope": "local",
+                    },
                     headers={"Authorization": "Bearer viewer"},
                 )
                 assert denied.status == 403
@@ -452,7 +457,7 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
                     assert answer["hiddenIdentities"] == [identity]
                     shown = await client.delete(
                         f"/api/models/hidden/{project}",
-                        json={"identity": answer["hiddenIdentities"][0]},
+                        params={"identity": answer["hiddenIdentities"][0]},
                     )
                     assert shown.status == 200
                     ready = await client.post(
@@ -509,7 +514,17 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             with use_asset_folders(service.project_context("first")):
                 changed = table.bind_name(path.name, "model/checkpoint")
                 assert changed is not None and changed.read_bytes() == path.read_bytes()
-            result = await client.delete("/api/models/hidden/first", json={"identity": identity})
+            missing_query = await client.delete(
+                "/api/models/hidden/first", json={"identity": identity}
+            )
+            assert missing_query.status == 400
+            assert (await missing_query.json())["error"] == "invalid-request"
+            unknown = await client.delete(
+                "/api/models/hidden/first", params={"identity": "unknown"}
+            )
+            assert unknown.status == 404
+            assert (await unknown.json())["error"] == "unknown-hidden-model"
+            result = await client.delete("/api/models/hidden/first", params={"identity": identity})
             assert result.status == 200
             assert (await result.json())["hiddenModels"] == []
             assert path.read_bytes() == b"replacement is not the hidden revision"
@@ -624,8 +639,6 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                     **body,
                     "source": "https://huggingface.co@evil.example/studio/custom/resolve/main/flux1-dev.safetensors",
                 },
-                {**body, "source": None},
-                {**body, "asset": None},
                 {**body, "asset": {"name": body["name"], "digest": "invalid"}},
                 {**body, "asset": {"name": "other.safetensors", "digest": digest_bytes(b"model")}},
                 {**body, "scope": "other"},
@@ -633,6 +646,12 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             ):
                 response = await client.post("/api/models/downloads/plan", json=invalid)
                 assert response.status in {400, 403}
+            for nullable in ("source", "asset"):
+                response = await client.post(
+                    "/api/models/downloads/plan", json={**body, nullable: None}
+                )
+                assert response.status == 200
+                assert (await response.json())["status"] == "destination-required"
             for name, kind, status in (
                 ("unknown.bin", "model/vae", "picker-required"),
                 ("ae.safetensors", "model/vae", "picker-required"),
@@ -789,7 +808,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
                     "/api/models/presence", json={**presence, "project": project}
                 )
                 assert response.status == 400
-                assert "project" in (await response.json())["error"]
+                assert "project" in (await response.json())["message"]
             assert len(requests) == 1
             from dinkster_assets import AssetVault, LibraryStore
             from dinkster_graph import Graph, GraphNode
@@ -1059,6 +1078,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert response.status == 409
             assert await response.json() == {
                 "error": "civitai-access-required",
+                "message": "The provider requires access to this model.",
                 "provider": "civitai",
             }
 
@@ -1099,7 +1119,10 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             monkeypatch.setattr(huggingface, "open_model_response", unavailable)
             response = await client.post("/api/models/downloads/plan", json=body)
             assert response.status == 409
-            assert await response.json() == {"error": "model-source-unavailable"}
+            assert await response.json() == {
+                "error": "model-source-unavailable",
+                "message": "The model source is unavailable.",
+            }
         finally:
             await client.close()
             await mounts.close()
@@ -1115,7 +1138,7 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
     from dinkster_assets.provenance import ProvenanceStore
-    from dinkster_server import create_app
+    from dinkster_server import STATE_KEY, create_app
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
     from dinkster.model_downloads_api import add_model_download_routes
@@ -1201,7 +1224,10 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
             response = await client.post(
                 "/api/models/downloads/plan", json={**body, "location": None}
             )
-            assert response.status == 400
+            assert response.status == 200
+            assert (await response.json())["destination"] == str(
+                tmp_path / "studio/diffusion_models" / name
+            )
             plans = {}
             for kind, folder in (("model/diffusion", "diffusion_models"), ("model/vae", "vae")):
                 response = await client.post(
@@ -1224,7 +1250,10 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
             )
             response = await client.post("/api/models/downloads/start", json=start)
             assert response.status == 409
-            assert await response.json() == {"error": "download-destination-changed"}
+            assert await response.json() == {
+                "error": "download-destination-changed",
+                "message": "The download destination changed. Review it again.",
+            }
             response = await client.post(
                 "/api/models/downloads/plan", json={**body, "location": "archive"}
             )
@@ -1247,6 +1276,7 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
             assert not (tmp_path / "studio/diffusion_models" / name).exists()
             settings = mounts.model_settings()
             assert settings is not None and settings.download_location == "studio"
+            assert app[STATE_KEY].queue.jobs() == []
         finally:
             await client.close()
             await mounts.close()
@@ -1280,7 +1310,7 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable, huggingface
     from dinkster_assets.provenance import ProvenanceStore
-    from dinkster_server import create_app
+    from dinkster_server import STATE_KEY, create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
@@ -1409,7 +1439,6 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
             start = {"planId": plan["planId"], "consent": True}
             for body, headers, expected in (
                 ({**start, "consent": False}, {}, 400),
-                ({**start, "source": "https://example.com/untrusted"}, {}, 400),
                 (start, {"Authorization": "Bearer other"}, 404),
                 (start, {"Authorization": "Bearer no-execute"}, 403),
             ):
@@ -1471,7 +1500,10 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                         json={"asset": ref.to_wire(), "kind": "model/diffusion"},
                     )
                     assert response.status == 200
-            response = await client.post("/api/models/downloads/start", json=start)
+            response = await client.post(
+                "/api/models/downloads/start",
+                json={**start, "source": "https://example.com/untrusted"},
+            )
             assert response.status == 202
             job = await response.json()
             job_id = job["jobId"]
@@ -1625,6 +1657,7 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                     await asyncio.sleep(0.01)
             assert old.read_bytes() == preserved
             assert not list(root.rglob(".dinkster-save-*"))
+            assert app[STATE_KEY].queue.jobs() == []
             if outcome in {
                 "complete",
                 "index",
@@ -2566,7 +2599,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
                         f"/api/models/locations/other/projects/{project}", json={"enabled": True}
                     )
                     assert response.status == 409
-                    assert "restart" in (await response.json())["error"]
+                    assert "restart" in (await response.json())["message"]
                     response = await client.put(
                         f"/api/mounts/projects/{project}",
                         json={"mounts": ["other-checkpoint"], "outputMount": None},
@@ -2940,7 +2973,10 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert denied.status == 403
             assert (await denied.json())["error"] == "operator-required"
             assert str(root) not in await denied.text()
-            for suffix in ("&path=/private", "&project=one&project=two", "&revision=other"):
+            ignored_path = await client.get(path + "&path=/private")
+            assert ignored_path.status == 200
+            assert (await ignored_path.json())["location"] == "studio"
+            for suffix in ("&project=one&project=two", "&revision=other"):
                 assert (await client.get(path + suffix)).status == 400
             assert (await client.get("/api/models/locations/studio/children")).status == 400
             assert (await client.get(path.replace("studio", "missing"))).status == 404
@@ -2978,11 +3014,15 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 {"path": "relative/models"},
                 {"path": ""},
                 {"path": 3},
-                {"path": str(root), "kind": "model/lora"},
                 {"path": str(root) + "\0"},
                 [str(root)],
             ):
                 assert (await client.post("/api/models/inspect", json=body)).status == 400, body
+            ignored_field = await client.post(
+                "/api/models/inspect", json={"path": str(root), "kind": "model/lora"}
+            )
+            assert ignored_field.status == 200
+            assert (await ignored_field.json())["path"] == str(root)
             if sys.platform != "win32":
                 unknown_home = {"path": "~no-such-user-for-inspect/models"}
                 response = await client.post("/api/models/inspect", json=unknown_home)
@@ -3154,7 +3194,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 )
                 response = await client.get("/api/models/settings")
                 assert response.status == 400
-                assert "model folder read limit exceeded" in (await response.json())["error"]
+                assert "model folder read limit exceeded" in (await response.json())["message"]
             response = await client.get("/api/models/settings")
             assert response.status == 200
             for index in range(4097):
@@ -3163,7 +3203,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert data["children"]["status"] == "truncated"
             response = await client.get("/api/models/settings")
             assert response.status == 400
-            assert "model folder read limit exceeded" in (await response.json())["error"]
+            assert "model folder read limit exceeded" in (await response.json())["message"]
             assert {
                 mount_id: service.table.get(mount_id) for mount_id in service.mount_ids()
             } == granted
@@ -3424,7 +3464,7 @@ def test_model_management_shares_locations_without_deleting_files(
             )
             assert response.status == (409 if sandboxed else 200)
             if sandboxed:
-                assert "restart" in (await response.json())["error"]
+                assert "restart" in (await response.json())["message"]
             else:
                 assert (await response.json())["locations"][0]["enabled"] is True
             assert (await (await b.get("/api/models/settings?project=work")).json())["locations"][
@@ -3890,14 +3930,22 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
             foreign = await client.post(poll, headers={"Authorization": "Bearer other"})
             assert foreign.status == 404
             async with aiohttp.ClientSession() as browser:
-                wrong = await browser.get(
-                    query["redirect_uri"][0], params={"state": "wrong", "code": "synthetic-code"}
-                )
-                assert wrong.status == 400
-                failed_page = await wrong.text()
-                assert wrong.content_type == "text/html"
-                assert "The provider did not authorize this sign-in." in failed_page
-                assert "synthetic-code" not in failed_page
+                state = query["state"][0]
+                for params in (
+                    [],
+                    [("state", state)],
+                    [("state", state), ("code", "")],
+                    [("state", "wrong"), ("code", "synthetic-code")],
+                    [("state", state), ("state", "other"), ("code", "synthetic-code")],
+                    [("state", state), ("code", "synthetic-code"), ("code", "synthetic-code")],
+                ):
+                    wrong = await browser.get(query["redirect_uri"][0], params=params)
+                    assert wrong.status == 400
+                    failed_page = await wrong.text()
+                    assert wrong.content_type == "text/html"
+                    assert "The provider did not authorize this sign-in." in failed_page
+                    assert "Return to Dinkster to try again." in failed_page
+                    assert "synthetic-code" not in failed_page
                 callback = await browser.get(
                     query["redirect_uri"][0],
                     params={"state": query["state"][0], "code": "synthetic-code"},
@@ -3960,7 +4008,10 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
             now += 3
             refused = await client.post(broken_poll)
             assert refused.status == 409
-            assert await refused.json() == {"error": "provider-sign-in-unavailable"}
+            assert await refused.json() == {
+                "error": "provider-sign-in-unavailable",
+                "message": "Provider sign-in is unavailable. Try again.",
+            }
             count = len(exchanges)
             assert (await client.post(broken_poll)).status == 404
             assert len(exchanges) == count
@@ -4109,7 +4160,10 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
                 json={"planId": plan["planId"], "consent": True},
             )
             assert changed.status == 409
-            assert await changed.json() == {"error": "provider-credentials-changed"}
+            assert await changed.json() == {
+                "error": "provider-credentials-changed",
+                "message": "Provider credentials changed. Review the download again.",
+            }
             revoked = await client.delete(path)
             assert revoked.status == 200
             assert await revoked.json() == {"provider": "huggingface", "configured": False}

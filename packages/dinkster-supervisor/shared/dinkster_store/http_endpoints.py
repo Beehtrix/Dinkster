@@ -15,26 +15,30 @@ Decoding rules, shared by path, query, and body:
 - Wire names are the camelCase form of the dataclass field names, and a path
   template's ``{placeholders}`` are exactly the path model's wire names.
 - Field types are ``str``, ``int`` (never bool), ``float`` (int accepted),
-  ``bool``, ``list[str]``, or one of those ``| None``. Query values are
+  ``bool``, dataclasses, lists of these, or one of those ``| None``. ``JsonBody``
+  fields carry domain-defined JSON values without imposing a schema. Query values are
   strings; a query bool is ``1``/``true`` or ``0``/``false``.
 - Unknown body and query fields are ignored, never rejected: peers and
   clients on different versions talk to each other, and an added optional
   field must not break an older server.
 - Absent or null optional fields take their default. Domain rules belong in
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
+- Query ``list[str]`` fields preserve repeated values, including empty strings,
+  so domain handlers can validate cardinality without reading the request.
 - ``field(metadata={"required": True})`` requires a key to be present even
   when its value may be null, such as a secret's explicit delete value.
 - A query-only ``dict[str, list[str]]`` field marked ``query_extra`` captures
   undeclared selectors, including repeated values. Registry-defined rendition
   parameters use this field so their domain decoder can reject ambiguous input.
 
-Every error the seam or a handler produces has one shape::
+Programmatic errors produced by the seam or raised by a handler have one shape::
 
     {"error": "<kebab-code>", "message": "<sentence>", ...code-specific fields}
 
 which is also the shape the auth middleware answers in. Handlers raise
 ``EndpointError``; a handler may still return any response for a successful
-or domain answer. Errors can preserve response headers, such as ``no-store``.
+or domain answer, including a browser-facing refusal page. Errors can preserve
+response headers, such as ``no-store``.
 Shared guards that raise HTTP errors cross this same boundary: an existing
 kebab-case code survives, while sentence-valued errors become ``message``.
 Successful streams and WebSocket responses pass through unchanged.
@@ -66,10 +70,13 @@ from aiohttp.web_urldispatcher import ResourceRoute
 from multidict import MultiMapping
 
 Audience = Literal["frontend", "peer", "operator", "supervisor", "worker", "external"]
-"""Who calls a route: the Dinkster frontend client, another engine, a person
-or script operating this engine, the supervisor process, a remote worker, or
-a third-party API client. Only ``frontend`` routes need a frontend client
-method; the cross-repository check enforces that."""
+"""Who calls a route: ``frontend`` is the Dinkster frontend client; ``peer``
+is another engine; ``operator`` is a person, script, or Desktop native host
+operating this engine; ``supervisor`` is the supervisor process; ``worker``
+is a remote worker; ``external`` is a third-party API client or browser
+redirect. A route can serve several audiences. Only routes containing
+``frontend`` need a frontend client method; the cross-repository check
+enforces that."""
 
 Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 Listener = Literal["engine", "supervisor"]
@@ -382,9 +389,13 @@ def _field_kind(hint: object, where: str) -> tuple[type, bool]:
         if len(options) != 1 or len(get_args(hint)) != 2:
             raise TypeError(f"{where}: only 'T | None' unions are supported")
         hint, optional = options[0], True
-    if any(hint is scalar for scalar in (str, int, float, bool)) or (
-        get_origin(hint) is list and get_args(hint) == (str,)
-    ):
+    if any(hint is scalar for scalar in (str, int, float, bool)):
+        return cast(type, hint), optional
+    if isinstance(hint, type) and dataclasses.is_dataclass(hint):
+        _fields(hint)
+        return hint, optional
+    if get_origin(hint) is list:
+        _field_kind(get_args(hint)[0], where)
         return cast(type, hint), optional
     raise TypeError(f"{where}: unsupported field type {hint!r}")
 
@@ -408,6 +419,11 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
             raise invalid_request(f"'{wire}' is required")
         kind, optional = _field_kind(hints[field.name], field.name)
         value = raw.get(wire)
+        if strings and isinstance(raw, MultiMapping) and get_origin(kind) is list:
+            value = cast("MultiMapping[str]", raw).getall(wire, None)
+        if kind is JsonBody and not optional and wire in raw:
+            values[field.name] = JsonBody(value)
+            continue
         if value is None:
             has_default = (
                 field.default is not dataclasses.MISSING
@@ -427,6 +443,20 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
 
 
 def _value(kind: type, value: object, wire: str, *, strings: bool) -> object:
+    if kind is JsonBody:
+        return JsonBody(value)
+    if dataclasses.is_dataclass(kind):
+        if not isinstance(value, dict):
+            raise invalid_request(f"'{wire}' must be an object")
+        return _decode(kind, cast("dict[str, object]", value))
+    if get_origin(kind) is list:
+        if not isinstance(value, list):
+            raise invalid_request(f"'{wire}' must be a list")
+        element, _ = _field_kind(get_args(kind)[0], wire)
+        return [
+            _value(element, item, f"{wire}[{index}]", strings=strings)
+            for index, item in enumerate(cast("list[object]", value))
+        ]
     if strings and isinstance(value, str):
         if kind is bool:
             if value in ("1", "true"):
@@ -460,6 +490,4 @@ def _value(kind: type, value: object, wire: str, *, strings: bool) -> object:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
         raise invalid_request(f"'{wire}' must be a number")
-    if isinstance(value, list) and all(isinstance(item, str) for item in cast(list[object], value)):
-        return list(cast(list[str], value))
-    raise invalid_request(f"'{wire}' must be a list of strings")
+    raise TypeError(f"unsupported field type {kind!r}")

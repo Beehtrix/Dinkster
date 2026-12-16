@@ -9,13 +9,24 @@ import ipaddress
 import secrets
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlencode, urlsplit
 
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
 from dinkster_server.auth import principal_for, resolve_scope
+from dinkster_server.routes.models import (
+    PROVIDER_SIGN_IN_KEY,
+    ModelScopeQuery,
+    ProviderCallbackQuery,
+    ProviderSignInBody,
+    ProviderSignInControls,
+    ProviderSignInParams,
+    provider_callback_routes,
+    provider_routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .provider_credentials import (
     HUGGINGFACE_CLIENT_ID,
@@ -64,15 +75,11 @@ def add_provider_sign_in_routes(
             await task
             raise
 
-    def authority(request: web.Request) -> tuple[str, str]:
+    def authority(request: web.Request, query: ModelScopeQuery) -> tuple[str, str]:
         principal = principal_for(request)
         if not principal.is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"operator-required"}', content_type="application/json"
-            )
-        return principal.principal_id, resolve_scope(
-            principal, "settings:write", request.query.get("scope")
-        )
+            raise EndpointError(403, "operator-required", "A local operator is required.")
+        return principal.principal_id, resolve_scope(principal, "settings:write", query.scope)
 
     def reply(value: dict[str, object], status: int = 200) -> web.Response:
         return web.json_response(value, status=status, headers=_HEADERS)
@@ -112,35 +119,39 @@ def add_provider_sign_in_routes(
         )
         changed()
 
-    async def start(request: web.Request) -> web.Response:
-        authority(request)
+    async def start(
+        request: web.Request, query: ModelScopeQuery, body: ProviderSignInBody
+    ) -> web.Response:
+        authority(request, query)
         if creating.locked():
-            return reply({"error": "provider-sign-in-busy"}, 429)
+            raise EndpointError(
+                429, "provider-sign-in-busy", "Another provider sign-in is starting."
+            )
         async with creating:
-            task = asyncio.create_task(begin(request))
+            task = asyncio.create_task(begin(request, query, body))
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
                 result = await task
                 if result.status == 201:
                     for flow_id in tuple(pending):
-                        if (pending[flow_id].owner, pending[flow_id].scope) == authority(request):
+                        if (pending[flow_id].owner, pending[flow_id].scope) == authority(
+                            request, query
+                        ):
                             await stop(flow_id)
                 raise
 
-    async def begin(request: web.Request) -> web.Response:
-        owner, scope = authority(request)
+    async def begin(
+        request: web.Request, query: ModelScopeQuery, body: ProviderSignInBody
+    ) -> web.Response:
+        owner, scope = authority(request, query)
         flow_id = ""
         try:
-            body: object = await request.json()
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"method"}
-                or not isinstance(body["method"], str)
-                or body["method"] not in {"pkce", "device"}
-            ):
-                return reply({"error": "invalid-provider-sign-in"}, 400)
-            method = str(body["method"])
+            if body.method not in {"pkce", "device"}:
+                raise EndpointError(
+                    400, "invalid-provider-sign-in", "Choose PKCE or device sign-in."
+                )
+            method = body.method
             if method == "pkce":
                 try:
                     host = urlsplit(f"http://{request.host}").hostname or ""
@@ -149,12 +160,16 @@ def add_provider_sign_in_routes(
                 except ValueError:
                     local_host = local_peer = False
                 if not local_host or not local_peer:
-                    return reply({"error": "device-sign-in-required"}, 409)
+                    raise EndpointError(
+                        409, "device-sign-in-required", "Use device sign-in for a remote engine."
+                    )
             for flow_id, flow in tuple(pending.items()):
                 if flow.expires <= time.monotonic() or (flow.owner, flow.scope) == (owner, scope):
                     await stop(flow_id)
             if len(pending) >= 4:
-                return reply({"error": "provider-sign-in-busy"}, 429)
+                raise EndpointError(
+                    429, "provider-sign-in-busy", "Too many provider sign-ins are pending."
+                )
             revision = await asyncio.to_thread(credentials.revision)
             flow_id = secrets.token_urlsafe(32)
             flow = _SignIn(owner, scope, revision, time.monotonic() + 600, method)
@@ -179,25 +194,26 @@ def add_provider_sign_in_routes(
                     return_url,
                 )
 
-                async def callback(callback_request: web.Request) -> web.Response:
-                    query = callback_request.query
+                async def callback(query: ProviderCallbackQuery) -> web.Response:
                     if (
                         flow_id not in pending
                         or flow.expires <= time.monotonic()
                         or not flow.state
-                        or len(query.getall("state", [])) != 1
+                        or query.state is None
+                        or len(query.state) != 1
                         or not secrets.compare_digest(
-                            query.get("state", "").encode("utf-8"), flow.state.encode("ascii")
+                            query.state[0].encode("utf-8"), flow.state.encode("ascii")
                         )
-                        or len(query.getall("code", [])) != 1
-                        or not 1 <= len(query.get("code", "")) <= 8192
+                        or query.code is None
+                        or len(query.code) != 1
+                        or not 1 <= len(query.code[0]) <= 8192
                     ):
                         return web.Response(
                             body=failed_page,
                             status=400,
                             headers=page_headers,
                         )
-                    flow.code = query["code"]
+                    flow.code = query.code[0]
                     flow.state = ""
                     return web.Response(
                         body=allowed_page,
@@ -205,7 +221,10 @@ def add_provider_sign_in_routes(
                     )
 
                 callback_app = web.Application(client_max_size=16384)
-                callback_app.router.add_get("/oauth/callback/huggingface", callback)
+                callback_app[PROVIDER_SIGN_IN_KEY] = replace(
+                    app[PROVIDER_SIGN_IN_KEY], callback=callback
+                )
+                install_routes(callback_app, provider_callback_routes)
                 flow.runner = web.AppRunner(callback_app, access_log=None)
                 await flow.runner.setup()
                 site = web.TCPSite(flow.runner, "127.0.0.1", 0)
@@ -276,28 +295,49 @@ def add_provider_sign_in_routes(
             return reply(result, 201)
         except (ValueError, AssetError, OSError):
             await discard(flow_id)
-            return reply({"error": "provider-sign-in-unavailable"}, 409)
+            raise EndpointError(
+                409, "provider-sign-in-unavailable", "Provider sign-in is unavailable. Try again."
+            ) from None
 
-    async def poll(request: web.Request) -> web.Response:
-        owner, scope = authority(request)
-        flow_id = request.match_info["flowId"]
+    def owned_flow(
+        request: web.Request, params: ProviderSignInParams, query: ModelScopeQuery
+    ) -> _SignIn:
+        owner, scope = authority(request, query)
+        flow_id = params.flow_id
         flow = pending.get(flow_id)
         if flow is None or (flow.owner, flow.scope) != (owner, scope):
-            return reply({"error": "provider-sign-in-unavailable"}, 404)
-        if request.method == "DELETE":
-            if flow.status == "saving":
-                return reply({"error": "provider-sign-in-completing"}, 409)
-            flow.status = "cancelled"
-            await discard(flow_id)
-            return reply({"status": "cancelled"})
+            raise EndpointError(
+                404, "provider-sign-in-unavailable", "This sign-in is not available."
+            )
+        return flow
+
+    async def cancel(
+        request: web.Request, params: ProviderSignInParams, query: ModelScopeQuery
+    ) -> web.Response:
+        flow = owned_flow(request, params, query)
+        if flow.status == "saving":
+            raise EndpointError(409, "provider-sign-in-completing", "This sign-in is being saved.")
+        flow.status = "cancelled"
+        await discard(params.flow_id)
+        return reply({"status": "cancelled"})
+
+    async def poll(
+        request: web.Request, params: ProviderSignInParams, query: ModelScopeQuery
+    ) -> web.Response:
+        flow = owned_flow(request, params, query)
+        flow_id = params.flow_id
         async with flow.lock:
             if pending.get(flow_id) is not flow or flow.expires <= time.monotonic():
                 await discard(flow_id)
-                return reply({"error": "provider-sign-in-expired"}, 409)
+                raise EndpointError(409, "provider-sign-in-expired", "This sign-in has expired.")
             try:
                 if await asyncio.to_thread(credentials.revision) != flow.revision:
                     await discard(flow_id)
-                    return reply({"error": "provider-credentials-changed"}, 409)
+                    raise EndpointError(
+                        409,
+                        "provider-credentials-changed",
+                        "Provider credentials changed. Start sign-in again.",
+                    )
                 if flow.method == "pkce":
                     if not flow.code:
                         return reply({"status": "pending"})
@@ -329,7 +369,9 @@ def add_provider_sign_in_routes(
                     return reply({"status": "pending", "interval": flow.interval})
                 if error:
                     await discard(flow_id)
-                    return reply({"error": "provider-sign-in-refused"}, 409)
+                    raise EndpointError(
+                        409, "provider-sign-in-refused", "The provider refused this sign-in."
+                    )
                 saving = asyncio.create_task(complete(flow, response))
                 try:
                     await asyncio.shield(saving)
@@ -343,7 +385,11 @@ def add_provider_sign_in_routes(
                 raise
             except (ValueError, AssetError, OSError):
                 await discard(flow_id)
-                return reply({"error": "provider-sign-in-unavailable"}, 409)
+                raise EndpointError(
+                    409,
+                    "provider-sign-in-unavailable",
+                    "Provider sign-in is unavailable. Try again.",
+                ) from None
 
     async def cleanup(_app: web.Application) -> None:
         for flow_id in tuple(pending):
@@ -352,6 +398,5 @@ def add_provider_sign_in_routes(
             await asyncio.gather(*active)
 
     app.on_cleanup.append(cleanup)
-    app.router.add_post("/api/models/providers/huggingface/sign-in", start)
-    app.router.add_post("/api/models/providers/huggingface/sign-in/{flowId}", poll)
-    app.router.add_delete("/api/models/providers/huggingface/sign-in/{flowId}", poll)
+    app[PROVIDER_SIGN_IN_KEY] = ProviderSignInControls(start, poll, cancel)
+    install_routes(app, provider_routes)

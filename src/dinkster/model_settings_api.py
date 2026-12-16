@@ -47,6 +47,22 @@ from dinkster_library import LibraryError
 from dinkster_server.auth import principal_for
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
+from dinkster_server.routes.models import (
+    MODEL_SETTINGS_KEY,
+    ModelChildrenQuery,
+    ModelHiddenBody,
+    ModelInspectBody,
+    ModelLocationParams,
+    ModelLocationProjectParams,
+    ModelProjectBody,
+    ModelProjectParams,
+    ModelProjectQuery,
+    ModelSettingsBody,
+    ModelSettingsControls,
+    ModelUnhideQuery,
+    settings_routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_settings import (
@@ -65,20 +81,21 @@ if TYPE_CHECKING:
 
 
 def add_model_settings_routes(app: web.Application, service: MountService) -> None:
-    def error_response(error: Exception) -> web.Response:
+    def endpoint_error(error: Exception) -> EndpointError:
         cause = error.__cause__
         status = (409 if cause.code == "stale" else 503) if isinstance(cause, LibraryError) else 400
-        return web.json_response({"error": str(error)}, status=status)
+        code = {
+            400: "invalid-request",
+            409: "model-settings-changed",
+            503: "model-settings-unavailable",
+        }[status]
+        return EndpointError(status, code, str(error))
 
     def require_operator(request: web.Request, *, write: bool = False) -> None:
         if not principal_for(request).is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"operator-required"}', content_type="application/json"
-            )
+            raise EndpointError(403, "operator-required", "A local operator is required.")
         if not service.shared_models or write and not service.allow_changes:
-            raise web.HTTPForbidden(
-                text='{"error":"model-settings-disabled"}', content_type="application/json"
-            )
+            raise EndpointError(403, "model-settings-disabled", "Model settings are disabled.")
 
     def settings_document(project: str) -> dict[str, object]:
         ProjectFolders.validate_project(project)
@@ -135,48 +152,44 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             headers={"Cache-Control": "no-store"},
         )
 
-    async def handle_get(request: web.Request) -> web.Response:
+    async def handle_get(request: web.Request, query: ModelProjectQuery) -> web.Response:
         require_operator(request)
-        project = request.query.get("project", "default")
+        project = query.project
         await validate_project(request, project)
         try:
             return await response(project)
         except MountsError as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
 
-    async def handle_children(request: web.Request) -> web.Response:
+    async def handle_children(
+        request: web.Request, params: ModelLocationParams, query: ModelChildrenQuery
+    ) -> web.Response:
         require_operator(request)
-        if (
-            set(request.query) - {"project", "revision"}
-            or "revision" not in request.query
-            or any(len(request.query.getall(key)) != 1 for key in request.query)
-        ):
-            return web.json_response(
-                {"error": "expected project and settings revision"}, status=400
-            )
-        project = request.query.get("project", "default")
+        project = query.project[0]
         await validate_project(request, project)
         settings = service.model_settings(settings=True)
-        if settings is None or settings.revision != request.query["revision"]:
-            return web.json_response({"error": "model settings changed; refresh"}, status=409)
-        location = next(
-            (row for row in settings.locations if row.id == request.match_info["location"]), None
-        )
+        if settings is None or settings.revision != query.revision[0]:
+            raise EndpointError(409, "model-settings-changed", "Model settings changed; refresh.")
+        location = next((row for row in settings.locations if row.id == params.location), None)
         if location is None:
-            return web.json_response({"error": "unknown model location"}, status=404)
+            raise EndpointError(404, "unknown-model-location", "Unknown model location.")
         try:
             if not await run_owned_thread(settings.is_current):
-                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+                raise EndpointError(
+                    409, "model-settings-changed", "Model settings changed; refresh."
+                )
             children = await run_owned_thread(location.children)
             if not await run_owned_thread(settings.is_current):
-                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+                raise EndpointError(
+                    409, "model-settings-changed", "Model settings changed; refresh."
+                )
         except MountsError as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
         require_operator(request)
         await validate_project(request, project)
         current = service.model_settings(settings=True)
         if current is None or current.revision != settings.revision:
-            return web.json_response({"error": "model settings changed; refresh"}, status=409)
+            raise EndpointError(409, "model-settings-changed", "Model settings changed; refresh.")
         return web.json_response(
             {
                 "location": location.id,
@@ -187,36 +200,30 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             headers={"Cache-Control": "no-store"},
         )
 
-    async def handle_inspect(request: web.Request) -> web.Response:
+    async def handle_inspect(request: web.Request, body: ModelInspectBody) -> web.Response:
         require_operator(request, write=True)
         try:
-            body = await request.json()
-            if not isinstance(body, dict) or set(body) != {"path"}:
-                raise ValueError("expected path")
-            path = location_path(body["path"])
+            path = location_path(body.path)
             children = await run_owned_thread(lambda: folder_children(path))
         except ValueError as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
         require_operator(request, write=True)
         return web.json_response(
             {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
             headers={"Cache-Control": "no-store"},
         )
 
-    async def handle_put(request: web.Request) -> web.Response:
+    async def handle_put(
+        request: web.Request, query: ModelProjectQuery, body: ModelSettingsBody
+    ) -> web.Response:
         require_operator(request, write=True)
         try:
-            project = request.query.get("project", "default")
+            project = query.project
             ProjectFolders.validate_project(project)
             await validate_project(request, project)
-            body = await request.json()
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"settings", "revision"}
-                or not isinstance(body["revision"], str)
-            ):
-                raise MountsError("expected model settings and revision")
-            settings = replace(ModelSettings.from_wire(body["settings"]), library=service.library)
+            settings = replace(
+                ModelSettings.from_wire(body.settings.value), library=service.library
+            )
             desired = {mount.id: mount for mount in settings.mounts()}
             for mount in settings.mounts(include_absent=True):
                 mount_id = mount.id
@@ -235,44 +242,41 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     raise MountsError(
                         "select replacement output folders before changing this location"
                     )
-            await asyncio.to_thread(settings.save, body["revision"])
+            await asyncio.to_thread(settings.save, body.revision)
             result = await response(project)
             service.publish(app, mount_ids=service.mount_ids())
             return result
         except ModelSettingsConflict as exc:
-            return web.json_response({"error": str(exc)}, status=409)
+            raise EndpointError(409, "model-settings-changed", str(exc)) from exc
         except StoreLockTimeout:
-            return web.json_response(
-                {"error": "model settings are being edited; retry"}, status=409
-            )
+            raise EndpointError(
+                409, "model-settings-busy", "Model settings are being edited; retry."
+            ) from None
         except (MountsError, ValueError) as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
         except OSError:
-            return web.json_response({"error": "model settings could not be saved"}, status=500)
+            raise EndpointError(
+                500, "model-settings-save-failed", "Model settings could not be saved."
+            ) from None
 
-    async def handle_project(request: web.Request) -> web.Response:
+    async def handle_project(
+        request: web.Request, params: ModelLocationProjectParams, body: ModelProjectBody
+    ) -> web.Response:
         require_operator(request, write=True)
         try:
-            project = request.match_info["project"]
+            project = params.project
             ProjectFolders.validate_project(project)
             await validate_project(request, project)
-            body = await request.json()
-            if (
-                not isinstance(body, dict)
-                or set(body) != {"enabled"}
-                or type(body["enabled"]) is not bool
-            ):
-                raise MountsError("expected enabled boolean")
             for mount_id in service.refresh_models():
                 service.scan_soon(app, mount_id)
             settings = ModelSettings.load(service.library)
             location = next(
-                (row for row in settings.locations if row.id == request.match_info["location"]),
+                (row for row in settings.locations if row.id == params.location),
                 None,
             )
             if location is None:
-                return web.json_response({"error": "unknown model location"}, status=404)
-            if location.visibility == "always-on" and not body["enabled"]:
+                raise EndpointError(404, "unknown-model-location", "Unknown model location.")
+            if location.visibility == "always-on" and not body.enabled:
                 raise MountsError("always-on model folders cannot be disabled for a project")
             selected = list(
                 service.projects.ordered(
@@ -283,7 +287,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             )
             ids = {mount.id for mount in location.mounts(0)}
             selected = [mount_id for mount_id in selected if mount_id not in ids]
-            if body["enabled"]:
+            if body.enabled:
                 selected.extend(mount.id for mount in location.mounts(0))
             output = service.projects.output(project, service.settings_table.output_mount)
             service.update_project(
@@ -292,98 +296,111 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 output,
                 group_choice=(
                     tuple(mount.id for mount in location.mounts(0, include_absent=True)),
-                    body["enabled"],
+                    body.enabled,
                 ),
             )
             service.publish(app, mount_ids=service.mount_ids())
             return await response(project)
         except ModelSettingsConflict as exc:
-            return web.json_response({"error": str(exc)}, status=409)
+            raise EndpointError(409, "model-settings-changed", str(exc)) from exc
         except (MountsError, ValueError) as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
 
-    async def handle_hidden(request: web.Request) -> web.Response:
+    async def handle_unhide(
+        request: web.Request, params: ModelProjectParams, query: ModelUnhideQuery
+    ) -> web.Response:
         require_operator(request, write=True)
         try:
-            project = request.match_info["project"]
+            project = params.project
             await validate_project(request, project)
-            context = service.project_context(project)
-            body = await request.json()
-            if request.method == "DELETE":
-                if not isinstance(body, dict) or set(body) != {"identity"}:
-                    raise ValueError("expected hidden model identity")
-                preference = next(
-                    (
-                        row
-                        for row in service.projects.hidden_model_preferences(project)
-                        if body["identity"] in cast("list[str]", row["identities"])
-                    ),
-                    None,
-                )
-                if preference is None:
-                    return web.json_response({"error": "unknown hidden model"}, status=404)
-                selected = HiddenModelPreference(
-                    str(preference["name"]),
-                    str(preference["kind"]),
-                    tuple(cast("list[str]", preference["identities"])),
-                )
-            else:
-                if (
-                    not isinstance(body, dict)
-                    or set(body) != {"asset", "kind"}
-                    or not isinstance(body["kind"], str)
-                    or not body["kind"].startswith("model/")
-                    or not isinstance(body["asset"], dict)
-                ):
-                    raise ValueError("expected model asset and kind")
-                wire = cast("dict[str, object]", body["asset"])
-                virtual = wire.get("virtualPath")
-                if not isinstance(virtual, str):
-                    raise ValueError("model asset requires virtualPath")
-                parts = virtual.split("/", 2)
-                if (
-                    len(parts) != 3
-                    or parts[1] not in context.mounts
-                    or service.table.kind(parts[1]) != body["kind"]
-                ):
-                    raise ValueError("model is outside project folders")
-                with use_asset_folders(replace(context, hidden_models=())):
-                    if parts[0] == "model-files":
-                        ref = service.table.ref(virtual)
-                    elif parts[0] == "mounts":
-                        mount = service.table.get(parts[1])
-                        if mount is None:
-                            raise ValueError("model folder is unavailable")
-                        ref = service.table.bind_relative_file(body["kind"], mount.path, parts[2])
-                    else:
-                        raise ValueError("model is outside project folders")
-                    identity = "digest" if isinstance(ref, AssetRef) else "localBinding"
-                    if ref.to_wire()[identity] != wire.get(identity):
-                        raise ValueError("model changed; select it again")
-                    path = (
-                        ref.local_path()
-                        if isinstance(ref, LocalAssetRef)
-                        else service.table.resolve_location(ref.virtual_path, ref.digest)
-                    )
-                    if path is None:
-                        raise ValueError("model is unavailable")
-                    selected = HiddenModelPreference(
-                        ref.name,
-                        body["kind"],
-                        model_visibility_ids(path, ref.digest if isinstance(ref, AssetRef) else ""),
-                    )
-            service.projects.set_model_hidden(project, selected, request.method == "PUT")
+            preference = next(
+                (
+                    row
+                    for row in service.projects.hidden_model_preferences(project)
+                    if query.identity in cast("list[str]", row["identities"])
+                ),
+                None,
+            )
+            if preference is None:
+                raise EndpointError(404, "unknown-hidden-model", "Unknown hidden model.")
+            selected = HiddenModelPreference(
+                str(preference["name"]),
+                str(preference["kind"]),
+                tuple(cast("list[str]", preference["identities"])),
+            )
+            service.projects.set_model_hidden(project, selected, False)
             service.publish(app, kinds=(selected.kind,))
             return await response(project)
         except (AssetError, MountsError, ValueError) as exc:
-            return error_response(exc)
+            raise endpoint_error(exc) from exc
         except OSError:
-            return web.json_response({"error": "model preference could not be saved"}, status=500)
+            raise EndpointError(
+                500, "model-preference-save-failed", "Model preference could not be saved."
+            ) from None
 
-    app.router.add_put("/api/models/hidden/{project}", handle_hidden)
-    app.router.add_delete("/api/models/hidden/{project}", handle_hidden)
-    app.router.add_get("/api/models/settings", handle_get)
-    app.router.add_put("/api/models/settings", handle_put)
-    app.router.add_get("/api/models/locations/{location}/children", handle_children)
-    app.router.add_post("/api/models/inspect", handle_inspect)
-    app.router.add_put("/api/models/locations/{location}/projects/{project}", handle_project)
+    async def handle_hide(
+        request: web.Request, params: ModelProjectParams, body: ModelHiddenBody
+    ) -> web.Response:
+        require_operator(request, write=True)
+        try:
+            project = params.project
+            await validate_project(request, project)
+            context = service.project_context(project)
+            if not isinstance(body.asset.value, dict):
+                raise ValueError("expected model asset and kind")
+            wire = cast("dict[str, object]", body.asset.value)
+            virtual = wire.get("virtualPath")
+            if not isinstance(virtual, str):
+                raise ValueError("model asset requires virtualPath")
+            parts = virtual.split("/", 2)
+            if (
+                len(parts) != 3
+                or parts[1] not in context.mounts
+                or service.table.kind(parts[1]) != body.kind
+            ):
+                raise ValueError("model is outside project folders")
+            with use_asset_folders(replace(context, hidden_models=())):
+                if parts[0] == "model-files":
+                    ref = service.table.ref(virtual)
+                elif parts[0] == "mounts":
+                    mount = service.table.get(parts[1])
+                    if mount is None:
+                        raise ValueError("model folder is unavailable")
+                    ref = service.table.bind_relative_file(body.kind, mount.path, parts[2])
+                else:
+                    raise ValueError("model is outside project folders")
+                identity = "digest" if isinstance(ref, AssetRef) else "localBinding"
+                if ref.to_wire()[identity] != wire.get(identity):
+                    raise ValueError("model changed; select it again")
+                path = (
+                    ref.local_path()
+                    if isinstance(ref, LocalAssetRef)
+                    else service.table.resolve_location(ref.virtual_path, ref.digest)
+                )
+                if path is None:
+                    raise ValueError("model is unavailable")
+                selected = HiddenModelPreference(
+                    ref.name,
+                    body.kind,
+                    model_visibility_ids(path, ref.digest if isinstance(ref, AssetRef) else ""),
+                )
+            service.projects.set_model_hidden(project, selected, True)
+            service.publish(app, kinds=(selected.kind,))
+            return await response(project)
+        except (AssetError, MountsError, ValueError) as exc:
+            raise endpoint_error(exc) from exc
+        except OSError:
+            raise EndpointError(
+                500, "model-preference-save-failed", "Model preference could not be saved."
+            ) from None
+
+    app[MODEL_SETTINGS_KEY] = ModelSettingsControls(
+        handle_get,
+        handle_put,
+        handle_children,
+        handle_inspect,
+        handle_project,
+        handle_hide,
+        handle_unhide,
+    )
+    install_routes(app, settings_routes)

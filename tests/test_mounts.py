@@ -2870,6 +2870,7 @@ def test_project_asset_routes_require_live_library_projects(
     table = MountTable(index_root=tmp_path / "indexes")
     table.add(MountDef("input", root))
     table.scan("input")
+    asset = table.list_folder("input", "").entries[0].ref().to_wire()
     service = MountService(table, tmp_path / "mounts.toml", allow_changes=True, shared_models=True)
     document = {
         "format": "dinkster-workflow",
@@ -2937,8 +2938,12 @@ def test_project_asset_routes_require_live_library_projects(
                             "/api/mounts",
                             {"id": "extra", "path": str(root), "project": project},
                         ),
-                        ("PUT", f"/api/models/hidden/{project}", {}),
-                        ("DELETE", f"/api/models/hidden/{project}", {"identity": "unknown"}),
+                        (
+                            "PUT",
+                            f"/api/models/hidden/{project}",
+                            {"asset": asset, "kind": "model/checkpoint"},
+                        ),
+                        ("DELETE", f"/api/models/hidden/{project}?identity=unknown", None),
                     ):
                         response = await client.request(method, path, json=body)
                         assert response.status == 400, await response.text()
