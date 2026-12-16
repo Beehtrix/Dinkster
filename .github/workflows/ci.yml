@@ -277,15 +277,18 @@ jobs:
           path: library-link-safety.xml
           if-no-files-found: warn
 
-  tests:
+  test-shards:
     needs: checks
     # Reusable calls retain the caller's workflow name and existing job selection.
-    if: ${{ !cancelled() && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    name: tests
+    if: ${{ !cancelled() && needs.checks.outputs.docs != 'true' && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Hosted pytest has taken 24m21s before catalog export and frontend decode.
-    # Keep three times the exhausted 25-minute budget for the complete gate.
-    timeout-minutes: 75
+    # One runner took 21 to 31 minutes for the whole suite; a shard holds a quarter of it.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
@@ -360,14 +363,19 @@ jobs:
       - name: Install the CPU software shader renderer
         if: needs.checks.outputs.engine == 'true'
         uses: ./.github/actions/torch-cpu-suite/renderer-setup
-      - run: bash scripts/ci-fast.sh tests
+      # A shard takes whole test files. The one file that holds a quarter of
+      # the suite's run time is divided case by case so no shard carries it alone.
+      - run: >
+          bash scripts/ci-fast.sh tests
+          -p tools.pytest_file_shard --file-shard ${{ matrix.shard }}/4
+          --case-shard-file tests/test_environment_cli.py
         if: needs.checks.outputs.engine == 'true'
         env:
           CUDA_VISIBLE_DEVICES: ""
           DINKSTER_ACCELERATOR: cpu
           DINKSTER_TEST_FULL_PROBE: "1"
       - name: Read the pinned catalog revisions
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         id: frontend
         run: |
           python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"
@@ -379,36 +387,36 @@ jobs:
           print(f"packs={workflow['env']['DEFAULT_PACKS_REF']}")
           PY
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         with:
           repository: Kosinkadink/dinkster-nodes
           ref: ${{ steps.frontend.outputs.packs }}
           path: .run/catalog-packs
           persist-credentials: false
       - name: Export the checkout's source default pack catalog
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           CUDA_VISIBLE_DEVICES: ""
           GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         with:
           repository: Kosinkadink/Dinkster-Frontend
           ref: ${{ steps.frontend.outputs.ref }}
           path: .frontend-validation
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         with:
           node-version: 26.12.1
       - uses: pnpm/action-setup@v4
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         with:
           package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
       - name: Decode the default catalog with the pinned frontend
-        if: needs.checks.outputs.catalog == 'true'
+        if: needs.checks.outputs.catalog == 'true' && matrix.shard == 1
         working-directory: .frontend-validation
         run: |
           pnpm install --frozen-lockfile --filter @dinkster/core... --filter .
@@ -416,3 +424,16 @@ jobs:
           pnpm exec tsx ../tools/validate_default_catalog.mjs "$CATALOG" .
         env:
           CATALOG: ${{ runner.temp }}/default-catalog.json
+
+  # The required check: every shard of the suite passed.
+  tests:
+    needs: [checks, test-shards]
+    if: ${{ !cancelled() && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every test shard to pass, or a docs-only change
+        run: |
+          test '${{ needs.checks.result }}' = success
+          test '${{ needs.test-shards.result }}' = success || test '${{ needs.checks.outputs.docs }}' = true

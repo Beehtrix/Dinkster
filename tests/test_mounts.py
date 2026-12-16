@@ -1232,6 +1232,36 @@ def test_mount_folder_sizes_observe_current_files_without_hashing(
     run_scenario(scenario())
 
 
+def test_mount_folder_sizes_are_unavailable_when_a_rescan_fails_mid_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    seed(root, {"one.bin": b"abc"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("models", root))
+    table.scan("models")
+    resolve = Path.resolve
+    rescans = 0
+
+    def refuse_listing(path: object) -> None:
+        raise PermissionError(f"Permission denied: {path}")
+
+    def fail_rescan_during_read(path: Path, strict: bool = False) -> Path:
+        nonlocal rescans
+        if path == root and strict and not rescans:
+            rescans += 1
+            with monkeypatch.context() as denied:
+                denied.setattr(os, "scandir", refuse_listing)
+                with pytest.raises(PermissionError):
+                    table.scan("models")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_rescan_during_read)
+
+    assert table.folder_sizes(("models",)) == {"models": {"status": "unavailable"}}
+    assert rescans == 1
+
+
 def test_mounts_read_surface(tmp_path: Path) -> None:
     root = tmp_path / "granted"
     seed(

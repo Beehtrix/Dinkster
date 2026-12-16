@@ -1086,7 +1086,9 @@ class MountTable:
         result: dict[str, dict[str, object]] = {}
         for mount_id, row in rows.items():
             observation: dict[str, object] = {"status": "unavailable"}
-            if row is not None and row.state == "ready" and row.library is not None:
+            # A failing rescan clears the row's library while this read runs.
+            library = row.library if row is not None and row.state == "ready" else None
+            if row is not None and library is not None:
                 try:
                     cached = cached_identities.get(mount_id)
                     if cached is not None and cached[0] is row:
@@ -1113,7 +1115,7 @@ class MountTable:
                         fresh_mount_identities[mount_id] = (row, identity)
                     elif identity not in observations:
                         visited_dirs: list[Path] = []
-                        size = row.library.folder_size(
+                        size = library.folder_size(
                             deadline=deadline,
                             visited_dirs=visited_dirs if self._folder_size_watcher.active else None,
                         )

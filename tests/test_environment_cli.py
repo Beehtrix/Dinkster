@@ -312,7 +312,7 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
     api: int,
     version: str,
 ) -> None:
-    from dinkster_supervisor import environment, environment_downloads
+    from dinkster_supervisor import environment, environment_downloads, environment_frontend
 
     mirror, root, store = tmp_path / "mirror", tmp_path / "project", tmp_path / "store"
     _, engine, channel = _mirror(mirror)
@@ -362,8 +362,8 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
         assert locations == ("https://files.pythonhosted.org/packages",)
         return fetch((str(tmp_path),), name, destination, sha, size)
 
-    monkeypatch.setattr(environment_downloads, "read_metadata", metadata)
-    monkeypatch.setattr(environment_downloads, "fetch_artifact", transfer)
+    monkeypatch.setattr(environment_frontend, "read_metadata", metadata)
+    monkeypatch.setattr(environment_frontend, "fetch_artifact", transfer)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     arguments = [
@@ -1479,6 +1479,7 @@ def test_managed_git_frontend_uses_verified_ci_assets_and_retains_exact_update(
         environment,
         environment_artifacts,
         environment_downloads,
+        environment_frontend,
         environment_frontend_sources,
     )
     from dinkster_supervisor.environment_state import Generation, interpreter
@@ -1828,8 +1829,8 @@ asyncio.run(serve())
                 locations = (str(tmp_path),)
             return download(locations, name, destination, sha, size)
 
-        monkeypatch.setattr(environment_downloads, "read_metadata", metadata)
-        monkeypatch.setattr(environment_downloads, "fetch_artifact", transfer)
+        monkeypatch.setattr(environment_frontend, "read_metadata", metadata)
+        monkeypatch.setattr(environment_frontend, "fetch_artifact", transfer)
         monkeypatch.setattr(environment_artifacts, "fetch_artifact", transfer)
         published_args = [
             "--root",

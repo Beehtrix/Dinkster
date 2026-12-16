@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+from .environment_downloads import fetch_artifact, read_metadata
 from .environment_state import EnvironmentError, interpreter
 
 
@@ -55,8 +56,6 @@ def frontend_reference(value: object) -> dict[str, object]:
 
 def resolve_frontend(version: str) -> dict[str, object]:
     """Select a published wheel and read its API declaration from verified bytes."""
-    from .environment_downloads import fetch_artifact, read_metadata
-
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?", version) is None:
         raise EnvironmentError("frontend version must be an exact published release version")
     document = json.loads(
