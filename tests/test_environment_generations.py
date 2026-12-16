@@ -189,6 +189,38 @@ def test_additive_registry_preparation_retains_sources_and_only_fetches_new_lock
         server.shutdown()
 
 
+def test_development_capture_ignores_root_library_state_but_checks_library_source(
+    tmp_path: Path,
+) -> None:
+    from dinkster_supervisor.environment_development import (
+        captured_development_sources,
+        development_selection,
+        verify_development_sources,
+    )
+
+    engine = tmp_path / "engine"
+    engine.mkdir()
+    (engine / "pyproject.toml").write_text('[project]\nname="fixture-engine"\n')
+    package = engine / "packages/dinkster-library/src/library.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("VALUE = 17\n")
+    selection = development_selection(engine, (), ())
+
+    runtime = engine / "dinkster-library"
+    runtime.mkdir()
+    (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
+    verify_development_sources(selection)
+    store = tmp_path / "store"
+    store.mkdir()
+    with captured_development_sources(selection, store) as (captured, _, _):
+        assert not (captured / "dinkster-library").exists()
+        assert (captured / package.relative_to(engine)).read_text() == "VALUE = 17\n"
+
+    package.write_text("VALUE = 29\n")
+    with pytest.raises(EnvironmentError, match="development source changed after planning"):
+        verify_development_sources(selection)
+
+
 @pytest.mark.parametrize("mode", ["captured", "live", "contributor", "git"])
 def test_development_inference_override_runs_selected_library_but_ordinary_install_refuses(
     tmp_path: Path,

@@ -84,8 +84,13 @@ def frontend_development_url(value: str, *, allow_remote: bool = False) -> str:
     return value.rstrip("/")
 
 
-def _ignored(name: str) -> bool:
-    return name in _EXCLUDED or name.endswith((".egg-info", ".pyc", ".pyo"))
+def _ignored(relative: Path) -> bool:
+    # The default runtime library is root-relative; packages/dinkster-library is source.
+    return (
+        relative == Path("dinkster-library")
+        or relative.name in _EXCLUDED
+        or relative.name.endswith((".egg-info", ".pyc", ".pyo"))
+    )
 
 
 def source_files(root: Path) -> dict[str, str]:
@@ -100,9 +105,10 @@ def source_files(root: Path) -> dict[str, str]:
     files: dict[str, str] = {}
     for directory, folders, names in os.walk(root, followlinks=False):
         parent = Path(directory)
-        folders[:] = sorted(name for name in folders if not _ignored(name))
+        relative = parent.relative_to(root)
+        folders[:] = sorted(name for name in folders if not _ignored(relative / name))
         for name in (*folders, *sorted(names)):
-            if _ignored(name):
+            if _ignored(relative / name):
                 continue
             path = parent / name
             if path.is_symlink():
@@ -356,7 +362,11 @@ def captured_development_sources(
                     source,
                     target,
                     symlinks=True,
-                    ignore=lambda _directory, names: [name for name in names if _ignored(name)],
+                    ignore=lambda directory, names, root=source: [
+                        name
+                        for name in names
+                        if _ignored((Path(directory) / name).relative_to(root))
+                    ],
                 )
             if source_identity(source_files(target)) != row["contentDigest"]:
                 raise EnvironmentError(f"development source changed during capture: {source}")
