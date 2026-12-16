@@ -1,25 +1,4 @@
 {
   "files": {
-    "packages/dinkster-caches/src/dinkster_caches/cas.py": 1,
-    "packages/dinkster-caches/src/dinkster_caches/disk.py": 1,
-    "packages/dinkster-image-document/src/dinkster_image_document/document.py": 3,
-    "packages/dinkster-inference-wire/src/dinkster_inference_wire/sources.py": 3,
-    "packages/dinkster-memory/src/dinkster_memory/budgets.py": 1,
-    "packages/dinkster-memory/src/dinkster_memory/system.py": 5,
-    "packages/dinkster-nodes-dev/src/dinkster_nodes_dev/gallery.py": 1,
-    "packages/dinkster-registry/src/dinkster_registry/archive_admission.py": 1,
-    "packages/dinkster-registry/src/dinkster_registry/artifact.py": 3,
-    "packages/dinkster-server/src/dinkster_server/auth.py": 1,
-    "packages/dinkster-server/src/dinkster_server/cleanup.py": 1,
-    "packages/dinkster-server/src/dinkster_server/discovery.py": 1,
-    "packages/dinkster-server/src/dinkster_server/library.py": 6,
-    "packages/dinkster-server/src/dinkster_server/pack_settings.py": 1,
-    "packages/dinkster-server/src/dinkster_server/projects.py": 2,
-    "packages/dinkster-server/src/dinkster_server/secrets.py": 2,
-    "packages/dinkster-server/src/dinkster_server/settings.py": 1,
-    "packages/dinkster-values/src/dinkster_values/audio_lazy.py": 2,
-    "packages/dinkster-values/src/dinkster_values/file_facts.py": 1,
-    "packages/dinkster-values/src/dinkster_values/image_components.py": 1,
-    "packages/dinkster-values/src/dinkster_values/video_probe.py": 2
   }
 }

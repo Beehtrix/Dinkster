@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from dinkster_assets import digest_bytes, digest_file, require_digest
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_bytes, replace_file
 from dinkster_values import GIBIBYTE
 
 DEFAULT_VALUE_STORE_BYTES = 10 * GIBIBYTE
@@ -189,7 +189,7 @@ class DiskCAS:
         blobs are deleted - the next put restores them from good bytes)."""
         path = self._path(digest)
         try:
-            data = path.read_bytes()
+            data = read_bytes(path)
         except FileNotFoundError:
             return None
         except OSError:

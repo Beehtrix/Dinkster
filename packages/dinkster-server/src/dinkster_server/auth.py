@@ -28,7 +28,7 @@ from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_store.http_endpoints import EndpointError, endpoint_for
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_sqlite, read_text
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
 from .federated_assets_v1 import ErrorResponseV1, ErrorV1, encode_error_response
@@ -704,7 +704,7 @@ def _token_entry_keys(body: Mapping[str, object], where: str) -> None:
 def load_authenticator(path: Path) -> StaticBearerAuthenticator:
     """Load a strict v1 static-token file or refuse startup loudly."""
     try:
-        raw = tomllib.loads(path.read_text("utf-8"))
+        raw = tomllib.loads(read_text(path, "utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise AuthError(f"{path}: invalid auth TOML: {exc}") from exc
     body = _object(raw, str(path))

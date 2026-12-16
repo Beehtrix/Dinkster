@@ -9,7 +9,6 @@ import struct
 from collections.abc import Generator
 from contextlib import contextmanager
 from fractions import Fraction
-from pathlib import Path
 from typing import Any, BinaryIO, Protocol, cast
 
 from .media_containers import MediaBuffer, bmff_boxes, ebml_elements
@@ -20,19 +19,13 @@ class VideoSource(Protocol):
 
 
 @contextmanager
-def open_video_source(source: bytes | VideoSource | Path | BinaryIO) -> Generator[BinaryIO]:
+def open_video_source(source: bytes | VideoSource | BinaryIO) -> Generator[BinaryIO]:
     if hasattr(source, "read"):
         handle = cast(BinaryIO, source)
         handle.seek(0)
         yield handle
         return
-    opened = (
-        io.BytesIO(source)
-        if isinstance(source, bytes)
-        else source.open("rb")
-        if isinstance(source, Path)
-        else cast(VideoSource, source).open()
-    )
+    opened = io.BytesIO(source) if isinstance(source, bytes) else cast(VideoSource, source).open()
     with opened as handle:
         yield handle
 
@@ -240,7 +233,7 @@ def _constant_bmff_clock(data: MediaBuffer, track_id: int, probe: dict[str, obje
 
 
 def video_has_constant_frame_clock(
-    source: bytes | VideoSource | Path | BinaryIO, probe: dict[str, object]
+    source: bytes | VideoSource | BinaryIO, probe: dict[str, object]
 ) -> bool:
     """Recognize exact MP4/MOV clocks; other sources still need timestamp counting."""
     import av
@@ -256,7 +249,7 @@ def video_has_constant_frame_clock(
 
 
 def probe_video(
-    source: bytes | VideoSource | Path | BinaryIO, *, exact_frames: bool = False
+    source: bytes | VideoSource | BinaryIO, *, exact_frames: bool = False
 ) -> dict[str, object]:
     """Probe an admitted source; edits never call this function."""
     import av

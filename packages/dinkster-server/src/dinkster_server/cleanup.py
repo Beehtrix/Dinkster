@@ -28,6 +28,7 @@ from dinkster_assets.scratch import (
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_protocol import CacheStore
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE, TypeRegistry
 
 from .history import HistoryStore
@@ -471,7 +472,7 @@ def _recover_publication(vault: AssetVault, scratch: Path, digest: str, size: in
         raise AssetError("publication recovery requires a regular source file")
     # The exclusive scratch claim already owns this descriptor's lifetime.
     # Acquiring a second managed-read lease here would conflict with that claim.
-    with source.open("rb") as handle:
+    with open_read(source, "rb") as handle:
         if os.fstat(handle.fileno()).st_size != size:
             raise AssetError("recoverable publication size disagrees with its journal")
         inventory.pending(digest, size)

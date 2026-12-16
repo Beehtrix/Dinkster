@@ -12,7 +12,7 @@ from typing import cast
 
 from dinkster_library import LibraryClient
 from dinkster_protocol import PackSettingsSchema
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 
 
 class PackSettingsStore:
@@ -50,7 +50,7 @@ class PackSettingsStore:
                 return dict(self._memory.get(pack_id, schema.defaults))
             path = self._root / f"{pack_id}.json"
             try:
-                raw = json.loads(path.read_text("utf-8"))
+                raw = json.loads(read_text(path, "utf-8"))
             except FileNotFoundError:
                 return schema.defaults
             except (OSError, UnicodeError, json.JSONDecodeError) as exc:

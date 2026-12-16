@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 
 
 def default_runtime_dir() -> Path:
@@ -136,7 +136,7 @@ class InstanceRegistry:
 
 def _read_entry(path: Path) -> PeerInfo | None:
     try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        raw: object = json.loads(read_text(path, encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None  # torn write, permissions, or garbage: absence
     if not isinstance(raw, dict):

@@ -14,6 +14,8 @@ PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
 READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
 LIBRARY = "packages/dinkster-library/src/dinkster_library/"
 ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
+MEMORY = "packages/dinkster-memory/src/dinkster_memory/"
+SERVER = "packages/dinkster-server/src/dinkster_server/"
 SUPERVISOR = "packages/dinkster-supervisor/src/dinkster_supervisor/"
 WORKERS = "packages/dinkster-workers/src/dinkster_workers/"
 READ_EXCEPTIONS = {
@@ -81,6 +83,47 @@ READ_EXCEPTIONS = {
     (ASSETS + "writer.py", "AssetWriter._open_windows_lock_file", "CreateFileW:7"): (
         1,
         "Permanent writer coordination requires read/write access and native identity checks",
+    ),
+    (
+        "packages/dinkster-image-document/src/dinkster_image_document/document.py",
+        "ImageDocument.read_resource",
+        ".read_bytes",
+    ): (3, "AssetRef and binder readers preserve digest verification and asset authority"),
+    (MEMORY + "system.py", "_read_cgroup_value", "pathlib.Path().read_bytes"): (
+        1,
+        "Linux kernel cgroup counters are not stored files Dinkster replaces",
+    ),
+    (MEMORY + "system.py", "_read_cgroup_v1_value", "pathlib.Path().read_bytes"): (
+        1,
+        "Linux kernel cgroup counters are not stored files Dinkster replaces",
+    ),
+    (MEMORY + "system.py", "_read_cgroup_stat", "pathlib.Path().read_text"): (
+        1,
+        "Linux kernel cgroup statistics are not stored files Dinkster replaces",
+    ),
+    (MEMORY + "system.py", "_cgroup_mounts", "pathlib.Path().read_text"): (
+        1,
+        "The Linux procfs mount table is not a stored file Dinkster replaces",
+    ),
+    (MEMORY + "system.py", "_linux_cgroup_paths", "pathlib.Path().read_text"): (
+        1,
+        "Linux procfs cgroup membership is not a stored file Dinkster replaces",
+    ),
+    (SERVER + "projects.py", "workflow_record_wire.read_facts", ".read_bytes"): (
+        1,
+        "Authorized AssetRef reading preserves vault digest verification and library authority",
+    ),
+    (SERVER + "projects.py", "project_needs.compute", ".read_bytes"): (
+        1,
+        "Authorized AssetRef reading preserves vault digest verification and library authority",
+    ),
+    (SERVER + "secrets.py", "SecretStore._cipher", "os.open"): (
+        1,
+        "Private keys require no-follow nonblocking opening and descriptor owner/link/mode checks",
+    ),
+    (SERVER + "secrets.py", "SecretStore._connection", "os.open"): (
+        1,
+        "SQLite creation requires a read/write no-follow descriptor with owner/link/mode checks",
     ),
     (
         "packages/dinkster-supervisor/shared/dinkster_store/__init__.py",
@@ -245,6 +288,8 @@ class Calls(ast.NodeVisitor):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             if self.resolve(node.left).startswith("pathlib.Path()"):
                 return "pathlib.Path()"
+            if self.resolve(node.left) == "importlib.resources.Traversable()":
+                return "importlib.resources.Traversable()"
         return ""
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -314,6 +359,9 @@ class Calls(ast.NodeVisitor):
         self.fileio_class = previous_fileio
 
     def is_read(self, node: ast.Call, name: str) -> bool:
+        # PyAV receives already-open handles in this codebase.
+        if name == "av.open":
+            return False
         if name in {"dinkster_store.primitives.read_bytes", "dinkster_store.primitives.read_text"}:
             return False
         if name.endswith((".read_text", ".read_bytes")):

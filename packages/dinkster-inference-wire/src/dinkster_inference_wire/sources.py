@@ -49,6 +49,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import BinaryIO, cast
 
+from dinkster_store.primitives import open_read
+
 from .devices import (
     BFLOAT16,
     BOOL,
@@ -178,7 +180,7 @@ class SafetensorsSource:
         if geometry.numel != 1:
             raise ValueError(f"{key!r} must contain exactly one value")
         with (
-            self.path.open("rb")
+            open_read(self.path, "rb")
             if self.configuration_file is None
             else nullcontext(self.configuration_file)
         ) as handle:
@@ -208,7 +210,7 @@ class SafetensorsSource:
             return self.read_uint8_configuration_from_file(
                 self.configuration_file, key, limit=limit
             )
-        with self.path.open("rb") as handle:
+        with open_read(self.path, "rb") as handle:
             return self.read_uint8_configuration_from_file(handle, key, limit=limit)
 
     def read_uint8_configuration_from_file(
@@ -255,7 +257,7 @@ def load_safetensors_header(
     trouble is not malformation.
     """
 
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         return load_safetensors_header_from_file(
             handle, path=path, asset_digest=asset_digest, asset_size=asset_size
         )

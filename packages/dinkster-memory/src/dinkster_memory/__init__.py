@@ -5,7 +5,7 @@ from .accelerator import (
     AcceleratorMemoryPolicyError,
     ResolvedAcceleratorMemoryPolicy,
 )
-from .budgets import BudgetsError, load_budgets, parse_budgets, parse_size
+from .budgets import BudgetsError, parse_budgets, parse_size
 from .details import ConsumerItem, DetailedConsumer, PageMap
 from .governor import (
     LARGE_RESULT_BYTES,
@@ -86,7 +86,6 @@ __all__ = [
     "TelemetryProbe",
     "TenantRegistration",
     "TenantRegistryUnavailable",
-    "load_budgets",
     "parse_budgets",
     "parse_size",
     "model_tenant_registry",

@@ -85,7 +85,7 @@ from dinkster_memory import (
     GovernorReservationService,
     MemoryGovernor,
     ReportedTelemetry,
-    load_budgets,
+    parse_budgets,
     parse_size,
 )
 from dinkster_protocol import AttentionPolicy, validate_attention_policy
@@ -734,6 +734,17 @@ async def _schedule_legacy_checkpoint_conversion(
                 if outcome is not None:
                     return cast("tuple[str, str | None]", outcome)
         return "transport-failure", None
+
+
+def _load_memory_budgets(path: Path) -> dict[str, int]:
+    """Load memory budgets; a missing file means no persisted defaults."""
+    if not path.exists():
+        return {}
+    try:
+        data = tomllib.loads(read_text(path, "utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise BudgetsError(f"{path}: invalid TOML: {exc}") from exc
+    return parse_budgets(data, str(path))
 
 
 def parse_memory_budget(entry: str) -> tuple[str, int]:
@@ -1923,7 +1934,7 @@ def _serve(
 
     if args.library_root:
         try:
-            memory_budgets = load_budgets(Path(args.library_root) / "memory.toml")
+            memory_budgets = _load_memory_budgets(Path(args.library_root) / "memory.toml")
         except BudgetsError as exc:
             raise SystemExit(str(exc)) from exc
     else:

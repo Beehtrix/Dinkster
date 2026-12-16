@@ -44,7 +44,7 @@ from typing import Any, TypeVar, cast
 
 from dinkster_assets import AssetError
 from dinkster_protocol import CachedResult, CacheKey, is_transient_cache_write
-from dinkster_store.primitives import lock_file, replace_file
+from dinkster_store.primitives import lock_file, read_text, replace_file
 from dinkster_values import (
     GIBIBYTE,
     EncodedPayload,
@@ -324,7 +324,7 @@ class DiskCacheStore:
     @staticmethod
     def _read_manifest(path: Path) -> dict[str, Any] | None:
         try:
-            raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+            raw = cast(object, json.loads(read_text(path, encoding="utf-8")))
         except (OSError, ValueError):
             return None
         if not isinstance(raw, dict):

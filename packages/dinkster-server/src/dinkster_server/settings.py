@@ -18,7 +18,7 @@ from dinkster_schema import (
     LOG_OVERRIDES_ENV,
     configure_logging,
 )
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 
 from .queue import JobQueue
 
@@ -376,7 +376,7 @@ def load_settings(
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text("utf-8"))
+        raw = json.loads(read_text(path, "utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SettingsError(f"{path}: invalid settings JSON: {exc}") from exc
     body = _object(raw, str(path))

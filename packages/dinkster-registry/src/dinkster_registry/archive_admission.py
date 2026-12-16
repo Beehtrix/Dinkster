@@ -34,6 +34,7 @@ from dinkster_schema import (
     validate_name,
 )
 from dinkster_schema.units import MEBIBYTE
+from dinkster_store.primitives import open_read
 from dinkster_workers import doctor as dinkster_doctor
 from dinkster_workers.doctor import (
     _check_namespace_coverage,  # pyright: ignore[reportPrivateUsage]
@@ -170,7 +171,7 @@ def extracted_archive(data: bytes) -> Generator[Path]:
 
 
 def _pack_metadata(manifest_path: Path) -> dict[str, object]:
-    with manifest_path.open("rb") as source:
+    with open_read(manifest_path, "rb") as source:
         document = tomllib.load(source)
     pack = document.get("pack")
     if not isinstance(pack, dict):
