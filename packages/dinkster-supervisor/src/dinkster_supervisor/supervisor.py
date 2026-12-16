@@ -101,6 +101,13 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
+from dinkster_store.http_endpoints import (
+    ENDPOINTS_KEY,
+    EndpointError,
+    endpoint_for,
+    install_fallback,
+    install_routes,
+)
 from dinkster_store.http_policy import authority_hostname as _authority_hostname
 from dinkster_store.http_policy import install_cors as install_http_cors
 from dinkster_store.http_policy import (
@@ -109,6 +116,14 @@ from dinkster_store.http_policy import (
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
+from .routes.supervisor import (
+    RESTART_ENGINE_KEY,
+    SHUTDOWN_KEY,
+    STATUS_KEY,
+    engine_routes,
+    shutdown_routes,
+    status_routes,
+)
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -188,6 +203,60 @@ def install_host_validation(app: web.Application, hosts: Sequence[str]) -> None:
     app.middlewares.append(validate_host)
 
 
+def _shutdown_token(request: web.Request) -> web.Response | None:
+    """The launcher that started this supervisor proves it with the instance and token."""
+    instance = request.app[INSTANCE_KEY]
+    token = request.app[SHUTDOWN_TOKEN_KEY]
+    if (
+        instance is None
+        or token is None
+        or request.headers.get("X-Dinkster-Instance") != instance
+        or request.headers.get("X-Dinkster-Shutdown-Token") != token
+    ):
+        return EndpointError(
+            403,
+            "shutdown-unauthorized",
+            "Only the process that launched this supervisor may shut it down.",
+        ).response()
+    return None
+
+
+_GATES: dict[str, Callable[[web.Request], web.Response | None]] = {
+    "shutdown-token": _shutdown_token,
+}
+
+
+def install_gates(app: web.Application) -> None:
+    """Enforce each declared route's ``capability`` before its handler runs.
+
+    Install after the app's declared routes; a capability with no gate here
+    refuses to install, so a declaration never names a check nobody makes.
+    """
+    unknown = sorted(
+        {
+            endpoint.capability
+            for endpoint in app[ENDPOINTS_KEY].values()
+            if endpoint.capability is not None and endpoint.capability not in _GATES
+        }
+    )
+    if unknown:
+        raise ValueError(f"no supervisor gate enforces capabilities {unknown}")
+
+    @web.middleware
+    async def gate(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        endpoint = endpoint_for(request)
+        if endpoint is not None and endpoint.capability is not None:
+            refusal = _GATES[endpoint.capability](request)
+            if refusal is not None:
+                return refusal
+        return await handler(request)
+
+    app.middlewares.append(gate)
+
+
 def install_cors(app: web.Application, allowed: frozenset[str]) -> None:
     """Opt-in CORS for the public port. Preflights are answered before
     routing (they never reach the engine proxy); actual responses - local
@@ -243,7 +312,6 @@ RESTART_KEY: web.AppKey[Callable[[], Awaitable[None]] | None] = web.AppKey("supe
 CORS_KEY: web.AppKey[frozenset[str]] = web.AppKey("supervisor_cors")
 INSTANCE_KEY: web.AppKey[str | None] = web.AppKey("supervisor_instance")
 SHUTDOWN_TOKEN_KEY: web.AppKey[str | None] = web.AppKey("supervisor_shutdown_token")
-SHUTDOWN_KEY: web.AppKey[Callable[[], None] | None] = web.AppKey("supervisor_shutdown")
 
 
 def progress_from_health(body: object) -> dict[str, object] | None:
@@ -520,13 +588,23 @@ class EngineProcess:
         self.link.progress = None
 
 
-async def _handle_status(request: web.Request) -> web.Response:
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
     status = request.app[LINK_KEY].status_wire()
     status["supervisor"] = {"pid": os.getpid()}
     instance = request.app[INSTANCE_KEY]
     if instance is not None:
         status["instance"] = instance
-    return web.json_response(status)
+    return status
+
+
+async def _restart_engine(request: web.Request) -> dict[str, object]:
+    restart = request.app[RESTART_KEY]
+    if restart is None:
+        raise EndpointError(
+            409, "restart-unavailable", "This supervisor has no engine process to restart."
+        )
+    await restart()
+    return request.app[LINK_KEY].status_wire()
 
 
 async def _handle_supervisor_unknown(request: web.Request) -> web.Response:
@@ -538,31 +616,6 @@ async def _handle_supervisor_unknown(request: web.Request) -> web.Response:
     return web.json_response(
         {"error": "unknown-supervisor-path", "status": STATUS_PATH}, status=404
     )
-
-
-async def _handle_restart(request: web.Request) -> web.Response:
-    restart = request.app[RESTART_KEY]
-    if restart is None:
-        return web.json_response({"error": "restart-unavailable"}, status=409)
-    await restart()
-    return web.json_response(request.app[LINK_KEY].status_wire())
-
-
-async def _handle_shutdown(request: web.Request) -> web.Response:
-    instance = request.app[INSTANCE_KEY]
-    token = request.app[SHUTDOWN_TOKEN_KEY]
-    if (
-        instance is None
-        or token is None
-        or request.headers.get("X-Dinkster-Instance") != instance
-        or request.headers.get("X-Dinkster-Shutdown-Token") != token
-    ):
-        return web.json_response({"error": "shutdown-unauthorized"}, status=403)
-    shutdown = request.app[SHUTDOWN_KEY]
-    if shutdown is None:
-        return web.json_response({"error": "shutdown-unavailable"}, status=409)
-    asyncio.get_running_loop().call_soon(shutdown)
-    return web.json_response({"state": "stopping"})
 
 
 def _not_ready(link: EngineLink) -> web.Response:
@@ -803,13 +856,15 @@ def create_supervisor_app(
     app.on_shutdown.append(close_websockets)
     app.on_shutdown.append(close_http_requests)
     app.on_cleanup.append(close_session)
-    app.router.add_get(STATUS_PATH, _handle_status)
-    app.router.add_post("/supervisor/engine/restart", _handle_restart)
-    app.router.add_post("/supervisor/shutdown", _handle_shutdown)
-    # Reserved namespace: registered before the proxy catch-all, so any
-    # /supervisor/ path not claimed above answers locally, never proxies.
-    app.router.add_route("*", "/supervisor/{tail:.*}", _handle_supervisor_unknown)
-    app.router.add_route("*", "/{tail:.*}", proxy_to_engine)
+    app[STATUS_KEY] = _status
+    app[RESTART_ENGINE_KEY] = _restart_engine
+    for routes in (status_routes, engine_routes, shutdown_routes):
+        install_routes(app, routes)
+    install_gates(app)
+    # Reserved namespace: installed before the proxy catch-all, so any
+    # /supervisor path not claimed above answers locally, never proxies.
+    install_fallback(app, _handle_supervisor_unknown, "/supervisor")
+    install_fallback(app, proxy_to_engine)
     return app
 
 

@@ -13,7 +13,6 @@
     "packages/dinkster-supervisor/src/dinkster_supervisor/home.py": 52,
     "packages/dinkster-supervisor/src/dinkster_supervisor/ingress.py": 17,
     "packages/dinkster-supervisor/src/dinkster_supervisor/station.py": 7,
-    "packages/dinkster-supervisor/src/dinkster_supervisor/supervisor.py": 5,
     "src/dinkster/activation.py": 2,
     "src/dinkster/frontend.py": 4,
     "src/dinkster/generation_api.py": 9,

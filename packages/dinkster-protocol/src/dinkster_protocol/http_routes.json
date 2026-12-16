@@ -2,6 +2,7 @@
   "version": 1,
   "routes": [
     {
+      "listener": "engine",
       "area": "execution",
       "name": "cancel",
       "method": "DELETE",
@@ -16,6 +17,7 @@
       "capability": "jobs:cancel"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "cancelByRef",
       "method": "DELETE",
@@ -29,6 +31,7 @@
       "capability": "jobs:cancel"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "clear",
       "method": "POST",
@@ -40,6 +43,7 @@
       "capability": "queue:control"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "clearHistory",
       "method": "DELETE",
@@ -51,6 +55,7 @@
       "capability": "history:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "deleteHistoryRecord",
       "method": "DELETE",
@@ -64,6 +69,7 @@
       "capability": "history:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "events",
       "method": "GET",
@@ -77,6 +83,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "history",
       "method": "GET",
@@ -88,6 +95,7 @@
       "capability": "history:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "historyRecord",
       "method": "GET",
@@ -101,6 +109,7 @@
       "capability": "history:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "job",
       "method": "GET",
@@ -116,6 +125,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "jobByRef",
       "method": "GET",
@@ -130,6 +140,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "journal",
       "method": "GET",
@@ -143,6 +154,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "pause",
       "method": "POST",
@@ -154,6 +166,7 @@
       "capability": "queue:control"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "plan",
       "method": "POST",
@@ -165,6 +178,7 @@
       "capability": "assets:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "queueIdle",
       "method": "GET",
@@ -176,6 +190,7 @@
       "capability": "queue:control"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "resume",
       "method": "POST",
@@ -187,6 +202,7 @@
       "capability": "queue:control"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "stream",
       "method": "GET",
@@ -198,6 +214,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "submit",
       "method": "POST",
@@ -210,6 +227,7 @@
       "capability": "jobs:submit"
     },
     {
+      "listener": "engine",
       "area": "execution",
       "name": "value",
       "method": "GET",
@@ -221,6 +239,7 @@
       "capability": "jobs:read"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "account",
       "method": "GET",
@@ -232,6 +251,7 @@
       "capability": "settings:read"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "accountProjects",
       "method": "GET",
@@ -243,6 +263,7 @@
       "capability": "settings:read"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "accountSignInCode",
       "method": "POST",
@@ -254,6 +275,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "cancelAccountSignIn",
       "method": "DELETE",
@@ -265,6 +287,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "createDelegation",
       "method": "POST",
@@ -277,6 +300,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "delegations",
       "method": "GET",
@@ -289,6 +313,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "deleteSecret",
       "method": "DELETE",
@@ -302,6 +327,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "linkAccountProject",
       "method": "PUT",
@@ -315,6 +341,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "machines",
       "method": "GET",
@@ -326,6 +353,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "permissions",
       "method": "PUT",
@@ -340,6 +368,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "principals",
       "method": "GET",
@@ -352,6 +381,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "revokeDelegation",
       "method": "DELETE",
@@ -366,6 +396,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "secret",
       "method": "GET",
@@ -379,6 +410,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "secretNames",
       "method": "GET",
@@ -390,6 +422,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "signOutAccount",
       "method": "POST",
@@ -401,6 +434,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "startAccountSignIn",
       "method": "POST",
@@ -412,6 +446,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "stopMachineTrust",
       "method": "POST",
@@ -425,6 +460,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "trustMachine",
       "method": "PUT",
@@ -438,6 +474,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "writeSecret",
       "method": "PUT",
@@ -451,6 +488,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "identity",
       "name": "wsTicket",
       "method": "POST",
@@ -462,6 +500,7 @@
       "capability": null
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "cacheBlob",
       "method": "GET",
@@ -475,6 +514,7 @@
       "capability": "cache:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "cacheEntry",
       "method": "GET",
@@ -488,6 +528,7 @@
       "capability": "cache:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "free",
       "method": "POST",
@@ -499,6 +540,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "release",
       "method": "DELETE",
@@ -512,6 +554,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "renew",
       "method": "POST",
@@ -525,6 +568,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "reserve",
       "method": "POST",
@@ -536,6 +580,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "resetPeak",
       "method": "POST",
@@ -547,6 +592,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "shed",
       "method": "POST",
@@ -558,6 +604,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "status",
       "method": "GET",
@@ -570,6 +617,7 @@
       "capability": "memory:read"
     },
     {
+      "listener": "engine",
       "area": "memory",
       "name": "trim",
       "method": "POST",
@@ -582,6 +630,7 @@
       "capability": "cache:read"
     },
     {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "answerSecurity",
       "method": "POST",
@@ -593,6 +642,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "clear",
       "method": "DELETE",
@@ -607,6 +657,7 @@
       "capability": "settings:write"
     },
     {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "security",
       "method": "GET",
@@ -618,6 +669,7 @@
       "capability": "settings:read"
     },
     {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "settings",
       "method": "GET",
@@ -630,6 +682,7 @@
       "capability": "settings:read"
     },
     {
+      "listener": "engine",
       "area": "runtimeSettings",
       "name": "update",
       "method": "PUT",
@@ -642,6 +695,45 @@
         "operator"
       ],
       "capability": "settings:write"
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "restartEngine",
+      "method": "POST",
+      "path": "/supervisor/engine/restart",
+      "params": [],
+      "audience": [
+        "frontend",
+        "supervisor"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "shutdown",
+      "method": "POST",
+      "path": "/supervisor/shutdown",
+      "params": [],
+      "audience": [
+        "supervisor"
+      ],
+      "capability": "shutdown-token"
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "status",
+      "method": "GET",
+      "path": "/supervisor/status",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator",
+        "supervisor"
+      ],
+      "capability": null
     }
   ]
 }
