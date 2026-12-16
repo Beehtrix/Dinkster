@@ -574,15 +574,18 @@ async def run_owned_thread(function: Callable[[], _T]) -> _T:
     """Return borrowed resources only after an offloaded operation settles."""
     task = asyncio.create_task(asyncio.to_thread(function))
     cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        if not task.cancelled():
-            task.exception()
-        raise asyncio.CancelledError
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+    finally:
+        # A worker failure must not let its caller swallow shutdown cancellation.
+        if cancelled:
+            if not task.cancelled():
+                task.exception()
+            raise asyncio.CancelledError
     return task.result()
 
 

@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetVault, LibraryStore, digest_bytes
 from dinkster_assets.declared import produced_output_scratch, use_produced_output_job
 from dinkster_assets.scratch import ProducedScratchState, hold_produced_job
+from dinkster_library import LibraryClient
 from dinkster_server import Principal, ServerLibrary, create_app
 from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.cleanup import grant_produced_publications, recover_produced_publications
@@ -154,5 +160,58 @@ def test_storage_clear_without_temporary_vaults_keeps_durable_assets(tmp_path: P
             assert vault.resolve(digest) is not None
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_cleanup_policy_cancellation_survives_a_disconnected_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_server.cleanup import (
+        POLICY_KEY,
+        POLICY_WAKE_KEY,
+        CleanupPolicy,
+        maintain_cleanup_policy,
+    )
+    from dinkster_server.library import LIBRARY_KEY
+
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), Event()
+        loop = asyncio.get_running_loop()
+        with (
+            LibraryClient(tmp_path / "helper") as helper,
+            closing(LibraryStore(tmp_path / "store")) as store,
+        ):
+            policy = CleanupPolicy(helper)
+            read_limit = policy.cleanup_limit
+
+            def blocked_limit(*, observe: bool = True) -> int | None:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5), "cleanup operation was not released"
+                return read_limit(observe=observe)
+
+            monkeypatch.setattr(policy, "cleanup_limit", blocked_limit)
+            app = web.Application()
+            app[LIBRARY_KEY] = ServerLibrary(
+                AssetVault(tmp_path / "vault"), store, cleanup_policy=policy
+            )
+            app[POLICY_KEY] = {}
+            app[POLICY_WAKE_KEY] = asyncio.Event()
+            app[POLICY_WAKE_KEY].set()
+            task = asyncio.create_task(maintain_cleanup_policy(app))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                os.kill(helper.pid, signal.SIGTERM)
+                helper.close()
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done(), "the cleanup operation still owns its resources"
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     run_scenario(scenario())
