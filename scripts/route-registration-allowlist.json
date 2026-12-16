@@ -1,7 +1,7 @@
 {
   "files": {
     "packages/dinkster-server/src/dinkster_server/_federated_asset_catalog.py": 2,
-    "packages/dinkster-server/src/dinkster_server/app.py": 23,
+    "packages/dinkster-server/src/dinkster_server/app.py": 22,
     "packages/dinkster-server/src/dinkster_server/library.py": 29,
     "packages/dinkster-server/src/dinkster_server/local_uploads.py": 4,
     "packages/dinkster-server/src/dinkster_server/lookups.py": 1,

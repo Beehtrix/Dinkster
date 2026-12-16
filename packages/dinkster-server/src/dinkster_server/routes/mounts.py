@@ -111,7 +111,7 @@ class AccessBody:
 
     def __post_init__(self) -> None:
         if self.mode not in ("read", "readwrite"):
-            raise ValueError("expected mode and revision")
+            raise ValueError("mode must be read or readwrite")
 
 
 @dataclass(frozen=True)

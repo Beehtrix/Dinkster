@@ -74,6 +74,18 @@ def test_declared_operations_refuse_extra_fields_only_when_strict(strict: bool) 
             response = await client.delete("/clear")
             assert response.status == 200
             assert await response.json() == {"cleared": True}
+            for payload in (b"", b"{}", b"x"):
+                for chunked in (None, True):
+                    response = await client.delete("/clear", data=payload, chunked=chunked)
+                    refused = strict and bool(payload)
+                    assert response.status == (400 if refused else 200)
+                    assert await response.json() == (
+                        {"error": "invalid-request", "message": "request body is not accepted"}
+                        if refused
+                        else {"cleared": True}
+                    )
+                    if refused:
+                        assert response.headers["Cache-Control"] == "no-store"
             response = await client.delete("/clear", params={"unknown": "value"})
             assert response.status == (400 if strict else 200)
             assert (await response.json()) == (

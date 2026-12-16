@@ -21,6 +21,7 @@ Decoding rules, shared by path, query, and body:
 - Unknown body and query fields are ignored by default so peers on different
   versions can talk. A route with ``strict=True`` rejects undeclared fields
   and repeated scalar query fields, including queries without a model.
+  A strict route without a body model rejects a non-empty body.
 - Absent or null optional fields take their default. Domain rules belong in
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
 - Query ``list[str]`` fields preserve repeated values, including empty strings,
@@ -334,6 +335,8 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
                     arguments["body"] = _decode(
                         endpoint.body, cast(dict[str, object], raw), strict=endpoint.strict
                     )
+            elif endpoint.strict and await request.content.read(1):
+                raise invalid_request("request body is not accepted")
             return await endpoint.handler(request, **arguments)
         except EndpointError as error:
             response = error.response()

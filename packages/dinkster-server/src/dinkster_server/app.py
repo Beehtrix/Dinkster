@@ -2491,36 +2491,6 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
     )
 
 
-async def handle_health(request: web.Request) -> web.Response:
-    """Liveness/readiness plus composition state and progress.
-
-    200 means the app is serving - with progressive announcement that is
-    the diagnostic host surface, bound before pack workers start, so the port
-    opens in milliseconds instead of after every pack import. ``ok`` is false
-    when no node types composed or any pack failed. ``compositionState`` is
-    stable after startup; the optional ``composition`` object retains the
-    existing in-flight progress contract for supervisors."""
-    state = request.app[STATE_KEY]
-    if not state.composition_started:
-        body: dict[str, object] = {"ok": True}
-        if state.composition_progress is not None:
-            body["composition"] = dict(state.composition_progress)
-        return web.json_response(body)
-    failed = sum(entry.get("state") == "failed" for entry in state.composition_packs.values())
-    composed = len(state.schemas)
-    body = {
-        "ok": composed > 0 and failed == 0,
-        "compositionState": {
-            "composed": composed,
-            "failed": failed,
-            "epoch": state.schema_epoch,
-        },
-    }
-    if state.composition_progress is not None:
-        body["composition"] = dict(state.composition_progress)
-    return web.json_response(body)
-
-
 async def handle_composition(request: web.Request) -> web.Response:
     """Pollable composition state: the whole startup story in one cheap
     fetch, alive for the process lifetime. A client that missed (or never
@@ -5294,6 +5264,7 @@ def create_app(
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
     from .routes import execution as execution_routes
+    from .routes import health as health_routes
     from .routes import memory as memory_routes
 
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
@@ -5372,7 +5343,7 @@ def create_app(
         permission_store=permission_store,
         user_session_freshness_seconds=user_session_freshness_seconds,
     )
-    app.router.add_get("/api/health", handle_health)
+    install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
     app.router.add_get("/api/nodes", handle_nodes)
     app.router.add_get("/api/nodes/replacements/{hash}", handle_nodes_replacements)

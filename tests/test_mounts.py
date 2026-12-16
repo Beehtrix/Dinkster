@@ -2417,6 +2417,14 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
         try:
             state = await (await client.get("/api/mounts")).json()
             revision = state["revision"]
+            invalid = await client.put(
+                "/api/mounts/second/access", json={"mode": "write", "revision": revision}
+            )
+            assert invalid.status == 400
+            assert await invalid.json() == {
+                "error": "invalid-request",
+                "message": "mode must be read or readwrite",
+            }
             refused = await client.put(
                 "/api/mounts/first/access", json={"mode": "read", "revision": revision}
             )

@@ -439,6 +439,19 @@
       "capability": null
     },
     {
+      "listener": "engine",
+      "area": "health",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/health",
+      "params": [],
+      "audience": [
+        "operator",
+        "supervisor"
+      ],
+      "capability": null
+    },
+    {
       "listener": "supervisor",
       "area": "home",
       "name": "engineLog",
