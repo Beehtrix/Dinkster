@@ -36,7 +36,6 @@ declared route in one place; the auth middleware is the first such hook.
 from __future__ import annotations
 
 import dataclasses
-import json
 import re
 import types
 import typing
@@ -57,6 +56,17 @@ Handler = Callable[..., Awaitable[web.StreamResponse]]
 
 _PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
 _CAMEL = re.compile(r"_([a-z0-9])")
+
+
+@dataclasses.dataclass(frozen=True)
+class JsonBody:
+    """A whole JSON value whose shape depends on domain input, such as a setting.
+
+    The seam parses JSON; the handler's domain validates ``value``. Ordinary
+    fixed-shape bodies use a field dataclass instead.
+    """
+
+    value: object
 
 
 class EndpointError(Exception):
@@ -138,6 +148,8 @@ class Routes:
             for model in (params, query, body):
                 if model is not None:
                     _fields(model)
+            if params is JsonBody or query is JsonBody:
+                raise TypeError("JsonBody is only supported for request bodies")
             endpoint = Endpoint(
                 area=self.area,
                 name=handler.__name__,
@@ -220,7 +232,13 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             if endpoint.query is not None:
                 arguments["query"] = _decode(endpoint.query, request.query, strings=True)
             if endpoint.body is not None:
-                arguments["body"] = _decode(endpoint.body, await _json_object(request))
+                raw = await _json_value(request)
+                if endpoint.body is JsonBody:
+                    arguments["body"] = JsonBody(raw)
+                else:
+                    if not isinstance(raw, dict):
+                        raise invalid_request("request body must be an object")
+                    arguments["body"] = _decode(endpoint.body, cast(dict[str, object], raw))
             return await endpoint.handler(request, **arguments)
         except EndpointError as error:
             return error.response()
@@ -228,14 +246,11 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
     return dispatch
 
 
-async def _json_object(request: web.Request) -> Mapping[str, object]:
+async def _json_value(request: web.Request) -> object:
     try:
-        raw = cast(object, await request.json())
-    except json.JSONDecodeError as exc:
+        return cast(object, await request.json())
+    except (ValueError, UnicodeError) as exc:
         raise invalid_request(f"invalid JSON: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise invalid_request("request body must be an object")
-    return cast(dict[str, object], raw)
 
 
 def _wire(name: str) -> str:
@@ -245,6 +260,8 @@ def _wire(name: str) -> str:
 def _fields(model: type) -> tuple[dataclasses.Field[Any], ...]:
     if not dataclasses.is_dataclass(model):
         raise TypeError(f"{model!r} must be a dataclass")
+    if model is JsonBody:
+        return dataclasses.fields(model)
     hints = typing.get_type_hints(model)
     for field in dataclasses.fields(model):
         _field_kind(hints[field.name], f"{model.__name__}.{field.name}")

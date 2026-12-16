@@ -9,6 +9,11 @@ condition (such as cache export) is still listed.
 from __future__ import annotations
 
 from ..http_endpoints import Routes
-from . import memory
+from . import memory, runtime_settings
 
-ENGINE_ROUTES: tuple[Routes, ...] = (memory.routes, memory.cache_exchange)
+ENGINE_ROUTES: tuple[Routes, ...] = (
+    memory.routes,
+    memory.cache_exchange,
+    runtime_settings.routes,
+    runtime_settings.security_routes,
+)

@@ -14,7 +14,6 @@
     "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3,
     "packages/dinkster-server/src/dinkster_server/projects.py": 11,
     "packages/dinkster-server/src/dinkster_server/secrets.py": 4,
-    "packages/dinkster-server/src/dinkster_server/settings.py": 3,
     "packages/dinkster-server/src/dinkster_server/training_sessions.py": 3,
     "packages/dinkster-supervisor/src/dinkster_supervisor/home.py": 52,
     "packages/dinkster-supervisor/src/dinkster_supervisor/ingress.py": 19,
@@ -33,7 +32,7 @@
     "src/dinkster/provider_sign_in.py": 4,
     "src/dinkster/reload_api.py": 2,
     "src/dinkster/resolver_api.py": 4,
-    "src/dinkster/serve.py": 3,
+    "src/dinkster/serve.py": 1,
     "src/dinkster/workflow_requirements_api.py": 1
   }
 }

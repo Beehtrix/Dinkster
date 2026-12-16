@@ -120,6 +120,68 @@
         "peer"
       ],
       "capability": "cache:read"
+    },
+    {
+      "area": "runtimeSettings",
+      "name": "answerSecurity",
+      "method": "POST",
+      "path": "/api/security/answers",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "runtimeSettings",
+      "name": "clear",
+      "method": "DELETE",
+      "path": "/api/settings/{category}",
+      "params": [
+        "category"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write"
+    },
+    {
+      "area": "runtimeSettings",
+      "name": "security",
+      "method": "GET",
+      "path": "/api/security",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "area": "runtimeSettings",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/settings",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:read"
+    },
+    {
+      "area": "runtimeSettings",
+      "name": "update",
+      "method": "PUT",
+      "path": "/api/settings/{category}",
+      "params": [
+        "category"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write"
     }
   ]
 }

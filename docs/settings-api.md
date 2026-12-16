@@ -158,12 +158,14 @@ An ungranted category returns 403:
 ```json
 {
   "error": "settings-changes-disabled",
+  "message": "Runtime changes are disabled for this settings category.",
   "category": "jobs",
   "granted": ["logging"]
 }
 ```
 
-Malformed JSON, an unknown category, or an invalid value returns 400:
+Malformed JSON returns 400 `invalid-request` with a `message`. An unknown
+category or an invalid value returns 400:
 
 ```json
 {
@@ -172,3 +174,6 @@ Malformed JSON, an unknown category, or an invalid value returns 400:
   "message": "jobs.maxRunningJobs must be an integer >= 1"
 }
 ```
+
+Library failures return `settings-unavailable` (503) or `settings-stale`
+(409 for a stale write), with the explanation in `message`.

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from aiohttp import web
-from dinkster_library import LibraryClient, LibraryError
+from dinkster_library import LibraryClient
 from dinkster_memory import MemoryGovernor, parse_size
 from dinkster_schema import (
     LOG_LEVEL_ENV,
@@ -681,70 +681,12 @@ class RuntimeSettings:
                 pass
 
 
-async def handle_settings(request: web.Request) -> web.Response:
-    settings = request.app[SETTINGS_KEY]
-    try:
-        return web.json_response(settings.payload())
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(library_error_body(exc), status=503)
-
-
-async def handle_settings_update(request: web.Request) -> web.Response:
-    settings = request.app[SETTINGS_KEY]
-    category = request.match_info["category"]
-    if category not in _CATEGORY_SET:
-        return web.json_response(
-            {
-                "error": "invalid-settings",
-                "category": category,
-                "message": f"unknown settings category: {category!r}",
-            },
-            status=400,
-        )
-    granted_list = settings.granted
-    if category not in granted_list:
-        return web.json_response(
-            {
-                "error": "settings-changes-disabled",
-                "category": category,
-                "granted": granted_list,
-            },
-            status=403,
-        )
-    try:
-        if request.method == "DELETE":
-            section = settings.clear(category, request.query.get("field"))
-        else:
-            try:
-                body = await request.json()
-            except json.JSONDecodeError as exc:
-                raise SettingsError(f"invalid JSON: {exc}") from exc
-            section = settings.update(category, body)
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(
-            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
-        )
-    except SettingsError as exc:
-        error: dict[str, object] = {
-            "error": "invalid-settings",
-            "category": category,
-            "message": str(exc),
-        }
-        if isinstance(exc, ComfyArgumentError):
-            error.update({"offendingFlag": exc.flag, "owner": exc.owner})
-        return web.json_response(error, status=400)
-    return web.json_response(section)
-
-
 SETTINGS_KEY: web.AppKey[RuntimeSettings] = web.AppKey("dinkster_settings")
 
 
 def add_settings_routes(app: web.Application, settings: RuntimeSettings) -> None:
+    from .http_endpoints import install_routes
+    from .routes.runtime_settings import routes
+
     app[SETTINGS_KEY] = settings
-    app.router.add_get("/api/settings", handle_settings)
-    app.router.add_put("/api/settings/{category}", handle_settings_update)
-    app.router.add_delete("/api/settings/{category}", handle_settings_update)
+    install_routes(app, routes)

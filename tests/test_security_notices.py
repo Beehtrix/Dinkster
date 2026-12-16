@@ -1202,12 +1202,16 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                         headers={"Authorization": "Bearer agent-token"},
                     ) as result:
                         assert result.status == 403, await result.text()
+                        assert (await result.json())["error"] == "capability-required"
                     assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     for invalid in ({**answer, "revision": 2}, {**answer, "approved": "false"}):
                         async with client.post(
                             link.base_url + "/api/security/answers", json=invalid
                         ) as result:
                             assert result.status == 400, await result.text()
+                            error = await result.json()
+                            assert error["error"] == "invalid-request"
+                            assert isinstance(error["message"], str) and error["message"]
                         assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     async with client.post(
                         link.base_url + "/api/security/answers", json=answer

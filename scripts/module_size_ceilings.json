@@ -21,8 +21,8 @@
   "src/dinkster/compose.py": 8900,
   "src/dinkster/compose.py::ServingComposer._add_pack_locked": 550,
   "src/dinkster/model_downloads_api.py::add_model_download_routes": 700,
-  "src/dinkster/serve.py": 3700,
-  "src/dinkster/serve.py::_serve": 2000,
-  "src/dinkster/serve.py::_serve.build_app": 1200,
+  "src/dinkster/serve.py": 3600,
+  "src/dinkster/serve.py::_serve": 1900,
+  "src/dinkster/serve.py::_serve.build_app": 1100,
   "src/dinkster/serve.py::main": 750
 }

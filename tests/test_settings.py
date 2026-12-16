@@ -153,6 +153,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                 before = peer.call("changes", after=0)
                 response = await client.put("/api/settings/memory-headroom", json="64M")
                 assert response.status == 409
+                assert (await response.json())["error"] == "settings-stale"
                 assert runtime.memory_headroom == 256 * 1024**2
                 assert pushed == []
                 assert peer.call("settings.get", environment="env-one") == record
@@ -456,6 +457,7 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
                 assert response.status == 403
                 assert await response.json() == {
                     "error": "settings-changes-disabled",
+                    "message": "Runtime changes are disabled for this settings category.",
                     "category": category,
                     "granted": [],
                 }
@@ -471,6 +473,11 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
         allowed = TestClient(TestServer(allowed_app))
         await allowed.start_server()
         try:
+            response = await allowed.put("/api/settings/jobs", data="{")
+            assert response.status == 400
+            malformed = await response.json()
+            assert malformed["error"] == "invalid-request"
+            assert malformed["message"].startswith("invalid JSON:")
             for category, (valid, invalid) in categories.items():
                 response = await allowed.put(f"/api/settings/{category}", json=invalid)
                 assert response.status == 400, (category, await response.text())
@@ -542,6 +549,7 @@ def test_settings_write_rbac_composes_with_operator_category_grants() -> None:
             assert response.status == 403
             assert await response.json() == {
                 "error": "settings-changes-disabled",
+                "message": "Runtime changes are disabled for this settings category.",
                 "category": "jobs",
                 "granted": [],
             }
