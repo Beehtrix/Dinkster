@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 if TYPE_CHECKING:
     import sqlite3
+    from io import BufferedReader, FileIO
 
 
 class LockIdentityError(OSError):
@@ -50,7 +51,9 @@ def _windows_file_api() -> Any:
 
 
 @overload
-def open_read(path: Path | str, mode: Literal["rb"], *, buffering: int = -1) -> BinaryIO: ...
+def open_read(
+    path: Path | str, mode: Literal["rb"], *, buffering: int = -1
+) -> BufferedReader | FileIO: ...
 
 
 @overload
@@ -73,13 +76,14 @@ def open_read(
     encoding: str | None = None,
     errors: str | None = None,
     newline: str | None = None,
-) -> BinaryIO | TextIO:
+) -> BufferedReader | FileIO | TextIO:
     """Open read-only bytes or text, permitting Windows snapshot replacement."""
     if mode not in {"r", "rt", "rb"}:
         raise ValueError("open_read requires a read-only mode")
     if os.name != "nt":
         return cast(
-            "BinaryIO | TextIO", Path(path).open(mode, buffering, encoding, errors, newline)
+            "BufferedReader | FileIO | TextIO",
+            Path(path).open(mode, buffering, encoding, errors, newline),
         )
     import ctypes
     import msvcrt
@@ -95,7 +99,10 @@ def open_read(
         kernel.CloseHandle(handle)
         raise
     try:
-        return cast("BinaryIO | TextIO", os.fdopen(fd, mode, buffering, encoding, errors, newline))
+        return cast(
+            "BufferedReader | FileIO | TextIO",
+            os.fdopen(fd, mode, buffering, encoding, errors, newline),
+        )
     except BaseException:
         # Text wrapper construction can already have closed its underlying fd.
         with suppress(OSError):

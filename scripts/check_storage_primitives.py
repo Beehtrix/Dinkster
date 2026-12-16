@@ -12,11 +12,41 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
 READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
+LIBRARY = "packages/dinkster-library/src/dinkster_library/"
 READ_EXCEPTIONS = {
     (
         "packages/dinkster-assets/src/dinkster_assets/revision.py",
         "_open_windows_file",
-    ): "Local asset revision identity requires write and deletion exclusion until close",
+        "CreateFileW:1",
+    ): (1, "Local asset revision identity requires write and deletion exclusion until close"),
+    (LIBRARY + "_engine_lifetime.py", "_open", "os.open"): (
+        1,
+        "Permanent engine lock needs a read/write descriptor with nonblocking and no-follow flags",
+    ),
+    (LIBRARY + "_helper_locks.py", "_windows_open", "CreateFileW:7"): (
+        1,
+        "Library coordination needs native read/write creation and reparse-point identity checks",
+    ),
+    (LIBRARY + "_helper_locks.py", "_open_readonly", "os.open"): (
+        1,
+        "Permanent coordination identity is read through a no-follow native descriptor",
+    ),
+    (LIBRARY + "_helper_locks.py", "_move_history", "os.open"): (
+        1,
+        "Retired predecessor coordination is inspected through its no-follow native descriptor",
+    ),
+    (LIBRARY + "_helper_locks.py", "Coordination._validate_move", "os.open"): (
+        1,
+        "Move validation inspects the permanent source coordination descriptor without links",
+    ),
+    (LIBRARY + "_migration.py", "record_backup", "open:r+b"): (
+        1,
+        "Backup publication needs a writable descriptor for fsync, not a snapshot reader",
+    ),
+    (LIBRARY + "_migration.py", "_stage_working_state", "open:r+b"): (
+        2,
+        "Staged engine state and SQLite backups require writable fsync descriptors",
+    ),
 }
 REMEDIES = {
     "replace": "atomic_write or replace_file",
@@ -34,7 +64,7 @@ class Calls(ast.NodeVisitor):
         self.bindings: dict[str, str] = {}
         self.constants: dict[str, str | int | None] = {}
         self.counts: Counter[str] = Counter()
-        self.policy_counts: Counter[tuple[str, str]] = Counter()
+        self.policy_counts: Counter[tuple[str, str, str]] = Counter()
         self.functions: list[str] = []
         self.fileio_class = False
 
@@ -169,7 +199,9 @@ class Calls(ast.NodeVisitor):
         constants = self.constants.copy()
         previous_fileio = self.fileio_class
         self.fileio_class = any(self.resolve(base) == "io.FileIO" for base in node.bases)
+        self.functions.append(node.name)
         self.generic_visit(node)
+        self.functions.pop()
         self.bindings = previous
         self.constants = constants
         self.fileio_class = previous_fileio
@@ -236,15 +268,17 @@ class Calls(ast.NodeVisitor):
         ):
             self.counts["lock"] += 1
         if self.is_read(node, name):
-            policy = (self.path, ".".join(self.functions))
-            if (
-                policy in READ_EXCEPTIONS
-                and name.endswith(".CreateFileW")
-                and len(node.args) > 2
-                and self.constant(node.args[2]) == 1
-            ):
+            operation = name
+            if name.endswith(".CreateFileW") and len(node.args) > 2:
+                operation = f"CreateFileW:{self.constant(node.args[2])}"
+            elif name != "os.open" and name.endswith(".open"):
+                mode = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+                mode = mode if mode is not None else node.args[0] if node.args else None
+                operation = f"open:{self.constant(mode) if mode is not None else None}"
+            policy = (self.path, ".".join(self.functions), operation)
+            if policy in READ_EXCEPTIONS:
                 self.policy_counts[policy] += 1
-                if self.policy_counts[policy] > 1:
+                if self.policy_counts[policy] > READ_EXCEPTIONS[policy][0]:
                     self.counts["read"] += 1
             else:
                 self.counts["read"] += 1
@@ -329,8 +363,8 @@ def main() -> int:
     elif reads != allowed:
         print(f"Refresh lowered direct-read counts with --write ({READ_ALLOWLIST})")
         failed = True
-    for (file, function), policy in READ_EXCEPTIONS.items():
-        print(f"Read policy exception: {file}:{function}: {policy}")
+    for (file, function, operation), (limit, reason) in READ_EXCEPTIONS.items():
+        print(f"Read policy exception: {file}:{function}: {operation} (max {limit}): {reason}")
     totals: Counter[str] = Counter()
     for primitives in counts.values():
         totals.update(primitives)

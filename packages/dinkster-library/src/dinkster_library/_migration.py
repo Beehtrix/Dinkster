@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from ._records import Records
 
-from dinkster_store.primitives import open_sqlite, replace_file
+from dinkster_store.primitives import open_read, open_sqlite, replace_file
 from filelock import FileLock, Timeout
 
 from ._helper_locks import WAIT_SECONDS, Coordination, stopped_cutover, update_busy_error
@@ -60,7 +60,7 @@ def _regular(path: Path) -> None:
 
 
 def _digest(path: Path) -> str:
-    with path.open("rb") as stream:
+    with open_read(path, "rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -77,7 +77,8 @@ def _publish(path: Path, value: dict[str, object]) -> None:
 def _verify(backup: Path, root: Path, account: Path) -> None:
     manifest_path = backup / "manifest.json"
     _regular(manifest_path)
-    raw: object = json.loads(manifest_path.read_text("utf-8"))
+    with open_read(manifest_path, encoding="utf-8") as stream:
+        raw: object = json.load(stream)
     if not isinstance(raw, dict):
         raise LibraryError("migration", "Invalid record migration backup")
     document = cast("dict[str, object]", raw)
@@ -153,14 +154,17 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
         account_gate = account / "model-settings-migration.json"
         if os.path.lexists(account_gate):
             _regular(account_gate)
-            if json.loads(account_gate.read_text("utf-8")) != {"library": str(root)}:
+            with open_read(account_gate, encoding="utf-8") as stream:
+                gate = json.load(stream)
+            if gate != {"library": str(root)}:
                 raise LibraryError(
                     "migration", "Finish the other library's account migration first"
                 )
         journal = root / "record-migration.json"
         if os.path.lexists(journal):
             _regular(journal)
-            raw: object = json.loads(journal.read_text("utf-8"))
+            with open_read(journal, encoding="utf-8") as stream:
+                raw: object = json.load(stream)
             if not isinstance(raw, dict):
                 raise LibraryError("migration", "Invalid record migration journal")
             document = cast("dict[str, object]", raw)
@@ -236,7 +240,7 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
                                             "migration", "Invalid record database backup"
                                         )
                         else:
-                            with original.open("rb") as src, target.open("xb") as dst:
+                            with open_read(original, "rb") as src, target.open("xb") as dst:
                                 while chunk := src.read(1024 * 1024):
                                     dst.write(chunk)
                         with target.open("r+b") as stream:
@@ -286,7 +290,8 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
 def _stage_working_state(backup: Path, destination: Path) -> None:
     """Copy frozen engine work without placing finished records in its database."""
     destination.mkdir()
-    manifest: dict[str, object] = json.loads((backup / "manifest.json").read_text("utf-8"))
+    with open_read(backup / "manifest.json", encoding="utf-8") as stream:
+        manifest: dict[str, object] = json.load(stream)
     if type(manifest.get("engineWorkingState")) is not int or manifest["engineWorkingState"] != 1:
         raise LibraryError("migration", "Record backup does not include engine working state")
     for name in cast("dict[str, object]", manifest["files"]):
@@ -435,7 +440,8 @@ def publish_records(
         raise LibraryError("migration", "Engine state must not overlap the library")
     with record_backup(root, account) as backup:
         journal = root / "record-migration.json"
-        document: dict[str, object] = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            document: dict[str, object] = json.load(stream)
         account_gate = account / "model-settings-migration.json"
         if document.get("complete") is True:
             # Completion precedes removal of the account gate. A killed cleanup

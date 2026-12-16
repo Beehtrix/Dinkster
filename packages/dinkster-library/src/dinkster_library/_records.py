@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_read, open_sqlite
 
 from ._helper_locks import Coordination, database_identity
 from ._references import References
@@ -75,7 +75,8 @@ class Records:
             with self._coordination.admission():
                 marker = root / "library-format.json"
                 if marker.exists():
-                    required = object_value(json.loads(marker.read_text("utf-8")), "library format")
+                    with open_read(marker, encoding="utf-8") as stream:
+                        required = object_value(json.load(stream), "library format")
                     if required != {
                         "format": "dinkster.library-format/1",
                         "requiredCapabilities": ["library-helper/1"],

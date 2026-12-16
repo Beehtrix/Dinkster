@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 from filelock import FileLock
 
 from ._index import index_file
@@ -30,7 +30,8 @@ from .reading import wait_for_workflows
 
 def _rows(path: Path) -> dict[str, dict[str, object]]:
     try:
-        value: object = json.loads(path.read_text("utf-8"))
+        with open_read(path, encoding="utf-8") as stream:
+            value: object = json.load(stream)
     except (OSError, ValueError):
         return {}
     if not isinstance(value, dict):
@@ -181,7 +182,8 @@ class Scans:
                 seeds = [_rows(path) for path in [output, *legacy]] + [shipped]
                 writes: dict[str, dict[str, object]] = {}
                 try:
-                    lines = (root / WRITES_SIDECAR_NAME).read_text("utf-8").splitlines()
+                    with open_read(root / WRITES_SIDECAR_NAME, encoding="utf-8") as stream:
+                        lines = stream.read().splitlines()
                 except OSError:
                     lines = []
                 for line in lines:

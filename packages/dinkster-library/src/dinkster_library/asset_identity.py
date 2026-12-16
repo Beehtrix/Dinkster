@@ -13,6 +13,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dinkster_store.primitives import open_read
+
 if TYPE_CHECKING:
     from blake3 import blake3
 
@@ -65,7 +67,7 @@ def digest_bytes(data: bytes) -> str:
 
 def digest_file(path: Path, *, progress: Callable[[], None] | None = None) -> str:
     hasher = _blake3()()
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         while chunk := handle.read(CHUNK_SIZE):
             hasher.update(chunk)
             if progress is not None:

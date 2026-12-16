@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Self, cast
 
-from dinkster_store.primitives import lock_file
+from dinkster_store.primitives import lock_file, open_read
 
 from .client import LibraryError
 
@@ -158,7 +158,8 @@ def _move_history(
 ) -> str:
     try:
         journal = Path(cast("str", move["journal"]))
-        document = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            document = json.load(stream)
         relocation = document["relocation"]
         if (
             document.get("format") != "dinkster.journal/1"
@@ -180,7 +181,8 @@ def _move_history(
             target = Path(relocation["targetRoot"])
             reservation = target.parent / (".dinkster-move-" + journal.stem)
             marker = reservation / "journal" / journal.name
-            claimed = json.loads(marker.read_text("utf-8"))
+            with open_read(marker, encoding="utf-8") as stream:
+                claimed = json.load(stream)
             if (
                 document["stage"] == "complete"
                 or marker.resolve() != marker
@@ -462,7 +464,8 @@ def _active_move_lock(state: dict[str, object]) -> bool:
         journal = Path(cast("str", move["journal"]))
         if not journal.is_absolute() or journal.is_symlink():
             return False
-        document = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            document = json.load(stream)
         if document.get("stage") not in {
             "planned",
             "building",
@@ -525,7 +528,8 @@ def _incomplete_migration(root: Path) -> bool:
     if not os.path.lexists(journal) or journal.is_symlink() or journal.is_junction():
         return False
     try:
-        raw: object = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            raw: object = json.load(stream)
     except (OSError, ValueError):
         return True
     return not isinstance(raw, dict) or cast("dict[str, object]", raw).get("complete") is not True
@@ -680,7 +684,8 @@ class Coordination:
             raise LibraryError("cutover", "Finish the stopped library tools cutover first")
         journal = self.root / "record-migration.json"
         if journal.exists():
-            document = json.loads(journal.read_text("utf-8"))
+            with open_read(journal, encoding="utf-8") as stream:
+                document = json.load(stream)
             if not migration and document.get("complete") is not True:
                 raise LibraryError("migration", "Finish the interrupted library migration first")
         if not self.state and os.path.lexists(self.root / "records.sqlite"):
@@ -705,7 +710,8 @@ class Coordination:
             journal = Path(cast("str", move["journal"]))
             if not journal.is_absolute() or journal.is_symlink():
                 raise ValueError("invalid library move journal")
-            document = json.loads(journal.read_text("utf-8"))
+            with open_read(journal, encoding="utf-8") as stream:
+                document = json.load(stream)
             if (
                 document.get("format") != "dinkster.journal/1"
                 or document.get("operation") != "move"
@@ -801,11 +807,10 @@ class Coordination:
                 yield self
                 self.validate(migration=operation == "migration")
                 journal = self.root / "record-migration.json"
-                if (
-                    journal.exists()
-                    and json.loads(journal.read_text("utf-8")).get("complete") is not True
-                ):
-                    return
+                if journal.exists():
+                    with open_read(journal, encoding="utf-8") as stream:
+                        if json.load(stream).get("complete") is not True:
+                            return
                 self.publish("ordinary")
             finally:
                 self.lifetime.release()

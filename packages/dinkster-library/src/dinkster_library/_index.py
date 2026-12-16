@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from blake3 import blake3
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_read, open_sqlite
 from filelock import FileLock
 
 from .client import LibraryError
@@ -21,7 +21,7 @@ def _file_stat(path: Path) -> os.stat_result:
     if os.name == "nt":
         # Windows path stat reports creation time as ctime; fstat reports
         # change time, which detects rewrites even when mtime is restored.
-        with path.open("rb") as source:
+        with open_read(path, "rb") as source:
             return os.fstat(source.fileno())
     return path.stat()
 
@@ -133,7 +133,7 @@ def index_file(
                 }, False
         # No SQLite write lock is held while bytes are read. Metadata comes
         # from the same descriptor as the digest, and the path must still name it.
-        with path.open("rb") as source:
+        with open_read(path, "rb") as source:
             before = fingerprint(os.fstat(source.fileno()))
             hasher = blake3()
             while chunk := source.read(1024 * 1024):

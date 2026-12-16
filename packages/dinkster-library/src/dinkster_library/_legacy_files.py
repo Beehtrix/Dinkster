@@ -9,7 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_read, open_sqlite
 
 from ._provenance import provenance_document, replace_layer
 from ._records import object_value
@@ -26,7 +26,8 @@ def convert_sources(backup: Path, records: Records) -> None:
     layers: dict[str, object] = {}
     path = library / "provenance.json"
     if path.is_file():
-        document: object = json.loads(path.read_text("utf-8"))
+        with open_read(path, encoding="utf-8") as stream:
+            document: object = json.load(stream)
         if isinstance(document, list):
             ordinary = cast("list[object]", document)
         else:
@@ -50,7 +51,8 @@ def convert_sources(backup: Path, records: Records) -> None:
                 replace_layer(records, source, incoming)
     path = library / "resolver-indexes.json"
     if path.is_file():
-        value = object_value(json.loads(path.read_text("utf-8")), "resolver store")
+        with open_read(path, encoding="utf-8") as stream:
+            value = object_value(json.load(stream), "resolver store")
         if (
             type(value.get("dinksterResolverSubscriptions")) is not int
             or value["dinksterResolverSubscriptions"] != 1
@@ -113,7 +115,8 @@ def convert_sources(backup: Path, records: Records) -> None:
             records.dispatch("sources.resolvers.bootstrap.put", {"configuration": bootstrap})
     path = library / "public-acquisition-receipts.json"
     if path.is_file():
-        value = object_value(json.loads(path.read_text("utf-8")), "receipt store")
+        with open_read(path, encoding="utf-8") as stream:
+            value = object_value(json.load(stream), "receipt store")
         if (
             type(value.get("publicAcquisitionReceipts")) is not int
             or value["publicAcquisitionReceipts"] != 1
@@ -135,10 +138,12 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
     ):
         path = library / filename
         if path.is_file():
+            with open_read(path, encoding="utf-8") as stream:
+                text = stream.read()
             document = (
-                tomllib.loads(path.read_text("utf-8"))
+                tomllib.loads(text)
                 if path.suffix == ".toml"
-                else object_value(json.loads(path.read_text("utf-8")), filename)
+                else object_value(json.loads(text), filename)
             )
             # Conversion writes only its unpublished library snapshot. It holds
             # the account migration lock and must not record live selections.
@@ -150,22 +155,26 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
             raise LibraryError(
                 "migration", "Environment settings require an explicit environment ID"
             )
+        with open_read(settings, encoding="utf-8") as stream:
+            patch = object_value(json.load(stream), "settings")
         records.dispatch(
             "settings.patch",
             {
                 "environment": environment,
                 "revision": 0,
-                "patch": object_value(json.loads(settings.read_text("utf-8")), "settings"),
+                "patch": patch,
             },
         )
     packs = library / "pack-settings"
     for path in sorted(packs.rglob("*.json")):
+        with open_read(path, encoding="utf-8") as stream:
+            patch = object_value(json.load(stream), "pack settings")
         records.dispatch(
             "settings.patch",
             {
                 "pack": path.relative_to(packs).with_suffix("").as_posix(),
                 "revision": 0,
-                "patch": object_value(json.loads(path.read_text("utf-8")), "pack settings"),
+                "patch": patch,
             },
         )
     account = backup / "account"
@@ -191,7 +200,8 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
             return
         values: dict[str, object] = {}
         if settings.is_file():
-            document = object_value(json.loads(settings.read_text("utf-8")), "model settings")
+            with open_read(settings, encoding="utf-8") as stream:
+                document = object_value(json.load(stream), "model settings")
             if type(document.get("version")) is not int or document["version"] != 1:
                 raise LibraryError("migration", "Unsupported model preference format")
             raw_locations = document.get("locations")
@@ -207,7 +217,8 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
             values = {key: value for key, value in document.items() if key != "version"}
             values.update(locations=locations, order=list(locations))
         if selections.is_file():
-            rows: object = json.loads(selections.read_text("utf-8"))
+            with open_read(selections, encoding="utf-8") as stream:
+                rows: object = json.load(stream)
             if not isinstance(rows, list):
                 raise LibraryError("migration", "Model file selections must be a list")
             files: dict[str, object] = {}

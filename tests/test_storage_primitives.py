@@ -87,6 +87,23 @@ def test_open_reader_keeps_old_snapshot_during_publication(tmp_path: Path, durab
         assert path.read_bytes() == b"third snapshot"
 
 
+def test_library_open_reader_keeps_digest_snapshot_during_publication(tmp_path: Path) -> None:
+    from dinkster_library.asset_identity import digest_bytes, digest_file
+
+    original = b"old snapshot" * (1024 * 1024)
+    path = tmp_path / "asset"
+    path.write_bytes(original)
+    staged = tmp_path / "staged"
+    staged.write_bytes(b"different replacement")
+
+    def publish() -> None:
+        if staged.exists():
+            replace_file(staged, path, durable=False)
+
+    assert digest_file(path, progress=publish) == digest_bytes(original)
+    assert path.read_bytes() == b"different replacement"
+
+
 def test_published_mode_is_set_before_visibility(publication_directory: Path) -> None:
     path = publication_directory / "state"
     atomic_write(path, b"private")

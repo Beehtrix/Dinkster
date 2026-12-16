@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 from filelock import FileLock
 
 from .asset_identity import digest_bytes, new_hasher
@@ -71,7 +71,7 @@ class _VerifiedSource:
     fingerprint: tuple[int, int, int, int, int] | None = None
 
     def open(self) -> BinaryIO:
-        handle = self.path.open("rb")
+        handle = open_read(self.path, "rb")
         if self.fingerprint is not None:
             try:
                 if _stat_fingerprint(os.fstat(handle.fileno())) != self.fingerprint:
@@ -111,7 +111,7 @@ def _verify_file_identity(
     path: Path, digest: str
 ) -> tuple[int, tuple[int, int, int, int, int] | None]:
     """Verify path holds digest, reusing POSIX descriptor fingerprints without /tmp copies."""
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         st = os.fstat(handle.fileno())
         fp = _stat_fingerprint(st)
         can_cache = os.name == "posix" and st.st_dev != 0 and st.st_ino != 0
@@ -229,7 +229,7 @@ def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
         snapshot = Path(directory) / "asset"
         hasher = new_hasher()
         length = 0
-        with path.open("rb") as original, snapshot.open("wb") as target:
+        with open_read(path, "rb") as original, snapshot.open("wb") as target:
             while chunk := original.read(1024 * 1024):
                 hasher.update(chunk)
                 target.write(chunk)
@@ -263,11 +263,13 @@ def file_video_rendition(
         if target.exists() and (frame is None or timing_path.exists()):
             _verify_file_identity(path, digest)
             if frame is None:
-                return Rendition("preview", "video/mp4", target.read_bytes())
-            timing = json.loads(timing_path.read_bytes())
-            return Rendition(
-                "frame", "image/png", target.read_bytes(), timing["index"], timing["time"]
-            )
+                with open_read(target, "rb") as stream:
+                    return Rendition("preview", "video/mp4", stream.read())
+            with open_read(timing_path, "rb") as stream:
+                timing = json.load(stream)
+            with open_read(target, "rb") as stream:
+                data = stream.read()
+            return Rendition("frame", "image/png", data, timing["index"], timing["time"])
         with _verified_snapshot(path, digest) as source:
             value = video_from_source(source)
             for edit in edits:
