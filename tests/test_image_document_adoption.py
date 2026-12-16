@@ -55,7 +55,7 @@ def _corrupt_png_pixels(data: bytes) -> bytes:
 def _document(resource: bytes, digest: str) -> dict[str, object]:
     return {
         "format": "dinkster-image",
-        "formatVersion": 1,
+        "formatVersion": 2,
         "lineage": "lineage-1",
         "canvas": {
             "width": 2,

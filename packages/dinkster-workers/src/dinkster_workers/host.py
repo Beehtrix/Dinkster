@@ -243,7 +243,6 @@ def _convert_legacy_checkpoint(path: Path, logical_name: str) -> tuple[str, str 
 _accelerator_headroom_base: int | None = None
 _aimdo_bootstrap_headroom_base: int | None = None
 _aimdo_headroom_extra_bytes = 0
-_MISSING = object()
 
 PackLoad: TypeAlias = tuple[
     InProcessWorker, TypeRegistry, list[type[Node]], dict[str, InProcessWorker]
@@ -293,19 +292,17 @@ def _bootstrap_aimdo(enabled: bool, *, simple_vram_headroom: int | None = None) 
     return succeeded
 
 
-def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object = _MISSING) -> None:
+def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     """Apply one physical-headroom update and AIMDO reservation projection.
 
     ``extra_bytes`` deliberately includes every granted reservation on the
     mapped device, including this worker's own grant. That safe overestimate
     protects the granted-but-not-yet-allocated window. ``base_bytes`` replaces
-    the process-global bootstrap base when present; omitting it retains the
-    current base for compatibility with older parent frames.
+    the process-global bootstrap base.
     """
     global _accelerator_headroom_base, _aimdo_bootstrap_headroom_base
     global _aimdo_headroom_extra_bytes
-    base = _accelerator_headroom_base
-    if base is None:
+    if _accelerator_headroom_base is None:
         return
     if isinstance(extra_bytes, bool) or not isinstance(extra_bytes, int):
         log.warning("ignored malformed aimdoHeadroom extraBytes %r", extra_bytes)
@@ -313,14 +310,13 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object = _MISSING) -
     if extra_bytes < 0:
         log.warning("ignored negative aimdoHeadroom extraBytes %d", extra_bytes)
         return
-    if base_bytes is not _MISSING:
-        if isinstance(base_bytes, bool) or not isinstance(base_bytes, int):
-            log.warning("ignored malformed aimdoHeadroom baseBytes %r", base_bytes)
-            return
-        if base_bytes < 0:
-            log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
-            return
-        base = base_bytes
+    if isinstance(base_bytes, bool) or not isinstance(base_bytes, int):
+        log.warning("ignored malformed aimdoHeadroom baseBytes %r", base_bytes)
+        return
+    if base_bytes < 0:
+        log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
+        return
+    base = base_bytes
     _accelerator_headroom_base = base
     _aimdo_headroom_extra_bytes = extra_bytes
     os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base)
@@ -3485,10 +3481,7 @@ async def serve_connection(
                 if grant_future is not None and not grant_future.done():
                     grant_future.set_result(None)
             elif kind == "aimdoHeadroom":
-                if "baseBytes" in header:
-                    _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
-                else:
-                    _handle_aimdo_headroom(header.get("extraBytes"))
+                _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
             elif kind == "memoryDeny":
                 reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:

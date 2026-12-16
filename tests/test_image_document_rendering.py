@@ -90,7 +90,7 @@ def _document(
 ) -> dict[str, object]:
     return {
         "format": "dinkster-image",
-        "formatVersion": 1,
+        "formatVersion": 2,
         "lineage": "render-test",
         "canvas": {
             "width": width,
