@@ -50,9 +50,11 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
 
 from .ingress import IngressMember, create_ingress_app
 from .installs import (
@@ -63,13 +65,16 @@ from .installs import (
     load_station_config,
 )
 from .leases import LeaseStore
+from .routes.station import INSTALL_ACTION_KEY, INSTALLS_KEY, InstallAction
+from .routes.station import routes as station_routes
+from .routes.supervisor import STATUS_KEY, status_routes
 from .supervisor import (
     PROTOCOL_VERSION,
-    STATUS_PATH,
     EngineLink,
     EngineProcess,
     create_supervisor_app,
     install_cors,
+    install_gates,
     install_host_validation,
 )
 
@@ -115,65 +120,47 @@ MANAGED_KEY: web.AppKey[dict[str, ManagedInstall]] = web.AppKey("station_managed
 RUNNING_STATES = frozenset({"starting", "ready"})
 
 
-async def _handle_station_status(request: web.Request) -> web.Response:
-    managed = request.app[MANAGED_KEY]
-    return web.json_response(
-        {
-            "protocol": PROTOCOL_VERSION,
-            "state": "ready",
-            "role": "station",
-            "installs": len(managed),
-        }
-    )
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "state": "ready",
+        "role": "station",
+        "installs": len(request.app[MANAGED_KEY]),
+    }
 
 
-async def _handle_installs(request: web.Request) -> web.Response:
-    managed = request.app[MANAGED_KEY]
-    return web.json_response(
-        {
-            "protocol": PROTOCOL_VERSION,
-            "installs": {name: entry.wire() for name, entry in managed.items()},
-        }
-    )
+def _installs_wire(managed: dict[str, ManagedInstall]) -> dict[str, object]:
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "installs": {name: entry.wire() for name, entry in managed.items()},
+    }
 
 
-def _managed_or_none(request: web.Request) -> ManagedInstall | None:
-    return request.app[MANAGED_KEY].get(request.match_info["name"])
-
-
-async def _handle_start(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
+async def _install_action(
+    managed: dict[str, ManagedInstall], name: str, action: InstallAction
+) -> dict[str, object]:
+    entry = managed.get(name)
     if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
+        raise EndpointError(404, "unknown-install", "The station has no install with that name.")
     async with entry.lock:
-        if entry.link.state in RUNNING_STATES:
-            return web.json_response(
-                {"error": "already-running", "state": entry.link.state}, status=409
+        if action == "start" and entry.link.state in RUNNING_STATES:
+            raise EndpointError(
+                409,
+                "already-running",
+                "The install's engine is already running.",
+                state=entry.link.state,
             )
-        # restart(), not start(): it resets the process wrapper's closing
-        # flag, so an engine stopped earlier starts cleanly again.
-        await entry.engine.restart()
-    return web.json_response({"ok": True, "state": entry.link.state})
-
-
-async def _handle_stop(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
-    if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
-    async with entry.lock:
-        if entry.link.state == "stopped":
-            return web.json_response({"error": "not-running", "state": "stopped"}, status=409)
-        await entry.engine.close()
-    return web.json_response({"ok": True, "state": entry.link.state})
-
-
-async def _handle_restart_install(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
-    if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
-    async with entry.lock:
-        await entry.engine.restart()
-    return web.json_response({"ok": True, "state": entry.link.state})
+        if action == "stop" and entry.link.state == "stopped":
+            raise EndpointError(
+                409, "not-running", "The install's engine is not running.", state="stopped"
+            )
+        if action == "stop":
+            await entry.engine.close()
+        else:
+            # restart(), not start(): it resets the process wrapper's closing
+            # flag, so an engine stopped earlier starts cleanly again.
+            await entry.engine.restart()
+    return {"ok": True, "state": entry.link.state}
 
 
 async def _handle_station_unknown(request: web.Request) -> web.Response:
@@ -198,15 +185,16 @@ def create_station_app(
     their own ports through the ordinary supervisor app."""
     app = web.Application()
     app[MANAGED_KEY] = managed
+    app[STATUS_KEY] = _status
+    app[INSTALLS_KEY] = partial(_installs_wire, managed)
+    app[INSTALL_ACTION_KEY] = partial(_install_action, managed)
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
-    app.router.add_get(STATUS_PATH, _handle_station_status)
-    app.router.add_get("/supervisor/installs", _handle_installs)
-    app.router.add_post("/supervisor/installs/{name}/start", _handle_start)
-    app.router.add_post("/supervisor/installs/{name}/stop", _handle_stop)
-    app.router.add_post("/supervisor/installs/{name}/restart", _handle_restart_install)
-    app.router.add_route("*", "/supervisor/{tail:.*}", _handle_station_unknown)
-    app.router.add_route("*", "/{tail:.*}", _handle_not_engine)
+    install_routes(app, status_routes)
+    install_routes(app, station_routes)
+    install_gates(app)
+    install_fallback(app, _handle_station_unknown, "/supervisor")
+    install_fallback(app, _handle_not_engine)
     return app
 
 
