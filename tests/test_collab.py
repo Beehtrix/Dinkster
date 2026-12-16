@@ -15,6 +15,7 @@ import sqlite3
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 from aiohttp import WSMsgType, WSServerHandshakeError, web
@@ -133,7 +134,7 @@ def test_session_lifecycle_over_http() -> None:
             resp = await client.post(f"/api/sessions/{sid}/ops", json=op_body("b", 0))
             assert resp.status == 409
             refusal = await resp.json()
-            assert refusal == {"error": "stale-base", "revision": 1}
+            assert refusal == {"error": "stale-base", "message": ANY, "revision": 1}
             resp = await client.post(f"/api/sessions/{sid}/ops", json=op_body("b", 1))
             assert (await resp.json())["revision"] == 2
 
@@ -151,6 +152,7 @@ def test_session_lifecycle_over_http() -> None:
             assert resp.status == 410
             assert (await resp.json()) == {
                 "error": "resync-required",
+                "message": ANY,
                 "snapshotRevision": 2,
             }
             snap = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
@@ -563,7 +565,7 @@ def test_checkpoint_cannot_store_a_value_the_write_check_refuses_an_op() -> None
                 json={"revision": 1, "document": {"n": 999}},
             )
             assert checkpoint.status == 422
-            assert await checkpoint.json() == {"error": "value-outside-limits"}
+            assert await checkpoint.json() == {"error": "value-outside-limits", "message": ANY}
             snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
             assert await snapshot.json() == {"revision": 0, "document": {"n": 1}}
         finally:
@@ -588,6 +590,7 @@ def test_protocol_version_and_validation_refusals() -> None:
             assert resp.status == 406
             assert (await resp.json()) == {
                 "error": "protocol-version-unsupported",
+                "message": ANY,
                 "requested": 2,
                 "supported": [PROTOCOL_VERSION],
             }
@@ -646,7 +649,7 @@ def test_http_ops_refuse_actor_reuse_by_another_principal() -> None:
                 f"/api/sessions/{sid}/ops", json=op_body("spoofed", 1), headers=bob
             )
             assert refused.status == 409
-            assert await refused.json() == {"error": "actor-principal-mismatch"}
+            assert await refused.json() == {"error": "actor-principal-mismatch", "message": ANY}
             assert service.get(sid).revision == 1
             continued = await client.post(
                 f"/api/sessions/{sid}/ops", json=op_body("continued", 1), headers=alice
@@ -705,7 +708,7 @@ def test_acl_routes_enforce_roles_and_guard_the_last_owner() -> None:
             )
             for refusal in refusals:
                 assert refusal.status == 403
-                assert await refusal.json() == {"error": "session-role"}
+                assert await refusal.json() == {"error": "session-role", "message": ANY}
             assert (await client.get(f"/api/sessions/{sid}/snapshot", headers=bob)).status == 200
 
             for path in (
@@ -715,7 +718,7 @@ def test_acl_routes_enforce_roles_and_guard_the_last_owner() -> None:
             ):
                 refusal = await client.get(path, headers=banned)
                 assert refusal.status == 403
-                assert await refusal.json() == {"error": "session-role"}
+                assert await refusal.json() == {"error": "session-role", "message": ANY}
             with pytest.raises(WSServerHandshakeError) as exc:
                 await client.ws_connect(f"/api/sessions/{sid}/events", headers=banned)
             assert exc.value.status == 403
@@ -828,7 +831,11 @@ def test_op_rate_limit_refills_and_rotating_actors_share_principal_budget(tmp_pa
                 headers=alice,
             )
             assert limited.status == 429
-            assert await limited.json() == {"error": "rate-limited", "retryAfterMs": 1000}
+            assert await limited.json() == {
+                "error": "rate-limited",
+                "message": ANY,
+                "retryAfterMs": 1000,
+            }
             assert service.get(sid).revision == 4
             with sqlite3.connect(path) as conn:
                 assert conn.execute("SELECT count(*) FROM ops").fetchone()[0] == 4

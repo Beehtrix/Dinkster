@@ -1,6 +1,5 @@
 {
   "files": {
-    "packages/dinkster-collab/src/dinkster_collab/routes.py": 13,
     "packages/dinkster-server/src/dinkster_server/_federated_asset_catalog.py": 2,
     "packages/dinkster-server/src/dinkster_server/app.py": 23,
     "packages/dinkster-server/src/dinkster_server/library.py": 29,

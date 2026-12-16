@@ -948,10 +948,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "training:read"
     if path == "/api/environment":
         return "assets:read"
-    if path.startswith("/api/sessions"):
-        if path.endswith("/actors") and method == "POST":
-            return "sessions:read"
-        return "sessions:read" if read else "sessions:write"
     if path.startswith("/api/install/activation"):
         return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
@@ -1063,7 +1059,7 @@ def install_auth(
                         request.app[USER_SESSIONS_KEY].verified(principal)
             is_ws_route = request.method == "GET" and canonical in (
                 "/api/events",
-                "/api/sessions/{session_id}/events",
+                "/api/sessions/{sessionId}/events",
             )
             if (
                 principal is None
@@ -1119,7 +1115,7 @@ def install_auth(
             known[raw.principal_id] = raw
         if raw.session_id is not None and (
             request.path != "/api/auth/ws-ticket"
-            and request.match_info.get("session_id") != raw.session_id
+            and request.match_info.get("sessionId") != raw.session_id
         ):
             return web.json_response({"error": "delegation-session-required"}, status=403)
 

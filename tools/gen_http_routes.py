@@ -21,10 +21,14 @@ FRONTEND_TABLE = Path("packages") / "client" / "src" / "http-routes.generated.ts
 
 
 def _engine_catalog() -> str:
+    # Collaboration sessions are their own package, folded into the product
+    # beside the engine rather than a dependency of it.
+    from dinkster_collab.routes import routes as collab_routes
     from dinkster_server.routes import ENGINE_ROUTES
     from dinkster_store.http_endpoints import catalog
 
-    return json.dumps({"version": 1, "routes": catalog(ENGINE_ROUTES)}, indent=2) + "\n"
+    groups = (*ENGINE_ROUTES, collab_routes)
+    return json.dumps({"version": 1, "routes": catalog(groups)}, indent=2) + "\n"
 
 
 def _frontend_table() -> str:

@@ -3,7 +3,9 @@
 ``ENGINE_ROUTES`` is the route catalog's source: tools/gen_http_routes.py
 writes it to dinkster_protocol/http_routes.json, which the frontend's
 client check reads. A group declared here but installed only under a
-condition (such as cache export) is still listed.
+condition (such as cache export) is still listed. Collaboration sessions
+declare theirs in dinkster_collab.routes, a package folded beside the
+engine; the generator lists them with these.
 """
 
 from __future__ import annotations

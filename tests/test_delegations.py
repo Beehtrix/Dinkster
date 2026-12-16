@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import ANY
 
 import pytest
 from aiohttp import WSMsgType, web
@@ -139,7 +140,7 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             service.bind_actor(sid, "owned", "another-user")
             refused = await client.post(path + "/actors", headers=human, json={"actorId": "owned"})
             assert refused.status == 409
-            assert await refused.json() == {"error": "actor-principal-mismatch"}
+            assert await refused.json() == {"error": "actor-principal-mismatch", "message": ANY}
             assert (
                 await client.post(path + "/actors", headers=agent, json={"actorId": "agent-one"})
             ).status == 200
