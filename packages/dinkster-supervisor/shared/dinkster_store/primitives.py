@@ -110,6 +110,24 @@ def open_read(
         raise
 
 
+def read_bytes(path: Path | str) -> bytes:
+    """Read a complete byte snapshot through the shared opener."""
+    with open_read(path, "rb") as handle:
+        return handle.read()
+
+
+def read_text(
+    path: Path | str,
+    encoding: str | None = None,
+    errors: str | None = None,
+    *,
+    newline: str | None = None,
+) -> str:
+    """Read a complete text snapshot with explicit decoding and newline policy."""
+    with open_read(path, encoding=encoding, errors=errors, newline=newline) as handle:
+        return handle.read()
+
+
 def _windows_replace(source: str, destination: Path) -> None:
     import ctypes
     from ctypes import wintypes

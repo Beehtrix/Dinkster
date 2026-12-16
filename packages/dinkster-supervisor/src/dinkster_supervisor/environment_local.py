@@ -19,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen
 
 from dinkster_store import object_path, readable_label
+from dinkster_store.primitives import read_text
 from packaging.requirements import Requirement
 from packaging.tags import compatible_tags, cpython_tags, platform_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
@@ -94,12 +95,12 @@ def local_selection(
     source: Path, variant: str, variants: Path, python: Path | None
 ) -> dict[str, Any]:
     """Validate local inputs without resolving or modifying the prospective project."""
-    config = tomllib.loads(variants.read_text(encoding="utf-8"))
-    lock = tomllib.loads((source / "uv.lock").read_text(encoding="utf-8"))
-    project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    config = tomllib.loads(read_text(variants, encoding="utf-8"))
+    lock = tomllib.loads(read_text(source / "uv.lock", encoding="utf-8"))
+    project = tomllib.loads(read_text(source / "pyproject.toml", encoding="utf-8"))
     row = config["variants"].get(variant)
     if row is None and python is not None:
-        row = tomllib.loads(DEFAULT_VARIANTS.read_text(encoding="utf-8"))["variants"].get(variant)
+        row = tomllib.loads(read_text(DEFAULT_VARIANTS, encoding="utf-8"))["variants"].get(variant)
     if row is None:
         raise EnvironmentError(
             f"missing variants.toml row: variants.{variant}; "
@@ -117,7 +118,7 @@ def local_selection(
         )
     if python is not None and not python.is_file():
         raise EnvironmentError(f"explicit interpreter does not exist: {python}")
-    boundary = (source / "packages/dinkster-workers/src/dinkster_workers/boundary.py").read_text()
+    boundary = read_text(source / "packages/dinkster-workers/src/dinkster_workers/boundary.py")
     protocol = re.search(r"(?m)^PROTOCOL_VERSION = ([0-9]+)$", boundary)
     if protocol is None:
         raise EnvironmentError("source worker protocol is missing")
@@ -182,7 +183,7 @@ def resolve_wheels(
         ],
         cwd=source,
     )
-    return tomllib.loads(output.read_text(encoding="utf-8"))
+    return tomllib.loads(read_text(output, encoding="utf-8"))
 
 
 def retain_wheels(
@@ -352,7 +353,7 @@ def prepare_local(
         pins.write_text(
             "\n".join(
                 re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", line)
-                for line in exported.read_text().replace("\\\n", "").splitlines()
+                for line in read_text(exported).replace("\\\n", "").splitlines()
                 if line.strip()
             )
             + "\n"
@@ -385,7 +386,7 @@ def prepare_local(
             },
         }
         effective = work / "effective.txt"
-        engine_constraints = effective_constraints(exported.read_text(), base)
+        engine_constraints = effective_constraints(read_text(exported), base)
         selected_libraries = {parse_wheel_filename(path.name)[0] for path in library_wheels}
         lines: list[str] = []
         for line in engine_constraints.replace("\\\n", "").splitlines():
@@ -409,7 +410,7 @@ def prepare_local(
             if inference:
                 wheel = inference[0]
                 version = str(parse_wheel_filename(wheel.name)[1])
-                project = tomllib.loads((source / "pyproject.toml").read_text())["project"]
+                project = tomllib.loads(read_text(source / "pyproject.toml"))["project"]
                 requirements = [
                     *project.get("dependencies", []),
                     *project.get("optional-dependencies", {}).get("inference", []),

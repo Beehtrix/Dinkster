@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_bytes, read_text
+
 from .environment_runtime import generation_runtime_lock, generation_runtime_reason
 from .environment_state import (
     LEGACY_TOOLS_REFUSAL,
@@ -91,7 +93,7 @@ def _plan(root: Path) -> dict[str, object]:
             _unlinked(cfg)
             if cfg.relative_to(tree).as_posix() in dict(record.files):
                 raise EnvironmentError("environment migration cannot relocate a sealed venv home")
-            configurations[cfg.relative_to(directory).as_posix()] = cfg.read_text("utf-8")
+            configurations[cfg.relative_to(directory).as_posix()] = read_text(cfg, "utf-8")
     current = read_current(root)
     if current is not None and str(current) not in builds:
         raise EnvironmentError("environment migration requires the active snapshot")
@@ -156,7 +158,7 @@ def migrate_environment(root: Path) -> bool:
         _unlinked(path)
     for path in (receipt, settings, old_settings, sentinel):
         _unlinked(path)
-    if sentinel.exists() and sentinel.read_bytes() != LEGACY_TOOLS_REFUSAL_BYTES:
+    if sentinel.exists() and read_bytes(sentinel) != LEGACY_TOOLS_REFUSAL_BYTES:
         raise EnvironmentError("environment tools refusal sentinel changed")
     if not receipt.exists() and not old_settings.exists():
         return False
@@ -219,7 +221,7 @@ def migrate_environment(root: Path) -> bool:
             if content_digest(source) != build["metadataDigest"]:
                 raise EnvironmentError("software metadata changed during environment migration")
             if not metadata.exists():
-                atomic_write(metadata, source.read_bytes())
+                atomic_write(metadata, read_bytes(source))
             if legacy.exists() and content_digest(legacy) != build["metadataDigest"]:
                 raise EnvironmentError("legacy software metadata differs from build.json")
             if build["legacy"] is False:
@@ -236,7 +238,7 @@ def migrate_environment(root: Path) -> bool:
                 )
                 + "\n"
             )
-            if cfg.read_text("utf-8") not in (original, replacement):
+            if read_text(cfg, "utf-8") not in (original, replacement):
                 raise EnvironmentError("venv configuration changed during environment migration")
             atomic_write(cfg, replacement)
         if (
@@ -245,7 +247,7 @@ def migrate_environment(root: Path) -> bool:
         ):
             raise EnvironmentError("old environment settings changed during migration")
         if not settings.exists():
-            atomic_write(settings, old_settings.read_bytes())
+            atomic_write(settings, read_bytes(old_settings))
         # Old tools must never observe a root with neither settings nor a refusal marker.
         write_document(old_settings, _REFUSAL)
         durable_unlink(receipt)

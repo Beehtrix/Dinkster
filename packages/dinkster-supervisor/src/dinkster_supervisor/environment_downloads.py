@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, replace_file
 
 from .environment_progress import preparation_progress
 from .limits import ENVIRONMENT_METADATA_LIMIT_BYTES, ENVIRONMENT_STREAM_CHUNK_BYTES
@@ -84,7 +84,7 @@ def read_metadata(mirror: str, relative_path: str) -> bytes:
         source = (root / relative_path).resolve(strict=True)
         if not source.is_relative_to(root) or not source.is_file():
             raise DownloadError("metadata is missing or escapes its mirror")
-        with source.open("rb") as handle:
+        with open_read(source, "rb") as handle:
             data = handle.read(maximum + 1)
     if len(data) > maximum:
         raise DownloadError("metadata exceeds eight MiB")
@@ -301,7 +301,7 @@ def _download_local(mirror: Path, relative_path: str, partial: Path, size: int |
     if size is not None and offset > size:
         partial.unlink()
         offset = 0
-    with source.open("rb") as stream:
+    with open_read(source, "rb") as stream:
         stream.seek(offset)
         return _append_stream(stream, partial, offset, size)
 
@@ -353,7 +353,7 @@ def _append_stream(
 ) -> str:
     digest = hashlib.sha256()
     if offset:
-        with partial.open("rb") as prefix:
+        with open_read(partial, "rb") as prefix:
             while chunk := prefix.read(ENVIRONMENT_STREAM_CHUNK_BYTES):
                 digest.update(chunk)
     mode = "ab" if offset else "wb"
@@ -384,7 +384,7 @@ def _matches(path: Path, sha256: str, size: int | None) -> bool:
     if not path.is_file() or (size is not None and path.stat().st_size != size):
         return False
     digest = hashlib.sha256()
-    with path.open("rb") as source:
+    with open_read(path, "rb") as source:
         while chunk := source.read(ENVIRONMENT_STREAM_CHUNK_BYTES):
             digest.update(chunk)
     return digest.hexdigest() == sha256

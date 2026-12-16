@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from dinkster_store import object_entries
+from dinkster_store.primitives import read_text
 
 from .environment_collection import collection_plan, collection_preview, store_collection_plan
 from .environment_state import EnvironmentError
@@ -487,7 +488,7 @@ def space_report(root: Path) -> dict[str, object]:
     if pointer.exists():
         if pointer.is_symlink() or pointer.is_junction():
             raise EnvironmentError("space report refuses a linked store pointer")
-        store = Path(pointer.read_text(encoding="utf-8").strip())
+        store = Path(read_text(pointer, encoding="utf-8").strip())
         if (
             not store.is_absolute()
             or store.is_symlink()
@@ -580,7 +581,7 @@ def space_report(root: Path) -> dict[str, object]:
         or _signature(root.stat()) != project_directory
         or _signature((root / "builds").stat()) != generation_directory
         or (store is not None and _signature(store.stat()) != store_directory)
-        or (store is not None and pointer.read_text(encoding="utf-8").strip() != str(store))
+        or (store is not None and read_text(pointer, encoding="utf-8").strip() != str(store))
     ):
         allocation.update(
             complete=False,

@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
+from dinkster_store.primitives import read_text
+
 
 class GraphicsCard(TypedDict):
     id: str
@@ -77,8 +79,8 @@ def card_inventory() -> list[GraphicsCard] | None:
             if not devices.is_dir():
                 return None
             for device in sorted(devices.iterdir()):
-                vendor = vendors.get((device / "vendor").read_text().strip().removeprefix("0x"))
-                if vendor and (device / "class").read_text().startswith(("0x03", "0x12")):
+                vendor = vendors.get(read_text(device / "vendor").strip().removeprefix("0x"))
+                if vendor and read_text(device / "class").startswith(("0x03", "0x12")):
                     cards.append(
                         {
                             "id": device.name,
@@ -109,9 +111,9 @@ def card_inventory() -> list[GraphicsCard] | None:
                         except (OSError, subprocess.SubprocessError):
                             card["detectionError"] = "detection-tool-failed"
                         try:
-                            card["name"] = (device / "product_name").read_text().strip() or card[
-                                "name"
-                            ]
+                            card["name"] = (
+                                read_text(device / "product_name").strip() or card["name"]
+                            )
                         except OSError:
                             pass
                     if vendor == "amd":
@@ -123,7 +125,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                             card["driverSource"] = (
                                 "module" if module_version.is_file() else "kernel"
                             )
-                            identifier = (device / "unique_id").read_text().strip().lower()
+                            identifier = read_text(device / "unique_id").strip().lower()
                             if (
                                 re.fullmatch(r"[0-9a-f]{16}", identifier) is None
                                 or int(identifier, 16) == 0
@@ -133,7 +135,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                             if card["driverSource"] == "module":
                                 card["driverChecked"] = False
                             release = (
-                                module_version.read_text().strip()
+                                read_text(module_version).strip()
                                 if module_version.is_file()
                                 else platform.release()
                             )
@@ -143,13 +145,13 @@ def card_inventory() -> list[GraphicsCard] | None:
                         except OSError:
                             continue
                         try:
-                            card["name"] = (device / "product_name").read_text().strip() or card[
-                                "name"
-                            ]
+                            card["name"] = (
+                                read_text(device / "product_name").strip() or card["name"]
+                            )
                         except OSError:
                             pass
                         try:
-                            memory = int((device / "mem_info_vram_total").read_text())
+                            memory = int(read_text(device / "mem_info_vram_total"))
                             card["memoryMiB"] = memory // (1024 * 1024) if memory > 0 else None
                         except (OSError, ValueError):
                             pass

@@ -14,6 +14,7 @@ PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
 READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
 LIBRARY = "packages/dinkster-library/src/dinkster_library/"
 ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
+SUPERVISOR = "packages/dinkster-supervisor/src/dinkster_supervisor/"
 READ_EXCEPTIONS = {
     (
         "packages/dinkster-assets/src/dinkster_assets/revision.py",
@@ -63,6 +64,30 @@ READ_EXCEPTIONS = {
     (ASSETS + "writer.py", "AssetWriter._open_windows_lock_file", "CreateFileW:7"): (
         1,
         "Permanent writer coordination requires read/write access and native identity checks",
+    ),
+    (
+        "packages/dinkster-supervisor/shared/dinkster_store/__init__.py",
+        "_sync_directory",
+        "os.open",
+    ): (
+        1,
+        "Durable store allocation requires a directory descriptor for fsync",
+    ),
+    (SUPERVISOR + "environment_downloads.py", "_append_stream", "open:None"): (
+        1,
+        "The dynamic mode selects append or write for download output, never a reader",
+    ),
+    (SUPERVISOR + "environment_space.py", "_windows_allocation", "CreateFileW:3"): (
+        1,
+        "Allocation measurement pins ancestors and excludes deletion with native reparse checks",
+    ),
+    (SUPERVISOR + "environment_space.py", "_allocation.visit", "os.open"): (
+        1,
+        "Extent measurement needs relative no-follow, no-atime, nonblocking native descriptors",
+    ),
+    (SUPERVISOR + "sqlite_runtime.py", "check", "open:r+b"): (
+        1,
+        "SQLite admission deliberately truncates and maps writable shared-memory recovery state",
     ),
 }
 REMEDIES = {
@@ -224,6 +249,8 @@ class Calls(ast.NodeVisitor):
         self.fileio_class = previous_fileio
 
     def is_read(self, node: ast.Call, name: str) -> bool:
+        if name in {"dinkster_store.primitives.read_bytes", "dinkster_store.primitives.read_text"}:
+            return False
         if name.endswith((".read_text", ".read_bytes")):
             return not name.startswith("importlib.resources.Traversable()")
         if name == "os.open":

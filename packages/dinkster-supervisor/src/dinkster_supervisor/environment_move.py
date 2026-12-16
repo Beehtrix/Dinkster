@@ -25,6 +25,7 @@ from dinkster_library._helper_locks import (
     read_state,
 )
 from dinkster_store import object_path
+from dinkster_store.primitives import read_text
 
 from .environment_collection import recover_store_collection
 from .environment_constraints import requirement_hashes
@@ -408,7 +409,7 @@ def _required_cache(source: Path, store: Path) -> dict[str, set[str]]:
         record = Generation.read(tree / "build.json")
         required["bases"].add(record.base[7:])
         required["engines"].add(record.engine_release[7:])
-        required["wheels"].update(requirement_hashes((tree / "constraints.txt").read_text()))
+        required["wheels"].update(requirement_hashes(read_text(tree / "constraints.txt")))
         if (tree / "packs").exists():
             references = pack_operation(
                 "references",
@@ -444,7 +445,7 @@ def plan_move(source: Path, target: Path, data: Path | None) -> MovePlan:
     current = read_current(source)
     if current is None:
         raise EnvironmentError("environment has no active snapshot")
-    store = Path((source / "store").read_text(encoding="utf-8").strip())
+    store = Path(read_text(source / "store", encoding="utf-8").strip())
     if not store.is_absolute() or store.is_symlink() or (source / "store").is_symlink():
         raise EnvironmentError("move requires an absolute unlinked store")
     destination_store = select_store(
@@ -1171,7 +1172,7 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
                 *(destination / "inference").glob("*/pyvenv.cfg"),
             ):
                 home = destination / "python" / ("" if os.name == "nt" else "bin")
-                lines = cfg.read_text(encoding="utf-8").splitlines()
+                lines = read_text(cfg, encoding="utf-8").splitlines()
                 atomic_write(
                     cfg,
                     "\n".join(

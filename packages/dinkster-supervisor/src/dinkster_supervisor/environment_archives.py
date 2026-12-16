@@ -20,6 +20,7 @@ from typing import BinaryIO, cast
 
 import zstandard
 from dinkster_store import primitives
+from dinkster_store.primitives import open_read
 
 from .limits import ENVIRONMENT_STREAM_CHUNK_BYTES
 
@@ -129,7 +130,7 @@ def extract_base(
                 name = f"base.tar.zst.{index:03d}"
                 if part.name != name or row.get("filename") != name or not part.is_file():
                     raise ArchiveError("base archive parts are missing or out of order")
-                source = stack.enter_context(part.open("rb"))
+                source = cast("io.BufferedReader", stack.enter_context(open_read(part, "rb")))
                 sha = hashlib.sha256()
                 size = 0
                 while block := source.read(ENVIRONMENT_STREAM_CHUNK_BYTES):

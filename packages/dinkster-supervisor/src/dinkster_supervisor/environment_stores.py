@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_bytes, read_text
+
 from .environment_state import (
     EnvironmentError,
     atomic_write,
@@ -288,7 +290,7 @@ def installation_id(root: Path) -> str:
     key = str(root.resolve())
     store_path = root / "store"
     if store_path.is_file():
-        store = Path(store_path.read_text(encoding="utf-8").strip())
+        store = Path(read_text(store_path, encoding="utf-8").strip())
         for pointer, members in store_installations(store).items():
             if str(Path(os.path.abspath(root))) == pointer or key in members:
                 key = pointer
@@ -304,7 +306,7 @@ def installation_environment_ids(root: Path) -> frozenset[str]:
         identities.add(identity)
     store_path = root / "store"
     if store_path.is_file():
-        store = Path(store_path.read_text(encoding="utf-8").strip())
+        store = Path(read_text(store_path, encoding="utf-8").strip())
         key = installation_id(root)
         retained = store_installations(store).get(key, ())
         recorded = store_environment_identities(store)
@@ -405,10 +407,10 @@ def setup_registration(root: Path, store: Path) -> dict[str, object]:
     return {
         "store": str(store),
         "registry": str(registry),
-        "project": (root / "environment.json").read_bytes().decode("utf-8")
+        "project": read_bytes(root / "environment.json").decode("utf-8")
         if (root / "environment.json").exists()
         else None,
-        "pointer": (root / "store").read_bytes().decode("utf-8")
+        "pointer": read_bytes(root / "store").decode("utf-8")
         if (root / "store").exists()
         else None,
         "addedProject": str(root) not in store_projects(store),

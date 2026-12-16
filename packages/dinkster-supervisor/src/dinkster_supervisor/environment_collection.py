@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_store import object_entries
+from dinkster_store.primitives import read_text
 
 from .environment_constraints import requirement_hashes
 from .environment_development import development_description
@@ -61,7 +62,7 @@ def store_collection_plan(root: Path, store: Path, excluded: tuple[int, ...]) ->
         if project.is_symlink() or not project.is_dir():
             raise EnvironmentError(f"collection cannot read registered environment: {project}")
         pointer = project / "store"
-        if pointer.is_symlink() or pointer.read_text(encoding="utf-8").strip() != str(store):
+        if pointer.is_symlink() or read_text(pointer, encoding="utf-8").strip() != str(store):
             raise EnvironmentError("registered environment uses another store")
         if (project / "builds").is_symlink() or not (project / "builds").is_dir():
             raise EnvironmentError("collection requires readable registered snapshots")
@@ -84,7 +85,7 @@ def store_collection_plan(root: Path, store: Path, excluded: tuple[int, ...]) ->
                 raise EnvironmentError("collection requires intact retained constraints")
             bases.add(generation.base[7:])
             engines.add(generation.engine_release[7:])
-            hashes = requirement_hashes(constraints.read_text(encoding="utf-8"))
+            hashes = requirement_hashes(read_text(constraints, encoding="utf-8"))
             if not hashes:
                 raise EnvironmentError("collection requires hashed retained constraints")
             wheels.update(hashes)
@@ -171,7 +172,7 @@ def _store_trees(path: Path, journal: Journal) -> tuple[tuple[Path, Path], ...]:
 def _release_store(path: Path, journal: Journal) -> None:
     if journal.collection_store is not None:
         marker = Path(journal.collection_store) / "collection"
-        if marker.exists() and marker.read_text(encoding="utf-8").strip() == str(path):
+        if marker.exists() and read_text(marker, encoding="utf-8").strip() == str(path):
             durable_unlink(marker)
 
 
@@ -182,7 +183,7 @@ def recover_store_collection(store: Path, locked_root: Path | None = None) -> No
         return
     if marker.is_symlink():
         raise EnvironmentError("collection refuses a linked journal pointer")
-    path = Path(marker.read_text(encoding="utf-8").strip())
+    path = Path(read_text(marker, encoding="utf-8").strip())
     if marker.is_symlink() or not path.is_absolute() or path.parent.name != "journal":
         raise EnvironmentError("invalid store collection journal pointer")
     journal = Journal.read(path)

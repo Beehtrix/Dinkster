@@ -113,6 +113,7 @@ from dinkster_store.http_policy import install_cors as install_http_cors
 from dinkster_store.http_policy import (
     install_runtime_network_policy as install_runtime_network_policy,
 )
+from dinkster_store.primitives import read_bytes
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
@@ -515,7 +516,7 @@ class EngineProcess:
                 if not self.link.base_url:
                     assert self._endpoint_file is not None
                     try:
-                        endpoint = json.loads(self._endpoint_file.read_bytes())
+                        endpoint = json.loads(read_bytes(self._endpoint_file))
                         port = endpoint["port"]
                         if endpoint.get("format") != "dinkster.bound-endpoint/1" or (
                             type(port) is not int or not 1 <= port <= 65535
@@ -593,7 +594,7 @@ class EngineProcess:
         if process is not None and process.returncode is None:
             if self._endpoint_file is not None:
                 try:
-                    endpoint = json.loads(self._endpoint_file.read_bytes())
+                    endpoint = json.loads(read_bytes(self._endpoint_file))
                     if endpoint.get("shutdown") == "file/1":
                         self._endpoint_file.with_suffix(".stop").touch()
                         await asyncio.wait_for(process.wait(), timeout=10)

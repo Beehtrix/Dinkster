@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -135,6 +136,35 @@ def test_asset_open_reader_keeps_verified_snapshot_and_lease(
     if produced:
         with claim_inactive_produced_scratch(tmp_path) as inactive:
             assert inactive
+
+
+def test_supervisor_open_reader_keeps_verified_download_snapshot(tmp_path: Path) -> None:
+    from dinkster_supervisor.environment_downloads import fetch_artifact
+    from dinkster_supervisor.environment_progress import observe_preparation
+
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    original = b"old artifact snapshot" * (128 * 1024)
+    path = mirror / "archive"
+    path.write_bytes(original)
+    staged = tmp_path / "replacement"
+    staged.write_bytes(b"different published artifact")
+    destination = tmp_path / "download"
+
+    def publish(stage: str, completed: int, total: int) -> None:
+        if completed == 0:
+            replace_file(staged, path, durable=False)
+
+    with observe_preparation(publish):
+        result = fetch_artifact(
+            (str(mirror),),
+            "archive",
+            destination,
+            hashlib.sha256(original).hexdigest(),
+            len(original),
+        )
+    assert result.read_bytes() == original
+    assert path.read_bytes() == b"different published artifact"
 
 
 def test_published_mode_is_set_before_visibility(publication_directory: Path) -> None:

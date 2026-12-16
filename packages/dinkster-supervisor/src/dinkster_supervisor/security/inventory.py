@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlparse
 
+from dinkster_store.primitives import read_bytes as read_snapshot_bytes
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -84,7 +85,7 @@ def generation_dependencies(
         if any(item.is_symlink() or item.is_junction() for item in (path, *path.parents)):
             raise SecurityError(f"security inventory refuses linked provenance: {name}")
         try:
-            raw = path.read_bytes()
+            raw = read_snapshot_bytes(path)
             if "sha256:" + hashlib.sha256(raw).hexdigest() != files.get(name):
                 raise SecurityError(f"security inventory requires sealed provenance: {name}")
             return raw

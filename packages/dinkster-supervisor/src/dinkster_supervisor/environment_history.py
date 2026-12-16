@@ -12,6 +12,8 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_bytes
+
 from .environment_constraints import wheel_compatibility
 from .environment_state import (
     EnvironmentError,
@@ -68,7 +70,7 @@ def _sealed_software(generation: Path) -> dict[str, object]:
             or content_digest(path) != expected[name]
         ):
             raise EnvironmentError(f"snapshot requires intact software metadata: {name}")
-        metadata[name] = path.read_bytes().decode("utf-8")
+        metadata[name] = read_bytes(path).decode("utf-8")
     return {
         "format": "dinkster.install-snapshot/1",
         "engine": {"version": record.engine_version, "release": record.engine_release},

@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_text
+
 __all__ = [
     "DEFAULT_INSTALLS_FILE",
     "InstallDef",
@@ -226,7 +228,7 @@ def _parse_install_tables(tables: object, source: str) -> tuple[InstallDef, ...]
 def load_station_config(path: Path) -> StationConfig:
     if not path.is_file():
         return StationConfig(())
-    config = parse_station_config(path.read_text(), str(path))
+    config = parse_station_config(read_text(path), str(path))
     ingress = config.ingress
     if ingress is not None and ingress.state_path is None:
         ingress = IngressDef(

@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from dinkster_store.primitives import read_bytes
+
 from .primitives import atomic_write, lock_file
 
 _IDENTITY = re.compile(r"(?:sha256|blake3):[0-9a-f]{64}")
@@ -104,10 +106,10 @@ def _read(root: Path) -> dict[str, str]:
 
     try:
         try:
-            data = journal.read_bytes()
+            data = read_bytes(journal)
         except FileNotFoundError:
             try:
-                data = index.read_bytes()
+                data = read_bytes(index)
             except FileNotFoundError:
                 return {}
         value: object = json.loads(data, object_pairs_hook=unique)

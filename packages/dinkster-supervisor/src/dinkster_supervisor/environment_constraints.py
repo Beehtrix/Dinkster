@@ -12,6 +12,7 @@ from typing import cast
 from zipfile import BadZipFile, ZipFile
 
 import packaging
+from dinkster_store.primitives import open_read
 from packaging.markers import default_environment
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
@@ -119,7 +120,7 @@ def selected_wheel_requirements(
     for path in sorted({path for directory in directories for path in directory.glob("*.whl")}):
         sha = path.parent.name
         if re.fullmatch(r"[0-9a-f]{64}", sha) is None:
-            with path.open("rb") as stream:
+            with open_read(path, "rb") as stream:
                 sha = hashlib.file_digest(stream, "sha256").hexdigest()
         identity = (path.name, sha)
         if identity not in paths:
@@ -135,7 +136,7 @@ def selected_wheel_requirements(
     for row in selected:
         filename, sha = cast("str", row["filename"]), cast("str", row["sha256"])
         path = paths[filename, sha]
-        with path.open("rb") as stream:
+        with open_read(path, "rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != sha:
                 message = f"offline snapshot wheel missing or corrupt: {filename}"
                 if errors is None:

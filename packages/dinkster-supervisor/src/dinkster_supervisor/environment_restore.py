@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_store import object_path, readable_label
+from dinkster_store.primitives import read_bytes
 
 from .environment_artifacts import (
     EnvironmentCatalog,
@@ -138,11 +139,11 @@ def restore_entry(
     ):
         raise EnvironmentError("restore previous selection changed; inspect a new plan")
     pointer = root / "store"
-    pointer_bytes = pointer.read_bytes()
+    pointer_bytes = read_bytes(pointer)
     store = Path(pointer_bytes.decode("utf-8").strip())
     if pointer.is_symlink() or not store.is_absolute() or store.is_symlink():
         raise EnvironmentError("restore requires an absolute unlinked store")
-    settings = (root / "environment.json").read_bytes()
+    settings = read_bytes(root / "environment.json")
     source = root
     binding = library_root(source)
     fork_settings: dict[str, object] | None = None
@@ -251,8 +252,8 @@ def restore_entry(
             raise EnvironmentError("projects changed after planning; request a new restore review")
         if (
             read_current(source) != current
-            or pointer.read_bytes() != pointer_bytes
-            or (source / "environment.json").read_bytes() != settings
+            or read_bytes(pointer) != pointer_bytes
+            or read_bytes(source / "environment.json") != settings
             or history(source) != entries
             or library_root(source) != binding
         ):
@@ -265,8 +266,8 @@ def restore_entry(
             destination is not None
             and target_settings is not None
             and (
-                (destination / "environment.json").read_bytes() != target_settings
-                or (destination / "store").read_bytes() != pointer_bytes
+                read_bytes(destination / "environment.json") != target_settings
+                or read_bytes(destination / "store") != pointer_bytes
                 or read_current(destination) is not None
                 or read_environment_identity(destination) != target_identity
             )
@@ -305,7 +306,7 @@ def restore_entry(
             if destination is not None:
                 register_project(root, store)
                 write_document(root / "environment.json", cast("dict[str, object]", fork_settings))
-                target_settings = (root / "environment.json").read_bytes()
+                target_settings = read_bytes(root / "environment.json")
                 atomic_write(root / "store", pointer_bytes)
                 target_identity = secrets.token_hex(16)
                 atomic_write(root / "environment-id", target_identity + "\n")
@@ -335,7 +336,7 @@ def restore_entry(
                 engine_id, base_id, variant = cast(
                     "tuple[str, str, str]", (engine_id, base_id, variant)
                 )
-                engine_bytes = (inputs / "engine-manifest.json").read_bytes()
+                engine_bytes = read_bytes(inputs / "engine-manifest.json")
                 git_source = read_document(inputs / "engine-manifest.json").get("source") == "git"
                 local = snapshot.get("source") == "local" or git_source
                 if git_source:
@@ -344,7 +345,7 @@ def restore_entry(
                     restore_source_inputs(inputs, store, engine_id)
                     engine = read_document(inputs / "engine-manifest.json")
                     base = validate_manifest(
-                        (inputs / "base-manifest.json").read_bytes(), base_id, variant
+                        read_bytes(inputs / "base-manifest.json"), base_id, variant
                     )
                 elif local:
                     engine = read_document(inputs / "engine-manifest.json")
@@ -374,7 +375,7 @@ def restore_entry(
                 else:
                     engine = validate_manifest(engine_bytes, engine_id, None)
                     base = validate_manifest(
-                        (inputs / "base-manifest.json").read_bytes(), base_id, variant
+                        read_bytes(inputs / "base-manifest.json"), base_id, variant
                     )
                 provenance = (
                     read_document(inputs / "artifact-sources.json")
@@ -434,10 +435,9 @@ def restore_entry(
                     if not local
                     else inputs / "constraints.txt"
                 )
-                if (
-                    content_digest(constraints) != snapshot.get("constraints")
-                    or constraints.read_bytes() != (inputs / "constraints.txt").read_bytes()
-                ):
+                if content_digest(constraints) != snapshot.get("constraints") or read_bytes(
+                    constraints
+                ) != read_bytes(inputs / "constraints.txt"):
                     raise EnvironmentError("reacquired constraints differ from the snapshot")
                 if catalog is not None:
                     acquire_sources(catalog, store)

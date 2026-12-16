@@ -269,7 +269,7 @@ def test_home_folder_places_discover_disks_and_preserve_unknown_room(
             raise PermissionError
         return SimpleNamespace(free=1234567)
 
-    monkeypatch.setattr(Path, "read_text", mounts)
+    monkeypatch.setattr(home_folders, "read_text", mounts)
     monkeypatch.setattr(Path, "iterdir", volumes)
     monkeypatch.setattr(Path, "is_mount", lambda path: path in roots)
     monkeypatch.setattr(home_sources.shutil, "disk_usage", room)
@@ -2018,7 +2018,7 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
                         return distribution
                     return original_read(path, *args, **kwargs)
 
-                monkeypatch.setattr(Path, "read_text", read)
+                monkeypatch.setattr(home_module, "read_text", read)
                 wsl = await (await client.get("/supervisor/status?project=film")).json()
                 assert wsl["execution"]["host"] == {"kind": "wsl2", "distribution": distribution}
                 distribution = "Dinkster-Desktop-abcdef012345"

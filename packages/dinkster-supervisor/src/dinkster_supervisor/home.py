@@ -193,7 +193,7 @@ from dinkster_shared_routes.library import LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_store.http_endpoints import EndpointError, Handler, install_fallback, install_routes
 from dinkster_store.http_policy import install_response_compression
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 from filelock import FileLock
 from yarl import URL
 
@@ -343,7 +343,7 @@ def engine_ports() -> dict[int, Path]:
                 records += sorted((root / "runtime" / str(current)).glob("*.json"))
         for record in records:
             try:
-                port = json.loads(record.read_text(encoding="utf-8")).get("port")
+                port = json.loads(read_text(record, encoding="utf-8")).get("port")
             except (OSError, ValueError, AttributeError):
                 continue
             if type(port) is int:
@@ -381,7 +381,7 @@ def recorded_node_table(target: OpenTarget) -> dict[str, object] | None:
         )
     try:
         record: object = json.loads(
-            node_table_record(target.root, target.engine).read_text(encoding="utf-8")
+            read_text(node_table_record(target.root, target.engine), encoding="utf-8")
         )
         current = read_current(target.root)
     except (OSError, ValueError, EnvironmentError):
@@ -406,7 +406,7 @@ def recorded_node_replacements(target: OpenTarget, expected_hash: str) -> str | 
             context.call(target.root, "node-replacements", target.engine, expected_hash),
         )
     try:
-        raw_text = node_replacements_record(target.root, target.engine).read_text(encoding="utf-8")
+        raw_text = read_text(node_replacements_record(target.root, target.engine), encoding="utf-8")
         parsed: object = json.loads(raw_text)
     except (OSError, ValueError):
         return None
@@ -430,7 +430,7 @@ def snapshot_catalog_nodes(generation: Path) -> dict[str, object] | None:
 
     kept = generation.parent.parent / "node-tables" / f"catalogs-{generation.name}.json"
     with contextlib.suppress(OSError, ValueError):
-        return cast("dict[str, object]", json.loads(kept.read_text(encoding="utf-8")))
+        return cast("dict[str, object]", json.loads(read_text(kept, encoding="utf-8")))
     try:
         result = subprocess.run(
             [
@@ -1459,7 +1459,7 @@ def _execution_host() -> dict[str, str | None]:
         if "microsoft" in kernel or "wsl" in kernel:
             marker = Path("/etc/dinkster-desktop-owner")
             try:
-                distribution = marker.read_text("ascii").strip()
+                distribution = read_text(marker, "ascii").strip()
                 if (
                     "wsl2" in kernel
                     and not marker.is_symlink()
@@ -2696,7 +2696,7 @@ def running_status() -> tuple[str, dict[str, object]] | None:
     """The address and status of the process this Dinkster home folder's ``home.json``
     names, when that process still answers there."""
     try:
-        recorded = json.loads((dinkster_home() / "home.json").read_text(encoding="utf-8"))
+        recorded = json.loads(read_text(dinkster_home() / "home.json", encoding="utf-8"))
         url, pid = str(recorded["url"]), int(recorded["pid"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -2925,7 +2925,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         finally:
             # Unfindable first, so nothing finds a process that is going away.
             with contextlib.suppress(OSError, ValueError):
-                if json.loads(record.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                if json.loads(read_text(record, encoding="utf-8")).get("pid") == os.getpid():
                     record.unlink()
             upload_guard.release()
             for runner in runners:

@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import cast
 
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_sqlite, read_bytes, read_text
 from filelock import FileLock
 
 from .environment_progress import PreparationCancelled, observe_preparation, preparation_progress
@@ -115,7 +115,7 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
             if path.exists():
                 _unlinked(path)
                 value = (
-                    tomllib.loads(path.read_text(encoding="utf-8"))
+                    tomllib.loads(read_text(path, encoding="utf-8"))
                     if path.suffix == ".toml"
                     else read_document(path)
                 )
@@ -130,14 +130,14 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
             # on the original can create WAL and shared-memory files beside it.
             wal = path.with_name(path.name + "-wal")
             _unlinked(wal)
-            snapshot = {path: path.read_bytes()}
+            snapshot = {path: read_bytes(path)}
             if wal.exists():
-                snapshot[wal] = wal.read_bytes()
+                snapshot[wal] = read_bytes(wal)
             with tempfile.TemporaryDirectory(prefix="dinkster-removal-preview-") as temporary:
                 copied = Path(temporary) / path.name
                 for source, data in snapshot.items():
                     (Path(temporary) / source.name).write_bytes(data)
-                if any(source.read_bytes() != data for source, data in snapshot.items()) or (
+                if any(read_bytes(source) != data for source, data in snapshot.items()) or (
                     wal.exists() != (wal in snapshot)
                 ):
                     raise RemovalRefused(
@@ -313,7 +313,7 @@ def removal_facts(root: Path) -> dict[str, object]:
         users = _user_paths(root)
         pointer = root / "store"
         _unlinked(pointer)
-        store = Path(pointer.read_text(encoding="utf-8").strip())
+        store = Path(read_text(pointer, encoding="utf-8").strip())
         if not store.is_absolute() or ".." in store.parts:
             raise RemovalRefused("invalid-record", "The store path must be absolute.")
         _unlinked(store)
@@ -340,7 +340,7 @@ def removal_facts(root: Path) -> dict[str, object]:
                 _unlinked(peer / "environment.json")
                 read_document(peer / "environment.json")
                 _unlinked(peer / "store")
-                if (peer / "store").read_text(encoding="utf-8").strip() != str(peer_store):
+                if read_text(peer / "store", encoding="utf-8").strip() != str(peer_store):
                     raise EnvironmentError("peer store reference disagrees")
                 _generations(peer)
                 users.extend(_user_paths(peer, include_sources=False))
@@ -553,7 +553,7 @@ def remove_installation(
                 shutil.rmtree(parked)
         if quarantine.exists():
             quarantine.rmdir()
-        store = Path((root / "store").read_text(encoding="utf-8").strip())
+        store = Path(read_text(root / "store", encoding="utf-8").strip())
         record["stage"] = "complete"
         write_document(journal, record)
         result: dict[str, object] = {

@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dinkster_store.primitives import read_text
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl
 
 from .documents import SecurityError
@@ -54,7 +55,7 @@ class SecurityHost:
         """Read local policy without a network refresh or changing accepted evidence."""
         config = self.root / "security.toml"
         self.settings = (
-            HostSettings.model_validate(tomllib.loads(config.read_text(encoding="utf-8")))
+            HostSettings.model_validate(tomllib.loads(read_text(config, encoding="utf-8")))
             if config.is_file()
             else HostSettings()
         )

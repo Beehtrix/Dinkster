@@ -28,6 +28,8 @@ from urllib.request import (
     UnknownHandler,
 )
 
+from dinkster_store.primitives import open_read, read_text
+
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
 from .environment_process import (
     cancel_pending_process,
@@ -666,7 +668,7 @@ def _startup_failure(
 ) -> EnvironmentError:
     code = str(exit_code) if type(exit_code) is int else "unavailable"
     try:
-        with log_path.open("rb") as log:
+        with open_read(log_path, "rb") as log:
             log.seek(0, os.SEEK_END)
             # Bound the error payload and exclude output from previous launches.
             start = max(log_offset, log.tell() - 64 * 1024)
@@ -1101,7 +1103,7 @@ def engine_log_tail(root: Path, name: str) -> dict[str, str | bool]:
     if generation is None:
         return empty
     try:
-        with _runtime_path(root, name, generation).with_suffix(".log").open("rb") as log:
+        with open_read(_runtime_path(root, name, generation).with_suffix(".log"), "rb") as log:
             log.seek(0, os.SEEK_END)
             start = max(0, log.tell() - 64 * 1024)
             log.seek(start)
@@ -1136,7 +1138,7 @@ def _load_record(root: Path, name: str, generation: int) -> dict[str, object] | 
 
 def _parse_record(path: Path) -> dict[str, object]:
     try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        raw: object = json.loads(read_text(path, encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise EnvironmentError(f"cannot read runtime record {path.name}") from exc
     if not isinstance(raw, dict):
@@ -1302,7 +1304,7 @@ def _process_alive(record: dict[str, object]) -> bool:
         return _windows_process_alive(pid)
     if sys.platform == "linux":
         try:
-            stat = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
+            stat = read_text(Path("/proc") / str(pid) / "stat", encoding="utf-8")
             if stat.rsplit(")", 1)[1].split()[0] == "Z":
                 return False
         except (FileNotFoundError, ProcessLookupError):

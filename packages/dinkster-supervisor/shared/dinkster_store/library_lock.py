@@ -20,8 +20,9 @@ if __name__ == "__main__":
     # Tools must not shadow the selected engine's package or install modules for it.
     _primitives = runpy.run_path(str(Path(__file__).with_name("primitives.py")))
     lock_file, replace_file = _primitives["lock_file"], _primitives["replace_file"]
+    read_text = _primitives["read_text"]
 else:
-    from .primitives import lock_file, replace_file
+    from dinkster_store.primitives import lock_file, read_text, replace_file
 
 _held: set[tuple[int, Path]] = set()
 
@@ -101,7 +102,7 @@ def engine_state(
             "library": str(library),
         }
         if marker.exists():
-            previous: object = json.loads(marker.read_text("utf-8"))
+            previous: object = json.loads(read_text(marker, "utf-8"))
             if not isinstance(previous, dict):
                 raise ValueError("invalid engine state selection")
             record = cast("dict[str, object]", previous)
@@ -182,7 +183,7 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
     engine = hashlib.sha256((environment + "\n" + str(state.resolve())).encode()).hexdigest()[:32]
     account = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
     journal = library / "record-migration.json"
-    publication: object = json.loads(journal.read_text("utf-8")) if journal.is_file() else None
+    publication: object = json.loads(read_text(journal, "utf-8")) if journal.is_file() else None
     complete = (
         isinstance(publication, dict)
         and cast("dict[str, object]", publication).get("complete") is True

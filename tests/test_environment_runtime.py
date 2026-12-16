@@ -2566,7 +2566,7 @@ def test_supervisor_exit_during_status_read_refuses_idle(
                 assert child.wait(timeout=10) == 0
                 return stream.read()
 
-        monkeypatch.setattr(Path, "read_text", read_text)
+        monkeypatch.setattr("dinkster_supervisor.environment_runtime.read_text", read_text)
         assert engine_status(tmp_path)[0]["state"] == "failed"
         with pytest.raises(EnvironmentError, match="cannot verify"):
             require_idle(tmp_path)

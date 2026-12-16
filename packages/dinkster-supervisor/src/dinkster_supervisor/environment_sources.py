@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from dinkster_store import object_path
+from dinkster_store.primitives import read_bytes, read_text
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
@@ -153,8 +154,8 @@ def select_source_pack(
     )
     mirror = mirror or os.environ.get("DINKSTER_GIT_MIRROR")
     software = content_digest(source / "build.json")
-    settings = (root / "environment.json").read_bytes()
-    store_pointer = (root / "store").read_bytes()
+    settings = read_bytes(root / "environment.json")
+    store_pointer = read_bytes(root / "store")
 
     def revalidate() -> None:
         from .environment_state import read_current
@@ -163,13 +164,13 @@ def select_source_pack(
             read_current(root) != generation.number
             or content_digest(source / "build.json") != software
             or generation.drift(source)
-            or (root / "environment.json").read_bytes() != settings
-            or (root / "store").read_bytes() != store_pointer
+            or read_bytes(root / "environment.json") != settings
+            or read_bytes(root / "store") != store_pointer
         ):
             raise EnvironmentError("environment changed after source planning; request a new plan")
 
     with fetched_git_source(specification, mirror=mirror) as (checkout, origin):
-        name = tomllib.loads((checkout / "dinkster-pack.toml").read_text())["pack"]["name"]
+        name = tomllib.loads(read_text(checkout / "dinkster-pack.toml"))["pack"]["name"]
         if pack and pack != name:
             raise EnvironmentError("selected Git checkout names a different pack")
         identity = source_identity(source_files(checkout))
@@ -369,16 +370,16 @@ def select_source_library(
     )
     mirror = mirror or os.environ.get("DINKSTER_GIT_MIRROR")
     software = content_digest(source / "build.json")
-    settings = (root / "environment.json").read_bytes()
-    store_pointer = (root / "store").read_bytes()
+    settings = read_bytes(root / "environment.json")
+    store_pointer = read_bytes(root / "store")
 
     def revalidate() -> None:
         if (
             read_current(root) != generation.number
             or content_digest(source / "build.json") != software
             or generation.drift(source)
-            or (root / "environment.json").read_bytes() != settings
-            or (root / "store").read_bytes() != store_pointer
+            or read_bytes(root / "environment.json") != settings
+            or read_bytes(root / "store") != store_pointer
         ):
             raise EnvironmentError("environment changed after source planning; request a new plan")
 
@@ -390,7 +391,7 @@ def select_source_library(
             from .environment_frontend_sources import frontend_ci_artifact
 
             name = "dinkster-frontend"
-            api = json.loads((checkout / "frontend-release.json").read_text())["engineApi"]
+            api = json.loads(read_text(checkout / "frontend-release.json"))["engineApi"]
             schema = manifest.get("schemaApi")
             if (
                 not isinstance(api, dict)
@@ -404,7 +405,7 @@ def select_source_library(
                 )
             artifact = frontend_ci_artifact(origin)
         else:
-            project = tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))
+            project = tomllib.loads(read_text(checkout / "pyproject.toml", encoding="utf-8"))
             name = canonicalize_name(project["project"]["name"])
         if library and canonicalize_name(library) != name:
             raise EnvironmentError("selected Git checkout names a different library")
@@ -419,7 +420,7 @@ def select_source_library(
             with recorded_source_checkout(manifest, store) as engine_checkout:
                 for package in manifest["checkout"]["packageRoots"]:
                     metadata = tomllib.loads(
-                        (engine_checkout / package / "pyproject.toml").read_text(encoding="utf-8")
+                        read_text(engine_checkout / package / "pyproject.toml", encoding="utf-8")
                     )
                     protected.add(canonicalize_name(metadata["project"]["name"]))
         if name in protected and not frontend:
@@ -556,7 +557,7 @@ def select_source_library(
                     "publishedRelease": catalog.channel.engine_release,
                     "publishedManifest": catalog.engine_bytes.decode("utf-8"),
                     "publishedConstraints": manifest.get(
-                        "publishedConstraints", (source / "constraints.txt").read_text()
+                        "publishedConstraints", read_text(source / "constraints.txt")
                     ),
                     "sources": sources,
                     "wheels": wheels,
@@ -651,7 +652,7 @@ def resolve_library_wheels(
     locked = (
         "\n".join(
             line
-            for line in constraints.read_text(encoding="utf-8").replace("\\\n", "").splitlines()
+            for line in read_text(constraints, encoding="utf-8").replace("\\\n", "").splitlines()
             if line.strip()
             and canonicalize_name(
                 Requirement(re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", line)).name
@@ -788,7 +789,7 @@ def prepare_retained_libraries(
         publishedRelease=catalog.channel.engine_release,
         publishedManifest=catalog.engine_bytes.decode("utf-8"),
         publishedConstraints=manifest.get(
-            "publishedConstraints", constraints.read_text(encoding="utf-8")
+            "publishedConstraints", read_text(constraints, encoding="utf-8")
         ),
         sources={
             **manifest.get("sources", {}),
@@ -841,7 +842,7 @@ def installed_release_catalog(generation: Path, channel_name: str) -> Environmen
         if path.is_symlink() or content_digest(path) != expected.get(name):
             raise EnvironmentError(f"source selection requires intact installed metadata: {name}")
     base = validate_manifest(
-        (generation / "base-manifest.json").read_bytes(), record.base, record.variant
+        read_bytes(generation / "base-manifest.json"), record.base, record.variant
     )
     manifest = read_document(generation / "engine-manifest.json")
     if manifest.get("source") == "git":
@@ -850,7 +851,7 @@ def installed_release_catalog(generation: Path, channel_name: str) -> Environmen
         engine_bytes = cast("str", manifest["publishedManifest"]).encode("utf-8")
         engine_id = cast("str", manifest["publishedRelease"])
     else:
-        engine_bytes = (generation / "engine-manifest.json").read_bytes()
+        engine_bytes = read_bytes(generation / "engine-manifest.json")
         engine_id = record.engine_release
     engine = validate_manifest(engine_bytes, engine_id, None)
     provenance = read_document(generation / "artifact-sources.json")
@@ -887,10 +888,10 @@ def prepare_source_engine(
     base = read_document(base_root / "manifest.json")
     python = interpreter(base_root)
     compatibility = wheel_compatibility(python)
-    project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    project = tomllib.loads(read_text(source / "pyproject.toml", encoding="utf-8"))
     files = source_files(source)
     checkout_identity = source_identity(files)
-    lock = tomllib.loads((source / "uv.lock").read_text(encoding="utf-8"))
+    lock = tomllib.loads(read_text(source / "uv.lock", encoding="utf-8"))
     package_roots = sorted(
         {row["source"]["editable"] for row in lock["package"] if "editable" in row["source"]}
     )
@@ -902,7 +903,7 @@ def prepare_source_engine(
     published = read_document(
         object_path(store / "engines", published_release) / "release-manifest.json"
     )
-    protocol = (source / "packages/dinkster-workers/src/dinkster_workers/boundary.py").read_text()
+    protocol = read_text(source / "packages/dinkster-workers/src/dinkster_workers/boundary.py")
     selected_protocol = re.search(r"(?m)^PROTOCOL_VERSION = ([0-9]+)$", protocol)
     if selected_protocol is None:
         raise EnvironmentError("source must declare its worker protocol")
@@ -941,7 +942,7 @@ def prepare_source_engine(
         overrides = {parse_wheel_filename(path.name)[0]: path for path in library_wheels}
         if len(overrides) != len(library_wheels):
             raise EnvironmentError("duplicate selected source library")
-        locked = effective_constraints(exported.read_text(encoding="utf-8"), base)
+        locked = effective_constraints(read_text(exported, encoding="utf-8"), base)
         lines: list[str] = []
         for line in locked.replace("\\\n", "").splitlines():
             if not line.strip():
@@ -953,7 +954,7 @@ def prepare_source_engine(
         # These optional selections are independent of the checkout's core dependencies.
         optional_requirements: list[str] = []
         for line in (
-            published_constraints.read_text(encoding="utf-8").replace("\\\n", "").splitlines()
+            read_text(published_constraints, encoding="utf-8").replace("\\\n", "").splitlines()
         ):
             if not line.strip():
                 continue
@@ -997,7 +998,7 @@ def prepare_source_engine(
             "\n".join(path.resolve().as_uri() for path in (*workspace_wheels, *library_wheels))
             + "\n"
             + re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", cached)
-            + constraints.read_text(encoding="utf-8"),
+            + read_text(constraints, encoding="utf-8"),
             encoding="utf-8",
         )
         override_file = None
@@ -1040,10 +1041,11 @@ def prepare_source_engine(
             .get("library-capabilities", []),
             "lock": lock_digest,
             "publishedRelease": published_release,
-            "publishedManifest": (
-                object_path(store / "engines", published_release) / "release-manifest.json"
-            ).read_text(encoding="utf-8"),
-            "publishedConstraints": published_constraints.read_text(encoding="utf-8"),
+            "publishedManifest": read_text(
+                object_path(store / "engines", published_release) / "release-manifest.json",
+                encoding="utf-8",
+            ),
+            "publishedConstraints": read_text(published_constraints, encoding="utf-8"),
             "checkout": {
                 "identity": checkout_identity,
                 "files": files,

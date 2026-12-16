@@ -35,7 +35,7 @@ from typing import Literal, cast
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.abc import AbstractStreamWriter
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 FrontendKind = Literal["installed", "folder", "dev"]
 Selection = Literal["folder", "dev", "git", "version"]
@@ -206,14 +206,14 @@ def frontend_build_identity(source: FrontendSource | None) -> str | None:
     build_manifest = folder / "build.json"
     if build_manifest.is_file():
         with contextlib.suppress(OSError, ValueError):
-            parsed: object = json.loads(build_manifest.read_text(encoding="utf-8"))
+            parsed: object = json.loads(read_text(build_manifest, encoding="utf-8"))
             if isinstance(parsed, dict):
                 raw_build = cast("dict[str, object]", parsed).get("build")
                 if _valid_build_id(raw_build):
                     identity = cast("str", raw_build)
     if identity is None:
         try:
-            identity = hashlib.sha256(index.read_bytes()).hexdigest()[:16]
+            identity = hashlib.sha256(read_bytes(index)).hexdigest()[:16]
         except OSError:
             return None
     _build_identities[folder] = (mtime_ns, identity)
@@ -301,7 +301,7 @@ def prune_frontend_archive(
                     record.unlink()
                 continue
             with contextlib.suppress(OSError, ValueError):
-                entries: object = json.loads(record.read_text(encoding="utf-8"))
+                entries: object = json.loads(read_text(record, encoding="utf-8"))
                 if isinstance(entries, list):
                     kept_files.update(
                         item for item in cast("list[object]", entries) if isinstance(item, str)

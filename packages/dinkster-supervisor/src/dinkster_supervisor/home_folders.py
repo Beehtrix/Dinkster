@@ -12,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 from dinkster_store.http_endpoints import EndpointError
+from dinkster_store.primitives import read_text
 
 from .home_sources import destination_space
 from .routes.folders import CreateFolderBody, FolderControls, FolderQuery
@@ -27,7 +28,7 @@ def _disks() -> list[Path]:
             roots.extend(root for root in Path("/Volumes").iterdir() if root.is_mount())
         elif sys.platform.startswith("linux"):
             # mountinfo escapes whitespace and backslashes as octal sequences.
-            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            for line in read_text(Path("/proc/self/mountinfo")).splitlines():
                 fields = line.split()
                 separator = fields.index("-")
                 source = fields[separator + 2]

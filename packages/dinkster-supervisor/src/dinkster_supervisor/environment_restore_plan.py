@@ -18,6 +18,7 @@ from typing import cast
 from urllib.parse import unquote, urlparse
 
 from dinkster_store import object_path
+from dinkster_store.primitives import open_read, read_text
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
@@ -364,7 +365,7 @@ def _pack_wheel_requirements(
             store / "wheels" / filename,
         ):
             if not candidate.is_symlink() and candidate.is_file():
-                with candidate.open("rb") as stream:
+                with open_read(candidate, "rb") as stream:
                     if (
                         candidate.stat().st_size == size
                         and hashlib.file_digest(stream, "sha256").hexdigest() == sha
@@ -1132,7 +1133,7 @@ def plan_restore(
             "live sources change with their folders and cannot be restored exactly; "
             "run develop without live marks to capture a restorable snapshot"
         )
-    store = Path((root / "store").read_text(encoding="utf-8").strip())
+    store = Path(read_text(root / "store", encoding="utf-8").strip())
     if not store.is_absolute() or store.is_symlink() or (root / "store").is_symlink():
         raise EnvironmentError("restore requires an absolute unlinked store")
     observed: dict[str, object] = {

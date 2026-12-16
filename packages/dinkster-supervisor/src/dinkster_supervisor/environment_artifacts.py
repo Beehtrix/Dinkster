@@ -19,6 +19,7 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 
 from blake3 import blake3
 from dinkster_store import object_path, pack_archive_path, pack_label, readable_label
+from dinkster_store.primitives import open_read, read_text
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
@@ -921,7 +922,7 @@ def acquire(
             sha,
             cast("int", row["size"]),
         )
-    requirements = (release_root / "constraints.txt").read_text(encoding="utf-8")
+    requirements = read_text(release_root / "constraints.txt", encoding="utf-8")
     if selected is not None:
         for row in selected:
             name, sha = cast("str", row["filename"]), cast("str", row["sha256"])
@@ -1092,7 +1093,7 @@ def acquire_sources(
             raise EnvironmentError(f"planning requires intact cached release source: {name}")
         if name.endswith(".zip"):
             identity = blake3()
-            with downloaded.open("rb") as source:
+            with open_read(downloaded, "rb") as source:
                 for chunk in iter(lambda: source.read(ENVIRONMENT_STREAM_CHUNK_BYTES), b""):
                     identity.update(chunk)
             pack, separator, version = name.removesuffix(".zip").rpartition("-")
