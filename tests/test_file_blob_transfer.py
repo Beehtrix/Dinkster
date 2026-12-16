@@ -6,12 +6,16 @@ from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 import pytest
-from dinkster_assets import digest_file
+from dinkster_assets import AssetRef, AssetVault, digest_file
+from dinkster_assets.vault import VaultWriter
 from dinkster_caches import BudgetedDiskCAS, CASError, DiskCAS
 from dinkster_store.primitives import open_read, replace_file
+from dinkster_values import Value, ValueMeta
+from dinkster_values.model import PyObjPayload
 from dinkster_workers import BoundaryError
 from dinkster_workers import blobs as blobs_module
 from dinkster_workers.blobs import BlobTransfer
+from dinkster_workers.produced_assets import ProducedAssetAuthority
 
 from tests.async_scenarios import run_scenario
 
@@ -48,6 +52,40 @@ def large_source(path: Path) -> bytes:
     data = bytes(range(251)) * (9 * 1024 * 1024 // 251 + 1)
     path.write_bytes(data)
     return data
+
+
+def test_adoption_keeps_source_snapshot_during_path_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "producer.bin"
+    data = large_source(source)
+    digest = digest_file(source)
+    ref = AssetRef(digest, source.name, len(data))
+    value = Value(
+        "custom.source", "source", ValueMeta({"asset_refs": [ref.to_wire()]}), PyObjPayload(None)
+    )
+
+    class Resolver:
+        def resolve(self, digest: str) -> Path:
+            return source
+
+    engine = AssetVault(tmp_path / "engine")
+    staged = tmp_path / "replacement"
+    replacement = b"new producer publication"
+    staged.write_bytes(replacement)
+    write = VaultWriter.write
+
+    def publish(writer: VaultWriter, chunk: bytes) -> None:
+        if staged.exists():
+            replace_file(staged, source, durable=False)
+        write(writer, chunk)
+
+    monkeypatch.setattr(VaultWriter, "write", publish)
+    ProducedAssetAuthority(engine, Resolver()).capture({"source": value})
+    landed = engine.resolve(digest)
+    assert landed is not None
+    assert landed.read_bytes() == data
+    assert source.read_bytes() == replacement
 
 
 def test_file_payload_streams_once_and_persists_locally(

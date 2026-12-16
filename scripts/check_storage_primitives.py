@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-import json
-import subprocess
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIMITIVES = "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
-READ_ALLOWLIST = "scripts/storage-read-allowlist.json"
 LIBRARY = "packages/dinkster-library/src/dinkster_library/"
 ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
 MEMORY = "packages/dinkster-memory/src/dinkster_memory/"
@@ -168,10 +165,6 @@ READ_EXCEPTIONS = {
     (WORKERS + "pack_lock.py", "_wheel_requirements", "open:rb"): (
         1,
         "Wheel metadata reads immutable retained wheels or private completed downloads",
-    ),
-    (WORKERS + "produced_assets.py", "ProducedAssetAuthority.capture", "open:rb"): (
-        1,
-        "Transferred and source asset resolvers return immutable content-addressed files",
     ),
     (WORKERS + "sandbox.py", "_read_sysctl", "pathlib.Path().read_text"): (
         1,
@@ -456,66 +449,14 @@ def inventory(root: Path) -> dict[str, dict[str, int]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true")
-    parser.add_argument("--baseline-ref")
-    args = parser.parse_args()
+    parser.parse_args()
     counts = inventory(ROOT)
-    path = ROOT / READ_ALLOWLIST
-    allowed = json.loads(path.read_text("utf-8"))["files"] if path.exists() else {}
-    baseline = None
-    if args.baseline_ref:
-        base = subprocess.run(
-            ["git", "merge-base", "HEAD", args.baseline_ref],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=True,
-        ).stdout.strip()
-        shown = subprocess.run(
-            ["git", "show", f"{base}:{READ_ALLOWLIST}"],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if shown.returncode == 0:
-            baseline = json.loads(shown.stdout)["files"]
-    reads = {file: kinds["read"] for file, kinds in counts.items() if kinds.get("read")}
-    raised = {
-        file: (count, allowed.get(file, 0))
-        for file, count in reads.items()
-        if count > allowed.get(file, 0)
-    }
-    if args.write and not path.exists() and baseline is None:
-        raised = {}
-    if baseline is not None:
-        raised.update(
-            {
-                file: (count, baseline.get(file, 0))
-                for file, count in allowed.items()
-                if count > baseline.get(file, 0)
-            }
-        )
-    failed = False
     for path, primitives in counts.items():
         for primitive, count in primitives.items():
-            if primitive == "read":
-                continue
             print(
                 f"{path}: {primitive} has {count} direct calls; "
                 f"use dinkster_store.primitives.{REMEDIES[primitive]}"
             )
-            failed = True
-    for file, (count, ceiling) in sorted(raised.items()):
-        print(f"{file}: direct reads rose: {count} > {ceiling}; use open_read")
-    failed |= bool(raised)
-    if args.write and not failed:
-        (ROOT / READ_ALLOWLIST).write_text(
-            json.dumps({"files": reads}, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-    elif reads != allowed:
-        print(f"Refresh lowered direct-read counts with --write ({READ_ALLOWLIST})")
-        failed = True
     for (file, function, operation), (limit, reason) in READ_EXCEPTIONS.items():
         print(f"Read policy exception: {file}:{function}: {operation} (max {limit}): {reason}")
     totals: Counter[str] = Counter()
@@ -526,7 +467,7 @@ def main() -> int:
         + ", ".join(f"{primitive}={totals[primitive]}" for primitive in REMEDIES)
         + f" in {len(counts)} files"
     )
-    return int(failed)
+    return int(bool(counts))
 
 
 if __name__ == "__main__":

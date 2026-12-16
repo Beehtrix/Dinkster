@@ -22,6 +22,7 @@ from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_assets.scratch import hold_produced_vault
 from dinkster_assets.value import value_asset_references
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_store.primitives import open_read
 from dinkster_values import (
     IMAGE_DOCUMENT_TYPE,
     MEBIBYTE,
@@ -307,7 +308,7 @@ class ProducedAssetAuthority:
                 raise AssetError(f"source {ref.digest} did not reach the engine")
             inventory = ProducedAssetInventory(self._vault.root)
             inventory.pending(ref.digest, ref.size)
-            with path.open("rb") as handle, self._vault.writer(ref.digest) as writer:
+            with open_read(path, "rb") as handle, self._vault.writer(ref.digest) as writer:
                 count = 0
                 while chunk := handle.read(_COPY_BYTES):
                     count += len(chunk)

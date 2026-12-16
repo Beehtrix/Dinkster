@@ -7,6 +7,7 @@ on:
       - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
+      - scripts/check_storage_primitives.py
       - scripts/prepare_admission_engine.py
       - scripts/setup_probe_jail.sh
       - packages/dinkster-registry/src/dinkster_registry/*admission.py
@@ -24,6 +25,7 @@ on:
       - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
+      - scripts/check_storage_primitives.py
       - scripts/prepare_admission_engine.py
       - scripts/setup_probe_jail.sh
       - packages/dinkster-registry/src/dinkster_registry/*admission.py
