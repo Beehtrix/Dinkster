@@ -1463,7 +1463,10 @@ async def _browser_account_native_flow(identity, tmp_path):
                 "/api/events", params={"ticket": ticket}, headers={"Upgrade": "websocket"}
             )
             assert old_ticket.status == 401
-            assert await old_ticket.json() == {"error": "account-session-ended"}
+            assert await old_ticket.json() == {
+                "error": "account-session-ended",
+                "message": "Authorization refused: account-session-ended.",
+            }
         assert not session.state_path.exists()
         assert not session.token_path.exists()
         if not legacy:

@@ -234,6 +234,7 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             assert revoked.status == 403
             assert await revoked.json() == {
                 "error": "delegation-revoked",
+                "message": "Authorization refused: delegation-revoked.",
                 "delegationId": issued["id"],
             }
             assert (await asyncio.wait_for(sender.receive(), timeout=2)).type in {
@@ -378,7 +379,10 @@ def test_session_binding_and_socket_tickets_follow_the_declarations(tmp_path: Pa
             for path in ("/api/probe/s2", "/api/renamed/s1"):
                 refused = await client.get(path, headers=agent)
                 assert refused.status == 403
-                assert await refused.json() == {"error": "delegation-session-required"}
+                assert await refused.json() == {
+                    "error": "delegation-session-required",
+                    "message": "Authorization refused: delegation-session-required.",
+                }
             ticket = await (await client.post("/api/auth/ws-ticket", headers=human)).json()
             response = await client.get(
                 "/api/plain-socket?ticket=" + ticket["ticket"], headers={"Upgrade": "websocket"}
@@ -867,6 +871,7 @@ def test_job_event_stream_closes_when_delegate_authority_is_withdrawn(
             if withdrawal == "revoke":
                 assert await response.json() == {
                     "error": "delegation-revoked",
+                    "message": "Authorization refused: delegation-revoked.",
                     "delegationId": delegation["id"],
                 }
             async with asyncio.timeout(5):

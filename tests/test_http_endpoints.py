@@ -14,6 +14,7 @@ from dinkster_server.auth import Principal, StaticBearerAuthenticator, install_a
 from dinkster_store.http_endpoints import (
     DEFAULT_BODY_LIMIT,
     BodyLimit,
+    EndpointError,
     Routes,
     StreamBody,
     catalog,
@@ -33,6 +34,49 @@ class SelectionQuery:
 @dataclass(frozen=True)
 class SelectionBody:
     selection: list[SelectionQuery]
+
+
+def test_external_envelope_formats_engine_codes_and_status_types() -> None:
+    @dataclass(frozen=True)
+    class StatusParams:
+        status: int
+
+    async def scenario() -> None:
+        routes = Routes("test")
+
+        @routes.get(
+            "/errors/{status}",
+            audience={"external"},
+            capability=None,
+            params=StatusParams,
+            error_envelope="openai",
+        )
+        async def failure(request: web.Request, *, params: StatusParams) -> web.Response:
+            raise EndpointError(params.status, "example-refusal", "The operation was refused.")
+
+        app = web.Application()
+        install_routes(app, routes)
+        async with TestClient(TestServer(app)) as client:
+            for status, error_type in (
+                (400, "invalid_request_error"),
+                (401, "authentication_error"),
+                (403, "permission_error"),
+                (404, "not_found_error"),
+                (429, "rate_limit_error"),
+                (502, "server_error"),
+            ):
+                response = await client.get(f"/errors/{status}")
+                assert response.status == status
+                assert await response.json() == {
+                    "error": {
+                        "message": "The operation was refused.",
+                        "type": error_type,
+                        "param": None,
+                        "code": "example_refusal",
+                    }
+                }
+
+    run_scenario(scenario())
 
 
 def test_operator_authority_precedes_decoding_without_restricting_contextual_reads() -> None:

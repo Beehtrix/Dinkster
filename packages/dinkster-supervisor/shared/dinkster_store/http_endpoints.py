@@ -48,7 +48,7 @@ Decoding rules, shared by path, query, and body:
 - A route only a person may call, never an agent whatever its switches,
   declares ``person_only=True``; the catalog records it as ``personOnly``.
 
-Programmatic errors produced by the seam or raised by a handler have one shape::
+Programmatic errors produced by the seam or raised by a handler default to::
 
     {"error": "<kebab-code>", "message": "<sentence>", ...code-specific fields}
 
@@ -58,7 +58,10 @@ or domain answer, including a browser-facing refusal page. Errors can preserve
 response headers, such as ``no-store``.
 Shared guards that raise HTTP errors cross this same boundary: an existing
 kebab-case code survives, while sentence-valued errors become ``message``.
-Successful streams and WebSocket responses pass through unchanged.
+An external compatibility route may declare ``error_envelope="openai"``;
+the same engine codes then serialize as nested OpenAI errors with snake-case
+codes and status-derived types. Successful streams and WebSocket responses
+pass through unchanged.
 
 ``endpoint_for(request)`` gives any middleware the declaration behind the
 matched route, so per-principal access, quotas, and metering hook every
@@ -106,6 +109,7 @@ engine or supervisor proxy path. Listener identity names a transport role,
 not the process hosting it."""
 Handler = Callable[..., Awaitable[web.StreamResponse]]
 RouteGuard = Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]
+ErrorEnvelope = Literal["dinkster", "openai"]
 
 _PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
 _CAMEL = re.compile(r"_([a-z0-9])")
@@ -136,7 +140,7 @@ class StreamBody:
 
 
 class EndpointError(Exception):
-    """An error answer in the engine's one error shape."""
+    """An error answer with an engine code, independent of its wire envelope."""
 
     def __init__(self, status: int, code: str, message: str, **fields: object) -> None:
         super().__init__(message)
@@ -146,12 +150,55 @@ class EndpointError(Exception):
         self.fields = fields
         self.headers: Mapping[str, str] | None = None
 
-    def response(self) -> web.Response:
+    def payload(self, envelope: ErrorEnvelope = "dinkster") -> dict[str, object]:
+        return _ERROR_FORMATTERS[envelope](self)
+
+    def response(self, envelope: ErrorEnvelope = "dinkster") -> web.Response:
         return web.json_response(
-            {"error": self.code, "message": self.message, **self.fields},
+            self.payload(envelope),
             status=self.status,
             headers=self.headers,
         )
+
+
+def _dinkster_error(error: EndpointError) -> dict[str, object]:
+    return {"error": error.code, "message": error.message, **error.fields}
+
+
+_OPENAI_ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    429: "rate_limit_error",
+    500: "server_error",
+}
+# Generation's existing missing-model/session contract uses this type on 404.
+_OPENAI_ERROR_TYPE_OVERRIDES = {("generation-request-failed", 404): "invalid_request_error"}
+
+
+def _openai_error(error: EndpointError) -> dict[str, object]:
+    error_type = _OPENAI_ERROR_TYPE_OVERRIDES.get(
+        (error.code, error.status),
+        _OPENAI_ERROR_TYPES.get(
+            error.status, _OPENAI_ERROR_TYPES[500 if error.status >= 500 else 400]
+        ),
+    )
+    return {
+        "error": {
+            "message": error.message,
+            "type": error_type,
+            "param": None,
+            "code": error.code.replace("-", "_"),
+            **error.fields,
+        }
+    }
+
+
+_ERROR_FORMATTERS: Mapping[ErrorEnvelope, Callable[[EndpointError], dict[str, object]]] = {
+    "dinkster": _dinkster_error,
+    "openai": _openai_error,
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,6 +243,7 @@ class Endpoint:
     operator: bool = False
     socket_ticket: bool = False
     person_only: bool = False
+    error_envelope: ErrorEnvelope = "dinkster"
 
     def path_value(self, request: web.Request, field: str) -> str | None:
         """The matched path value of the params model's ``field``, or None when
@@ -220,6 +268,7 @@ class Endpoint:
             "bodyLimit": None if self.body in (None, StreamBody) else self.body_limit.size,
             **({"bodyFormat": "stream"} if self.body is StreamBody else {}),
             **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
+            **({"errorEnvelope": self.error_envelope} if self.error_envelope != "dinkster" else {}),
         }
 
 
@@ -264,6 +313,7 @@ class Routes:
         body_optional: bool = False,
         strict: bool = False,
         body_limit: BodyLimit = DEFAULT_BODY_LIMIT,
+        error_envelope: ErrorEnvelope = "dinkster",
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
@@ -308,6 +358,7 @@ class Routes:
                 operator=operator,
                 socket_ticket=socket_ticket,
                 person_only=person_only,
+                error_envelope=error_envelope,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")
@@ -450,7 +501,7 @@ def _dispatch(
                 return await guard(request, decode)
             return await decode(request)
         except EndpointError as error:
-            response = error.response()
+            response = error.response(endpoint.error_envelope)
             response.headers.update(endpoint.error_headers)
             return response
 
@@ -513,7 +564,7 @@ def _dispatch(
             }
             failure = EndpointError(error.status, code, str(message), **fields)
             failure.headers = headers
-            response = failure.response()
+            response = failure.response(endpoint.error_envelope)
             response.headers.update(endpoint.error_headers)
             return response
 

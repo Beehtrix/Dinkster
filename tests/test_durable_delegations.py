@@ -224,7 +224,10 @@ def test_delegation_and_revocation_survive_restart(
             async with serve_process(tmp_path, url) as (client, base):
                 response = await client.get(base + "/api/jobs/probe/missing", headers=agent)
                 assert response.status == 403
-                assert await response.json() == {"error": "user-session-required"}
+                assert await response.json() == {
+                    "error": "user-session-required",
+                    "message": "Authorization refused: user-session-required.",
+                }
                 assert (
                     await client.get(base + "/api/jobs/probe/missing", headers=human)
                 ).status == 404
@@ -251,6 +254,7 @@ def test_delegation_and_revocation_survive_restart(
                 assert revoked.status == 403
                 assert await revoked.json() == {
                     "error": "delegation-revoked",
+                    "message": "Authorization refused: delegation-revoked.",
                     "delegationId": issued["id"],
                 }
                 listed = await (
@@ -306,10 +310,16 @@ def test_agent_presence_suspends_http_and_both_sockets_then_resumes(
             ):
                 response = await client.get(route, headers=agent)
                 assert response.status == 403
-                assert await response.json() == {"error": "user-session-required"}
+                assert await response.json() == {
+                    "error": "user-session-required",
+                    "message": "Authorization refused: user-session-required.",
+                }
             response = await client.post("/api/auth/ws-ticket", headers=agent)
             assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
             async with asyncio.timeout(2):
                 for socket in sockets:
                     closed = await socket.receive()
@@ -327,7 +337,10 @@ def test_agent_presence_suspends_http_and_both_sockets_then_resumes(
             )
             response = await client.get("/api/jobs/probe/missing", headers=agent)
             assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 403
             assert (await client.post("/api/auth/ws-ticket", headers=human)).status == 200
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
@@ -354,7 +367,10 @@ def test_jwt_owner_grants_until_its_last_jwt_expires_and_caps_the_role(tmp_path:
             await asyncio.sleep(max(0.0, expires - time.time()) + 0.05)
             response = await client.get("/api/jobs/probe/missing", headers=agent)
             assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
             human = human_headers(key)
             assert (await client.get("/api/jobs/probe/missing", headers=human)).status == 404
             assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404

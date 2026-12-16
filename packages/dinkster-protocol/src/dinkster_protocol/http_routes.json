@@ -664,6 +664,156 @@
     },
     {
       "listener": "engine",
+      "area": "generation",
+      "name": "chatCompletions",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "closeSession",
+      "method": "DELETE",
+      "path": "/api/generation/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "external"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "completions",
+      "method": "POST",
+      "path": "/v1/completions",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "load",
+      "method": "POST",
+      "path": "/api/generation/models/load",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "models",
+      "method": "GET",
+      "path": "/api/generation/models",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "native",
+      "method": "POST",
+      "path": "/api/generation",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "openaiModels",
+      "method": "GET",
+      "path": "/v1/models",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "responses",
+      "method": "POST",
+      "path": "/v1/responses",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "unload",
+      "method": "POST",
+      "path": "/api/generation/models/unload",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
       "area": "health",
       "name": "status",
       "method": "GET",

@@ -78,6 +78,9 @@ from dinkster_server import (
 )
 from dinkster_server.history import HistoryStore
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
+from dinkster_server.routes.generation import CONTROLS_KEY, GenerationControls
+from dinkster_server.routes.generation import routes as generation_routes
+from dinkster_store.http_endpoints import install_routes
 from dinkster_values import (
     COST_META_KEY,
     CURVE_TYPE,
@@ -675,11 +678,20 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
         authenticator = StubAuthenticator(Principal("reader", {"scope": frozenset()}))
         app = create_app(make_engine, SCHEMAS, authenticator=authenticator)
 
-        async def ok(_: web.Request) -> web.Response:
+        async def ok(*_: object) -> web.Response:
             return web.Response(status=204)
 
-        app.router.add_get("/api/generation/models", ok)
-        app.router.add_get("/v1/models", ok)
+        app[CONTROLS_KEY] = GenerationControls(
+            native=ok,
+            models=ok,
+            load=ok,
+            unload=ok,
+            close_session=ok,
+            completions=ok,
+            chat_completions=ok,
+            responses=ok,
+        )
+        install_routes(app, generation_routes)
         protected = (
             ("POST", "/api/generation", "jobs:submit"),
             ("POST", "/api/generation/models/load", "settings:write"),
@@ -689,8 +701,6 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
             ("POST", "/v1/chat/completions", "jobs:submit"),
             ("POST", "/v1/responses", "jobs:submit"),
         )
-        for method, path, _ in protected:
-            app.router.add_route(method, path, ok)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -701,7 +711,12 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
             for method, path, capability in protected:
                 response = await client.request(method, path, headers=headers)
                 assert response.status == 403
-                assert (await response.json())["capability"] == capability
+                body = await response.json()
+                if path.startswith("/v1/"):
+                    assert body["error"]["capability"] == capability
+                    assert body["error"]["type"] == "permission_error"
+                else:
+                    assert body["capability"] == capability
         finally:
             await client.close()
 
