@@ -32,6 +32,7 @@ from dinkster_security.inventory import generation_dependencies
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_security.policy import Dependency as SecurityDependency
 from dinkster_store import pack_archive_path
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_workers import ManifestError, PackManifest, load_manifest
 from dinkster_workers.accelerator import AcceleratorError, resolve_accelerator
 from dinkster_workers.catalog import read_catalog
@@ -115,7 +116,7 @@ def generation_pack_metadata(generation: Path) -> list[dict[str, object]]:
     from .packs import pack_info_from_manifest
 
     generation = generation.resolve()
-    lock = Lockfile.from_record_json((generation / "dinkster.lock").read_text(encoding="utf-8"))
+    lock = Lockfile.from_record_json(read_text(generation / "dinkster.lock", encoding="utf-8"))
     rows: list[dict[str, object]] = []
     for entry in lock.packs:
         row: dict[str, object] = {
@@ -232,7 +233,7 @@ def load_generation_packs(
     if not generation.is_absolute():
         raise CompositionError("--generation requires an absolute path")
     generation = generation.resolve()
-    record = json.loads((generation / "build.json").read_text(encoding="utf-8"))
+    record = json.loads(read_text(generation / "build.json", encoding="utf-8"))
     if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
         raise CompositionError("unsupported snapshot format")
     variant = record.get("variant")
@@ -271,7 +272,7 @@ def generation_pack_specs(
     if not generation.is_absolute():
         raise CompositionError("--generation requires an absolute path")
     generation = generation.resolve()
-    lock = Lockfile.from_record_json((generation / "dinkster.lock").read_text(encoding="utf-8"))
+    lock = Lockfile.from_record_json(read_text(generation / "dinkster.lock", encoding="utf-8"))
     if len(set(in_process_packs)) != len(in_process_packs):
         raise CompositionError("snapshot inProcessPacks must contain distinct pack ids")
     if set(in_process_packs) - {entry.pack for entry in lock.packs}:
@@ -280,7 +281,7 @@ def generation_pack_specs(
     selected_sources: set[str] = set()
     live_sources: dict[str, Path] = {}
     if development.is_file():
-        capture = json.loads(development.read_text(encoding="utf-8"))
+        capture = json.loads(read_text(development, encoding="utf-8"))
         if capture.get("format") != "dinkster.development-sources/1":
             raise CompositionError("unsupported development source capture")
         selected_sources = {
@@ -295,7 +296,7 @@ def generation_pack_specs(
     if provenance.is_file():
         selected_sources.update(
             row["source"]
-            for name, row in json.loads(provenance.read_text()).get("packs", {}).items()
+            for name, row in json.loads(read_text(provenance)).get("packs", {}).items()
             if any(
                 entry.pack == name
                 and entry.source == row["source"]
@@ -338,7 +339,7 @@ def generation_pack_specs(
                         if path.is_file() and "__pycache__" not in path.relative_to(tree).parts
                     }
                 matches = files[root] == files[admitted] and all(
-                    (root / path).read_bytes() == (admitted / path).read_bytes()
+                    read_bytes(root / path) == read_bytes(admitted / path)
                     for path in files[admitted]
                 )
         if not matches:
@@ -429,7 +430,7 @@ def generation_pack_specs(
         security.refresh()
         record = generation / "build.json"
         if record.is_file():
-            files = json.loads(record.read_text(encoding="utf-8"))["files"]
+            files = json.loads(read_text(record, encoding="utf-8"))["files"]
         else:
             # Catalog preparation precedes sealing. Inspect the provisioner's
             # current receipts; sealed generations must retain their recorded hashes.
@@ -445,10 +446,10 @@ def generation_pack_specs(
             process = generation / "inference-process.json"
             if process.is_file():
                 receipts.append(process.name)
-                if json.loads(process.read_bytes()).get("format") == "dinkster.inference-process/2":
+                if json.loads(read_bytes(process)).get("format") == "dinkster.inference-process/2":
                     receipts.append("inference/shared-inference/installed-wheels.json")
             files = {
-                name: "sha256:" + hashlib.sha256((generation / name).read_bytes()).hexdigest()
+                name: "sha256:" + hashlib.sha256(read_bytes(generation / name)).hexdigest()
                 for name in receipts
             }
         libraries = generation_dependencies(generation, files, tuple(entries), in_process_packs)
@@ -743,7 +744,7 @@ def prepare_inference_process(
         requested = [name for names in eligible for name in names]
         previous = source_generation / "inference-process.json" if source_generation else None
         previous_record = (
-            json.loads(previous.read_text(encoding="ascii"))
+            json.loads(read_text(previous, encoding="ascii"))
             if previous is not None and previous.is_file()
             else {}
         )
@@ -754,8 +755,8 @@ def prepare_inference_process(
             and previous_record.get("members") == members
             and previous_record.get("unsandboxedMembers", []) == requested
             and all(
-                (source_generation / "packs" / name / "pack-lock.json").read_bytes()
-                == (generation / "packs" / name / "pack-lock.json").read_bytes()
+                read_bytes(source_generation / "packs" / name / "pack-lock.json")
+                == read_bytes(generation / "packs" / name / "pack-lock.json")
                 for name in (*members, *requested)
             )
         ):
@@ -834,10 +835,7 @@ def prepare_inference_process(
         receipt = generation / "installed-wheels.json"
         if receipt.is_file():
             origins.update(
-                {
-                    row["sha256"]: row["registry"]
-                    for row in json.loads(receipt.read_text())["wheels"]
-                }
+                {row["sha256"]: row["registry"] for row in json.loads(read_text(receipt))["wheels"]}
             )
         updated = replace(
             plan.lock,
@@ -915,7 +913,7 @@ def _group_first_party_packs(
     if isolated is None:
         if not record.is_file():
             return tuple(specs)
-        isolated = json.loads(record.read_text(encoding="utf-8")).get("isolatedInferencePacks", [])
+        isolated = json.loads(read_text(record, encoding="utf-8")).get("isolatedInferencePacks", [])
     if (
         not isinstance(isolated, (list, tuple))
         or any(
@@ -927,7 +925,7 @@ def _group_first_party_packs(
         raise CompositionError("snapshot isolatedInferencePacks must contain distinct pack ids")
     excluded = set(isolated)
     if replay:
-        data = json.loads(recorded.read_text(encoding="utf-8"))
+        data = json.loads(read_text(recorded, encoding="utf-8"))
         names = {
             load_manifest(spec.manifest, part=spec.part).execution_id: index
             for index, spec in enumerate(specs)
@@ -1124,7 +1122,7 @@ def main() -> int:
             raise CompositionError(
                 "--generation, --catalog-lock and --artifacts require absolute paths"
             )
-        lock = Lockfile.from_record_json(args.catalog_lock.read_text(encoding="utf-8"))
+        lock = Lockfile.from_record_json(read_text(args.catalog_lock, encoding="utf-8"))
         artifacts = {
             entry.pack: pack_archive_path(args.artifacts, entry.artifact_digest)
             for entry in lock.packs

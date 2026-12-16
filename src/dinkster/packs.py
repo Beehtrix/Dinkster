@@ -27,6 +27,7 @@ from dinkster_server import (
     PackLocaleCatalogAsset,
     PackTemplateAsset,
 )
+from dinkster_store.primitives import read_text
 from dinkster_workers import (
     PackBlueprint,
     PackManifest,
@@ -53,7 +54,7 @@ def first_party_pack_metadata() -> dict[str, tuple[str, str]]:
             continue
         seen_paths.add(path)
         distribution_name = distribution.metadata["Name"]
-        pack = tomllib.loads(path.read_text(encoding="utf-8"))["pack"]
+        pack = tomllib.loads(read_text(path, encoding="utf-8"))["pack"]
         if pack.get("publisher") != "dinkster":
             continue
         name = pack["name"]

@@ -20,26 +20,6 @@
     "packages/dinkster-values/src/dinkster_values/audio_lazy.py": 2,
     "packages/dinkster-values/src/dinkster_values/file_facts.py": 1,
     "packages/dinkster-values/src/dinkster_values/image_components.py": 1,
-    "packages/dinkster-values/src/dinkster_values/video_probe.py": 2,
-    "src/dinkster/account.py": 2,
-    "src/dinkster/compose.py": 10,
-    "src/dinkster/extension_assets.py": 1,
-    "src/dinkster/generation_packs.py": 17,
-    "src/dinkster/installer.py": 8,
-    "src/dinkster/machine_identity.py": 1,
-    "src/dinkster/manager.py": 13,
-    "src/dinkster/model_licenses.py": 1,
-    "src/dinkster/model_settings.py": 3,
-    "src/dinkster/mounts_api.py": 1,
-    "src/dinkster/packs.py": 1,
-    "src/dinkster/project_folders.py": 1,
-    "src/dinkster/project_requirements.py": 6,
-    "src/dinkster/provider_credentials.py": 1,
-    "src/dinkster/registries.py": 6,
-    "src/dinkster/remotes.py": 1,
-    "src/dinkster/security_repair.py": 5,
-    "src/dinkster/serve.py": 8,
-    "src/dinkster/sign_in_page.py": 2,
-    "src/dinkster/workflow_requirements.py": 5
+    "packages/dinkster-values/src/dinkster_values/video_probe.py": 2
   }
 }

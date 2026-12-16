@@ -15,7 +15,7 @@ from typing import cast
 from dinkster_assets import MountConfiguration, MountDef, MountsError
 from dinkster_assets.mounts import MOUNT_ID_PATTERN
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 from dinkster_values.asset_folders import AssetFolderContext
 
 
@@ -62,7 +62,7 @@ class ProjectFolders:
             self._sync()
         elif self._path is not None and self._path.exists():
             try:
-                self._load(json.loads(self._path.read_text("utf-8")))
+                self._load(json.loads(read_text(self._path, "utf-8")))
             except (OSError, UnicodeError, ValueError) as exc:
                 raise MountsError(f"cannot load project asset folders: {exc}") from exc
 

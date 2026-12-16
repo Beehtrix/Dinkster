@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_memory import parse_size
+from dinkster_store.primitives import read_text
 
 __all__ = ["RemoteSpec", "RemotesError", "load_remotes", "parse_remotes"]
 
@@ -190,7 +191,7 @@ def load_remotes(path: Path) -> tuple[RemoteSpec, ...]:
     if not path.exists():
         return ()
     try:
-        data = tomllib.loads(path.read_text("utf-8"))
+        data = tomllib.loads(read_text(path, "utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise RemotesError(f"{path}: invalid TOML: {exc}") from exc
     return parse_remotes(data, str(path))

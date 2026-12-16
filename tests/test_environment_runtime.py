@@ -2648,12 +2648,13 @@ def test_generations_keep_assignments_but_take_turns_on_the_library(tmp_path: Pa
 def test_status_reader_does_not_abort_supervisor_state_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dinkster_supervisor import environment_state
     from dinkster_supervisor.environment_process import process_state
 
     lifecycle = tmp_path / "lifecycle"
     prepare_process(lifecycle, "concurrent-status")
     opened, release = Event(), Event()
-    original_open = Path.open
+    original_open = environment_state.open_read
 
     def pause_reader(handle):
         read = handle.read
@@ -2671,15 +2672,7 @@ def test_status_reader_does_not_abort_supervisor_state_publication(
         handle = original_open(path, *args, **kwargs)
         return pause_reader(handle) if path == lifecycle / "state.json" else handle
 
-    if os.name == "nt":
-        original_fdopen = os.fdopen
-
-        def open_native_reader(*args, **kwargs):
-            return pause_reader(original_fdopen(*args, **kwargs))
-
-        monkeypatch.setattr(os, "fdopen", open_native_reader)
-    else:
-        monkeypatch.setattr(Path, "open", open_reader)
+    monkeypatch.setattr(environment_state, "open_read", open_reader)
     command = [
         sys.executable,
         "-c",

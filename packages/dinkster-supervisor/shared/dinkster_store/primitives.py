@@ -83,7 +83,7 @@ def open_read(
     if os.name != "nt":
         return cast(
             "BufferedReader | FileIO | TextIO",
-            Path(path).open(mode, buffering, encoding, errors, newline),
+            open(path, mode, buffering, encoding, errors, newline),
         )
     import ctypes
     import msvcrt
@@ -112,7 +112,7 @@ def open_read(
 
 def read_bytes(path: Path | str) -> bytes:
     """Read a complete byte snapshot through the shared opener."""
-    with open_read(path, "rb") as handle:
+    with open_read(path, "rb", buffering=0) as handle:
         return handle.read()
 
 

@@ -241,7 +241,8 @@ def test_engine_mount_scans_share_helper_hashes_across_aliases_and_libraries(
     payload = models / "model.bin"
     opened = tmp_path / "payload-reads.txt"
     code = f"""
-import io, os, runpy
+import os, runpy
+import dinkster_library._index as index
 
 class CountedReader:
     def __init__(self, source, name):
@@ -266,7 +267,7 @@ class CountedReader:
             self.recorded = True
         return data
 
-original_open = io.open
+original_open = index.open_read
 
 def counted_open(file, *args, **kwargs):
     source = original_open(file, *args, **kwargs)
@@ -277,7 +278,7 @@ def counted_open(file, *args, **kwargs):
         return CountedReader(source, file)
     return source
 
-io.open = counted_open
+index.open_read = counted_open
 runpy.run_module("dinkster_library", run_name="__main__")
 """
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))

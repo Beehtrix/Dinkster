@@ -20,7 +20,7 @@ from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_library.model_folders import MODEL_FOLDER_ALIASES, MODEL_FOLDERS, model_mounts
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_text, replace_file
 
 from .storelock import hold_lock
 
@@ -398,7 +398,7 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
         try:
-            document = settings.read_text("utf-8")
+            document = read_text(settings, "utf-8")
             return replace(cls.from_wire(json.loads(document)), _legacy_document=document)
         except (OSError, ValueError) as exc:
             raise MountsError(f"cannot load shared model settings: {exc}") from exc
@@ -512,7 +512,7 @@ class ModelSettings:
             ):
                 return False
             return self._legacy_document is not None and (
-                settings.read_text("utf-8") == self._legacy_document
+                read_text(settings, "utf-8") == self._legacy_document
             )
         except (OSError, UnicodeError):
             return False
@@ -570,7 +570,7 @@ class ModelSettings:
         else:
             path = self.path().with_name("model-file-selections.json")
             try:
-                raw = json.loads(path.read_text("utf-8"))
+                raw = json.loads(read_text(path, "utf-8"))
             except (OSError, ValueError):
                 return ()
         if not isinstance(raw, list):

@@ -11,6 +11,8 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from dinkster_store.primitives import read_bytes, read_text
+
 from .frontend import discover_frontend_bundle
 
 
@@ -44,8 +46,8 @@ def _template() -> tuple[str, str]:
         if bundle is not None and (bundle / "site" / "manifest.json").is_file()
         else Path(__file__).resolve().parents[3] / "Dinkster-Frontend/packages/site/dist"
     )
-    manifest = json.loads((site / "manifest.json").read_text(encoding="utf-8"))
-    raw = (site / "callback.html").read_bytes()
+    manifest = json.loads(read_text(site / "manifest.json", encoding="utf-8"))
+    raw = read_bytes(site / "callback.html")
     if (
         manifest.get("format") != "dinkster.site/1"
         or manifest.get("files", {}).get("callback.html") != hashlib.sha256(raw).hexdigest()

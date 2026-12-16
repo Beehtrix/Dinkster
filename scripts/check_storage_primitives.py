@@ -17,6 +17,22 @@ ASSETS = "packages/dinkster-assets/src/dinkster_assets/"
 SUPERVISOR = "packages/dinkster-supervisor/src/dinkster_supervisor/"
 WORKERS = "packages/dinkster-workers/src/dinkster_workers/"
 READ_EXCEPTIONS = {
+    ("src/dinkster/compose.py", "_installed_pack_spec", ".read_text"): (
+        1,
+        "Distribution metadata uses importlib's reader, including non-path distributions",
+    ),
+    ("src/dinkster/mounts_api.py", "handle_mount_import_file", "os.open"): (
+        1,
+        "Native import requires nonblocking no-follow opening and descriptor regular-file checks",
+    ),
+    ("src/dinkster/project_requirements.py", "load_project_requirements", ".read_bytes"): (
+        1,
+        "Authorized AssetRef reading preserves vault digest verification and library authority",
+    ),
+    ("src/dinkster/provider_credentials.py", "ProviderCredentials._read", "os.open"): (
+        1,
+        "Credentials require no-follow nonblocking opening and descriptor owner/link/mode checks",
+    ),
     (
         "packages/dinkster-assets/src/dinkster_assets/revision.py",
         "_open_windows_file",

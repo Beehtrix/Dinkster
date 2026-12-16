@@ -28,7 +28,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 from .services import Services, resolve_services
 from .setup import default_project
@@ -206,7 +206,7 @@ class AccountSession:
     def _machine_key(self) -> Ed25519PrivateKey:
         """Load this install's machine key, creating it on first machine sign-in."""
         try:
-            key = serialization.load_pem_private_key(self.machine_key_path.read_bytes(), None)
+            key = serialization.load_pem_private_key(read_bytes(self.machine_key_path), None)
         except FileNotFoundError:
             key = Ed25519PrivateKey.generate()
             _private_write(
@@ -225,7 +225,7 @@ class AccountSession:
 
     def _read(self) -> dict[str, object]:
         try:
-            value = json.loads(self.state_path.read_text(encoding="utf-8"))
+            value = json.loads(read_text(self.state_path, encoding="utf-8"))
         except (OSError, ValueError):
             raise AccountError("Sign in to use remote nodes") from None
         if not isinstance(value, dict) or value.get("format") != "dinkster.account/1":

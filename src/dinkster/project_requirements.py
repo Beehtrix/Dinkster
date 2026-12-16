@@ -26,6 +26,7 @@ from dinkster_registry.install import Lockfile
 from dinkster_schema import canonical_name
 from dinkster_store import pack_archive_path
 from dinkster_store.library_paths import default_library_root
+from dinkster_store.primitives import read_text
 from dinkster_workers import PackManifest, load_manifest
 
 from .workflow_requirements import (
@@ -50,7 +51,7 @@ def load_project_requirements(
     add references or authorize another scope. Activation must compare both
     requirements and input revisions/digests before replacing current.
     """
-    project = _object(json.loads((root / "environment.json").read_text("utf-8")), "project")
+    project = _object(json.loads(read_text(root / "environment.json", "utf-8")), "project")
     if project.get("format") != "dinkster.project/1":
         raise RequirementError("expected a dinkster.project/1 project")
     additions = _object(project.get("additions", {}), "project additions")
@@ -161,14 +162,14 @@ def plan_project_requirements(
         device = generation_device(selected, variant)
     requirements, inputs = load_project_requirements(root)
     installed = (
-        Lockfile.from_record_json((source_generation / "dinkster.lock").read_text("utf-8"))
+        Lockfile.from_record_json(read_text(source_generation / "dinkster.lock", "utf-8"))
         if source_generation is not None
         else Lockfile()
     )
     if requirements.packs and catalog_lock is None:
         raise RequirementError("trusted target pack catalog is unavailable; supply --catalog-lock")
     target = (
-        Lockfile.from_record_json(catalog_lock.read_text("utf-8"))
+        Lockfile.from_record_json(read_text(catalog_lock, "utf-8"))
         if catalog_lock is not None
         else Lockfile()
     )
@@ -264,9 +265,9 @@ def apply_project_requirements(
     target_variant, specs = load_generation_packs(generation)
     if target_variant != variant:
         raise RequirementError("target snapshot variant differs from approved plan")
-    target = Lockfile.from_record_json((generation / "dinkster.lock").read_text("utf-8"))
+    target = Lockfile.from_record_json(read_text(generation / "dinkster.lock", "utf-8"))
     selected = (
-        Lockfile.from_record_json(catalog_lock.read_text("utf-8"))
+        Lockfile.from_record_json(read_text(catalog_lock, "utf-8"))
         if catalog_lock is not None
         else Lockfile()
     )

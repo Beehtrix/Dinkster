@@ -18,7 +18,7 @@ from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.huggingface import HuggingFaceFile
 from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, model_visibility_ids
 from dinkster_assets.selections import SELECTION_KINDS, resolve_asset_selection
-from dinkster_store.primitives import open_sqlite
+from dinkster_store.primitives import open_sqlite, read_bytes
 
 Category = Literal["commercial", "non-commercial", "unknown"]
 DEFAULT_RULES: dict[str, str] = {
@@ -71,7 +71,7 @@ class ModelLicenseRules:
         )
         # Maintainer-reviewed source list, bundled without a mutable runtime fetch:
         # https://github.com/Kosinkadink/dinkster-model-provider/blob/109f03c19b66b5d68b5283da31095ef2513ffd58/curated/license-sources.json
-        bundle = Path(__file__).with_name("model-license-sources.json").read_bytes()
+        bundle = read_bytes(Path(__file__).with_name("model-license-sources.json"))
         self.catalog = cast("dict[str, object]", json.loads(bundle))
         self.catalog_revision = hashlib.sha256(bundle).hexdigest()
         if self.catalog.get("schemaVersion") != 1:

@@ -28,6 +28,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding
+from dinkster_store.primitives import read_bytes
 from dinkster_workers.remote import machine_hello_message
 
 from .account import AccountSession
@@ -59,7 +60,7 @@ def _b64encode(raw: bytes) -> str:
 
 def certificate_sha256(path: Path) -> str:
     """SHA-256 hex of the leaf DER certificate a TLS service presents from ``path``."""
-    leaf = x509.load_pem_x509_certificates(path.read_bytes())[0]
+    leaf = x509.load_pem_x509_certificates(read_bytes(path))[0]
     return hashlib.sha256(leaf.public_bytes(Encoding.DER)).hexdigest()
 
 

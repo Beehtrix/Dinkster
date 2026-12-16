@@ -211,6 +211,7 @@ from dinkster_server import (
     SecretWorker,
     WorkerInfo,
 )
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_values import (
     COMPOSITOR_TYPE,
     MEBIBYTE,
@@ -1083,7 +1084,7 @@ def _default_pack_lock() -> Lockfile:
     ):
         return Lockfile.of([])
     try:
-        lock = Lockfile.from_record_json(_CHECKOUT_PACKS_LOCK.read_text(encoding="utf-8"))
+        lock = Lockfile.from_record_json(read_text(_CHECKOUT_PACKS_LOCK, encoding="utf-8"))
     except (InstallError, OSError) as exc:
         raise CompositionError(f"default pack catalog is invalid: {exc}") from exc
     if not lock.packs:
@@ -1115,7 +1116,7 @@ def _installed_pack_digest(manifest: Path, module_root: Path | None) -> str:
     with tempfile.TemporaryDirectory(prefix="dinkster-default-pack-") as directory:
         output = Path(directory) / wheel_filename(load_manifest(manifest))
         build_pack_archive(manifest.parent, output)
-        return artifact_digest(output.read_bytes())
+        return artifact_digest(read_bytes(output))
 
 
 def _installed_pack_spec(
@@ -4952,7 +4953,7 @@ class ServingComposer:
             ):
                 continue
             encoded = relative.as_posix().encode("utf-8")
-            content = path.read_bytes()
+            content = read_bytes(path)
             hasher.update(len(encoded).to_bytes(8, "big"))
             hasher.update(encoded)
             hasher.update(len(content).to_bytes(8, "big"))
@@ -6376,14 +6377,14 @@ class ServingComposer:
         """Dial and handshake one RemoteWorker without holding the composition lock."""
         source = f"remote:{spec.host}:{spec.port}"
         try:
-            token = spec.token_file.read_text("utf-8").strip()
+            token = read_text(spec.token_file, "utf-8").strip()
         except OSError as exc:
             raise CompositionError(
                 f"{source}: cannot read token file {spec.token_file}: {exc}"
             ) from exc
         if spec.tls_ca_file is not None:
             try:
-                spec.tls_ca_file.read_bytes()
+                read_bytes(spec.tls_ca_file)
             except OSError as exc:
                 raise CompositionError(
                     f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
@@ -6446,7 +6447,7 @@ class ServingComposer:
             raise CompositionError(f"{source}: {same} {spec.name!r}")
         if connected_worker is None:
             try:
-                token = spec.token_file.read_text("utf-8").strip()
+                token = read_text(spec.token_file, "utf-8").strip()
             except OSError as exc:
                 raise CompositionError(
                     f"{source}: cannot read token file {spec.token_file}: {exc}"
@@ -6455,7 +6456,7 @@ class ServingComposer:
                 # Checked before dialing so a misconfigured path fails with the
                 # file named, not a handshake error.
                 try:
-                    spec.tls_ca_file.read_bytes()
+                    read_bytes(spec.tls_ca_file)
                 except OSError as exc:
                     raise CompositionError(
                         f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
@@ -6936,14 +6937,14 @@ class ServingComposer:
         if record is None:
             raise UnknownPackError(f"no composed remote named {spec.name!r} to reattach")
         try:
-            token = spec.token_file.read_text("utf-8").strip()
+            token = read_text(spec.token_file, "utf-8").strip()
         except OSError as exc:
             raise CompositionError(
                 f"{source}: cannot read token file {spec.token_file}: {exc}"
             ) from exc
         if spec.tls_ca_file is not None:
             try:
-                spec.tls_ca_file.read_bytes()
+                read_bytes(spec.tls_ca_file)
             except OSError as exc:
                 raise CompositionError(
                     f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"

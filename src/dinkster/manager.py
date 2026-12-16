@@ -74,6 +74,7 @@ from dinkster_registry.artifact import build_artifact
 from dinkster_schema import canonical_claim, canonical_name
 from dinkster_store import pack_archive_path, pack_label
 from dinkster_store.library_paths import default_library_root
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_workers import (
     KNOWN_ACCELERATORS,
     AcceleratorError,
@@ -714,11 +715,11 @@ def _cmd_apply(args: argparse.Namespace) -> None:
     path = Path(args.plan_file)
     if not path.is_file():
         raise InstallError(f"no plan file at {path}")
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = json.loads(read_text(path, encoding="utf-8"))
     if isinstance(document, dict) and document.get("format") == "dinkster.pack-command-plan/1":
         _apply_managed_pack_plan(args, document)
         return
-    record = PlanRecord.from_record_json(path.read_text())
+    record = PlanRecord.from_record_json(read_text(path))
     require_development_sources(record.target)
     installer = _installer(args, accelerator=record.accelerator or None)
     current = installer.current_lockfile()
@@ -855,7 +856,7 @@ def _cmd_restore(args: argparse.Namespace) -> None:
     path = Path(args.snapshot_file)
     if not path.is_file():
         raise InstallError(f"no snapshot file at {path}")
-    record = SnapshotRecord.from_record_json(path.read_text())
+    record = SnapshotRecord.from_record_json(read_text(path))
     require_development_sources(record.lockfile)
     replay_groups = _matching_restore_groups(installer, record.lockfile, record.venv_groups)
     host = f"{sys.platform}-{platform.machine()}"
@@ -1100,7 +1101,7 @@ def _cmd_reproduce(args: argparse.Namespace) -> None:
     path = Path(args.workflow_file)
     if not path.is_file():
         raise InstallError(f"no workflow file at {path}")
-    stamped_dinkster, stamped_packs = _environment_stamp(path.read_text())
+    stamped_dinkster, stamped_packs = _environment_stamp(read_text(path))
     if stamped_dinkster and stamped_dinkster != dinkster_version:
         print(
             f"note: workflow was stamped by dinkster {stamped_dinkster}; this is "
@@ -1348,7 +1349,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
     errors: list[str] = []
     try:
         engine = validate_manifest(
-            args.engine_manifest.read_bytes(),
+            read_bytes(args.engine_manifest),
             args.engine_release,
             None,
             allow_source=args.installed_lock is not None,
@@ -1371,7 +1372,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
         installed_wheels = args.installed_lock.parent / "installed-wheels.json"
         if installed_wheels.is_file():
             try:
-                rows = json.loads(installed_wheels.read_bytes())["wheels"]
+                rows = json.loads(read_bytes(installed_wheels))["wheels"]
                 engine_packages = {
                     str(parse_wheel_filename(row["filename"])[0]): str(
                         parse_wheel_filename(row["filename"])[1]
@@ -1385,7 +1386,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
         base_path = args.installed_lock.parent / "base-manifest.json"
         if base_path.is_file():
             try:
-                base = validate_manifest(base_path.read_bytes(), args.base_id, args.variant)
+                base = validate_manifest(read_bytes(base_path), args.base_id, args.variant)
                 python = cast("str", base["python"])
                 markers.update(
                     python_full_version=python,
@@ -1404,7 +1405,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
     installed = Lockfile()
     if args.installed_lock is not None:
         try:
-            installed = Lockfile.from_record_json(args.installed_lock.read_text(encoding="utf-8"))
+            installed = Lockfile.from_record_json(read_text(args.installed_lock, encoding="utf-8"))
         except (InstallError, OSError, ValueError) as exc:
             if not args.collect_errors:
                 raise InstallError(f"installed sources cannot be read: {exc}") from exc
@@ -1535,7 +1536,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
     try:
         index = StaticPackIndex(args.index_snapshot)
         if args.installed_lock:
-            installed = Lockfile.from_record_json(args.installed_lock.read_text(encoding="utf-8"))
+            installed = Lockfile.from_record_json(read_text(args.installed_lock, encoding="utf-8"))
             if args.add:
                 selections: dict[str, str] = {}
                 installed_by_name = {entry.pack: entry for entry in installed.packs}
@@ -1615,7 +1616,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                         retained = args.installed_lock.parent / "pack-sources" / entry.pack
                         retained_wheel = retained.parent / f"{entry.pack}.whl"
                         if retained_wheel.is_file():
-                            cached.write_bytes(retained_wheel.read_bytes())
+                            cached.write_bytes(read_bytes(retained_wheel))
                         elif entry.source == "registry" or entry.source.startswith("registry:"):
                             cached.write_bytes(fetch(entry))
                         else:
@@ -1675,7 +1676,7 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
 def _cmd_prepare_registry_locks(args: argparse.Namespace) -> None:
     config = _registry_config(args)
     try:
-        sources = Lockfile.from_record_json(args.catalog_lock.read_text(encoding="utf-8"))
+        sources = Lockfile.from_record_json(read_text(args.catalog_lock, encoding="utf-8"))
         if args.pack:
             requested = set(args.pack)
             if len(requested) != len(args.pack):
@@ -1777,7 +1778,7 @@ def _cmd_prepare_inference(args: argparse.Namespace) -> None:
         uv=args.uv,
         offline=not args.online,
     )
-    _print_inference_admission(json.loads((args.generation / "inference-process.json").read_text()))
+    _print_inference_admission(json.loads(read_text(args.generation / "inference-process.json")))
 
 
 def _print_inference_admission(admission: Mapping[str, object]) -> None:
@@ -1843,9 +1844,7 @@ def _cmd_catalog_nodes(args: argparse.Namespace) -> None:
 
     from .generation_packs import generation_pack_specs
 
-    lock = Lockfile.from_record_json(
-        (args.generation / "dinkster.lock").read_text(encoding="utf-8")
-    )
+    lock = Lockfile.from_record_json(read_text(args.generation / "dinkster.lock", encoding="utf-8"))
     schemas: dict[str, NodeSchema] = {}
     owners: dict[str, tuple[str, tuple[str, ...]]] = {}
     for spec in generation_pack_specs(args.generation):

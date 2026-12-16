@@ -84,7 +84,7 @@ from dinkster_registry import (
 from dinkster_schema import PackCompatibility, canonical_claim, canonical_name, validate_name
 from dinkster_schema.units import MEBIBYTE
 from dinkster_store import pack_archive_path, pack_label
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, read_bytes, read_text, replace_file
 from dinkster_workers import ManifestError, load_manifest
 from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
 from dinkster_workers.pack_wheel import pack_manifest_path
@@ -162,8 +162,8 @@ def publish_release(
     if engine is not None and locks is None:
         raise RegistryPublishError("engine binding requires publication locks")
     try:
-        data = archive.read_bytes()
-        lock_data = locks.read_bytes() if locks is not None else None
+        data = read_bytes(archive)
+        lock_data = read_bytes(locks) if locks is not None else None
     except OSError as exc:
         raise RegistryPublishError(f"cannot read publication input: {exc}") from exc
     if re.fullmatch(r"[A-Za-z0-9_.+\-]+\.whl", archive.name) is None:
@@ -316,7 +316,7 @@ def load_registries(path: Path) -> RegistryConfig:
     caller's decision (an explicit --registries path must exist; the
     default location is only read when present)."""
     try:
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
+        document = tomllib.loads(read_text(path, encoding="utf-8"))
     except OSError as exc:
         raise InstallError(f"cannot read registries config {path}: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
@@ -509,7 +509,7 @@ class StaticPackIndex:
             cached = self._cache_path(key, ".json")
             if cached is not None and cached.exists():
                 try:
-                    raw: object = json.loads(cached.read_bytes())
+                    raw: object = json.loads(read_bytes(cached))
                 except ValueError as exc:
                     raise InstallError("operation static index snapshot is invalid") from exc
                 if not isinstance(raw, dict):
@@ -558,7 +558,7 @@ class StaticPackIndex:
         if key in self._locks:
             payload = self._locks[key]
         elif cached is not None and cached.is_file():
-            with cached.open("rb") as handle:
+            with open_read(cached, "rb") as handle:
                 payload = handle.read(size + 1)
         else:
             if self._offline:
@@ -999,7 +999,7 @@ def registry_source_lock(selected: LockedPack, archive: Path, *, engine_version:
 def default_pack_minimums() -> dict[str, str]:
     """Read default ids and minimum versions, never installation byte identities."""
     try:
-        document = tomllib.loads(DEFAULT_PACKS_PATH.read_text(encoding="utf-8"))
+        document = tomllib.loads(read_text(DEFAULT_PACKS_PATH, encoding="utf-8"))
         packs = document.get("packs")
         if set(document) != {"packs"} or not isinstance(packs, dict) or not packs:
             raise ValueError("expected a nonempty packs table")
