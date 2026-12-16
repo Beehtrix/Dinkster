@@ -10,9 +10,11 @@ never touches this module.
 
 Write checks: with a ``write_check``, the service keeps each session's
 current document by applying ops exactly as clients do, and shows the
-check the document before and after each new op. A refused op is not
-ordered. An op that does not apply to the current document cannot be
-judged; it is ordered as before, and no client can apply it either. The
+check the document before and after each new op, and the document at a
+checkpoint's revision beside the checkpoint. A refused op is not
+ordered and a refused checkpoint is not installed. An op that does not
+apply to the current document cannot be judged; it is ordered as before,
+and no client can apply it either. The
 service also remembers every value each path the check names has held in
 the session, starting with the document the session opened with, so the
 check can accept a value being put back, such as by an undo. An optional
@@ -760,6 +762,17 @@ class SessionService:
                 f"snapshot revision {revision} is ahead of the session (at {session.revision})"
             )
         snapshot = self._validated_snapshot(session.document_kind, session.document_id, document)
+        if self._write_check is not None:
+            # A checkpoint replaces the document the ops built, so it may
+            # store no value that an op making the same change could not.
+            refusal = self._write_check.refusal(
+                session.document_kind,
+                self._document(session, revision),
+                snapshot,
+                self._held(session),
+            )
+            if refusal is not None:
+                raise WriteRefusedError(refusal)
         if admission_check is not None:
             admission_check(session.scope, session.document_kind, snapshot)
         # Remember the values of the ops about to be pruned before they are gone.

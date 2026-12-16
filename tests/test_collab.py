@@ -527,6 +527,51 @@ def test_session_kind_and_snapshot_validation_over_http() -> None:
     run_scenario(scenario())
 
 
+def test_checkpoint_cannot_store_a_value_the_write_check_refuses_an_op() -> None:
+    class AtMostTen:
+        def remembers(self, document_kind: str, path: Any, value: object) -> bool:
+            return False
+
+        def refusal(
+            self, document_kind: str, before: Any, after: Any, held: Any
+        ) -> dict[str, object] | None:
+            if after["n"] != before["n"] and after["n"] > 10:
+                return {"error": "value-outside-limits"}
+            return None
+
+    async def scenario() -> None:
+        client = await make_client(SessionService(write_check=AtMostTen()))
+        try:
+            created = await client.post(
+                "/api/sessions",
+                json={"scope": "local", "documentId": "w", "snapshot": {"n": 1}},
+            )
+            session_id = (await created.json())["sessionId"]
+            path = ["n"]
+            refused = await client.post(
+                f"/api/sessions/{session_id}/ops",
+                json=op_body("big", 0, patch=[{"op": "replace", "path": path, "value": 999}]),
+            )
+            assert refused.status == 422
+            accepted = await client.post(
+                f"/api/sessions/{session_id}/ops",
+                json=op_body("small", 0, patch=[{"op": "replace", "path": path, "value": 5}]),
+            )
+            assert accepted.status == 200
+            checkpoint = await client.put(
+                f"/api/sessions/{session_id}/snapshot",
+                json={"revision": 1, "document": {"n": 999}},
+            )
+            assert checkpoint.status == 422
+            assert await checkpoint.json() == {"error": "value-outside-limits"}
+            snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
+            assert await snapshot.json() == {"revision": 0, "document": {"n": 1}}
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_protocol_version_and_validation_refusals() -> None:
     async def scenario() -> None:
         client = await make_client()

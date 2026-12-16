@@ -13,6 +13,7 @@ from dinkster_assets.model import NamedAssetResolver
 from dinkster_schema import (
     AssetWidget,
     Choice,
+    Described,
     Group,
     Input,
     NodeSchema,
@@ -23,7 +24,7 @@ from dinkster_schema import (
     Use,
     WidgetRepresentations,
 )
-from dinkster_schema.flatten import apply_use
+from dinkster_schema.flatten import FlattenError, apply_use, flatten_body
 from dinkster_values.builtin_types import CORE_INT
 
 if TYPE_CHECKING:
@@ -218,7 +219,7 @@ def number_write_refusal(
             if held(("graphs", graph_id, "nodes", node_id, "values", key), value):
                 continue
             numbers = _numbers(value)
-            fields = _number_fields(schema, key)
+            fields = _number_fields(schema, key, cast("dict[str, object]", values))
             if not numbers or not fields:
                 continue
             for number in numbers:
@@ -310,13 +311,16 @@ def _limit_problem(
     return None
 
 
-def _number_fields(schema: NodeSchema, key: str) -> list[tuple[NumberWidget, bool]]:
-    """The number widgets of every row whose flattened id may be ``key``."""
+def _number_fields(
+    schema: NodeSchema, key: str, values: Mapping[str, object]
+) -> list[tuple[NumberWidget, bool]]:
+    """The number widgets of every row whose flattened id may be ``key`` in a
+    node storing ``values``."""
     if not schema.body:
         rows: list[Input] = [spec for spec in schema.inputs if spec.id == key]
     else:
         rows = []
-        _find_inputs(schema.body, "", key, {}, rows)
+        _find_inputs(schema.body, "", key, {}, values, rows)
     fields: list[tuple[NumberWidget, bool]] = []
     for row in rows:
         widgets = (
@@ -331,11 +335,16 @@ def _number_fields(schema: NodeSchema, key: str) -> list[tuple[NumberWidget, boo
 
 
 def _find_inputs(
-    rows: Sequence[object], prefix: str, key: str, shared: Mapping[str, object], found: list[Input]
+    rows: Sequence[object],
+    prefix: str,
+    key: str,
+    shared: Mapping[str, object],
+    values: Mapping[str, object],
+    found: list[Input],
 ) -> None:
     for row in rows:
         if isinstance(row, (Section, Row)):
-            _find_inputs(row.rows, prefix, key, shared, found)
+            _find_inputs(row.rows, prefix, key, shared, values, found)
             continue
         if isinstance(row, Use):
             row = apply_use(cast("Any", shared[row.id]), row)
@@ -350,12 +359,21 @@ def _find_inputs(
             if isinstance(row.value, Input) and not inner:
                 found.append(row.value)
             elif row.member is not None:
-                _find_inputs(row.member, f"{path}.{member}.", key, {}, found)
+                _find_inputs(row.member, f"{path}.{member}.", key, {}, values, found)
         elif isinstance(row, Choice):
             inside = {cast("Any", item).id: item for item in row.shared}
             for option in row.options:
-                _find_inputs(option.rows, path + ".", key, inside, found)
+                _find_inputs(option.rows, path + ".", key, inside, values, found)
         elif isinstance(row, TypeChoice):
             variants = row.variants or ()
             for rows_inside in (row.rows, *(variant.rows for variant in variants)):
-                _find_inputs(rows_inside, path + ".", key, {}, found)
+                _find_inputs(rows_inside, path + ".", key, {}, values, found)
+        elif isinstance(row, Described):
+            # An entry's kind and its own limits live in the stored description,
+            # read the way the flattener reads it; a bad description gives no row.
+            try:
+                flat = flatten_body((row,), {row.id: values.get(path)}, {}, {}, formulas=False)
+            except FlattenError:
+                continue
+            entry_id = row.id + key[len(path) :]
+            found.extend(spec for spec in flat.inputs if spec.id == entry_id)

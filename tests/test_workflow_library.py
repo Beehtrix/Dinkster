@@ -2561,6 +2561,52 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
     run_scenario(scenario())
 
 
+def test_session_ops_judge_each_described_entry_by_its_own_limits() -> None:
+    from dinkster_schema import Described, NumberWidget
+    from dinkster_values.builtin_types import CORE_INT
+
+    from dinkster.serve import _add_collaboration_routes
+
+    number = Input("number", TypeExpr.concrete(CORE_INT), widget=NumberWidget(min=1, max=10))
+    schema = NodeSchema("test.entries", body=(Described("entries", (number,), 4),))
+    description = {
+        "entries": [
+            {"id": "a", "label": "A", "kind": "number"},
+            {"id": "b", "label": "B", "kind": "number", "max": 1000},
+        ]
+    }
+    values = {"entries": json.dumps(description), "entries.a": 5, "entries.b": 5}
+    workflow = {
+        "format": "dinkster-workflow",
+        "formatVersion": 1,
+        "graphs": {"root": {"nodes": {"n": {"type": "test.entries", "values": values}}}},
+    }
+
+    async def scenario() -> None:
+        app = create_app(make_engine, {**SCHEMAS, "test.entries": schema})
+        assert _add_collaboration_routes(app, None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/api/sessions", json={"scope": "local", "documentId": "w", "snapshot": workflow}
+            )
+            assert response.status == 201, await response.text()
+            ops = f"/api/sessions/{(await response.json())['sessionId']}/ops"
+            # The refused write orders nothing, so both build on revision 0.
+            for key, expected in (("entries.a", 422), ("entries.b", 200)):
+                field = ["graphs", "root", "nodes", "n", "values", key]
+                op = {
+                    "protocolVersion": 1,
+                    "opId": key,
+                    "actorId": "a1",
+                    "baseRevision": 0,
+                    "patch": [{"op": "replace", "path": field, "value": 999}],
+                }
+                response = await client.post(ops, json=op)
+                assert response.status == expected, (key, await response.text())
+
+    run_scenario(scenario())
+
+
 def test_pending_project_deletion_never_removes_a_replacement(
     tmp_path: Path,
 ) -> None:

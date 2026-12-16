@@ -811,6 +811,8 @@ async def handle_put_snapshot(request: web.Request) -> web.Response:
             principal_id=_principal(request).principal_id,
             admission_check=_admission_check(request),
         )
+    except WriteRefusedError as exc:
+        return _error(422, dict(exc.refusal))
     except InvalidSnapshotError as exc:
         return _error(400, {"error": "document-invalid", "message": str(exc)})
     except ValueError as exc:
