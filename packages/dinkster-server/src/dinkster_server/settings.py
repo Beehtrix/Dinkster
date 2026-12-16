@@ -753,7 +753,8 @@ SETTINGS_KEY: web.AppKey[RuntimeSettings] = web.AppKey("dinkster_settings")
 
 
 def add_settings_routes(app: web.Application, settings: RuntimeSettings) -> None:
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.runtime_settings import routes
 
     app[SETTINGS_KEY] = settings

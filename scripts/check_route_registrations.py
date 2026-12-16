@@ -1,6 +1,6 @@
 """Ratchet HTTP route registrations made outside the declared-endpoint seam.
 
-Routes are declared through dinkster_server.http_endpoints. Every other
+Routes are declared through dinkster_store.http_endpoints. Every other
 registration (``*.router.add_*``, ``web.get(...)``-style route tables,
 ``RouteTableDef``) is counted per file and must equal the committed
 allowlist. ``--write`` lowers the allowlist after routes move to the seam and
@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SEAM = "packages/dinkster-server/src/dinkster_server/http_endpoints.py"
+SEAM = "packages/dinkster-supervisor/shared/dinkster_store/http_endpoints.py"
 ALLOWLIST = Path("scripts/route-registration-allowlist.json")
 ROUTER_CALLS = {
     "add_delete",
@@ -63,7 +63,11 @@ def _is_registration(call: ast.Call) -> bool:
 
 
 def scan(root: Path) -> dict[str, int]:
-    sources = [root / "src", *(path / "src" for path in sorted((root / "packages").iterdir()))]
+    sources = [
+        root / "src",
+        root / "packages/dinkster-supervisor/shared",
+        *(path / "src" for path in sorted((root / "packages").iterdir())),
+    ]
     counts: dict[str, int] = {}
     for source in sources:
         for file in sorted(source.rglob("*.py")) if source.is_dir() else ():
@@ -130,11 +134,11 @@ def main() -> int:
                 }
             )
     if raised:
-        print("Route registrations outside dinkster_server.http_endpoints rose:", file=sys.stderr)
+        print("Route registrations outside dinkster_store.http_endpoints rose:", file=sys.stderr)
         for file, (count, ceiling) in sorted(raised.items()):
             print(f"  {file}: {count} > {ceiling}", file=sys.stderr)
         print(
-            "Declare new routes with dinkster_server.http_endpoints.Routes and "
+            "Declare new routes with dinkster_store.http_endpoints.Routes and "
             "install_routes; extend the seam in the same change when it does not fit.",
             file=sys.stderr,
         )

@@ -7,12 +7,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes, invalid_request
 
 from ..app import STATE_KEY, ServerState, handle_events, handle_submit, handle_value, job_to_wire
 from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from ..execution_journal import EXECUTION_JOURNAL_KEY
 from ..history import HISTORY_KEY
-from ..http_endpoints import EndpointError, JsonBody, Routes, invalid_request
 from ..paging import decode_cursor, encode_cursor
 from ..queue import Job
 

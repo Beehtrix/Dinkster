@@ -8,7 +8,8 @@ condition (such as cache export) is still listed.
 
 from __future__ import annotations
 
-from ..http_endpoints import Routes
+from dinkster_store.http_endpoints import Routes
+
 from . import execution, identity, memory, runtime_settings
 
 ENGINE_ROUTES: tuple[Routes, ...] = (

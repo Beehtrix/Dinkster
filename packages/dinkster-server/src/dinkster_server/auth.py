@@ -28,10 +28,10 @@ from typing import Protocol, cast
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.http_endpoints import endpoint_for
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
 from .federated_assets_v1 import ErrorResponseV1, ErrorV1, encode_error_response
-from .http_endpoints import endpoint_for
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -654,7 +654,8 @@ def add_principal_routes(
             (principal.principal_id, principal)
             for principal in static_authenticator.known_principals()
         )
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.identity import principal_routes
 
     install_routes(app, principal_routes)
@@ -1004,7 +1005,8 @@ def install_auth(
         app[DELEGATIONS_KEY].close()
 
     app.on_cleanup.append(close_delegations)
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.identity import auth_routes
 
     install_routes(app, auth_routes)

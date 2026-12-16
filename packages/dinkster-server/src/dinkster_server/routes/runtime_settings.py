@@ -11,10 +11,10 @@ from aiohttp import web
 from dinkster_graph import GraphNode
 from dinkster_library import LibraryError
 from dinkster_library.http_routes import library_error_body
+from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes, install_routes
 
 from ..app import STATE_KEY
 from ..auth import principal_for
-from ..http_endpoints import EndpointError, JsonBody, Routes, install_routes
 from ..settings import (
     SETTINGS_CATEGORIES,
     SETTINGS_KEY,

@@ -171,7 +171,8 @@ class MachineTrustStore:
 
 
 def add_machine_routes(app: web.Application, store: MachineTrustStore) -> None:
-    from .http_endpoints import install_routes
+    from dinkster_store.http_endpoints import install_routes
+
     from .routes.identity import machine_routes
 
     app[MACHINES_KEY] = store

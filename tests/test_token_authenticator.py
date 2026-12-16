@@ -19,7 +19,7 @@ from dinkster_server import (
     create_app,
     principal_for,
 )
-from dinkster_server.http_endpoints import Routes, install_routes
+from dinkster_store.http_endpoints import Routes, install_routes
 from joserfc import jwt
 from joserfc.jwk import OctKey, OKPKey
 from test_server import SCHEMAS, make_engine
