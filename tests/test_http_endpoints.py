@@ -95,16 +95,20 @@ def test_operator_authority_precedes_decoding_without_restricting_contextual_rea
     run_scenario(scenario())
 
 
-def test_supervisor_refuses_unenforced_operator_authority() -> None:
+@pytest.mark.parametrize(
+    ("flag", "refusal"),
+    (("operator", "operator authority"), ("person_only", "person-only routes")),
+)
+def test_supervisor_refuses_unenforced_authority(flag: str, refusal: str) -> None:
     routes = Routes("test")
 
-    @routes.get("/operator", audience={"operator"}, capability=None, operator=True)
-    async def operator(request: web.Request) -> web.Response:
+    @routes.get("/guarded", audience={"operator"}, capability=None, **{flag: True})
+    async def guarded(request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
     app = web.Application()
     install_routes(app, routes)
-    with pytest.raises(ValueError, match="no supervisor gate enforces operator authority"):
+    with pytest.raises(ValueError, match=f"no supervisor gate enforces {refusal}"):
         install_gates(app)
 
 

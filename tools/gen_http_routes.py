@@ -4,7 +4,8 @@ Without ``--frontend-root`` this imports the engine's and the supervisor's
 declared routes and writes dinkster_protocol/http_routes.json. With
 ``--frontend-root`` it reads only that JSON (standard library, so the
 frontend's CI can run it from its pinned engine checkout) and writes the
-frontend client's tables of frontend-audience routes, one per listener.
+frontend client's tables of frontend-audience routes, one per listener, and
+the list of person-only routes.
 ``--check`` compares instead of writing.
 """
 
@@ -38,7 +39,10 @@ def _frontend_table() -> str:
     if raw.get("version") != 1:
         raise ValueError(f"{CATALOG}: unsupported catalog version {raw.get('version')!r}")
     listeners: dict[str, dict[str, list[str]]] = {"engine": {}, "supervisor": {}}
+    person_only: list[str] = []
     for entry in cast("list[dict[str, object]]", raw["routes"]):
+        if entry["personOnly"]:
+            person_only.append(f"  '{entry['area']}.{entry['name']}',")
         if "frontend" not in cast("list[str]", entry["audience"]):
             continue
         listeners[str(entry["listener"])].setdefault(str(entry["area"]), []).append(
@@ -53,6 +57,14 @@ def _frontend_table() -> str:
         for area in sorted(areas):
             lines += [f"  {_key(area)}: {{", *areas[area], "  },"]
         lines.append("} as const")
+    lines += [
+        "",
+        "// Routes that refuse every agent, whatever its owner switched on,",
+        "// named as area.route; some have no frontend audience.",
+        "export const PERSON_ONLY_ROUTES = [",
+        *sorted(person_only),
+        "] as const",
+    ]
     return "\n".join([*lines, ""])
 
 

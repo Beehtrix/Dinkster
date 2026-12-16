@@ -264,6 +264,8 @@ def install_gates(app: web.Application) -> None:
         raise ValueError(f"no supervisor gate enforces capabilities {unknown}")
     if any(endpoint.operator for endpoint in app[ENDPOINTS_KEY].values()):
         raise ValueError("no supervisor gate enforces operator authority")
+    if any(endpoint.person_only for endpoint in app[ENDPOINTS_KEY].values()):
+        raise ValueError("no supervisor gate enforces person-only routes")
 
     @web.middleware
     async def gate(
