@@ -167,7 +167,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 import aiohttp
@@ -223,11 +223,11 @@ from .home_setup import (
     SETUP_KEY,
     SetupJobs,
     SetupRefused,
-    handle_active,
-    handle_job,
-    handle_plan,
-    handle_sources_plan,
-    handle_start,
+    active_job,
+    job,
+    plan_setup,
+    plan_sources,
+    start,
 )
 from .home_sources import destination_space, git_refs
 from .routes.folders import FOLDER_CONTROLS_KEY
@@ -250,6 +250,8 @@ from .routes.installations import (
     SpaceQuery,
 )
 from .routes.installations import routes as installation_routes
+from .routes.setup import SETUP_CONTROLS_KEY, RestoreQuery, SetupControls
+from .routes.setup import routes as setup_routes
 from .routes.supervisor import RESTART_ENGINE_KEY, STATUS_KEY, engine_routes, status_routes
 from .security.origins import listener_origins
 from .supervisor import (
@@ -1828,50 +1830,44 @@ async def _rename_installation(request: web.Request, body: InstallationName) -> 
     return web.json_response({"root": str(root), "name": saved})
 
 
-async def _handle_update_plan(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
+def _plan_refusal(error: OSError | ValueError, unavailable: str) -> EndpointError:
+    return EndpointError(
+        409 if isinstance(error, SetupRefused) else 503,
+        getattr(error, "code", unavailable),
+        str(error),
+    )
+
+
+async def _plan_update(request: web.Request, value: str) -> web.Response:
+    root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_update(root)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": getattr(error, "code", "update-unavailable"), "message": str(error)},
-            status=409 if isinstance(error, SetupRefused) else 503,
-        )
+        raise _plan_refusal(error, "update-unavailable") from error
 
 
-async def _handle_maintenance_plan(request: web.Request) -> web.Response:
-    root, _ = await _installation_fields(request, {"root"})
-    operation = "cleanup" if request.path.endswith("/cleanup") else "check"
+async def _plan_maintenance(
+    request: web.Request, value: str, operation: Literal["check", "cleanup"]
+) -> web.Response:
+    root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan_maintenance(root, operation=operation)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": getattr(error, "code", f"{operation}-unavailable"), "message": str(error)},
-            status=409 if isinstance(error, SetupRefused) else 503,
-        )
+        raise _plan_refusal(error, f"{operation}-unavailable") from error
 
 
-async def _handle_restore_plan(request: web.Request) -> web.Response:
-    root, fields = await _installation_fields(request, {"root", "entry"})
-    try:
-        entry = int(cast("str", fields.get("entry", "")))
-        if entry < 1:
-            raise ValueError("Choose a positive history entry.")
-    except ValueError as error:
-        return web.json_response({"error": "invalid-entry", "message": str(error)}, status=400)
+async def _plan_restore(request: web.Request, query: RestoreQuery) -> web.Response:
+    root = await _known_root(request, query.root)
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_restore(root, entry)
+        plan = await jobs.plan_restore(root, query.entry)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": getattr(error, "code", "restore-unavailable"), "message": str(error)},
-            status=409 if isinstance(error, SetupRefused) else 503,
-        )
+        raise _plan_refusal(error, "restore-unavailable") from error
 
 
 def installation_facts(root: Path) -> dict[str, object]:
@@ -2271,45 +2267,6 @@ async def _installation_packs(request: web.Request, query: EngineQuery) -> web.R
     return web.json_response(metadata)
 
 
-async def _installation_fields(
-    request: web.Request, allowed: set[str]
-) -> tuple[Path, dict[str, object]]:
-    if request.method == "GET":
-        fields: dict[str, object] = dict(request.query)
-        valid = len(request.query) == len(fields)
-    else:
-        try:
-            body: object = await request.json()
-        except ValueError:
-            body = None
-        fields = cast("dict[str, object]", body) if isinstance(body, dict) else {}
-        valid = isinstance(body, dict) and not request.query
-    root_value = fields.get("root")
-    if (
-        not valid
-        or set(fields) - allowed
-        or not isinstance(root_value, str)
-        or not Path(root_value).is_absolute()
-    ):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "invalid-request", "message": "invalid installation fields"}),
-            content_type="application/json",
-        )
-    try:
-        roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
-        raise web.HTTPServiceUnavailable(
-            text=json.dumps({"error": "installations-unavailable", "message": str(error)}),
-            content_type="application/json",
-        ) from error
-    root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
-    if root not in roots:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "unknown-installation"}), content_type="application/json"
-        )
-    return root, fields
-
-
 async def _installation_sandbox(request: web.Request, value: str, readiness: bool) -> web.Response:
     from .environment_runtime import sandbox_readiness
     from .environment_sandbox import read_sandbox_settings
@@ -2654,29 +2611,25 @@ def create_home_app(
         pack_internet=_pack_internet,
         git_refs=git_refs,
     )
-    for routes in (status_routes, engine_routes, home_routes, folder_routes, installation_routes):
+    app[SETUP_CONTROLS_KEY] = SetupControls(
+        plan_setup=plan_setup,
+        plan_update=_plan_update,
+        plan_maintenance=_plan_maintenance,
+        plan_restore=_plan_restore,
+        plan_sources=plan_sources,
+        start=start,
+        active_job=active_job,
+        job=job,
+    )
+    for routes in (
+        status_routes,
+        engine_routes,
+        home_routes,
+        folder_routes,
+        installation_routes,
+        setup_routes,
+    ):
         install_routes(app, routes)
-    app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
-    app.router.add_post("/supervisor/installations/move", handle_start)
-    app.router.add_post("/supervisor/installations/remove/plan", handle_sources_plan)
-    app.router.add_post("/supervisor/installations/remove", handle_start)
-    app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
-    app.router.add_post("/supervisor/installations/development", handle_start)
-    app.router.add_get("/supervisor/setup", handle_plan)
-    app.router.add_get("/supervisor/installations/update", _handle_update_plan)
-    app.router.add_post("/supervisor/installations/update", handle_start)
-    app.router.add_get("/supervisor/installations/check", _handle_maintenance_plan)
-    app.router.add_post("/supervisor/installations/check", handle_start)
-    app.router.add_get("/supervisor/installations/cleanup", _handle_maintenance_plan)
-    app.router.add_post("/supervisor/installations/cleanup", handle_start)
-    app.router.add_get("/supervisor/installations/restore", _handle_restore_plan)
-    app.router.add_post("/supervisor/installations/restore", handle_start)
-    app.router.add_post("/supervisor/setup", handle_start)
-    app.router.add_get("/supervisor/setup/active", handle_active)
-    app.router.add_get("/supervisor/setup/{id}", handle_job)
-    app.router.add_delete("/supervisor/setup/{id}", handle_job)
-    app.router.add_get("/supervisor/installations/jobs/{id}", handle_job)
-    app.router.add_delete("/supervisor/installations/jobs/{id}", handle_job)
     install_gates(app)
     install_fallback(app, _handle_unknown, "/supervisor")
     install_fallback(app, _route)

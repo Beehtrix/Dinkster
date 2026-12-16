@@ -13,10 +13,11 @@ import sqlite3
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError
 from packaging.version import Version
 
 from .environment_artifacts import discover
@@ -39,6 +40,7 @@ from .environment_state import (
 )
 from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
+from .routes.setup import Operation, SetupQuery
 
 RELEASE_MIRROR = "https://releases.dinkster.org"
 
@@ -924,7 +926,7 @@ class SetupJobs:
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)
 
 
-async def handle_active(request: web.Request) -> web.Response:
+async def active_job(request: web.Request) -> web.Response:
     jobs = request.app[SETUP_KEY]
     active = jobs.active_job
     return web.json_response(
@@ -932,19 +934,14 @@ async def handle_active(request: web.Request) -> web.Response:
     )
 
 
-async def handle_plan(request: web.Request) -> web.Response:
+async def plan_setup(request: web.Request, query: SetupQuery) -> web.Response:
     try:
-        if set(request.query) - {"root", "channel", "variant", "name"}:
-            raise ValueError("Unknown setup query field.")
-        channel = request.query.get("channel", "nightly")
-        if channel not in {"stable", "nightly"}:
-            raise ValueError("Choose the stable or nightly channel.")
         jobs = request.app[SETUP_KEY]
         plan = await jobs.plan(
-            Path(request.query.get("root", str(dinkster_home() / "project"))),
-            channel,
-            request.query.get("variant"),
-            request.query.get("name"),
+            Path(query.root if query.root is not None else str(dinkster_home() / "project")),
+            query.channel,
+            query.variant,
+            query.name,
         )
         active = jobs.active_job
         return web.json_response(
@@ -954,72 +951,40 @@ async def handle_plan(request: web.Request) -> web.Response:
             }
         )
     except (OSError, ValueError) as exc:
-        return web.json_response(
-            {"error": getattr(exc, "code", "invalid-setup"), "message": str(exc)}, status=400
-        )
+        raise EndpointError(400, getattr(exc, "code", "invalid-setup"), str(exc)) from exc
 
 
-async def handle_start(request: web.Request) -> web.Response:
+async def start(request: web.Request, operation: Operation, plan_id: str) -> web.Response:
     try:
-        raw: object = await request.json()
-        if not isinstance(raw, dict):
-            raise ValueError("Supply only a reviewed planId.")
-        body = cast("dict[str, object]", raw)
-        if set(body) != {"planId"} or not isinstance(body["planId"], str):
-            raise ValueError("Supply only a reviewed planId.")
-        operation = {
-            "/supervisor/installations/move": "move",
-            "/supervisor/installations/development": "development",
-            "/supervisor/installations/update": "update",
-            "/supervisor/installations/restore": "restore",
-            "/supervisor/installations/check": "check",
-            "/supervisor/installations/cleanup": "cleanup",
-            "/supervisor/installations/remove": "remove",
-        }.get(request.path, "setup")
-        job = await request.app[SETUP_KEY].start(body["planId"], operation=operation)
+        job = await request.app[SETUP_KEY].start(plan_id, operation=operation)
         return web.json_response(job, status=202)
-    except KeyError:
-        return web.json_response(
-            {"error": "unknown-plan", "message": "Review a new installation plan."}, status=404
-        )
+    except KeyError as exc:
+        raise EndpointError(404, "unknown-plan", "Review a new installation plan.") from exc
     except SetupRefused as exc:
         if exc.plan is not None:
-            return web.json_response(
-                {
-                    "error": exc.code,
-                    "refusal": exc.plan.get("refusal"),
-                    "refusals": exc.plan.get("refusals", {}),
-                },
-                status=409,
-            )
-        return web.json_response({"error": exc.code, "message": str(exc)}, status=409)
+            raise EndpointError(
+                409,
+                exc.code,
+                str(exc),
+                refusal=exc.plan.get("refusal"),
+                refusals=exc.plan.get("refusals", {}),
+            ) from exc
+        raise EndpointError(409, exc.code, str(exc)) from exc
     except (OSError, ValueError) as exc:
-        return web.json_response({"error": "invalid-setup", "message": str(exc)}, status=400)
+        raise EndpointError(400, "invalid-setup", str(exc)) from exc
 
 
-async def handle_sources_plan(request: web.Request) -> web.Response:
+async def plan_sources(
+    request: web.Request,
+    operation: Literal["move", "remove", "development"],
+    form: dict[str, object],
+) -> web.Response:
     try:
-        raw: object = await request.json()
-        if not isinstance(raw, dict):
-            raise ValueError("Supply a source form.")
-        body = cast("dict[str, object]", raw)
-        operation = request.path.split("/")[-2]
-        allowed = (
-            {"root", "destination"}
-            if operation == "move"
-            else {"root"}
-            if operation == "remove"
-            else {"root", "engine", "packs", "editor", "name"}
-        )
-        if set(body) - allowed:
-            raise ValueError("Unknown form field.")
         jobs = request.app[SETUP_KEY]
         if operation == "remove":
-            if not isinstance(body.get("root"), str):
-                raise ValueError("Supply an installation root.")
-            plan = await jobs.plan_removal(Path(cast("str", body["root"])))
+            plan = await jobs.plan_removal(Path(cast("str", form["root"])))
         else:
-            plan = await jobs.plan_sources(body, operation=operation)
+            plan = await jobs.plan_sources(form, operation=operation)
         active = jobs.active_job
         return web.json_response(
             {
@@ -1028,28 +993,18 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             }
         )
     except (OSError, ValueError) as error:
-        return web.json_response(
-            {"error": getattr(error, "code", "invalid-form"), "detail": str(error)}, status=400
-        )
+        raise EndpointError(400, getattr(error, "code", "invalid-form"), str(error)) from error
 
 
-async def handle_job(request: web.Request) -> web.Response:
+async def job(request: web.Request, job_id: str, cancel: bool) -> web.Response:
     try:
         jobs = request.app[SETUP_KEY]
-        job = (
-            await jobs.cancel(request.match_info["id"])
-            if request.method == "DELETE"
-            else await jobs.get(request.match_info["id"])
-        )
-        status = 202 if request.method == "DELETE" and job["state"] == "cancelling" else 200
-        return web.json_response(job, status=status)
-    except KeyError:
-        return web.json_response(
-            {
-                "error": "unknown-job",
-                "message": "That installation job is not known to this process.",
-            },
-            status=404,
-        )
+        answer = await jobs.cancel(job_id) if cancel else await jobs.get(job_id)
+        status = 202 if cancel and answer["state"] == "cancelling" else 200
+        return web.json_response(answer, status=status)
+    except KeyError as exc:
+        raise EndpointError(
+            404, "unknown-job", "That installation job is not known to this process."
+        ) from exc
     except (OSError, ValueError) as exc:
-        return web.json_response({"error": "setup-unavailable", "message": str(exc)}, status=503)
+        raise EndpointError(503, "setup-unavailable", str(exc)) from exc

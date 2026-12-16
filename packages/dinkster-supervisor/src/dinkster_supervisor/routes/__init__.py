@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dinkster_store.http_endpoints import Routes
 
-from . import folders, home, installations, station, supervisor
+from . import folders, home, installations, setup, station, supervisor
 
 SUPERVISOR_ROUTES: tuple[Routes, ...] = (
     supervisor.status_routes,
@@ -20,4 +20,5 @@ SUPERVISOR_ROUTES: tuple[Routes, ...] = (
     home.routes,
     folders.routes,
     installations.routes,
+    setup.routes,
 )

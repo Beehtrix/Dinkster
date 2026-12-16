@@ -893,6 +893,11 @@ def test_home_source_field_refusals_and_destination_space(
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             response = await client.post(
                 "/supervisor/installations/development/plan",
+                json={"root": str(tmp_path), "branch": "main"},
+            )
+            assert response.status == 400
+            response = await client.post(
+                "/supervisor/installations/development/plan",
                 json={
                     "root": str(tmp_path),
                     "engine": {"kind": "folder", "location": ""},
@@ -1586,9 +1591,9 @@ observed.preparation_progress = progress
                     await asyncio.sleep(0.05)
                 assert home.link.state == "ready", home.link.detail
             for invalid_params, expected in (
-                ({"root": str(tmp_path / "unknown")}, 404),
-                ({"root": "relative"}, 400),
-                ({"root": str(root), "command": "stop"}, 400),
+                ({**params, "root": str(tmp_path / "unknown")}, 404),
+                ({**params, "root": "relative"}, 400),
+                ({**params, "command": "stop"}, 400),
             ):
                 assert (await client.get(path, params=invalid_params)).status == expected
             if operation == "restore":

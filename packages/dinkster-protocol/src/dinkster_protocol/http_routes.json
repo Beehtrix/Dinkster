@@ -1741,6 +1741,266 @@
     },
     {
       "listener": "supervisor",
+      "area": "setup",
+      "name": "activeJob",
+      "method": "GET",
+      "path": "/supervisor/setup/active",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "cancelInstallationJob",
+      "method": "DELETE",
+      "path": "/supervisor/installations/jobs/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "cancelSetupJob",
+      "method": "DELETE",
+      "path": "/supervisor/setup/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "installationJob",
+      "method": "GET",
+      "path": "/supervisor/installations/jobs/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planCheck",
+      "method": "GET",
+      "path": "/supervisor/installations/check",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planCleanup",
+      "method": "GET",
+      "path": "/supervisor/installations/cleanup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planDevelopment",
+      "method": "POST",
+      "path": "/supervisor/installations/development/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planMove",
+      "method": "POST",
+      "path": "/supervisor/installations/move/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planRemove",
+      "method": "POST",
+      "path": "/supervisor/installations/remove/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planRestore",
+      "method": "GET",
+      "path": "/supervisor/installations/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planSetup",
+      "method": "GET",
+      "path": "/supervisor/setup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planUpdate",
+      "method": "GET",
+      "path": "/supervisor/installations/update",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "setupJob",
+      "method": "GET",
+      "path": "/supervisor/setup/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startCheck",
+      "method": "POST",
+      "path": "/supervisor/installations/check",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startCleanup",
+      "method": "POST",
+      "path": "/supervisor/installations/cleanup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startDevelopment",
+      "method": "POST",
+      "path": "/supervisor/installations/development",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startMove",
+      "method": "POST",
+      "path": "/supervisor/installations/move",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startRemove",
+      "method": "POST",
+      "path": "/supervisor/installations/remove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startRestore",
+      "method": "POST",
+      "path": "/supervisor/installations/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startSetup",
+      "method": "POST",
+      "path": "/supervisor/setup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startUpdate",
+      "method": "POST",
+      "path": "/supervisor/installations/update",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null
+    },
+    {
+      "listener": "supervisor",
       "area": "station",
       "name": "installs",
       "method": "GET",
