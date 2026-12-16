@@ -1196,6 +1196,20 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
 
             listed = await (await client.get("/api/projects")).json()
             assert [item["id"] for item in listed["items"]] == ["default", "film", "music"]
+            for path in (
+                "/api/projects",
+                "/api/projects/film",
+                "/api/projects/film/needs",
+                "/api/projects/film/usage",
+                "/api/projects/film/removal",
+                "/api/projects/film/outputs",
+                "/api/library?scope=local&project=film",
+            ):
+                response = await client.head(path)
+                assert response.status == 200
+                assert await response.read() == b""
+            removal = await (await client.get("/api/projects/film/removal")).json()
+            assert removal["runs"] == 0 and "sessions" not in removal
 
             # Rename, with the engine's revision check and status codes.
             renamed = await client.patch(
@@ -1259,6 +1273,77 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (("POST", "/api/projects"), ("PATCH", "/api/projects/film"), ("DELETE", "/api/projects/film")),
+)
+def test_home_forwards_original_project_body_when_an_engine_opens_before_library_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    from dinkster_supervisor.home import HomeLibrary
+
+    async def scenario() -> None:
+        at_library, resume = asyncio.Event(), asyncio.Event()
+        original_call = HomeLibrary.call
+
+        async def paused_call(
+            shared: HomeLibrary, operation: str, **arguments: object
+        ) -> dict[str, object]:
+            at_library.set()
+            await resume.wait()
+            return await original_call(shared, operation, **arguments)
+
+        monkeypatch.setattr(HomeLibrary, "call", paused_call)
+        seen: list[bytes] = []
+
+        async def receive(request: web.Request) -> web.Response:
+            body = await request.read()
+            seen.append(body)
+            assert request.headers["Authorization"] == "Bearer private"
+            assert request.headers["Origin"] == str(engine.make_url("")).rstrip("/")
+            return web.Response(body=body, content_type="application/json")
+
+        engine_app = make_engine("main")
+        engine_app.router.add_route(method, path, receive)
+        async with TestServer(engine_app) as engine:
+            root = tmp_path / "installation"
+            root.mkdir()
+
+            async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+                return str(engine.make_url("")).rstrip("/")
+
+            home = Home(installations=lambda: frozenset({root}), start=start, stop=lambda _: None)
+            app = create_home_app(home, frontend=None, library=tmp_path / "library")
+            async with TestClient(TestServer(app)) as client:
+                raw = (
+                    b'{ "id": "film", "revision": 3, "patch": {"name": "Forward me"}, "extra": 7 }'
+                )
+                headers = {
+                    "Authorization": "Bearer private",
+                    "Content-Type": "application/json",
+                    "Origin": str(client.make_url("")).rstrip("/"),
+                }
+                pending = asyncio.ensure_future(
+                    client.request(method, path, data=raw, headers=headers)
+                )
+                await asyncio.wait_for(at_library.wait(), 5)
+                await home.open(root, "main")
+                await wait_for(client, lambda status: status["state"] == "ready")
+                resume.set()
+                response = await asyncio.wait_for(pending, 5)
+                assert response.status == 200
+                assert await response.read() == raw
+                assert seen == [raw]
+                # Already-open requests bypass decoding, even for malformed input.
+                response = await client.request(method, path, data=b"not JSON", headers=headers)
+                assert response.status == 200
+                assert await response.read() == b"not JSON"
+                assert seen == [raw, b"not JSON"]
+                assert not (tmp_path / "library" / "records.sqlite").exists()
+
+    run_scenario(scenario())
+
+
 def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
     from dinkster_server.projects import add_project_routes
@@ -1301,8 +1386,7 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
                     answer[path] = (response.status, await response.json())
                 answers.append(answer)
             engine_answer, process_answer = answers
-            for path in ("/api/projects/film/outputs", "/api/projects/film/outputs?limit=1"):
-                assert process_answer[path] == engine_answer[path]
+            assert process_answer == engine_answer
             status, outputs = engine_answer["/api/projects/film/outputs"]
             assert status == 200
             # What the project's runs produced, newest first: not the upload, not another project's.
@@ -1318,19 +1402,10 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
                 400,
                 {"error": "invalid-request", "message": "'limit' must be an integer"},
             )
-            assert process_answer[invalid_path] == (400, {"error": "limit must be an integer"})
             missing_path = "/api/projects/absent/outputs"
             assert engine_answer[missing_path] == (
                 404,
                 {"error": "missing", "message": "project is unavailable"},
-            )
-            assert process_answer[missing_path] == (
-                404,
-                {
-                    "error": "project is unavailable",
-                    "code": "missing",
-                    "message": "project is unavailable",
-                },
             )
 
     run_scenario(scenario())
@@ -4141,8 +4216,8 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             )
             assert failed.status == 503
             payload = await failed.json()
-            assert payload["code"] == "disconnected"
-            assert payload["error"] == (
+            assert payload["error"] == "disconnected"
+            assert payload["message"] == (
                 "Lost the library connection. Your last change may have saved; "
                 "check it before trying again."
             )

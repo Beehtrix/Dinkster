@@ -1407,7 +1407,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2311,7 +2314,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2329,7 +2335,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2345,7 +2354,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2363,7 +2375,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2381,7 +2396,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2399,7 +2417,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2417,7 +2438,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2433,7 +2457,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 16777216
+      "bodyLimit": 16777216,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2451,7 +2478,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2469,7 +2499,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",

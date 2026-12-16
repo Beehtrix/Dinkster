@@ -28,9 +28,12 @@ def _catalog() -> str:
     from dinkster_collab.routes import routes as collab_routes
     from dinkster_server.routes import ENGINE_ROUTES
     from dinkster_store.http_endpoints import catalog
-    from dinkster_supervisor.routes import SUPERVISOR_ROUTES
+    from dinkster_supervisor.routes import HOME_LIBRARY_ROUTES, SUPERVISOR_ROUTES
 
-    routes = catalog({"engine": (*ENGINE_ROUTES, collab_routes), "supervisor": SUPERVISOR_ROUTES})
+    routes = catalog(
+        {"engine": (*ENGINE_ROUTES, collab_routes), "supervisor": SUPERVISOR_ROUTES},
+        mirrors={"supervisor": HOME_LIBRARY_ROUTES},
+    )
     return json.dumps({"version": 1, "routes": routes}, indent=2) + "\n"
 
 

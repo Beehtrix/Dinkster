@@ -92,7 +92,7 @@ import socket
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -247,17 +247,22 @@ _GATES: dict[str, Callable[[web.Request], web.Response | None]] = {
 }
 
 
-def install_gates(app: web.Application) -> None:
+def install_gates(
+    app: web.Application,
+    *,
+    capability_gates: Mapping[str, Callable[[web.Request], web.Response | None]] | None = None,
+) -> None:
     """Enforce each declared route's ``capability`` before its handler runs.
 
     Install after the app's declared routes; a capability with no gate here
     refuses to install, so a declaration never names a check nobody makes.
     """
+    gates = {**_GATES, **(capability_gates or {})}
     unknown = sorted(
         {
             endpoint.capability
             for endpoint in app[ENDPOINTS_KEY].values()
-            if endpoint.capability is not None and endpoint.capability not in _GATES
+            if endpoint.capability is not None and endpoint.capability not in gates
         }
     )
     if unknown:
@@ -274,7 +279,7 @@ def install_gates(app: web.Application) -> None:
     ) -> web.StreamResponse:
         endpoint = endpoint_for(request)
         if endpoint is not None and endpoint.capability is not None:
-            refusal = _GATES[endpoint.capability](request)
+            refusal = gates[endpoint.capability](request)
             if refusal is not None:
                 return refusal
         return await handler(request)
@@ -650,21 +655,29 @@ def _not_ready(link: EngineLink) -> web.Response:
     )
 
 
-async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
+async def proxy_to_engine(request: web.Request, *, origin: str | None = None) -> web.StreamResponse:
     link = request.app[LINK_KEY]
     if link.state != "ready":
         return _not_ready(link)
     if request.headers.get("Upgrade", "").lower() == "websocket":
-        return await _proxy_ws(request, link)
+        return await _proxy_ws(request, link, origin=origin)
 
     session = request.app[SESSION_KEY]
     url = link.base_url + str(request.rel_url)
     headers = {
         name: value for name, value in request.headers.items() if name.lower() not in _HOP_BY_HOP
     }
+    if origin is not None:
+        headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
+        headers["Origin"] = origin
     replayable = request.method in {"GET", "HEAD", "OPTIONS"}
+    # A host guard can forward after decoding but before any local operation ran.
+    # Such a request has a cached body, not a remaining stream; mutations still
+    # make exactly one upstream attempt.
     data = (
-        (await request.read() if replayable else request.content) if request.body_exists else None
+        (await request.read() if replayable or not request.can_read_body else request.content)
+        if request.body_exists
+        else None
     )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
@@ -725,7 +738,9 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
         tasks.discard(request.task)
 
 
-async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResponse:
+async def _proxy_ws(
+    request: web.Request, link: EngineLink, *, origin: str | None = None
+) -> web.WebSocketResponse:
     """Proxy engine events and frontend development sockets; close both sides together."""
     protocols = tuple(
         value.strip()
@@ -739,6 +754,9 @@ async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResp
         for name, value in request.headers.items()
         if name.lower() not in _HOP_BY_HOP and not name.lower().startswith("sec-websocket-")
     }
+    if origin is not None:
+        headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
+        headers["Origin"] = origin
     try:
         client_ws = await session.ws_connect(url, protocols=protocols, headers=headers)
     except aiohttp.ClientError as exc:

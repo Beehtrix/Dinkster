@@ -175,14 +175,10 @@ from aiohttp import web
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_library._helper_locks import inspect_pause
 from dinkster_library.asset_identity import digest_bytes
-from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
+from dinkster_library.client import API_VERSION, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
-    LIST_ERROR_STATUS,
     library_error_body,
-    library_list_call,
-    outputs_call,
-    project_call,
 )
 from dinkster_library.previews import (
     PREVIEW_EDGE,
@@ -193,7 +189,9 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
-from dinkster_store.http_endpoints import EndpointError, install_fallback, install_routes
+from dinkster_shared_routes.library import LIBRARY_LIST_KEY, LibraryQuery
+from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_store.http_endpoints import EndpointError, Handler, install_fallback, install_routes
 from dinkster_store.http_policy import install_response_compression
 from dinkster_store.primitives import replace_file
 from filelock import FileLock
@@ -230,6 +228,7 @@ from .home_setup import (
     start,
 )
 from .home_sources import destination_space, git_refs
+from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
 from .routes.home import (
@@ -1322,88 +1321,68 @@ async def _served_bytes(
 
 
 async def _answer_from_library(request: web.Request) -> web.Response | None:
-    """Answer a library route with no engine ready; None when the path is not one."""
+    """Answer saved asset bytes; project and browse contracts use shared declarations."""
     library = request.app[LIBRARY_KEY]
     parts = request.path.split("/")[1:]
-    if library is None or parts[:2] not in (
-        ["api", "projects"],
-        ["api", "library"],
-        ["api", "assets"],
-    ):
+    if library is None or parts[:2] != ["api", "assets"]:
         return None
-    method = request.method
-    statuses = ERROR_STATUS
     try:
-        if parts[1] == "assets":
-            if (
-                method != "GET"
-                or len(parts) not in (3, 4)
-                or parts[3:] not in ([], ["preview"], ["thumbnail"])
-            ):
-                return None
-            role = "output" if len(parts) == 4 else "workflow"
-            return await _served_bytes(library, request, parts[2], role)
-        if parts == ["api", "library"] and method == "GET":
-            statuses = LIST_ERROR_STATUS
-            result = await library.call("records.list", **library_list_call(request.query))
-            if result["cursor"] is None:
-                del result["cursor"]
-            return web.json_response(result)
-        if parts[1] != "projects" or len(parts) > 4 or "" in parts[2:]:
+        if (
+            request.method != "GET"
+            or len(parts) not in (3, 4)
+            or parts[3:] not in ([], ["preview"], ["thumbnail"])
+        ):
             return None
-        identifier = parts[2] if len(parts) > 2 else None
-        if len(parts) == 4:
-            assert identifier is not None
-            if (parts[3], method) not in (
-                ("outputs", "GET"),
-                ("usage", "GET"),
-                ("removal", "GET"),
-                ("needs", "GET"),
-                ("opened", "POST"),
-            ):
-                return None
-            if parts[3] == "opened":
-                return web.json_response(await library.call("projects.opened", id=identifier))
-            if parts[3] == "usage":
-                return web.json_response(await library.call("projects.usage", id=identifier))
-            if parts[3] == "removal":
-                result = await library.call("projects.removal", id=identifier)
-                return web.json_response(
-                    {**result, "runs": 0, "sessions": 0}, headers={"Cache-Control": "no-store"}
-                )
-            if parts[3] == "needs":
-                return web.json_response(
-                    await library.call("projects.needs", id=identifier),
-                    headers={"Cache-Control": "no-store"},
-                )
-            result = await library.call("assets.list", **outputs_call(identifier, request.query))
-            return web.json_response(result)
-        if method not in ({"GET", "POST"} if identifier is None else {"GET", "PATCH", "DELETE"}):
-            return None
-        body: object = {}
-        if method != "GET":
-            try:
-                if method == "POST" and identifier is None:
-                    request = request.clone(client_max_size=MAX_MESSAGE)
-                body = await request.json()
-            except ValueError as error:
-                return web.json_response({"error": f"invalid JSON: {error}"}, status=400)
-            if not isinstance(body, dict):
-                return web.json_response({"error": "request body must be an object"}, status=400)
-        operation, arguments = project_call(
-            method, identifier, request.query, cast("dict[str, object]", body)
-        )
-        return web.json_response(await library.call(operation, **arguments))
+        role = "output" if len(parts) == 4 else "workflow"
+        return await _served_bytes(library, request, parts[2], role)
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:
-        mutating = method in {"POST", "PATCH", "DELETE"} and parts[3:] != ["opened"]
         return web.json_response(
-            library_error_body(error, mutating=mutating),
-            status=statuses.get(error.code, 503),
+            library_error_body(error), status=ERROR_STATUS.get(error.code, 503)
         )
     except _EngineOpening:
         return None
+
+
+def _library_owner(request: web.Request) -> None:
+    """Home's host/origin boundary admits the machine owner to saved library data.
+
+    The route guard only answers while no engine is open. Otherwise the
+    engine receives the untouched authority headers and enforces its own grants.
+    """
+
+
+async def _library_guard(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Only the stopped-engine machine owner uses Home's shared library answers."""
+    home = request.app[HOME_KEY]
+    if (
+        request.app[LIBRARY_KEY] is None
+        or not home.engine_absent
+        or home.setup.busy
+        or request.headers.get("Upgrade", "").lower() == "websocket"
+    ):
+        return await _route(request)
+    try:
+        return await handler(request)
+    except _EngineOpening:
+        # No helper operation ran. Forward the same request, including its cached body.
+        return await _route(request)
+
+
+async def _library_project_call(
+    request: web.Request, operation: str, **arguments: object
+) -> dict[str, object]:
+    library = request.app[LIBRARY_KEY]
+    assert library is not None
+    result = await library.call(operation, **arguments)
+    return {**result, "runs": 0} if operation == "projects.removal" else result
+
+
+async def _library_list(request: web.Request, query: LibraryQuery) -> dict[str, object]:
+    library = request.app[LIBRARY_KEY]
+    assert library is not None
+    return await library.call("records.list", **query.arguments())
 
 
 HOME_KEY: web.AppKey[Home] = web.AppKey("home")
@@ -1469,10 +1448,8 @@ async def _route(request: web.Request) -> web.StreamResponse:
     origin = request.headers.get("Origin")
     if origin is not None and home.link.base_url:
         # The origin check already passed; the engine sees the request as its own page's.
-        headers = request.headers.copy()
-        headers["Origin"] = str(URL(home.link.base_url).origin())
-        request = request.clone(headers=headers)
-    return await proxy_to_engine(request)
+        origin = str(URL(home.link.base_url).origin())
+    return await proxy_to_engine(request, origin=origin)
 
 
 def _execution_host() -> dict[str, str | None]:
@@ -2628,7 +2605,13 @@ def create_home_app(
         setup_routes,
     ):
         install_routes(app, routes)
-    install_gates(app)
+    app[PROJECT_CALL_KEY] = _library_project_call
+    app[LIBRARY_LIST_KEY] = _library_list
+    for routes in HOME_LIBRARY_ROUTES:
+        install_routes(app, routes, guard=_library_guard)
+    install_gates(
+        app, capability_gates={"assets:read": _library_owner, "assets:write": _library_owner}
+    )
     install_fallback(app, _handle_unknown, "/supervisor")
     install_fallback(app, _route)
     return app

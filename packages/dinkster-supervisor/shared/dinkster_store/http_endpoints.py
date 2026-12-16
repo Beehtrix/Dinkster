@@ -96,6 +96,7 @@ Listener = Literal["engine", "supervisor"]
 engine, or the supervisor in front of it (Home, a plain supervisor, a station,
 or an ingress), which answers ``/supervisor/*`` and its own routes itself."""
 Handler = Callable[..., Awaitable[web.StreamResponse]]
+RouteGuard = Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]
 
 _PLACEHOLDER = re.compile(r"\{([^}:]+)\}")
 _CAMEL = re.compile(r"_([a-z0-9])")
@@ -321,17 +322,23 @@ def set_body_limits(app: web.Application, limits: Mapping[str, int]) -> None:
     app[BODY_LIMITS_KEY] = dict(limits)
 
 
-def install_routes(app: web.Application, routes: Routes) -> None:
-    """Register a group without changing app-wide configuration."""
+def install_routes(
+    app: web.Application, routes: Routes, *, guard: RouteGuard | None = None
+) -> None:
+    """Register a group; a host guard runs before decoding on the limited request.
+
+    A guard may forward a request the host does not own, or catch a host
+    selection change. A decoded body remains readable on that same request.
+    """
     endpoints = app.setdefault(ENDPOINTS_KEY, {})
     for endpoint in routes:
         key = (endpoint.method, endpoint.path)
         if key in endpoints:
             raise ValueError(f"{endpoint.method} {endpoint.path} is declared twice")
         endpoints[key] = endpoint
-        app.router.add_route(endpoint.method, endpoint.path, _dispatch(endpoint))
+        app.router.add_route(endpoint.method, endpoint.path, _dispatch(endpoint, guard))
         if endpoint.method == "GET":
-            app.router.add_route("HEAD", endpoint.path, _dispatch(endpoint))
+            app.router.add_route("HEAD", endpoint.path, _dispatch(endpoint, guard))
 
 
 def endpoint_for(request: web.Request) -> Endpoint | None:
@@ -356,7 +363,11 @@ def install_fallback(app: web.Application, handler: Handler, prefix: str = "") -
     app.router.add_route("*", f"{prefix}/{{tail:.*}}", handler)
 
 
-def catalog(listeners: Mapping[Listener, Iterable[Routes]]) -> list[dict[str, object]]:
+def catalog(
+    listeners: Mapping[Listener, Iterable[Routes]],
+    *,
+    mirrors: Mapping[Listener, Iterable[Routes]] | None = None,
+) -> list[dict[str, object]]:
     """The route catalog entries for each listener's groups, sorted by area and name.
 
     An area and route name pair names one route across every listener, and
@@ -383,11 +394,39 @@ def catalog(listeners: Mapping[Listener, Iterable[Routes]]) -> list[dict[str, ob
         if key in seen:
             raise ValueError(f"route {key[0]}.{key[1]} is declared twice")
         seen.add(key)
+    by_route = {(entry["area"], entry["name"]): entry for entry in entries}
+    for listener, groups in (mirrors or {}).items():
+        for group in groups:
+            for endpoint in group:
+                key = (endpoint.area, _wire(endpoint.name))
+                entry = by_route[key]
+                if entry != endpoint.catalog_entry(cast(Listener, entry["listener"])):
+                    raise ValueError(f"mirror {key[0]}.{key[1]} differs from its declaration")
+                if listener == entry["listener"]:
+                    raise ValueError(f"route {key[0]}.{key[1]} mirrors its own listener")
+                entry["otherListeners"] = [listener]
     return sorted(entries, key=lambda entry: (str(entry["area"]), str(entry["name"])))
 
 
-def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
+def _dispatch(
+    endpoint: Endpoint, guard: RouteGuard | None
+) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
     async def dispatch(request: web.Request) -> web.StreamResponse:
+        try:
+            if endpoint.body is not None:
+                size = request.app.get(BODY_LIMITS_KEY, dict[str, int]()).get(
+                    endpoint.body_limit.name, endpoint.body_limit.size
+                )
+                request = _limited(request, size)
+            if guard is not None:
+                return await guard(request, decode)
+            return await decode(request)
+        except EndpointError as error:
+            response = error.response()
+            response.headers.update(endpoint.error_headers)
+            return response
+
+    async def decode(request: web.Request) -> web.StreamResponse:
         try:
             arguments: dict[str, object] = {}
             if endpoint.params is not None:
@@ -399,10 +438,6 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             elif endpoint.strict and request.query:
                 raise invalid_request("query fields are not accepted")
             if endpoint.body is not None:
-                size = request.app.get(BODY_LIMITS_KEY, dict[str, int]()).get(
-                    endpoint.body_limit.name, endpoint.body_limit.size
-                )
-                request = _limited(request, size)
                 raw = (
                     dict[str, object]()
                     if endpoint.body_optional and not request.can_read_body
@@ -419,10 +454,6 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             elif endpoint.strict and await request.content.read(1):
                 raise invalid_request("request body is not accepted")
             return await endpoint.handler(request, **arguments)
-        except EndpointError as error:
-            response = error.response()
-            response.headers.update(endpoint.error_headers)
-            return response
         except web.HTTPException as error:
             if error.status < 400:
                 raise
