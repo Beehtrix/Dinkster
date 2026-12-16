@@ -215,6 +215,7 @@ def test_managed_settings_permission_persists_with_installation(
 ) -> None:
     from urllib.error import HTTPError
 
+    from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
     from test_serve import write_shutdown_pack
@@ -242,12 +243,18 @@ def test_managed_settings_permission_persists_with_installation(
     project = tmp_path / "environment.json"
     settings = {} if grant is None else {"allowSettingsChanges": grant}
     project.write_text(json.dumps(settings))
-    library = tmp_path / "dinkster-library"
-    library.mkdir()
     mapping = tmp_path / "extra_model_paths.yaml"
     mapping.write_text("desktop:\n  checkpoints: /models/checkpoints\n")
     arguments = ["--extra-model-paths-config", str(mapping)]
-    (library / "settings.json").write_text(json.dumps({"worker-comfy-args": arguments}))
+    identity = "e" * 32
+    (tmp_path / "environment-id").write_text(identity + "\n")
+    with LibraryClient(tmp_path / "dinkster-library") as helper:
+        helper.call(
+            "settings.patch",
+            environment=identity,
+            revision=0,
+            patch={"worker-comfy-args": arguments},
+        )
     port = free_port()
     base = f"http://127.0.0.1:{port}/api/settings"
     try:

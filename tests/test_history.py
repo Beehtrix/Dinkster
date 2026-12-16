@@ -1050,8 +1050,7 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
     assert not (library / "library.sqlite").exists()
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
-def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, failure: str) -> None:
+def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path) -> None:
     async def scenario() -> None:
         root = tmp_path / "library"
         with LibraryClient(root) as helper, LibraryClient(root) as peer:
@@ -1095,10 +1094,7 @@ def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, fail
                     "/api/history", params={"scope": "local", "before": "11"}
                 )
                 assert cleared.status == 200 and await cleared.json() == {"deleted": 2}
-                if failure == "disconnected":
-                    helper.close()
-                else:
-                    (root / "history.sqlite").write_bytes(b"legacy history")
+                helper.close()
                 for method, path in (
                     (client.get, "/api/history"),
                     (client.get, "/api/history/run-200"),
@@ -1111,12 +1107,8 @@ def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, fail
                         "error": "history-unavailable",
                         "message": "history store unavailable",
                     }
-                if failure == "migration":
-                    assert (root / "history.sqlite").read_bytes() == b"legacy history"
             finally:
                 await client.close()
-            if failure == "migration":
-                assert helper.call("projects.list")["items"]
             assert peer.call("projects.list")["items"]
 
     run_scenario(scenario())

@@ -144,13 +144,7 @@ def test_receipt_consumer_uses_current_helper_pages_without_losing_extensions(
         store = PublicAcquisitionReceiptStore(reopened)
         assert len(store.records()) == 102
         assert reopened.call("sources.receipts.get", receiptId="f" * 32) == {"receipt": extended}
-    legacy = root / "public-acquisition-receipts.json"
-    assert not legacy.exists()
-    legacy.write_bytes(b"preserve unmigrated receipts")
-    with LibraryClient(root) as refused:
-        with pytest.raises(AssetError, match="complete library migration"):
-            PublicAcquisitionReceiptStore(refused).records()
-    assert legacy.read_bytes() == b"preserve unmigrated receipts"
+    assert not (root / "public-acquisition-receipts.json").exists()
 
 
 @pytest.mark.parametrize(

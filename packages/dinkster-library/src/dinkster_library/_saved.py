@@ -9,7 +9,6 @@ import uuid
 from typing import TYPE_CHECKING, cast
 
 from ._browse import record_cursor
-from ._legacy_records import legacy_store_exists
 from ._manifests import asset_digest
 from ._records import object_value, project_id
 from ._workflows import text
@@ -56,8 +55,6 @@ def _fields(patch: dict[str, object]) -> dict[str, object]:
 
 def saved(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
     """Read or mutate saved contents; the caller owns the write transaction."""
-    if legacy_store_exists(records.root):
-        raise LibraryError("migration", "Finish the complete library migration first")
     allowed = {"scope", "record", "project"} if operation == "records.create" else {"scope", "id"}
     if operation in ("records.patch", "records.delete"):
         allowed.add("revision")

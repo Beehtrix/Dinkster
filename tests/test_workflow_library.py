@@ -2059,6 +2059,7 @@ def test_upload_declared_digest_and_limits(
 def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit_selection(
     tmp_path: Path,
 ) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_server import PackInfo
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
     from dinkster_server.projects import add_project_routes
@@ -2069,9 +2070,7 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             "core.tool": NodeSchema("core.tool"),
             "other.tool": NodeSchema("other.tool"),
         }
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         app = create_app(
             make_engine,
             schemas,
@@ -2088,7 +2087,7 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
                 }
             ),
         )
-        add_project_routes(app, tmp_path, engine_version="0.0.15")
+        add_project_routes(app, helper, engine_version="0.0.15")
         async with TestClient(
             TestServer(app), headers={"Authorization": "Bearer writer"}
         ) as client:
@@ -2235,10 +2234,6 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             assert set(
                 (await (await client.get("/api/nodes?project=film")).json())["nodes"]
             ) == set(schemas)
-            deleted = await client.delete("/api/projects/film", json={"revision": 5})
-            assert deleted.status == 503, await deleted.text()
-            assert "migration" in (await deleted.json())["error"]
-            assert (await client.get("/api/nodes?project=film")).status == 200
         empty_library = ServerLibrary(
             AssetVault(tmp_path / "empty-vault"), LibraryStore(tmp_path / "empty.sqlite")
         )
@@ -2252,7 +2247,8 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
             assert empty["canWrite"] is True
         library.store.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -2355,7 +2351,7 @@ def test_active_environment_is_explicit_and_does_not_bind_projects(
             AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
         )
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        add_project_routes(app, tmp_path / "library", engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             before = await (await client.get("/api/projects")).json()
             response = await client.get("/api/environment")
@@ -3507,17 +3503,14 @@ def test_workflow_saved_into_a_project_through_a_shared_library_stays_in_it(
     run_scenario(scenario())
 
 
-def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
-    tmp_path: Path,
-) -> None:
+def test_saved_workflow_updates_project_needs(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path, engine_version="0.0.15")
+        add_project_routes(app, helper, engine_version="0.0.15")
         document = {
             "format": "dinkster-workflow",
             "formatVersion": 1,
@@ -3527,8 +3520,6 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                 "packs": {"tools": {"version": "1.2.3"}},
             },
         }
-        with sqlite3.connect(tmp_path / "library.sqlite") as database:
-            schema = database.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
         async with TestClient(TestServer(app)) as client:
             digest = (
                 await (await client.post("/api/assets", data=json.dumps(document).encode())).json()
@@ -3655,11 +3646,6 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                 "hasInstalledNodes": True,
                 "canWrite": True,
             }
-            deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert deleted.status == 503
-            assert "migration" in (await deleted.json())["error"]
-            unchanged = library.store.get("local", copied_record["id"])
-            assert unchanged is not None and unchanged.name == "Renamed"
             for project in ("missing",):
                 for path in ("/api/assets/catalog", "/api/assets/selections"):
                     denied = await client.get(path, params={"scope": "local", "project": project})
@@ -3694,13 +3680,9 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                 assert (
                     denied_job.status == 400 and "project is unavailable" in await denied_job.text()
                 )
-            with sqlite3.connect(tmp_path / "library.sqlite") as database:
-                assert (
-                    database.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
-                    == schema
-                )
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        run_scenario(scenario())
 
 
 def test_library_crud_over_http(tmp_path: Path) -> None:

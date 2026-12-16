@@ -254,11 +254,7 @@ jobs:
             'tests/test_serve.py::test_engine_state_refuses_linked_pending_ownership[False]' \
             'tests/test_serve.py::test_engine_state_refuses_invalid_location_before_opening_stores[linked]' \
             'tests/test_serve.py::test_serve_cleanup_does_not_depend_on_durable_vault_inventory[linked-parent]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-library.sqlite]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-provenance.json]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-resolver-indexes.json]' \
-            'tests/test_library_helper.py::test_helper_records_refuse_to_hide_unmigrated_data[True-history.sqlite]' \
-            'tests/test_library_helper.py::test_helper_records_refuse_to_hide_unmigrated_data[True-library.sqlite]' \
+            'tests/test_library_migration.py::test_direct_engine_library_is_refused_and_left_untouched[linked]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[None-None]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[linux-cpu-cpu]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[win-nvidia-cuda]' \
@@ -273,7 +269,7 @@ jobs:
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse('library-link-safety.xml').findall('.//testcase')
-          assert len(cases) == 20, 'All twenty link-safety cases must execute'
+          assert len(cases) == 16, 'All sixteen link-safety cases must execute'
           for case in cases:
               assert all(case.find(kind) is None for kind in ('failure', 'error', 'skipped')), \
                   f"Link refusal did not pass: {case.attrib['name']}"

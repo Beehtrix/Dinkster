@@ -22,6 +22,19 @@ from .client import LibraryError
 
 FORMAT = 2
 CODE_VERSION = 3
+UNSUPPORTED_FORMAT = "The library format is not supported by these tools."
+
+
+def direct_engine_library(root: Path) -> bool:
+    """A library written before the helper format, which these tools do not read."""
+    if os.path.lexists(root / "library-format.json") or os.path.lexists(
+        root / "record-migration.json"
+    ):
+        return False
+    return any(
+        os.path.lexists(root / name)
+        for name in ("library.sqlite", "history.sqlite", "principals.sqlite")
+    )
 
 
 def object_value(value: object, name: str) -> dict[str, object]:
@@ -63,6 +76,8 @@ class Records:
         retire_deleted: bool = True,
         wait_noticed: bool = False,
     ) -> None:
+        if direct_engine_library(root):
+            raise LibraryError("format", UNSUPPORTED_FORMAT)
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self._references = References(root)
@@ -381,17 +396,7 @@ class Records:
                     )
                     if self.get_project("default") is None:
                         self.register_project("default", "Default")
-                    from ._legacy_records import legacy_store_exists
-
-                    if retiring and not any(
-                        legacy_store_exists(root, name)
-                        for name in (
-                            "library.sqlite",
-                            "history.sqlite",
-                            "project-folders.json",
-                            "mounts.toml",
-                        )
-                    ):
+                    if retiring:
                         from ._project_removal import retire_deleted_projects
 
                         retire_deleted_projects(self)

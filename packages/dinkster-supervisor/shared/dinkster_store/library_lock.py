@@ -238,6 +238,7 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
                     "This library cannot be opened",
                     "This library moved to ",
                     "The library is still in use",
+                    "The library format is not supported",
                 )
             ):
                 raise ValueError(reason) from error

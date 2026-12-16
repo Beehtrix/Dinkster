@@ -228,9 +228,8 @@ def test_identity_bearer_reaches_protected_endpoint_with_verified_principal() ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
 def test_helper_outage_preserves_human_authentication_and_federated_error_contract(
-    tmp_path: Path, failure: str
+    tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_server.auth import DelegationStore, PrincipalPermissionStore, install_auth
@@ -277,10 +276,7 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                             "/api/assets/probe", headers={"Authorization": f"Bearer {token}"}
                         )
                         assert response.status == 200
-                    if failure == "disconnected":
-                        helper.close()
-                    else:
-                        (tmp_path / "library" / "principals.sqlite").write_bytes(b"legacy")
+                    helper.close()
                     for token in (signed, "human"):
                         for path in ("/api/history/probe", "/api/assets/probe"):
                             response = await client.get(

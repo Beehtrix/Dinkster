@@ -13,7 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import Engine, EventListener
-from dinkster_library import LibraryClient, LibraryError
+from dinkster_library import LibraryClient
 from dinkster_memory import MemoryGovernor
 from dinkster_schema import build_node_types
 from dinkster_server import (
@@ -80,10 +80,8 @@ def settings(
     )
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
 def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_view(
     tmp_path: Path,
-    failure: str,
 ) -> None:
     async def scenario() -> None:
         root = tmp_path / "library"
@@ -249,20 +247,13 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                         "features": {"resolver": {"enabled": True}},
                     },
                 )
-                legacy = root / "settings.json"
-                if failure == "disconnected":
-                    helper.close()
-                else:
-                    legacy.write_bytes(b"untouched")
+                helper.close()
                 response = await client.get("/api/settings")
                 assert response.status == 503
                 response = await client.put("/api/settings/memory-headroom", json="32M")
                 assert response.status == 503
                 assert runtime.memory_headroom == 64 * 1024**2
                 assert pushed == [64 * 1024**2]
-                if failure == "migration":
-                    assert legacy.read_bytes() == b"untouched"
-                    legacy.unlink()
             reopened = settings(path=peer, environment="env-one")
             assert reopened.memory_headroom == 64 * 1024**2
             assert reopened.memory_budgets == {"ram": 6144, "cpu": 8192}
@@ -277,17 +268,6 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
             assert settings(path=helper, environment="env-one").memory_headroom == 64 * 1024**2
 
     run_scenario(scenario())
-
-
-@pytest.mark.parametrize("legacy", ["settings.json", "pack-settings", "library.sqlite"])
-def test_helper_runtime_settings_refuse_legacy_storage(tmp_path: Path, legacy: str) -> None:
-    root = tmp_path / "library"
-    with LibraryClient(root) as helper:
-        path = root / legacy
-        path.write_bytes(b"untouched")
-        with pytest.raises(LibraryError, match="migration"):
-            settings(path=helper, environment="env-one")
-        assert path.read_bytes() == b"untouched"
 
 
 def test_settings_get_is_ungated_and_reports_mutability() -> None:

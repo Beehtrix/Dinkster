@@ -1961,7 +1961,9 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         """The production flag reaches a real pack worker. Its declared vault
         and private scratch remain usable, while sibling library state,
         another pack's scratch and venv, and host loopback stay hidden."""
+        from dinkster_assets import MountConfiguration, MountDef
         from dinkster_graph import Graph, GraphNode, graph_to_wire
+        from dinkster_library import LibraryClient
 
         library = tmp_path / "library"
         library.mkdir()
@@ -1985,14 +1987,16 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
-        (library / "mounts.toml").write_text(
-            "[mounts.read-test]\n"
-            f"path = {json.dumps(str(read_mount))}\n\n"
-            "[mounts.write-test]\n"
-            f"path = {json.dumps(str(write_mount))}\n"
-            'mode = "readwrite"\n',
-            encoding="utf-8",
-        )
+        # Seeding grants must not create account preferences before serve publishes them.
+        seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+        with LibraryClient(library, environment=seeding) as helper:
+            MountConfiguration.load(helper).save(
+                (
+                    MountDef("read-test", read_mount),
+                    MountDef("write-test", write_mount, "readwrite"),
+                )
+            )
+        records = library / "records.sqlite"
 
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -2007,8 +2011,6 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             '[pack.entry]\nnodes = "probe_nodes:NODES"\n',
             encoding="utf-8",
         )
-        principals = library / "principals.sqlite"
-        principals.touch()
         (pack / "probe_nodes.py").write_text(
             "import json, os, resource, socket\n"
             "from pathlib import Path\n"
@@ -2042,7 +2044,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "            loopback = False\n"
             "        report = {\n"
             f"            'auth': readable({str(auth)!r}),\n"
-            f"            'principals': readable({str(principals)!r}),\n"
+            f"            'records': readable({str(records)!r}),\n"
             f"            'other_venv': readable({str(other_venv)!r}),\n"
             "            'scratch': ''.join('1' if result else '0' for result in (\n"
             "                readable(scratch / 'seed.txt'),\n"
@@ -2149,7 +2151,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     "mount_read_write": False,
                     "mount_write": True,
                     "other_venv": False,
-                    "principals": False,
+                    "records": False,
                     "scratch": "110",
                     "vault": True,
                     "vault_write": False,

@@ -40,6 +40,7 @@ _LIBRARY_LINK_PREFIXES = (
     "src/dinkster/",
     "tests/test_serve.py",
     "tests/test_library_helper.py",
+    "tests/test_library_migration.py",
     "tests/test_workflow_requirements.py",
     "tests/test_mounts.py",
 )

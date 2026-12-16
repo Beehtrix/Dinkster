@@ -8,7 +8,6 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from ._legacy_records import legacy_store_exists
 from ._records import make_directory, object_value, project_id
 from ._saved import saved
 from ._settings import preference
@@ -55,8 +54,6 @@ def _create_project(
         return {"project": existing}
     start = object_value(arguments.get("startWith", {"kind": "empty"}), "startWith")
     kind = start.get("kind")
-    if kind != "empty" and legacy_store_exists(records.root):
-        raise LibraryError("migration", "Finish the complete library migration first")
     source: dict[str, object] | None = None
     contents: list[tuple[str, dict[str, object]]] = []
     workflow_data: bytes | None = None

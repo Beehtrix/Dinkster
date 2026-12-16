@@ -543,30 +543,44 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
 def test_project_registered_records_are_scoped_verified_and_read_only(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
+    from dinkster_library import LibraryClient
+
     scratch = tmp_path_factory.mktemp("workflow-plan-scratch")
     library = tmp_path / "dinkster-library"
     vault = AssetVault(library / "vault")
-    store = LibraryStore(library / "library.sqlite")
     data = json.dumps(workflow()).encode()
     digest = digest_bytes(data)
     with vault.writer(digest) as writer:
         writer.write(data)
         blob = writer.commit()
-    try:
-        record = store.create(
-            "local", "Saved workflow", digest, "application/x-dinkster-workflow+json"
+    with LibraryClient(library) as helper:
+        record, other = (
+            cast(
+                "dict[str, object]",
+                helper.call(
+                    "records.create",
+                    scope="local",
+                    record={"name": name, "digest": digest, "mediaType": media_type},
+                )["record"],
+            )
+            for name, media_type in (
+                ("Saved workflow", "application/x-dinkster-workflow+json"),
+                ("Not a workflow", "application/json"),
+            )
         )
-        other = store.create("local", "Not a workflow", digest, "application/json")
-    finally:
-        store.close()
+        recorded = helper.call("changes")
+
+    def library_changes() -> object:
+        with LibraryClient(library) as helper:
+            return helper.call("changes")
+
     project = {
         "format": "dinkster.project/1",
-        "workflows": [{"scope": "local", "id": record.id}],
+        "workflows": [{"scope": "local", "id": record["id"]}],
         "additions": {"packs": [{"pack": "user-added", "version": "7.0.0"}]},
     }
     path = tmp_path / "environment.json"
     path.write_text(json.dumps(project))
-    database = (library / "library.sqlite").read_bytes()
     before = path.read_bytes()
     requirements, inputs = load_project_requirements(tmp_path)
     assert requirements.packs == (
@@ -579,9 +593,9 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
         digest_bytes(b"second"),
     }
     assert inputs == (
-        {"scope": "local", "id": record.id, "revision": record.revision, "digest": digest},
+        {"scope": "local", "id": record["id"], "revision": record["revision"], "digest": digest},
     )
-    assert (library / "library.sqlite").read_bytes() == database
+    assert library_changes() == recorded
     assert path.read_bytes() == before
     assert blob.read_bytes() == data
 
@@ -762,15 +776,15 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
     inventory.unlink()
     assert run_plan("win-nvidia").returncode == 1
     assert list(scratch.iterdir()) == []
-    assert (library / "library.sqlite").read_bytes() == database
+    assert library_changes() == recorded
     assert path.read_bytes() == before
     assert blob.read_bytes() == data
 
-    project["workflows"] = [{"scope": "other", "id": record.id}]
+    project["workflows"] = [{"scope": "other", "id": record["id"]}]
     path.write_text(json.dumps(project))
     with pytest.raises(RequirementError, match="workflow record other/.* is unavailable"):
         load_project_requirements(tmp_path)
-    project["workflows"] = [{"scope": "local", "id": other.id}]
+    project["workflows"] = [{"scope": "local", "id": other["id"]}]
     path.write_text(json.dumps(project))
     with pytest.raises(RequirementError, match="is not a workflow"):
         load_project_requirements(tmp_path)
@@ -875,53 +889,6 @@ def test_confirmed_project_apply_revalidates_and_materializes_only_approved_asse
     assert AssetRef(identity, "model.bin", len(payload), resolver=vault).read_bytes() == payload
     assert project.read_bytes() == original_settings
     assert (source / "dinkster.lock").read_text() == Lockfile().record_json()
-
-
-def test_project_plan_preserves_migrated_provenance(tmp_path: Path) -> None:
-    from dinkster_library import LibraryClient
-
-    library = tmp_path / "dinkster-library"
-    payload = b"missing model bytes"
-    identity = digest_bytes(payload)
-    source = "https://example.invalid/original-model.bin"
-    ProvenanceStore(library / "provenance.json").add(ProvenanceRecord(identity, sources=(source,)))
-    (tmp_path / "environment.json").write_text(
-        json.dumps(
-            {
-                "format": "dinkster.project/1",
-                "additions": {"assets": [AssetRef(identity, "model.bin", len(payload)).to_wire()]},
-            }
-        )
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "dinkster_library",
-            "--library",
-            str(library),
-            "--migrate-records",
-            "--engine",
-            "12" * 16,
-            "--engine-state",
-            str(tmp_path / "engine"),
-            "--environment",
-            "example",
-        ],
-        env=dict(os.environ, DINKSTER_HOME=str(tmp_path / "account")),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    assert not (library / "provenance.json").exists()
-    with LibraryClient(library) as helper:
-        assert ProvenanceStore(helper).sources(identity) == (source,)
-    plan = cast(dict, plan_project_requirements(tmp_path, variant="linux-cpu")["plan"])
-    assert plan["errors"] == []
-    assert [(asset["digest"], asset["sources"]) for asset in plan["assets"]] == [
-        (identity, [source])
-    ]
 
 
 def test_project_apply_does_not_publish_after_registered_workflow_changes(tmp_path: Path) -> None:

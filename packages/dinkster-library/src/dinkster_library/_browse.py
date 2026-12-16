@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, cast
 
 from dinkster_store.primitives import open_sqlite
 
-from ._legacy_records import legacy_store_exists
 from ._records import object_value, project_id
 from ._settings import preference, project_mount_ids
 from ._workflows import WORKFLOW_MEDIA_TYPE, text
@@ -91,62 +90,9 @@ def list_records(records: Records, arguments: dict[str, object]) -> dict[str, ob
         if owner is None or owner["deleted"]:
             raise LibraryError("missing", "project is unavailable")
     limit, after = record_page(arguments, bound)
-    path = records.root / "library.sqlite"
-    if not legacy_store_exists(records.root):
-        from ._saved import list_saved
+    from ._saved import list_saved
 
-        return list_saved(records, bound, limit, after)
-    clauses = ["r.scope=?"]
-    parameters: list[object] = [scope]
-    if project is not None:
-        clauses.extend(["r.media_type=?", "COALESCE(w.project,'default')=?"])
-        parameters.extend([WORKFLOW_MEDIA_TYPE, project])
-    if bound["mediaType"]:
-        clauses.append("r.media_type=?")
-        parameters.append(bound["mediaType"])
-    if bound["q"]:
-        clauses.append("instr(lower(r.name),lower(?))>0")
-        parameters.append(bound["q"])
-    if bound["label"]:
-        clauses.append("EXISTS (SELECT 1 FROM json_each(r.labels) WHERE value=?)")
-        parameters.append(bound["label"])
-    if after is not None:
-        clauses.append("(r.modified,r.id)<(?,?)")
-        parameters.extend(after)
-    parameters.append(limit + 1)
-    connection = open_sqlite(path.resolve(), mode="ro", timeout=30)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute(
-            "ATTACH DATABASE ? AS placement",
-            ((records.root / "records.sqlite").resolve().as_uri() + "?mode=ro",),
-        )
-        rows = connection.execute(
-            "SELECT r.*,w.project AS workflow_owner FROM records r "
-            "LEFT JOIN placement.workflow_facts w ON w.scope=r.scope AND w.id=r.id WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY r.modified DESC,r.id DESC LIMIT ?",
-            parameters,
-        ).fetchall()
-    finally:
-        connection.close()
-    selected: list[dict[str, object]] = []
-    for row in rows:
-        wire = dict(row)
-        owner = wire.pop("workflow_owner")
-        wire["mediaType"] = wire.pop("media_type")
-        wire["labels"] = json.loads(cast(str, wire["labels"]))
-        if not wire["folder"]:
-            del wire["folder"]
-        if wire["mediaType"] == WORKFLOW_MEDIA_TYPE:
-            wire["project"] = owner if owner is not None else "default"
-        selected.append(wire)
-    page = selected[:limit]
-    next_cursor = None
-    if len(selected) > limit:
-        last = page[-1]
-        next_cursor = record_cursor(bound, (last["modified"], last["id"]))
-    return {"records": page, "cursor": next_cursor}
+    return list_saved(records, bound, limit, after)
 
 
 def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, object]:
@@ -224,7 +170,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
         raise LibraryError("invalid", "asset date range is reversed")
     limit, after = record_page(arguments, bound)
     shared_prefixes: set[str] | None = None
-    if not owned_only and not legacy_store_exists(records.root):
+    if not owned_only:
         grants = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
         values = object_value(grants["values"], "grants")
         mounts = object_value(values.get("mounts", {}), "mounts")
@@ -323,10 +269,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
 
 
 def _asset_store(records: Records) -> sqlite3.Connection:
-    path = records.root / "library.sqlite"
-    if not legacy_store_exists(records.root):
-        path = records.root / "records.sqlite"
-    return open_sqlite(path.resolve(), mode="ro", timeout=30)
+    return open_sqlite((records.root / "records.sqlite").resolve(), mode="ro", timeout=30)
 
 
 def _listed(records: Records, project: str) -> bool:

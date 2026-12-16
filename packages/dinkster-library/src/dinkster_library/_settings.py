@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, cast
 from dinkster_store.primitives import open_sqlite
 from filelock import FileLock, Timeout
 
-from ._legacy_records import legacy_store_exists
 from ._records import object_value
 from ._workflows import text
 from .client import LibraryError
@@ -298,14 +297,6 @@ def preference(records: Records, operation: str, arguments: dict[str, object]) -
         raise LibraryError("operation", f"unknown library operation: {operation}")
     folders = prefix.startswith("folders.")
     policy = prefix == "cleanup.policy"
-    legacy = {
-        "settings": ("settings.json", "pack-settings"),
-        "folders.projects": ("project-folders.json",),
-        "folders.grants": ("mounts.toml",),
-        "cleanup.policy": (),
-    }[prefix]
-    if any(legacy_store_exists(records.root, name) for name in ("library.sqlite", *legacy)):
-        raise LibraryError("migration", "Finish the complete library migration first")
     writing = operation.endswith(".patch")
     allowed: set[str] = {"environment", "pack"} if prefix == "settings" else set()
     if writing:

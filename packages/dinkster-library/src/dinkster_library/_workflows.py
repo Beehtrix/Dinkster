@@ -4,12 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from typing import TYPE_CHECKING, cast
 
-from dinkster_store.primitives import open_sqlite
-
-from ._legacy_records import legacy_store_exists
 from ._records import object_value, project_id
 from .client import LibraryError
 
@@ -27,26 +23,10 @@ def text(value: object, name: str) -> str:
 
 
 def workflow_records(records: Records) -> list[dict[str, object]]:
-    path = records.root / "library.sqlite"
-    if not legacy_store_exists(records.root):
-        return [
-            object_value(json.loads(row[0]), "saved record")
-            for row in records.db.execute("SELECT document FROM saved_records WHERE deleted=0")
-        ]
-    # This bridge reads the stable direct-engine table without opening it for
-    # migration. It must also see writes by engines that know nothing of facts.
-    connection = open_sqlite(path.resolve(), mode="ro", timeout=30)
-    connection.row_factory = sqlite3.Row
-    try:
-        documents: list[dict[str, object]] = []
-        for row in connection.execute("SELECT * FROM records"):
-            document = dict(row)
-            document["mediaType"] = document.pop("media_type")
-            document["labels"] = json.loads(document["labels"])
-            documents.append(document)
-        return documents
-    finally:
-        connection.close()
+    return [
+        object_value(json.loads(row[0]), "saved record")
+        for row in records.db.execute("SELECT document FROM saved_records WHERE deleted=0")
+    ]
 
 
 def workflow(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
@@ -68,12 +48,11 @@ def workflow(records: Records, operation: str, arguments: dict[str, object]) -> 
         raise LibraryError("operation", f"unknown library operation: {operation}")
     with records.db:
         records.db.execute("BEGIN IMMEDIATE")
-        if not legacy_store_exists(records.root):
-            stored = records.db.execute(
-                "SELECT document FROM saved_records WHERE scope=? AND id=? AND deleted=0",
-                (scope, identifier),
-            ).fetchone()
-            current = object_value(json.loads(stored[0]), "saved record") if stored else None
+        stored = records.db.execute(
+            "SELECT document FROM saved_records WHERE scope=? AND id=? AND deleted=0",
+            (scope, identifier),
+        ).fetchone()
+        current = object_value(json.loads(stored[0]), "saved record") if stored else None
         row = records.db.execute(
             "SELECT project,document FROM workflow_facts WHERE scope=? AND id=?",
             (scope, identifier),

@@ -1640,7 +1640,7 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
 
 
 def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
-    from dinkster_library import AsyncLibraryClient
+    from dinkster_library import AsyncLibraryClient, LibraryClient
     from dinkster_library._records import Records
     from dinkster_server.projects import PROJECTS_KEY, call_project
     from dinkster_shared_routes.projects import PROJECT_CALL_KEY
@@ -1649,9 +1649,7 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         data = json.dumps(
             {
                 "format": "dinkster-workflow",
@@ -1732,7 +1730,7 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 ).status == 200
                 cached = records.dispatch("workflows.get", {"scope": "b", "id": record.id})
                 assert cached["facts"] is not None
-                with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                with sqlite3.connect(tmp_path / "records.sqlite") as connection:
                     connection.execute(
                         "DELETE FROM media_grants WHERE scope = ? AND digest = ?", ("b", digest)
                     )
@@ -1764,7 +1762,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
         finally:
             records.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path) as helper:
+        run_scenario(scenario())
 
 
 def test_library_metadata_reads_require_the_record_scope(tmp_path: Path) -> None:

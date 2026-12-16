@@ -2950,7 +2950,7 @@ def test_project_asset_routes_require_live_library_projects(
             AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
         )
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path, engine_version="test")
+        add_project_routes(app, tmp_path / "library", engine_version="test")
         add_mount_routes(app, service)
         add_guess_routes(app)
         add_workflow_requirement_routes(app, manifests=lambda: {}, engine_variant="linux-cpu")

@@ -14,7 +14,7 @@ from typing import cast
 from urllib.request import urlopen
 
 import pytest
-from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
+from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_registry import LockedPack, Lockfile, build_artifact
 from dinkster_supervisor.environment_history import history
 from dinkster_supervisor.environment_runtime import (
@@ -590,6 +590,7 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
     interruption: str,
     migration: bool,
 ) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_supervisor import environment, environment_transactions
     from test_environment_generations import _workspace_tree
 
@@ -625,11 +626,19 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
     with vault.writer(workflow_digest) as writer:
         writer.write(data)
         writer.commit()
-    library = LibraryStore(root / "dinkster-library/library.sqlite")
-    record = library.create(
-        "local", "Workflow", workflow_digest, "application/x-dinkster-workflow+json"
-    )
-    library.close()
+    with LibraryClient(root / "dinkster-library") as helper:
+        record = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                record={
+                    "name": "Workflow",
+                    "digest": workflow_digest,
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )["record"],
+        )
     port = free_port()
     settings = {
         "format": "dinkster.project/1",
@@ -637,7 +646,7 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
         "variant": "linux-cpu",
         "mirrors": [str(mirror)],
         "port": port,
-        "workflows": [{"scope": "local", "id": record.id}],
+        "workflows": [{"scope": "local", "id": record["id"]}],
         "additions": {"packs": [{"pack": "example", "version": "1.0.0"}]},
     }
     (root / "environment.json").write_text(json.dumps(settings))
@@ -715,11 +724,14 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
         if interruption == "asset-removed":
             replace(asset, resolver=vault).local_path().unlink()
         elif interruption == "workflow-edited":
-            index = LibraryStore(root / "dinkster-library/library.sqlite")
-            try:
-                index.update("local", record.id, record.revision, name="Concurrent edit")
-            finally:
-                index.close()
+            with LibraryClient(root / "dinkster-library") as helper:
+                helper.call(
+                    "records.patch",
+                    scope="local",
+                    id=record["id"],
+                    revision=record["revision"],
+                    patch={"name": "Concurrent edit"},
+                )
         return result
 
     monkeypatch.setattr(environment_transactions, "start_engine", candidate_start)
@@ -762,11 +774,10 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
                     "variant": "win-cpu",
                     "packageIndex": None,
                 }
-                index = LibraryStore(root / "dinkster-library/library.sqlite")
-                try:
-                    assert index.get("local", record.id) == record
-                finally:
-                    index.close()
+                with LibraryClient(root / "dinkster-library") as helper:
+                    assert helper.call("records.get", scope="local", id=record["id"]) == {
+                        "record": record
+                    }
         else:
             assert code == 1, result
             expected = (

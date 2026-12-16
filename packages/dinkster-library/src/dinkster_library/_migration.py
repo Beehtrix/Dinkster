@@ -1,12 +1,12 @@
-"""Restartable source snapshots for the helper's complete record conversion."""
+"""Restartable publication of the helper library format and account model settings."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-import shutil
 import time
 import uuid
 from collections.abc import Generator
@@ -23,23 +23,10 @@ from dinkster_store.primitives import open_read, open_sqlite, replace_file
 from filelock import FileLock, Timeout
 
 from ._helper_locks import WAIT_SECONDS, Coordination, stopped_cutover, update_busy_error
+from ._records import UNSUPPORTED_FORMAT, direct_engine_library, object_value
 from .client import LibraryError
 
-_WORKING_STORES = ("execution.sqlite", "sessions.sqlite", "worker-state", "value-store")
-_LIBRARY_STORES = (
-    *_WORKING_STORES,
-    "records.sqlite",
-    "library.sqlite",
-    "history.sqlite",
-    "principals.sqlite",
-    "project-folders.json",
-    "mounts.toml",
-    "provenance.json",
-    "resolver-indexes.json",
-    "public-acquisition-receipts.json",
-    "settings.json",
-    "pack-settings",
-)
+_LIBRARY_STORES = ("records.sqlite",)
 _ACCOUNT_STORES = ("model-settings.json", "model-file-selections.json", "model-settings.sqlite")
 
 
@@ -126,6 +113,9 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
             path.is_symlink() or path.is_junction() for path in (directory, *directory.parents)
         ):
             raise LibraryError("migration", "Record migration requires unlinked absolute roots")
+    # Refuse before taking any lock so the library stays exactly as it was.
+    if direct_engine_library(root):
+        raise LibraryError("migration", UNSUPPORTED_FORMAT)
     root.mkdir(parents=True, exist_ok=True)
     account.mkdir(parents=True, exist_ok=True)
     for lock_path in (
@@ -284,74 +274,27 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
         if _digest(backup / "manifest.json") != manifest_digest:
             raise LibraryError("migration", "Record migration manifest verification failed")
         _verify(backup, root, account)
+        with open_read(backup / "manifest.json", encoding="utf-8") as stream:
+            names = cast("dict[str, object]", json.load(stream)["files"])
+        # A publication interrupted while older tools converted a direct-engine library.
+        if any(name.startswith("library/") and name != "library/records.sqlite" for name in names):
+            raise LibraryError("migration", UNSUPPORTED_FORMAT)
         yield backup
 
 
-def _stage_working_state(backup: Path, destination: Path) -> None:
-    """Copy frozen engine work without placing finished records in its database."""
-    destination.mkdir()
-    with open_read(backup / "manifest.json", encoding="utf-8") as stream:
-        manifest: dict[str, object] = json.load(stream)
-    if type(manifest.get("engineWorkingState")) is not int or manifest["engineWorkingState"] != 1:
-        raise LibraryError("migration", "Record backup does not include engine working state")
-    for name in cast("dict[str, object]", manifest["files"]):
-        relative = Path(name)
-        if relative.parts[0] != "library" or relative.parts[1] not in _WORKING_STORES:
-            continue
-        source = backup / relative
-        target = destination / Path(*relative.parts[1:])
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        with target.open("r+b") as stream:
-            os.fsync(stream.fileno())
-    history = backup / "library/history.sqlite"
-    if "library/history.sqlite" in cast("dict[str, object]", manifest["files"]):
-        with closing(open_sqlite(history, mode="ro", immutable=True)) as source:
-            tables = {
-                row[0]
-                for row in source.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                )
-            }
-            if tables - {"history", "accepted"}:
-                raise LibraryError("migration", "Unknown direct-engine history tables")
-            if "accepted" in tables:
-                target_path = destination / "accepted.sqlite"
-                with closing(open_sqlite(target_path)) as target:
-                    source.backup(target)
-                    with target:
-                        target.execute("DROP TABLE history")
-                with target_path.open("r+b") as stream:
-                    os.fsync(stream.fileno())
-    for directory in sorted(
-        (path for path in destination.rglob("*") if path.is_dir()),
-        key=lambda path: len(path.parts),
-        reverse=True,
-    ):
-        _sync_directory(directory)
-    _sync_directory(destination)
-
-
 @contextmanager
-def stage_records(
-    root: Path, account: Path, engine: str, *, environment: str | None = None
-) -> Generator[tuple[Records, Path]]:
-    """Rebuild an unpublished conversion from its durable source snapshot.
+def stage_records(root: Path, account: Path) -> Generator[tuple[Records, Path]]:
+    """Rebuild an unpublished publication from its durable source snapshot.
 
-    Live stores remain untouched. Publication belongs after conversion of all
-    file-backed preferences and sources, not after an individual database.
+    Live stores remain untouched until publish_records replaces them.
     """
     with record_backup(root, account) as backup:
-        with _converted_records(root, backup, engine, environment) as records:
+        with _converted_records(root, backup) as records:
             yield records, backup
 
 
 @contextmanager
-def _converted_records(
-    root: Path, backup: Path, engine: str, environment: str | None
-) -> Generator[Records]:
-    from ._legacy_files import convert_preferences, convert_sources
-    from ._legacy_records import convert_databases
+def _converted_records(root: Path, backup: Path) -> Generator[Records]:
     from ._records import Records
 
     with TemporaryDirectory(prefix=".record-conversion-", dir=root) as directory:
@@ -366,14 +309,7 @@ def _converted_records(
         stopped_cutover(stage, environment={})
         records = Records(stage, environment={}, retire_deleted=False)
         try:
-            convert_databases(backup, records.db, engine)
-            convert_preferences(backup, records, environment)
-            convert_sources(backup, records)
-            from ._project_removal import retire_deleted_projects
-
-            with records.db:
-                retire_deleted_projects(records)
-            _stage_working_state(backup, stage / "engine-state")
+            _convert_account(backup, records)
             yield records
         finally:
             records.close()
@@ -465,16 +401,11 @@ def publish_records(
                     raise LibraryError("migration", "Migration requires unused engine state")
                 document["publication"] = binding
                 _publish(journal, document)
-            with _converted_records(root, backup, engine, environment) as records:
+            with _converted_records(root, backup) as records:
                 stage = records.root
                 # The stop-file goes first. A killed publication can never leave
                 # a direct engine free to create or modify a partially moved library.
                 stop = stage / "stop.sqlite"
-                legacy = backup / "library/library.sqlite"
-                if legacy.exists():
-                    # Stores outside conversion stay in their original database;
-                    # the revision fence still refuses every direct-engine reader.
-                    shutil.copyfile(legacy, stop)
                 with closing(open_sqlite(stop)) as db, db:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS alembic_version (version_num TEXT NOT NULL)"
@@ -485,18 +416,6 @@ def publish_records(
                     )
                 _replace_database(stop, root / "library.sqlite")
                 _replace_database(stage / "records.sqlite", root / "records.sqlite")
-                for source in (stage / "engine-state").rglob("*"):
-                    if source.is_dir():
-                        continue
-                    target = state / source.relative_to(stage / "engine-state")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if source.suffix == ".sqlite":
-                        _replace_database(source, target)
-                    else:
-                        pending = target.with_name(target.name + ".pending")
-                        _retire(pending)
-                        shutil.copyfile(source, pending)
-                        replace_file(pending, target)
                 _publish(
                     state / "owner.json",
                     {"format": "dinkster.engine-state/1", "library": str(root)},
@@ -520,12 +439,6 @@ def publish_records(
                     _replace_database(model_database, account / "model-settings.sqlite")
                     for name in ("model-settings.json", "model-file-selections.json"):
                         _retire(account / name)
-                for name in _LIBRARY_STORES:
-                    if name not in ("records.sqlite", "library.sqlite"):
-                        _retire(root / name)
-                        if name.endswith(".sqlite"):
-                            for suffix in ("-wal", "-shm", "-journal"):
-                                _retire(root / (name + suffix))
                 _publish(
                     root / "library-format.json",
                     {
@@ -547,3 +460,70 @@ def publish_records(
             for obsolete in complete_backups[:-3]:
                 if obsolete != backup:
                     _retire(obsolete)
+
+
+def _convert_account(backup: Path, records: Records) -> None:
+    """Stage account model settings that a library-less engine keeps in JSON files."""
+    account = backup / "account"
+    previous = account / "model-settings.sqlite"
+    settings = account / "model-settings.json"
+    selections = account / "model-file-selections.json"
+    if not any(path.is_file() for path in (previous, settings, selections)):
+        return
+    target = records.root / "account"
+    target.mkdir()
+    with closing(open_sqlite(target / "model-settings.sqlite")) as db:
+        if previous.is_file():
+            if settings.is_file() or selections.is_file():
+                logging.getLogger(__name__).warning(
+                    "Using model-settings.sqlite for account preferences; competing JSON "
+                    "preferences are preserved unchanged for recovery in %s",
+                    account,
+                )
+            with closing(open_sqlite(previous, mode="ro", immutable=True)) as source:
+                if source.execute("PRAGMA user_version").fetchone()[0] != 1:
+                    raise LibraryError("migration", "Unsupported account preference format")
+                source.backup(db)
+            return
+        values: dict[str, object] = {}
+        if settings.is_file():
+            with open_read(settings, encoding="utf-8") as stream:
+                document = object_value(json.load(stream), "model settings")
+            if type(document.get("version")) is not int or document["version"] != 1:
+                raise LibraryError("migration", "Unsupported model preference format")
+            raw_locations = document.get("locations")
+            if not isinstance(raw_locations, list):
+                raise LibraryError("migration", "Model locations must be a list")
+            locations: dict[str, object] = {}
+            for raw in cast("list[object]", raw_locations):
+                row = dict(object_value(raw, "model location"))
+                identifier = row.pop("id", None)
+                if not isinstance(identifier, str) or not identifier or identifier in locations:
+                    raise LibraryError("migration", "Model location IDs must be distinct strings")
+                locations[identifier] = row
+            values = {key: value for key, value in document.items() if key != "version"}
+            values.update(locations=locations, order=list(locations))
+        if selections.is_file():
+            with open_read(selections, encoding="utf-8") as stream:
+                rows: object = json.load(stream)
+            if not isinstance(rows, list):
+                raise LibraryError("migration", "Model file selections must be a list")
+            files: dict[str, object] = {}
+            for raw in cast("list[object]", rows):
+                row = object_value(raw, "model file selection")
+                asset = object_value(row.get("asset"), "selected model asset")
+                identifier = asset.get("virtualPath")
+                if not isinstance(identifier, str) or not identifier or identifier in files:
+                    raise LibraryError("migration", "Selected model paths must be distinct strings")
+                files[identifier] = row
+            values["files"] = files
+        with db:
+            db.execute(
+                "CREATE TABLE preferences (id INTEGER PRIMARY KEY CHECK(id=1), "
+                "revision INTEGER NOT NULL, document TEXT NOT NULL)"
+            )
+            db.execute("PRAGMA user_version=1")
+            db.execute(
+                "INSERT INTO preferences VALUES (1,1,?)",
+                (json.dumps(values, allow_nan=False),),
+            )

@@ -1406,13 +1406,13 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
                     with LibraryClient(target / "dinkster-library") as helper:
                         grants = MountConfiguration.load(helper)
-                    assert grants.mounts == (
+                    assert sorted(grants.mounts, key=lambda mount: mount.id) == [
                         MountDef("external", external, "readwrite", priority=11),
                         MountDef("external-relative", relative_external, priority=13),
                         MountDef("imports", target / "dinkster-library/imports", "readwrite"),
                         MountDef("internal", target / "library", priority=7),
                         MountDef("output", target / "dinkster-library/output", "readwrite"),
-                    )
+                    ]
                     assert grants.output_mount == "output"
                     assert (external / "retained.txt").read_bytes() == b"external grant stays put"
                     assert (target / "library/asset").read_bytes() == b"preserve this project asset"
@@ -1496,33 +1496,45 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     return
             assignments = None
             if problem in {"move-running-interrupted", "move-cross-volume-plain"}:
-                from dinkster_assets import MountDef, dump_mounts, load_mounts
-
-                from dinkster.setup import ensure_default_mounts
+                from dinkster_assets import MountDef
+                from dinkster_assets.mounts import MountConfiguration
+                from dinkster_library import LibraryClient
 
                 library = root / "dinkster-library"
-                ensure_default_mounts(library)
                 external = root.with_name(root.name + "-external")
                 external.mkdir()
                 (external / "retained.txt").write_bytes(b"external grant stays put")
                 relative_external = tmp_path / "relative-shared"
                 relative_external.mkdir()
-                caller = tmp_path / "caller" / "nested"
-                caller.mkdir(parents=True)
-                monkeypatch.chdir(caller)
-                config = library / "mounts.toml"
-                config.write_text(
-                    dump_mounts(
+                if problem == "move-cross-volume-plain":
+                    # No engine starts before this move; publish as an earlier start would.
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "dinkster_library",
+                            "--library",
+                            str(library),
+                            "--migrate-records",
+                            "--engine",
+                            "12" * 16,
+                            "--engine-state",
+                            str(tmp_path / "seed-engine-state"),
+                        ],
+                        check=True,
+                        timeout=60,
+                    )
+                # Seeding must not create account preferences before an engine publishes them.
+                seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+                # Engines add the default output and imports grants when they start.
+                with LibraryClient(library, environment=seeding) as helper:
+                    MountConfiguration.load(helper).save(
                         (
-                            *load_mounts(config),
                             MountDef("external", external, "readwrite", priority=11),
-                            MountDef("external-relative", Path("../relative-shared"), priority=13),
-                            MountDef("internal", Path("library"), priority=7),
-                        ),
-                        output_mount="output",
-                    ),
-                    encoding="utf-8",
-                )
+                            MountDef("external-relative", relative_external, priority=13),
+                            MountDef("internal", root / "library", priority=7),
+                        )
+                    )
             if problem == "move-running-interrupted":
                 import time
 

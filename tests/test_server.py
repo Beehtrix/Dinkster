@@ -2074,7 +2074,7 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
 
 
 def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_path: Path) -> None:
-    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_library import LibraryClient
     from dinkster_protocol import PackSettingField
     from dinkster_server.pack_settings import PackSettingsStore
 
@@ -2175,14 +2175,6 @@ def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_pat
         store = PackSettingsStore(reopened)
         assert store.read("example", schema) == {"enabled": False, "count": 4}
         assert store.read("other", schema) == {"enabled": False, "count": 9}
-        legacy = root / "pack-settings"
-        legacy.mkdir()
-        marker = legacy / "example.json"
-        marker.write_text("legacy settings")
-        with pytest.raises(LibraryError) as refusal:
-            store.read("example", schema)
-        assert refusal.value.code == "migration"
-        assert marker.read_text() == "legacy settings"
 
 
 @pytest.mark.parametrize("view", ["cold", "failed-read", "cached-failed-read"])

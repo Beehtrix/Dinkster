@@ -21,12 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import cast
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import pytest
 import zstandard
-from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
+from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_registry import Lockfile
 from dinkster_store import object_path
 from dinkster_supervisor.environment_artifacts import acquire_sources, discover
@@ -234,11 +235,7 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
     assert [item["id"] for item in last["library"]["items"]] == ["zebra"]
     assert last["library"]["cursor"] is None
     assert not pid_exists(int(pid_file.read_text()))
-    database = library / "library.sqlite"
-    assert not database.exists()
-    store = LibraryStore(database)
-    ownership = []
-    try:
+    with LibraryClient(library) as helper:
         for scope, project, count in (
             ("local", "apples", 3),
             ("local", "zebra", 1),
@@ -246,28 +243,38 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         ):
             for index in range(count):
                 name = f"{scope}-{project}-{index}"
-                record = store.create(
-                    scope, name, digest_bytes(name.encode()), "application/x-dinkster-workflow+json"
+                helper.call(
+                    "records.create",
+                    scope=scope,
+                    project=project,
+                    record={
+                        "name": name,
+                        "digest": digest_bytes(name.encode()),
+                        "mediaType": "application/x-dinkster-workflow+json",
+                    },
                 )
-                ownership.append((scope, project, record.id))
                 asset = AssetRef(
                     digest_bytes((name + "-image").encode()), name + ".png", 19, "image/png"
                 )
-                store.record_asset(
-                    scope,
-                    asset,
-                    original_name=asset.name,
-                    kind="media/image",
-                    origin={"kind": "upload"},
-                    project=project,
-                    created=index + 1,
+                helper.call(
+                    "assets.record",
+                    scope=scope,
+                    observation={
+                        "id": hashlib.sha256(name.encode()).hexdigest()[:32],
+                        "asset": asset.to_wire(),
+                        "originalName": asset.name,
+                        "kind": "media/image",
+                        "origin": {"kind": "upload"},
+                        "project": project,
+                        "created": index + 1,
+                    },
                 )
-    finally:
-        store.close()
-    with LibraryClient(library) as helper:
-        for scope, project, identifier in ownership:
-            helper.call("workflows.record", scope=scope, id=identifier, project=project, revision=0)
-    original_database = database.read_bytes()
+        original_changes = helper.call("changes")
+
+    def unchanged() -> bool:
+        with LibraryClient(library) as helper:
+            return helper.call("changes") == original_changes
+
     for kind, key in (("workflows", "records"), ("assets", "assets")):
         code, first = _run(root, "library-list", kind, "--project", "apples", "--limit", "2")
         assert code == 0 and len(first["library"][key]) == 2
@@ -287,7 +294,7 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         )
         assert code == 1 and wrong_cursor["status"] == "error"
         assert not pid_exists(int(pid_file.read_text()))
-    assert database.read_bytes() == original_database
+    assert unchanged()
     with closing(sqlite3.connect(library / "records.sqlite")) as connection:
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     (library / "records.sqlite").write_bytes(b"not a database")
@@ -300,7 +307,6 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
     assert not pid_exists(int(pid_file.read_text()))
     assert list(root.iterdir()) == [legacy]
     assert legacy.read_text() == "legacy configuration must not be migrated while browsing"
-    assert database.read_bytes() == original_database
 
 
 @pytest.mark.parametrize("api", [1, 2, 4, 5])
@@ -4187,7 +4193,6 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound_library: bool
 ):
     from dinkster_library import LibraryClient
-    from dinkster_library._helper_locks import stopped_cutover
 
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -4244,17 +4249,20 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     with vault.writer(identity) as writer:
         writer.write(data)
         writer.commit()
-    library = LibraryStore(library_root / "library.sqlite")
-    try:
-        record = library.create(
-            "local", "Workflow", identity, "application/x-dinkster-workflow+json"
+    with LibraryClient(library_root) as helper:
+        record = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                record={
+                    "name": "Workflow",
+                    "digest": identity,
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )["record"],
         )
-    finally:
-        library.close()
-    stopped_cutover(library_root)
-    with LibraryClient(library_root):
-        pass
-    settings["workflows"] = [{"scope": "local", "id": record.id}]
+    settings["workflows"] = [{"scope": "local", "id": record["id"]}]
     (root / "environment.json").write_text(json.dumps(settings))
     before = snapshot()
     code, combined = _run(root, "update", "--plan")

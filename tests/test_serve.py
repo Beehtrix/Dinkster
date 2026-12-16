@@ -1047,7 +1047,7 @@ def test_serve_explicit_generation_uses_only_its_sources(
 ) -> None:
     import venv
 
-    from dinkster_assets import MountConfiguration, MountDef, dump_mounts
+    from dinkster_assets import MountConfiguration, MountDef
     from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
@@ -1094,9 +1094,12 @@ def test_serve_explicit_generation_uses_only_its_sources(
                 output_path,
                 "readwrite" if expected_output else "read",
             )
-            (library_root / "mounts.toml").write_text(
-                dump_mounts((existing_mount,), output_mount=expected_output), encoding="utf-8"
-            )
+            # Seeding must not create account preferences before serve publishes them.
+            seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+            with LibraryClient(library_root, environment=seeding) as helper:
+                MountConfiguration.load(helper).save(
+                    (existing_mount,), output_mount=expected_output
+                )
     port = free_port()
     log = tmp_path / "server.log"
     with log.open("wb") as output:
@@ -1238,104 +1241,6 @@ def test_serve_explicit_generation_uses_only_its_sources(
 def child_pids(parent: subprocess.Popen[bytes]) -> tuple[int, ...]:
     children = Path(f"/proc/{parent.pid}/task/{parent.pid}/children")
     return tuple(int(pid) for pid in children.read_text("ascii").split())
-
-
-@pytest.mark.parametrize("startup", ["managed", "direct", "explicit-state"])
-def test_start_publishes_legacy_records_before_serving(tmp_path: Path, startup: str) -> None:
-    from dinkster_assets import LibraryStore, digest_bytes
-    from dinkster_graph import Graph, GraphNode, graph_to_wire
-    from dinkster_store import library_lock
-
-    library = tmp_path / "library"
-    store = LibraryStore(library / "library.sqlite")
-    try:
-        record = store.create(
-            "local", "Preserved workflow", digest_bytes(b"workflow"), "application/json"
-        )
-    finally:
-        store.close()
-    (library / "settings.json").write_text('{"jobs":{"maxRunningJobs":3}}')
-    port = free_port()
-    manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
-    engine = "sha256:" + "ab" * 32
-    command = [
-        sys.executable,
-        str(library_lock.__file__),
-        str(library),
-        "test engine",
-        "--engine-state",
-        str(tmp_path / "engine"),
-        "1",
-        json.dumps({"engine": engine, "readers": [engine]}),
-        "--",
-        *serve_with_library_command(port, library, *pack_args)[3:],
-    ]
-    if startup != "managed":
-        command = serve_with_library_command(port, library, *pack_args)
-        if startup == "explicit-state":
-            command.extend(["--engine-state-root", str(tmp_path / "engine")])
-    environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
-    process, log = start_logged_serve(command, tmp_path, env=environment)
-    error: BaseException | None = None
-    try:
-        wait_for_composition(process, port)
-
-        async def scenario() -> None:
-            async with aiohttp.ClientSession() as client:
-                async with client.get(
-                    f"http://127.0.0.1:{port}/api/library/{record.id}?scope=local"
-                ) as response:
-                    assert response.status == 200
-                    document = await response.json()
-                    assert document["id"] == record.id
-                    assert document["name"] == "Preserved workflow"
-                async with client.get(f"http://127.0.0.1:{port}/api/settings") as response:
-                    assert response.status == 200
-                    settings = await response.json()
-                    assert settings["settings"]["jobs"]["value"]["maxRunningJobs"] == 3
-                base = f"http://127.0.0.1:{port}"
-                async with client.patch(
-                    base + f"/api/library/{record.id}",
-                    json={"scope": "local", "revision": 1, "name": "Saved after migration"},
-                ) as response:
-                    assert response.status == 200, await response.text()
-                    assert (await response.json())["name"] == "Saved after migration"
-                async with client.post(
-                    base + "/api/jobs",
-                    json={
-                        "clientId": "migration",
-                        "jobId": "after-migration",
-                        "graph": graph_to_wire(
-                            Graph(nodes={"talk": GraphNode("iso.talky", {"value": "migrated"})})
-                        ),
-                        "targets": ["talk"],
-                    },
-                ) as response:
-                    assert response.status == 202, await response.text()
-                async with asyncio.timeout(30):
-                    while True:
-                        async with client.get(
-                            base + "/api/jobs/migration/after-migration"
-                        ) as response:
-                            assert response.status == 200, await response.text()
-                            job = await response.json()
-                        if job["state"] in {"completed", "failed", "cancelled"}:
-                            break
-                        await asyncio.sleep(0.05)
-                assert job["state"] == "completed", job
-
-        run_scenario(scenario())
-        assert json.loads((library / "record-migration.json").read_text())["complete"] is True
-        assert not (library / "history.sqlite").exists()
-        assert not (library / "principals.sqlite").exists()
-        assert not (library / "settings.json").exists()
-        assert len(list((library / "backups").glob("before-migration-*/manifest.json"))) == 1
-    except BaseException as exc:
-        error = exc
-        raise
-    finally:
-        stop_logged_serve(process, log, error)
 
 
 def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_path: Path) -> None:
@@ -2663,13 +2568,22 @@ def test_cli_memory_budget_overrides_one_config_device(tmp_path: Path) -> None:
 def test_settings_precedence_cli_over_persisted_over_memory_config(
     tmp_path: Path,
 ) -> None:
+    import hashlib
+
+    from dinkster_library import LibraryClient
+
     (tmp_path / "memory.toml").write_text(
         '[budgets]\nram = "64M"\n"vram:cuda:0" = "32M"\n', "utf-8"
     )
-    (tmp_path / "settings.json").write_text(
-        '{"memory-budgets":{"ram":"80M","vram:cuda:0":"48M"}}\n',
-        "utf-8",
-    )
+    # An unmanaged engine keeps its settings under an identity derived from its interpreter.
+    environment = hashlib.sha256(str(Path(sys.prefix).resolve()).encode()).hexdigest()[:32]
+    with LibraryClient(tmp_path) as helper:
+        helper.call(
+            "settings.patch",
+            environment=environment,
+            revision=0,
+            patch={"memory-budgets": {"ram": "80M", "vram:cuda:0": "48M"}},
+        )
     port = free_port()
     process, log = start_logged_serve(
         serve_with_library_command(port, tmp_path, "--memory-budget", "ram=96M"), tmp_path
@@ -3479,10 +3393,10 @@ def test_serve_runtime_mounts_end_to_end(
     from dinkster.project_folders import ProjectFolders
 
     library_root = tmp_path / "library"
-    library_root.mkdir()
-    projects = ProjectFolders(library_root / "project-folders.json")
-    projects.initialize(())
-    projects.update("film", [], available=(), output=None)
+    with LibraryClient(library_root) as helper:
+        projects = ProjectFolders(helper)
+        projects.initialize(())
+        projects.update("film", [], available=(), output=None)
     granted = tmp_path / "granted"
     granted.mkdir(parents=True)
     payload = b"mounted-bytes"

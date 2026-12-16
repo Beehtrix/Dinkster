@@ -10,7 +10,6 @@ import time
 from typing import TYPE_CHECKING, cast
 
 from ._browse import record_cursor, record_page
-from ._legacy_records import legacy_store_exists
 from ._records import object_value
 from ._workflows import text
 from .client import LibraryError
@@ -40,10 +39,6 @@ def _hash(value: object) -> str:
 def permissions(
     records: Records, operation: str, arguments: dict[str, object]
 ) -> dict[str, object]:
-    if any(
-        legacy_store_exists(records.root, name) for name in ("principals.sqlite", "library.sqlite")
-    ):
-        raise LibraryError("migration", "Finish the complete library migration first")
     if operation.startswith("delegations."):
         return _delegations(records, operation, arguments)
     if operation not in ("permissions.get", "permissions.patch"):

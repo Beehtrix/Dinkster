@@ -379,28 +379,6 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("legacy", ["principals.sqlite", "library.sqlite"])
-def test_helper_permissions_refuse_legacy_stores_without_fallback(
-    tmp_path: Path, legacy: str
-) -> None:
-    from dinkster_server.auth import DelegationStore
-
-    with LibraryClient(tmp_path / "library") as helper:
-        marker = tmp_path / "library" / legacy
-        marker.write_bytes(b"legacy")
-        before = helper.call("changes")
-        permissions = PrincipalPermissionStore(helper)
-        delegations = DelegationStore(helper)
-        with pytest.raises(web.HTTPServiceUnavailable):
-            permissions.categories("owner")
-        with pytest.raises(web.HTTPServiceUnavailable):
-            permissions.update("owner", {"read": False})
-        with pytest.raises(web.HTTPServiceUnavailable):
-            delegations.mint(Principal("owner", {"scope": frozenset()}), "scope", "Agent", None)
-        assert marker.read_bytes() == b"legacy"
-        assert helper.call("changes") == before
-
-
 def test_permission_store_persists_explicit_values_and_memory_matches(tmp_path: Path) -> None:
     path = tmp_path / "principals.sqlite"
     first = PrincipalPermissionStore(path)

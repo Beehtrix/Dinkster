@@ -14,7 +14,6 @@ from typing import cast
 
 from filelock import FileLock, Timeout
 
-from ._legacy_records import legacy_store_exists
 from .client import LibraryError
 
 
@@ -389,11 +388,6 @@ class References:
         if operation == "references.acquire":
             if set(arguments) - {"limit"}:
                 raise LibraryError("invalid", "unknown asset reference field")
-            if any(
-                legacy_store_exists(self._root, name)
-                for name in ("history.sqlite", "library.sqlite")
-            ):
-                raise LibraryError("migration", "Finish the complete library migration first")
             if self._lease is not None:
                 raise LibraryError("busy", "this helper already holds asset references")
             try:

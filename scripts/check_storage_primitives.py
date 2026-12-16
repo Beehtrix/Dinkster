@@ -64,10 +64,6 @@ READ_EXCEPTIONS = {
         1,
         "Backup publication needs a writable descriptor for fsync, not a snapshot reader",
     ),
-    (LIBRARY + "_migration.py", "_stage_working_state", "open:r+b"): (
-        2,
-        "Staged engine state and SQLite backups require writable fsync descriptors",
-    ),
     (ASSETS + "file3d.py", "load_file3d", ".read_bytes"): (
         2,
         "Bound AssetRef and LocalAssetRef readers preserve digest or native revision authority",
