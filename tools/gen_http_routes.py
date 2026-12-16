@@ -26,12 +26,16 @@ def _catalog() -> str:
     # Collaboration sessions are their own package, folded into the product
     # beside the engine rather than a dependency of it; the engine serves them.
     from dinkster_collab.routes import routes as collab_routes
-    from dinkster_server.routes import ENGINE_ROUTES
+    from dinkster_server.routes import ENGINE_ROUTES, LOCAL_UPLOAD_ROUTES
     from dinkster_store.http_endpoints import catalog
     from dinkster_supervisor.routes import HOME_LIBRARY_ROUTES, SUPERVISOR_ROUTES
 
     routes = catalog(
-        {"engine": (*ENGINE_ROUTES, collab_routes), "supervisor": SUPERVISOR_ROUTES},
+        {
+            "engine": (*ENGINE_ROUTES, collab_routes),
+            "supervisor": SUPERVISOR_ROUTES,
+            "local-upload": LOCAL_UPLOAD_ROUTES,
+        },
         mirrors={"supervisor": HOME_LIBRARY_ROUTES},
     )
     return json.dumps({"version": 1, "routes": routes}, indent=2) + "\n"
@@ -41,7 +45,11 @@ def _frontend_table() -> str:
     raw = cast("dict[str, object]", json.loads(CATALOG.read_text()))
     if raw.get("version") != 1:
         raise ValueError(f"{CATALOG}: unsupported catalog version {raw.get('version')!r}")
-    listeners: dict[str, dict[str, list[str]]] = {"engine": {}, "supervisor": {}}
+    listeners: dict[str, dict[str, list[str]]] = {
+        "engine": {},
+        "supervisor": {},
+        "local-upload": {},
+    }
     person_only: list[str] = []
     for entry in cast("list[dict[str, object]]", raw["routes"]):
         if entry["personOnly"]:
@@ -56,7 +64,7 @@ def _frontend_table() -> str:
         "// do not edit. Every route here needs a method on its area's client.",
     ]
     for listener, areas in listeners.items():
-        lines += ["", f"export const {listener.upper()}_ROUTES = {{"]
+        lines += ["", f"export const {listener.upper().replace('-', '_')}_ROUTES = {{"]
         for area in sorted(areas):
             lines += [f"  {_key(area)}: {{", *areas[area], "  },"]
         lines.append("} as const")

@@ -8,13 +8,17 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError, Handler, install_routes, invalid_request
 from yarl import URL
 
 from .auth import principal_for
+
+if TYPE_CHECKING:
+    from .routes.local_uploads import ProofBody
 
 SESSION_HEADER = "X-Dinkster-Upload-Session"
 PROOF_HEADER = "X-Dinkster-Local-Upload"
@@ -126,7 +130,8 @@ class LocalUploads:
             {"challenge": token, "port": self.port}, headers={"Cache-Control": "no-store"}
         )
 
-    async def prove(self, request: web.Request) -> web.Response:
+    async def proof_guard(self, request: web.Request, handler: Handler) -> web.StreamResponse:
+        """Verify the direct listener and origin before the seam reads any body."""
         self._prune()
         transport = request.transport
         peer = transport.get_extra_info("peername") if transport is not None else None
@@ -138,37 +143,53 @@ class LocalUploads:
             or not local
             or local[:2] != ("127.0.0.1", self.port)
         ):
-            raise web.HTTPForbidden()
+            raise EndpointError(403, "forbidden", "A direct loopback connection is required.")
         origins = request.headers.getall("Origin", [])
         origin = origins[0] if len(origins) == 1 else ""
         if origin not in self.trusted_origins():
-            raise web.HTTPForbidden()
-        cors = {
-            "Access-Control-Allow-Origin": origin,
+            raise EndpointError(403, "forbidden", "A trusted origin is required.")
+        if request.method != "OPTIONS" and request.content_type != "application/json":
+            raise EndpointError(
+                415, "unsupported-media-type", "Content-Type must be application/json."
+            )
+        try:
+            async with asyncio.timeout(3):
+                return await handler(request)
+        except TimeoutError as error:
+            raise invalid_request("Local upload proof body timed out.") from error
+
+    @staticmethod
+    def _cors(request: web.Request) -> dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": request.headers["Origin"],
             "Access-Control-Allow-Methods": "POST",
             "Access-Control-Allow-Headers": "Content-Type",
             "Access-Control-Allow-Private-Network": "true",
             "Cache-Control": "no-store",
             "Vary": "Origin",
         }
-        if request.method == "OPTIONS":
-            if request.headers.get("Access-Control-Request-Method") != "POST" or {
-                value.strip().lower()
-                for value in request.headers.get("Access-Control-Request-Headers", "").split(",")
-                if value.strip()
-            } - {"content-type"}:
-                raise web.HTTPForbidden()
-            return web.Response(status=204, headers=cors)
-        if request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType()
-        body = await _body(request)
+
+    def preflight(self, request: web.Request) -> web.Response:
+        if request.headers.get("Access-Control-Request-Method") != "POST" or {
+            value.strip().lower()
+            for value in request.headers.get("Access-Control-Request-Headers", "").split(",")
+            if value.strip()
+        } - {"content-type"}:
+            raise EndpointError(403, "forbidden", "Unsupported proof preflight.")
+        return web.Response(status=204, headers=self._cors(request))
+
+    async def prove(self, request: web.Request, body: ProofBody) -> web.Response:
         self._prune()
-        token = body.get("challenge")
+        token = body.challenge.value
         challenge = self.pending.get(token) if isinstance(token, str) else None
-        if challenge is None or challenge.origin != origin or challenge.proof is not None:
-            raise web.HTTPForbidden()
+        if (
+            challenge is None
+            or challenge.origin != request.headers["Origin"]
+            or challenge.proof is not None
+        ):
+            raise EndpointError(403, "forbidden", "The upload challenge is unavailable.")
         challenge.proof = secrets.token_urlsafe(32)
-        return web.json_response({"proof": challenge.proof}, headers=cors)
+        return web.json_response({"proof": challenge.proof}, headers=self._cors(request))
 
     async def redeem(self, request: web.Request) -> web.Response:
         self._prune()
@@ -209,13 +230,15 @@ class LocalUploads:
             handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
         ) -> web.StreamResponse:
             if slots.locked():
-                raise web.HTTPTooManyRequests()
+                return EndpointError(429, "too-many-requests", "Proof capacity is busy.").response()
             async with slots:
                 return await handler(request)
 
         private = web.Application(client_max_size=4096, middlewares=[bounded])
-        private.router.add_post("/prove", self.prove)
-        private.router.add_options("/prove", self.prove)
+        private[LOCAL_UPLOADS_KEY] = self
+        from .routes.local_uploads import proof_routes
+
+        install_routes(private, proof_routes, guard=self.proof_guard)
         runner = web.AppRunner(private, access_log=None)
         await runner.setup()
         try:

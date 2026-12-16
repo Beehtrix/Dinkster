@@ -8,7 +8,7 @@ import mmap
 import sqlite3
 from collections.abc import Sequence
 from contextlib import ExitStack, closing
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import web
 from dinkster_assets import (
@@ -42,6 +42,7 @@ from dinkster_schema.reporting import (
     capture_image_documents,
     publish_image_document,
 )
+from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_values import IMAGE_DOCUMENT_DECODE_RESERVATION_LIMIT_BYTES
 from PIL import Image
 
@@ -54,6 +55,9 @@ from .library import (
     run_media_publication,
     run_owned_thread,
 )
+
+if TYPE_CHECKING:
+    from .routes.assets import ImageScopeQuery
 
 MEDIA_TYPE = IMAGE_DOCUMENT_MEDIA_TYPE
 _MAX_DOCUMENT_BYTES = MAX_DOCUMENT_BYTES
@@ -284,35 +288,49 @@ def _verify_raster_decode(handle: Any, facts: RasterImageFacts) -> None:
         raise DependencyMismatch("held resource pixel payload does not decode") from error
 
 
-async def handle_image_document(request: web.Request) -> web.Response:
-    scope = _valid_scope(request)
-    if scope is None:
-        return _error(
-            400, "invalid_scope", "exactly one non-empty whitespace-free scope is required"
-        )
+async def handle_image_document(
+    request: web.Request, query: ImageScopeQuery, body: StreamBody
+) -> web.Response:
+    scope = query.scope
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
-        return _error(403, "scope_forbidden", "scope does not grant assets:write")
+        raise EndpointError(
+            403, "asset-image-document-scope-forbidden", "scope does not grant assets:write"
+        )
     if request.headers.get("Content-Type", "").strip().lower() != MEDIA_TYPE:
-        return _error(415, "unsupported_content_type", f"Content-Type must be {MEDIA_TYPE}")
+        raise EndpointError(
+            415,
+            "asset-image-document-unsupported-content-type",
+            f"Content-Type must be {MEDIA_TYPE}",
+        )
     library = request.app[LIBRARY_KEY]
-    if request.content_length is not None and request.content_length > _MAX_DOCUMENT_BYTES:
-        return _error(413, "too_large", "image document exceeds 16 MiB")
+    if body.length is not None and body.length > _MAX_DOCUMENT_BYTES:
+        raise EndpointError(413, "asset-image-document-too-large", "image document exceeds 16 MiB")
     received = bytearray()
     try:
-        async for chunk in request.content.iter_chunked(65536):
+        async for chunk in body.content.iter_chunked(65536):
             received.extend(chunk)
             if len(received) > _MAX_DOCUMENT_BYTES:
-                return _error(413, "too_large", "image document exceeds 16 MiB")
-    except (ConnectionError, OSError, web.RequestPayloadError):
-        return _error(400, "interrupted", "image document upload was interrupted")
+                raise EndpointError(
+                    413, "asset-image-document-too-large", "image document exceeds 16 MiB"
+                )
+    except (ConnectionError, OSError, web.RequestPayloadError) as error:
+        raise EndpointError(
+            400, "asset-image-document-interrupted", "image document upload was interrupted"
+        ) from error
     data = bytes(received)
     digest = await asyncio.to_thread(digest_bytes, data)
     declared = request.headers.get(DIGEST_HEADER)
     if declared is not None and not is_digest(declared):
-        return _error(400, "invalid_digest", "X-Dinkster-Digest is not canonical")
+        raise EndpointError(
+            400, "asset-image-document-invalid-digest", "X-Dinkster-Digest is not canonical"
+        )
     if declared is not None and declared != digest:
-        return _error(409, "digest_mismatch", "X-Dinkster-Digest does not match the document bytes")
+        raise EndpointError(
+            409,
+            "asset-image-document-digest-mismatch",
+            "X-Dinkster-Digest does not match the document bytes",
+        )
     try:
         parsed = await asyncio.to_thread(decode_document, data)
         dependencies = list(parsed.dependencies)
@@ -331,21 +349,35 @@ async def handle_image_document(request: web.Request) -> web.Response:
 
         created, manifest_created = await run_media_publication(library, publish)
     except MissingDependency:
-        return _error(409, "dependency_missing", "an image document resource is not held")
+        raise EndpointError(
+            409, "asset-image-document-dependency-missing", "an image document resource is not held"
+        ) from None
     except DependencyMismatch:
-        return _error(
+        raise EndpointError(
             409,
-            "dependency_mismatch",
+            "asset-image-document-dependency-mismatch",
             "an image document resource descriptor does not match held bytes",
-        )
+        ) from None
     except VerificationBusy:
-        return _error(429, "verification_busy", "raster verification capacity is busy")
+        raise EndpointError(
+            429, "asset-image-document-verification-busy", "raster verification capacity is busy"
+        ) from None
     except InvalidDocument:
-        return _error(400, "invalid_document", "image document or dependency manifest is invalid")
+        raise EndpointError(
+            400,
+            "asset-image-document-invalid-document",
+            "image document or dependency manifest is invalid",
+        ) from None
     except AssetIntegrityError:
-        return _error(409, "resource_integrity", "a held resource failed digest verification")
+        raise EndpointError(
+            409,
+            "asset-image-document-resource-integrity",
+            "a held resource failed digest verification",
+        ) from None
     except (AssetError, OSError, sqlite3.Error):
-        return _error(503, "storage_unavailable", "image document storage is unavailable")
+        raise EndpointError(
+            503, "asset-image-document-storage-unavailable", "image document storage is unavailable"
+        ) from None
     return web.json_response(
         {
             "digest": digest,

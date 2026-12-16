@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from dinkster_store.http_endpoints import (
     DEFAULT_BODY_LIMIT,
     BodyLimit,
     Routes,
+    StreamBody,
     catalog,
     install_routes,
 )
@@ -91,6 +94,42 @@ def test_operator_authority_precedes_decoding_without_restricting_contextual_rea
             response = await client.get("/visible", headers={"Authorization": "Bearer reader"})
             assert response.status == 200
             assert await response.json() == {"visible": True}
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_streaming_body_reaches_consumer_before_sender_finishes(chunked: bool) -> None:
+    async def scenario() -> None:
+        routes = Routes("ingest")
+        first_chunk = asyncio.Event()
+        payload = b"\x00not JSON\xff" * 120001
+
+        @routes.post("/ingest", audience={"operator"}, capability=None, body=StreamBody)
+        async def ingest(request: web.Request, *, body: StreamBody) -> web.Response:
+            received = bytearray()
+            async for chunk in body.content.iter_chunked(65536):
+                received.extend(chunk)
+                first_chunk.set()
+            assert bytes(received) == payload
+            return web.json_response({"bytes": len(received), "length": body.length})
+
+        async def send() -> AsyncIterator[bytes]:
+            yield payload[:65536]
+            # Eager buffering would deadlock here instead of reaching the consumer.
+            await first_chunk.wait()
+            yield payload[65536:]
+
+        app = web.Application(client_max_size=32)
+        install_routes(app, routes)
+        async with TestClient(TestServer(app)) as client:
+            async with asyncio.timeout(10):
+                response = await client.post("/ingest", data=send() if chunked else payload)
+                assert response.status == 200
+                assert await response.json() == {
+                    "bytes": len(payload),
+                    "length": None if chunked else len(payload),
+                }
 
     run_scenario(scenario())
 

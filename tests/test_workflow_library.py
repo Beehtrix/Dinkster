@@ -242,6 +242,45 @@ def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
                         json={"challenge": challenge["challenge"]},
                     )
                     assert denied.status == 403
+                    assert (await denied.json())["error"] == "forbidden"
+                proof_url = f"http://127.0.0.1:{challenge['port']}/prove"
+                preflight = await direct.options(
+                    proof_url,
+                    headers={
+                        "Origin": origin,
+                        "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "Content-Type",
+                    },
+                )
+                assert preflight.status == 204
+                assert await preflight.read() == b""
+                assert preflight.headers["Access-Control-Allow-Origin"] == origin
+                assert preflight.headers["Access-Control-Allow-Private-Network"] == "true"
+                for data, headers, status, code in (
+                    (b"not JSON", {"Origin": "null"}, 403, "forbidden"),
+                    (b"{}", {"Origin": origin}, 415, "unsupported-media-type"),
+                    (
+                        b"not JSON",
+                        {"Origin": origin, "Content-Type": "application/json"},
+                        400,
+                        "invalid-request",
+                    ),
+                    (
+                        b'{"challenge":false}',
+                        {"Origin": origin, "Content-Type": "application/json"},
+                        403,
+                        "forbidden",
+                    ),
+                    (
+                        b" " * 4097,
+                        {"Origin": origin, "Content-Type": "application/json"},
+                        413,
+                        "request-entity-too-large",
+                    ),
+                ):
+                    refusal = await direct.post(proof_url, data=data, headers=headers)
+                    assert refusal.status == status
+                    assert (await refusal.json())["error"] == code
                 response = await direct.post(
                     f"http://127.0.0.1:{challenge['port']}/prove",
                     headers={"Origin": origin},

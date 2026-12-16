@@ -3,6 +3,23 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "assets",
+      "name": "uploadImageDocument",
+      "method": "POST",
+      "path": "/api/assets/image-document",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
       "area": "catalog",
       "name": "choices",
       "method": "GET",
@@ -1428,6 +1445,38 @@
       "otherListeners": [
         "supervisor"
       ]
+    },
+    {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "preflight",
+      "method": "OPTIONS",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "prove",
+      "method": "POST",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
     },
     {
       "listener": "engine",

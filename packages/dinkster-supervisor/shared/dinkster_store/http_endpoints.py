@@ -36,6 +36,12 @@ Decoding rules, shared by path, query, and body:
   as ``bodyLimit`` on every route that takes a body. Named policies also
   record ``bodyLimitPolicy``; ``set_body_limits`` overrides their
   effective bytes without changing the catalog's default.
+- ``StreamBody`` passes the incoming byte stream directly, without buffering,
+  cloning the request, or applying JSON limits. Its consumer retains its byte,
+  time, and concurrency policies. The catalog states ``bodyFormat: stream``
+  and ``bodyLimit: null``; a JSON body policy cannot be attached to a stream.
+- ``Routes.options`` declares a preflight on its actual listener, with the
+  same decoding, guard, and error rules as other methods.
 - A WebSocket route that a browser opens with a single-use ticket in its
   ``ticket`` query declares ``socket_ticket=True``; the catalog records it as
   ``socketTicket``, and only those routes redeem a ticket.
@@ -77,7 +83,7 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from http import HTTPStatus
 from typing import Any, Literal, cast, get_args, get_origin
 
-from aiohttp import web
+from aiohttp import StreamReader, web
 from aiohttp.web_urldispatcher import ResourceRoute
 from multidict import MultiMapping
 
@@ -90,11 +96,14 @@ redirect. A route can serve several audiences. Only routes containing
 ``frontend`` need a frontend client method; the cross-repository check
 enforces that."""
 
-Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
-Listener = Literal["engine", "supervisor"]
+Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+Listener = Literal["engine", "supervisor", "local-upload"]
 """The process that answers a route at the address a client holds: the
 engine, or the supervisor in front of it (Home, a plain supervisor, a station,
-or an ingress), which answers ``/supervisor/*`` and its own routes itself."""
+or an ingress), which answers ``/supervisor/*`` and its own routes itself.
+``local-upload`` is the private, direct loopback proof listener, never an
+engine or supervisor proxy path. Listener identity names a transport role,
+not the process hosting it."""
 Handler = Callable[..., Awaitable[web.StreamResponse]]
 RouteGuard = Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]
 
@@ -111,6 +120,19 @@ class JsonBody:
     """
 
     value: object
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamBody:
+    """The incoming byte stream, without JSON decoding, buffering, or cloning.
+
+    The domain consumer enforces its byte, idle-time, and concurrency limits;
+    the seam's JSON body limit does not apply. ``length`` is None for chunked
+    requests, whose size must be checked while reading.
+    """
+
+    content: StreamReader
+    length: int | None
 
 
 class EndpointError(Exception):
@@ -195,7 +217,8 @@ class Endpoint:
             "operator": self.operator,
             "socketTicket": self.socket_ticket,
             "personOnly": self.person_only,
-            "bodyLimit": None if self.body is None else self.body_limit.size,
+            "bodyLimit": None if self.body in (None, StreamBody) else self.body_limit.size,
+            **({"bodyFormat": "stream"} if self.body is StreamBody else {}),
             **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
         }
 
@@ -254,6 +277,8 @@ class Routes:
                 raise TypeError(f"{method} {path}: {method} routes take no body")
             if body_limit is not DEFAULT_BODY_LIMIT and body is None:
                 raise TypeError(f"{method} {path}: body_limit needs a body model")
+            if body is StreamBody and (body_optional or body_limit is not DEFAULT_BODY_LIMIT):
+                raise TypeError(f"{method} {path}: a streaming consumer owns its body policy")
             if socket_ticket and method != "GET":
                 raise TypeError(f"{method} {path}: only a GET WebSocket route takes a ticket")
             for model in (params, query, body):
@@ -263,8 +288,8 @@ class Routes:
                         field.metadata.get("query_extra") for field in _fields(model)
                     ):
                         raise TypeError("query_extra fields are only supported in query models")
-            if params is JsonBody or query is JsonBody:
-                raise TypeError("JsonBody is only supported for request bodies")
+            if params in (JsonBody, StreamBody) or query in (JsonBody, StreamBody):
+                raise TypeError("JsonBody and StreamBody are only supported for request bodies")
             endpoint = Endpoint(
                 area=self.area,
                 name=handler.__name__,
@@ -305,6 +330,9 @@ class Routes:
 
     def delete(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
         return self.route("DELETE", path, **kwargs)
+
+    def options(self, path: str, **kwargs: Any) -> Callable[[Handler], Handler]:
+        return self.route("OPTIONS", path, **kwargs)
 
 
 ENDPOINTS_KEY: web.AppKey[dict[tuple[str, str], Endpoint]] = web.AppKey("dinkster_endpoints")
@@ -413,7 +441,7 @@ def _dispatch(
 ) -> Callable[[web.Request], Awaitable[web.StreamResponse]]:
     async def dispatch(request: web.Request) -> web.StreamResponse:
         try:
-            if endpoint.body is not None:
+            if endpoint.body not in (None, StreamBody):
                 size = request.app.get(BODY_LIMITS_KEY, dict[str, int]()).get(
                     endpoint.body_limit.name, endpoint.body_limit.size
                 )
@@ -437,7 +465,9 @@ def _dispatch(
                 )
             elif endpoint.strict and request.query:
                 raise invalid_request("query fields are not accepted")
-            if endpoint.body is not None:
+            if endpoint.body is StreamBody:
+                arguments["body"] = StreamBody(request.content, request.content_length)
+            elif endpoint.body is not None:
                 raw = (
                     dict[str, object]()
                     if endpoint.body_optional and not request.can_read_body
@@ -525,7 +555,7 @@ def _wire(name: str) -> str:
 def _fields(model: type) -> tuple[dataclasses.Field[Any], ...]:
     if not dataclasses.is_dataclass(model):
         raise TypeError(f"{model!r} must be a dataclass")
-    if model is JsonBody:
+    if model in (JsonBody, StreamBody):
         return dataclasses.fields(model)
     hints = typing.get_type_hints(model)
     for field in dataclasses.fields(model):

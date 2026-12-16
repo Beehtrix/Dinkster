@@ -2421,7 +2421,8 @@ def add_library_routes(
         maintain_cleanup_policy,
         recover_produced_publications,
     )
-    from .image_document import handle_dependencies, handle_image_document, handle_render
+    from .image_document import handle_dependencies, handle_render
+    from .routes.assets import routes as asset_routes
     from .routes.storage_cleanup import routes as storage_cleanup_routes
 
     async def cleanup_policy(app: web.Application) -> AsyncIterator[None]:
@@ -2454,7 +2455,7 @@ def add_library_routes(
     app.router.add_post("/api/assets/transfers", handle_transfer_upload)
     app.router.add_post("/api/assets/media", handle_media_upload)
     app.router.add_post("/api/assets/latent", handle_latent_upload)
-    app.router.add_post("/api/assets/image-document", handle_image_document)
+    install_routes(app, asset_routes)
     app.router.add_get("/api/assets/upload-limits", handle_upload_limits)
     app.router.add_get("/api/assets/catalog", handle_asset_catalog)
     app.router.add_get("/api/assets/availability", handle_asset_availability)
