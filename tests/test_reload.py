@@ -850,11 +850,11 @@ def test_reload_endpoint_failure_is_409_and_surface_intact(tmp_path: Path) -> No
             assert response.status == 409
             payload = await response.json()
             assert payload["error"] == "reload-failed"
-            assert "outside the pack" in payload["detail"]
+            assert "outside the pack" in payload["message"]
             # Failure bodies carry the traceback (redacted); absolute
             # filesystem paths never reach the wire.
             assert "traceback" in payload
-            assert str(tmp_path) not in payload["detail"]
+            assert str(tmp_path) not in payload["message"]
             assert str(tmp_path) not in payload["traceback"]
 
             data = await (await client.get("/api/nodes")).json()

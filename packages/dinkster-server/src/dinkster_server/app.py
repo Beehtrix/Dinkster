@@ -267,7 +267,7 @@ from dinkster_graph import (
     resolve_hierarchical_placement,
 )
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
-from dinkster_library import LibraryClient, LibraryError
+from dinkster_library import LibraryClient
 from dinkster_memory import (
     AcceleratorMemoryPolicy,
     Lease,
@@ -2850,68 +2850,6 @@ async def handle_pack_static(request: web.Request) -> web.Response:
     )
 
 
-def _pack_settings_info(request: web.Request) -> tuple[str, PackInfo, PackSettingsSchema]:
-    pack_id = request.match_info["pack_id"]
-    info = request.app[STATE_KEY].packs.get(pack_id)
-    if info is None or info.settings_schema is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack settings"}),
-            content_type="application/json",
-        )
-    return pack_id, info, info.settings_schema
-
-
-def _pack_settings_wire(
-    pack_id: str, info: PackInfo, schema: PackSettingsSchema, values: Mapping[str, object]
-) -> dict[str, object]:
-    return {
-        "packId": pack_id,
-        "displayName": info.display_name,
-        "schema": schema.to_wire(),
-        "values": dict(values),
-    }
-
-
-async def handle_pack_settings_get(request: web.Request) -> web.Response:
-    pack_id, info, schema = _pack_settings_info(request)
-    try:
-        values = await asyncio.to_thread(request.app[PACK_SETTINGS_KEY].read, pack_id, schema)
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(library_error_body(exc), status=503)
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-    return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
-
-
-async def handle_pack_settings_put(request: web.Request) -> web.Response:
-    pack_id, info, schema = _pack_settings_info(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, Mapping):
-            raise ValueError("pack settings must be a JSON object")
-        values = await asyncio.to_thread(
-            request.app[PACK_SETTINGS_KEY].write,
-            pack_id,
-            schema,
-            cast(Mapping[str, object], body),
-        )
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(
-            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
-        )
-    except (json.JSONDecodeError, ValueError) as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-    except OSError as exc:
-        return web.json_response(
-            {"error": f"pack settings could not be persisted: {exc}"}, status=500
-        )
-    return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
-
-
 async def handle_pack_blueprint(request: web.Request) -> web.Response:
     """Blueprint document bytes for one packs-table descriptor. Copies the
     icon endpoint's contract verbatim: the descriptor's presence in
@@ -5092,6 +5030,7 @@ def create_app(
     from .routes import execution as execution_routes
     from .routes import health as health_routes
     from .routes import memory as memory_routes
+    from .routes import packs as pack_routes
     from .routes import training as training_routes
 
     app = web.Application(client_max_size=DEFAULT_BODY_LIMIT.size)
@@ -5181,8 +5120,7 @@ def create_app(
     app.router.add_get("/api/diagnostics", handle_diagnostics)
     app.router.add_get("/api/packs/{pack_id}/icon", handle_pack_icon)
     app.router.add_get("/packs/{pack_id}/static/{path:.*}", handle_pack_static)
-    app.router.add_get("/api/packs/{pack_id}/settings", handle_pack_settings_get)
-    app.router.add_put("/api/packs/{pack_id}/settings", handle_pack_settings_put)
+    install_routes(app, pack_routes.routes)
     app.router.add_get("/api/packs/{pack_id}/blueprints/{blueprint_id}", handle_pack_blueprint)
     if state.settings.features["templates"]["enabled"]:
         install_routes(app, catalog_routes.template_routes)

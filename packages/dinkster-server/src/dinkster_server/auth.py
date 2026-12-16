@@ -1094,8 +1094,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "jobs:submit"
     if path == "/api/environment":
         return "assets:read"
-    if path.startswith("/api/install/activation"):
-        return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
         return "settings:write"
     if path == "/api/assets/guess":

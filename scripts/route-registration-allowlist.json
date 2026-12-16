@@ -1,18 +1,15 @@
 {
   "files": {
     "packages/dinkster-server/src/dinkster_server/_federated_asset_catalog.py": 2,
-    "packages/dinkster-server/src/dinkster_server/app.py": 18,
+    "packages/dinkster-server/src/dinkster_server/app.py": 16,
     "packages/dinkster-server/src/dinkster_server/library.py": 24,
     "packages/dinkster-server/src/dinkster_server/local_uploads.py": 2,
     "packages/dinkster-server/src/dinkster_server/lookups.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_functions.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3,
-    "src/dinkster/activation.py": 2,
     "src/dinkster/frontend.py": 4,
     "src/dinkster/generation_api.py": 9,
     "src/dinkster/guess_api.py": 1,
-    "src/dinkster/pack_install_api.py": 5,
-    "src/dinkster/reload_api.py": 2,
     "src/dinkster/resolver_api.py": 4,
     "src/dinkster/serve.py": 1
   }

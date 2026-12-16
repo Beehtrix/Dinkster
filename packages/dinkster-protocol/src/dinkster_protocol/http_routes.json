@@ -2350,6 +2350,174 @@
     },
     {
       "listener": "engine",
+      "area": "packs",
+      "name": "activate",
+      "method": "POST",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "activationPlan",
+      "method": "GET",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "apply",
+      "method": "POST",
+      "path": "/api/packs/install/apply",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationCancel",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/cancel",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationStatus",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/status",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "prepare",
+      "method": "POST",
+      "path": "/api/packs/install/prepare",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "reload",
+      "method": "POST",
+      "path": "/api/packs/{packId}/reload",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "remove",
+      "method": "DELETE",
+      "path": "/api/packs/{packId}",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "updateSettings",
+      "method": "PUT",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
       "area": "projectEnvironment",
       "name": "active",
       "method": "GET",

@@ -2114,6 +2114,10 @@ def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_pat
                     "/api/packs/example/settings", json={"enabled": False, "count": 4}
                 )
                 assert response.status == 409
+                refusal = await response.json()
+                assert refusal["error"] == "stale"
+                assert set(refusal) == {"error", "message"}
+                assert refusal["message"]
                 assert peer.call("settings.get", pack="example") == unchanged
                 assert peer.call("changes") == before
                 response = await client.get("/api/packs/example/settings")

@@ -16,6 +16,15 @@ from typing import cast
 
 from aiohttp import web
 from dinkster_server import PathRedactor, principal_for
+from dinkster_server.routes.packs import (
+    INSTALL_KEY,
+    ApplyBody,
+    InstallControls,
+    PreparationBody,
+    PrepareBody,
+    install_routes_group,
+)
+from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
 
 from .pack_preparation import PackPreparation, PreparationStopped
 from .registries import parse_registry_spec
@@ -31,9 +40,6 @@ def add_pack_install_routes(
     plan_pack_install = importlib.import_module(
         "dinkster_supervisor.environment_pack_install"
     ).plan_pack_install
-    environment_error = importlib.import_module(
-        "dinkster_supervisor.environment_state"
-    ).EnvironmentError
     observe_preparation = importlib.import_module(
         "dinkster_supervisor.environment_progress"
     ).observe_preparation
@@ -50,42 +56,18 @@ def add_pack_install_routes(
 
     app.on_cleanup.insert(0, drain_previews)
 
-    def failure(status: int, error: str, detail: str = "", **extra: object) -> web.Response:
-        return web.json_response(
-            redactor.redact_value({"error": error, "detail": detail, **extra}),
-            status=status,
-            headers={"Cache-Control": "no-store"},
-        )
-
-    async def body_for(request: web.Request, field: str) -> tuple[str, object]:
-        principal = principal_for(request)
+    async def loopback_guard(request: web.Request, decode: Handler) -> web.StreamResponse:
         peer = request.transport.get_extra_info("peername") if request.transport else None
         try:
             address = ipaddress.ip_address(peer[0]) if isinstance(peer, tuple) and peer else None
             loopback = address is not None and address.is_loopback
         except ValueError:
             loopback = False
-        if not loopback or not principal.is_operator:
-            raise web.HTTPForbidden(
-                text='{"error":"local-operator-required"}',
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
+        if not loopback:
+            raise EndpointError(
+                403, "local-operator-required", "Pack installation requires a loopback connection."
             )
-        try:
-            raw: object = await request.json()
-        except ValueError:
-            raise web.HTTPBadRequest(
-                text='{"error":"bad-request"}',
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-        if not isinstance(raw, dict) or set(raw) != {field}:
-            raise web.HTTPBadRequest(
-                text='{"error":"bad-request"}',
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            )
-        return principal.principal_id, raw[field]
+        return await decode(request)
 
     def commands_for(selections: list[str]) -> list[str]:
         output = (
@@ -144,39 +126,33 @@ def add_pack_install_routes(
             + ')"',
         ]
 
-    async def handle_plan(request: web.Request) -> web.Response:
-        owner, raw = await body_for(request, "packs")
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 64:
-            return failure(400, "bad-request", "packs must contain 1 to 64 exact selections")
+    async def handle_prepare(request: web.Request, body: PrepareBody) -> web.Response:
+        owner = principal_for(request).principal_id
         selections: list[str] = []
-        for item in cast("list[object]", raw):
-            if not isinstance(item, dict) or set(item) != {"pack", "version"}:
-                return failure(400, "bad-request", "each pack needs only pack and version")
-            pack, version = item["pack"], item["version"]
-            if not isinstance(pack, str) or not isinstance(version, str):
-                return failure(400, "bad-request", "pack and version must be strings")
+        for item in body.packs:
+            pack, version = item.pack, item.version
             if parse_registry_spec(f"{pack}@{version}") != (pack, version):
-                return failure(400, "bad-request", "pack must be canonical and version exact")
+                raise EndpointError(
+                    400, "invalid-request", "pack must be canonical and version exact"
+                )
             selections.append(f"{pack}@{version}")
         if len({selection.partition("@")[0] for selection in selections}) != len(selections):
-            return failure(400, "bad-request", "pack selections must be unique")
+            raise EndpointError(400, "invalid-request", "pack selections must be unique")
         if busy.locked():
-            return failure(409, "install-in-progress")
+            raise EndpointError(409, "install-in-progress", "Another pack preview is in progress.")
         now = time.monotonic()
         for key in tuple(pending):
             if pending[key][0] <= now:
                 del pending[key]
         if owner not in pending and len(pending) >= 64:
-            return failure(503, "too-many-plans")
+            raise EndpointError(503, "too-many-plans", "Too many pack previews are pending.")
 
-        preparation = PackPreparation(owner) if request.path.endswith("/prepare") else None
+        preparation = PackPreparation(owner)
 
         def preview() -> dict[str, object]:
             with tempfile.TemporaryDirectory(
                 prefix="dinkster-pack-preview-", dir=staging_root
             ) as directory:
-                if preparation is None:
-                    return plan_pack_install(project, tuple(selections), Path(directory) / "inputs")
                 with observe_preparation(preparation.progress):
                     return plan_pack_install(project, tuple(selections), Path(directory) / "inputs")
 
@@ -190,99 +166,74 @@ def add_pack_install_routes(
                 "commands": commands,
             }
 
-        if preparation is not None:
-            for key in tuple(preparations):
-                if preparations[key].snapshot()["state"] in {"failed", "cancelled"}:
-                    del preparations[key]
-            if owner not in preparations and len(preparations) >= 64:
-                return failure(503, "too-many-plans")
-            preparations[owner] = preparation
-            pending.pop(owner, None)
-            await busy.acquire()
+        for key in tuple(preparations):
+            if preparations[key].snapshot()["state"] in {"failed", "cancelled"}:
+                del preparations[key]
+        if owner not in preparations and len(preparations) >= 64:
+            raise EndpointError(503, "too-many-plans", "Too many pack previews are pending.")
+        preparations[owner] = preparation
+        pending.pop(owner, None)
+        await busy.acquire()
 
-            async def prepare() -> dict[str, object]:
-                worker = asyncio.create_task(asyncio.to_thread(preview))
-                try:
-                    while True:
-                        try:
-                            result = await asyncio.shield(worker)
-                            break
-                        except asyncio.CancelledError:
-                            preparation.cancel()
-                            if worker.cancelled():
-                                raise
-                    if preparation.snapshot()["state"] == "preparing":
-                        preparation.complete(reviewed(result))
-                except PreparationStopped:
-                    pass
-                except Exception:
-                    preparation.fail("plan-failed")
-                finally:
-                    if preparation.snapshot()["state"] != "ready":
-                        pending.pop(owner, None)
-                    busy.release()
-                return preparation.snapshot()
-
-            operation = asyncio.create_task(prepare())
-            operations.add(operation)
-            operation.add_done_callback(operations.discard)
-            return web.json_response(
-                preparation.snapshot(), status=202, headers={"Cache-Control": "no-store"}
-            )
-
-        async with busy:
-            operation = asyncio.create_task(asyncio.to_thread(preview))
-            operations.add(operation)
-            operation.add_done_callback(operations.discard)
+        async def prepare() -> dict[str, object]:
+            worker = asyncio.create_task(asyncio.to_thread(preview))
             try:
-                cancelled = False
                 while True:
                     try:
-                        result = await asyncio.shield(operation)
+                        result = await asyncio.shield(worker)
                         break
                     except asyncio.CancelledError:
-                        if operation.cancelled():
+                        preparation.cancel()
+                        if worker.cancelled():
                             raise
-                        cancelled = True
-                if cancelled:
-                    raise asyncio.CancelledError
-            except (environment_error, OSError, ValueError) as exc:
-                return failure(422, "plan-failed", str(exc))
+                if preparation.snapshot()["state"] == "preparing":
+                    preparation.complete(reviewed(result))
+            except PreparationStopped:
+                pass
+            except Exception:
+                preparation.fail("plan-failed")
+            finally:
+                if preparation.snapshot()["state"] != "ready":
+                    pending.pop(owner, None)
+                busy.release()
+            return preparation.snapshot()
+
+        operation = asyncio.create_task(prepare())
+        operations.add(operation)
+        operation.add_done_callback(operations.discard)
         return web.json_response(
-            reviewed(result),
-            headers={"Cache-Control": "no-store"},
+            preparation.snapshot(), status=202, headers={"Cache-Control": "no-store"}
         )
 
-    async def handle_preparation(request: web.Request) -> web.Response:
-        owner, identity = await body_for(request, "preparation")
+    async def handle_preparation(
+        request: web.Request, body: PreparationBody, *, cancel: bool = False
+    ) -> web.Response:
+        owner = principal_for(request).principal_id
         preparation = preparations.get(owner)
-        if not isinstance(identity, str) or preparation is None or preparation.identity != identity:
-            return failure(404, "preparation-not-found")
-        if request.path.endswith("/cancel"):
+        if preparation is None or preparation.identity != body.preparation:
+            raise EndpointError(404, "preparation-not-found", "No such pack preparation.")
+        if cancel:
             preparation.cancel()
         snapshot = preparation.snapshot()
         if snapshot["state"] in {"cancelled", "failed"}:
             pending.pop(owner, None)
         return web.json_response(snapshot, headers={"Cache-Control": "no-store"})
 
-    async def handle_apply(request: web.Request) -> web.Response:
-        owner, confirmation = await body_for(request, "confirmation")
-        if not isinstance(confirmation, str) or not confirmation.isascii():
-            return failure(400, "bad-request", "confirmation must be an ASCII string")
+    async def handle_cancel(request: web.Request, body: PreparationBody) -> web.Response:
+        return await handle_preparation(request, body, cancel=True)
+
+    async def handle_apply(request: web.Request, body: ApplyBody) -> web.Response:
+        owner = principal_for(request).principal_id
         stored = pending.get(owner)
         # Commands must retain exact paths, not the diagnostic redactor's labels.
-        return web.json_response(
-            {
-                "error": "registry.managed-generation-required",
-                "detail": "Run packs-plan, review it, then run packs-apply in the terminal.",
-                "commands": stored[1] if stored is not None else [],
-            },
-            status=409,
-            headers={"Cache-Control": "no-store"},
+        raise EndpointError(
+            409,
+            "managed-generation-required",
+            "Run packs-plan, review it, then run packs-apply in the terminal.",
+            commands=stored[1] if stored is not None else [],
         )
 
-    app.router.add_post("/api/packs/install/plan", handle_plan)
-    app.router.add_post("/api/packs/install/prepare", handle_plan)
-    app.router.add_post("/api/packs/install/preparation/status", handle_preparation)
-    app.router.add_post("/api/packs/install/preparation/cancel", handle_preparation)
-    app.router.add_post("/api/packs/install/apply", handle_apply)
+    app[INSTALL_KEY] = InstallControls(
+        handle_prepare, handle_preparation, handle_cancel, handle_apply
+    )
+    install_routes(app, install_routes_group, guard=loopback_guard)
