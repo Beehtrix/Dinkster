@@ -840,7 +840,7 @@ def test_expansion_can_reference_an_existing_region_output() -> None:
             cache=MemoryLRUCache(),
         )
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph({"body": GraphNode("expansion.child", {"value": Link("$region", "value")})}),
             ports={"value": TypeExpr.concrete("INT")},
             inputs={"value": [5, 11]},
@@ -1001,7 +1001,7 @@ def test_expansion_preserves_enclosing_region_ports() -> None:
         graph = Graph(
             {
                 "region": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=body,
                     ports={"value": TypeExpr.concrete("INT")},
                     inputs={"value": [4, 9]},

@@ -1,23 +1,16 @@
 # Loop regions
 
-Dinkster uses one typed region primitive with four execution profiles:
-
-- **Map** runs one independent body occurrence per element binding. Occurrences
-  may execute concurrently, while gathered outputs retain binding order.
-- **Fold** runs sequentially. It may pass each state output into its matching
-  state input; gathering the same body output exposes the intermediate states
-  as a scan. A fold without state ports is an ordered loop.
-- **While** runs sequentially until its boolean continuation is false. Express
-  "until condition" by continuing while the condition is false. Every while
-  region has a positive maximum iteration count and fails loudly at the cap.
-- **Repeat** runs for the length of its each-item lists or an ordinary INT
-  input named by `countPort`, never both. A count may arrive from an executing
-  node. Zero gives no rounds; negative and noninteger counts are refused.
-  Optional `untilSource` is checked after each round: true stops, absence
-  means not yet. With Until, a count must be positive and is the only limit.
-  Exhausting it succeeds with `stoppedAtLimit: true`; exhausting a list is
-  an ordinary end. Repeat has no separate `maxIterations`. Rounds run in
-  order with state or Until, otherwise independently.
+Dinkster uses one typed region primitive, **Repeat**. It runs for the length
+of its each-item lists or an ordinary INT input named by `countPort`, never
+both. A count may arrive from an executing node. Zero gives no rounds; negative
+and noninteger counts are refused. State ports pass each state output into its
+matching state input on the next round; gathering the same body output exposes
+the intermediate states as a scan. Optional `untilSource` is checked after each
+round: true stops, absence means not yet. With Until, a count must be positive
+and is the only limit. Exhausting it succeeds with `stoppedAtLimit: true`;
+exhausting a list is an ordinary end. Rounds run in order with state or Until;
+otherwise they run independently, and gathered outputs keep round order.
+Any other region kind is refused as an unknown kind.
 
 Element bindings are zip, cross product, or broadcast. Region outputs are
 gather, compact, flatten, last, or state. Gather retains absent values, compact
@@ -40,7 +33,7 @@ heterogeneous or list-shaped; only an explicitly declared `flatten` output
 concatenates `list<T>` values.
 
 A region is itself the declared loop boundary in the graph contract. Its body,
-typed ports, element and state roles, output modes, and while continuation are
+typed ports, element and state roles, output modes, count and Until are
 serialized inside the region entry and validated structurally. Boundaries are
 not inferred from node names, implementation classes, or matching ports.
 
@@ -73,8 +66,3 @@ offset 1, paths (0), (1), (2), (3) give 9, 17, 9, 5. Run `automaticValues`
 records carry `source: round-seed`, runtime node/input IDs, `roundNumbers`
 and the actual seed, including finished rounds of a later failed run. Integers
 outside the JSON-safe range use the ordinary `{"$int":"decimal"}` encoding.
-
-The foundation pack ships executable CPU templates for image map, ordered
-gather to an image batch, fold with scan, while/until, and per-item image
-spawn. They are listed by `/api/templates` and load as ordinary editable
-workflow documents.

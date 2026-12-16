@@ -149,8 +149,6 @@ def _nodes(
         path = f"{prefix}{node_id}"
         if isinstance(node, RegionNode):
             sources = [output.source for output in node.outputs.values()]
-            if node.continue_source is not None:
-                sources.append(node.continue_source)
             if node.until_source is not None:
                 sources.append(node.until_source)
             body_targets = sorted(

@@ -265,8 +265,8 @@ nothing" from "never ran".
 ## H20. Collections are values; repetition is graph structure
 
 List cardinality lives in explicit `list<T>` envelopes (children are full
-envelopes, recursively); repetition lives in explicit region nodes (map/fold/
-while with declared zip/cross bindings, state chains, and gathers). The
+envelopes, recursively); repetition lives in explicit Repeat region nodes (with
+declared zip/cross bindings, state chains, and gathers). The
 executor never implicitly maps a node over a list, never zips, clamps,
 broadcasts, or unwraps mismatched cardinalities - a list-into-scalar edge is a
 validation diagnostic, not a calling convention. ComfyUI's INPUT_IS_LIST/

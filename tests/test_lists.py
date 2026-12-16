@@ -824,7 +824,7 @@ def test_engine_runs_independently_typed_tuple_nodes_and_caches() -> None:
         assert set(second.cached) == set(graph.nodes)
 
         folded = RegionNode(
-            kind="fold",
+            kind="repeat",
             ports={
                 "item": TypeExpr.concrete("INT"),
                 "carry": TypeExpr.tuple_of(TypeExpr.concrete("INT"), TypeExpr.concrete("STRING")),

@@ -421,7 +421,7 @@ class ListCounts:
 
     def _region_output(self, node_id: str, node: RegionNode, port: str) -> int | None:
         output = node.outputs.get(port)
-        if output is None or node.kind == "while" or not node.element_ports:
+        if output is None or not node.element_ports:
             return None
         lengths = [self.input(node_id, key) for key in node.element_ports]
         if any(length is None for length in lengths):
@@ -437,8 +437,6 @@ class ListCounts:
             iterations = max(counts)
             if iterations and 0 in counts:
                 return None
-        if node.max_iterations is not None and iterations > node.max_iterations:
-            return None
         if output.mode in ("gather", "compact", "flatten") and iterations == 0:
             return 0
         if (

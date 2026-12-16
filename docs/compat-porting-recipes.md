@@ -93,7 +93,7 @@ repeat-final-element broadcast.
 
 When an implicitly mapped ComfyUI node declares `OUTPUT_IS_LIST`, compat
 preserves ComfyUI's flattening behavior: each invocation returns a list and
-the map region concatenates those lists in invocation order into one typed
+the Repeat region concatenates those lists in invocation order into one typed
 list. Scalar outputs from the same mapped node are gathered normally. Pack
 and workflow authors do not need a flatten rewrite for this shape.
 
@@ -103,13 +103,13 @@ ComfyUI's `expand` result can create runtime graph structure. The port
 depends on what determines that structure:
 
 - Workflow-deterministic expansion, such as a fixed-count loop, ports to a
-  statically unrolled graph or an explicit map region.
-- Runtime-data-dependent expansion ports to native `while` or `fold`
-  regions when the algorithm can be expressed by their bounded state and
-  iteration contracts.
+  statically unrolled graph or an explicit Repeat region.
+- Runtime-data-dependent expansion ports to a native Repeat region with state
+  ports and an Until output when the algorithm can be expressed by its
+  bounded state and round contracts.
 
-The available region kinds are the `RegionKind` definition in
-`packages/dinkster-graph/src/dinkster_graph/model.py`: `map`, `fold`, and `while`.
+The only region kind is `repeat` (`RegionKind` in
+`packages/dinkster-graph/src/dinkster_graph/model.py`).
 Compat does not currently translate `expand` payloads, execute arbitrary
 runtime-generated subgraphs, or provide native plan compilation for all
 workflow-deterministic expansion. Such payloads continue to refuse loudly;
@@ -179,9 +179,9 @@ executions and auto-requeues the workflow until the loader is exhausted, so
 only one chunk of frames occupies RAM at a time. Dinkster expresses the same
 chunked processing with a region over frame windows; no requeue mechanism
 exists or is needed, because the region executes every window within one
-run. Use a `fold` region to match VHS's strictly sequential
-one-window-at-a-time residency; `map` dispatches windows concurrently, which
-trades peak memory for throughput.
+run. A Repeat region that carries state runs one window at a time, matching
+VHS's strictly sequential residency; without state it dispatches windows
+concurrently, which trades peak memory for throughput.
 
 - Window list: compute per-window `start_time` values as a `list<FLOAT>`
   (for example `dinkster.curve.sample` over `[0, duration]`, or list and math
@@ -195,8 +195,8 @@ trades peak memory for throughput.
   `start_time` plus a fixed `frame_load_cap` (and optional
   `select_every_nth`/`force_rate`). Each binding seeks the container and
   retains only its own window's frames, so each individual load stays under
-  the 512 MiB decoded-frames limit no matter how long the source is. Under
-  `map`, several windows may be decoded at once; under `fold`, windows are
+  the 512 MiB decoded-frames limit no matter how long the source is. Without
+  state, several windows may be decoded at once; with state, windows are
   decoded one at a time, like the VHS construct (the node cache may retain
   recent results until eviction).
 - Per-window processing and gather: the body processes its window and the

@@ -250,7 +250,7 @@ def test_inhibit_pending_region_produces_typed_absence() -> None:
         {
             "controller": GraphNode("control.region"),
             "region": RegionNode(
-                kind="map",
+                kind="repeat",
                 ports={"item": INT, "control": INT},
                 inputs={"item": [1, 2], "control": Link("controller", "value")},
                 element_ports=("item",),

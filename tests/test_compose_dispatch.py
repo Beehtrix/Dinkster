@@ -781,7 +781,7 @@ def register_types(registry):
                     {
                         **graph.nodes,
                         "m": RegionNode(
-                            kind="fold" if boundary == "state" else "map",
+                            kind="repeat",
                             body=body,
                             ports={
                                 "a": TypeExpr.concrete(resident_type),
@@ -811,7 +811,7 @@ def register_types(registry):
                     {
                         **{key: node for key, node in graph.nodes.items() if key not in ("a", "b")},
                         "sources": RegionNode(
-                            kind="map",
+                            kind="repeat",
                             body=Graph({key: graph.nodes[key] for key in ("a", "b")}),
                             ports={"step": TypeExpr.concrete("FLOAT")},
                             inputs={"step": [0.0]},

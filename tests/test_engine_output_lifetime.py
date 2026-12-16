@@ -274,21 +274,20 @@ def test_partial_producer_keeps_inputs_only_until_consumers_finish(demand) -> No
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("kind", ["map", "fold"])
-def test_regions_release_intermediates_but_keep_exports_and_state(kind) -> None:
+@pytest.mark.parametrize("state", [False, True])
+def test_regions_release_intermediates_but_keep_exports_and_state(state: bool) -> None:
     async def scenario() -> None:
         async def inspect(invocation) -> None:
             if invocation.node_id.endswith("/export"):
                 prefix = invocation.node_id.removesuffix("export")
                 assert worker.refs[prefix + "source"]() is None
-            if invocation.node_id == "region[2]/source" and kind == "fold":
+            if invocation.node_id == "region[2]/source" and state:
                 # The previous iteration's ports must not retain superseded state.
                 assert worker.refs["region[0]/export"]() is None
 
         engine, worker, _ = make_engine(inspect)
-        state = kind == "fold"
         region = RegionNode(
-            kind=kind,
+            kind="repeat",
             ports={"item": INT, **({"total": INT} if state else {})},
             inputs={"item": [1, 2, 3], **({"total": 0} if state else {})},
             element_ports=("item",),

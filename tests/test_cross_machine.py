@@ -55,7 +55,7 @@ from dinkster_workers.service import run_service
 
 def test_region_execution_target_wire_and_hierarchical_placement() -> None:
     inner = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph({"sampler": GraphNode("gpu.sample", {"x": Link(PORTS_NODE_ID, "x")})}),
         ports={"x": TypeExpr.concrete(CORE_INT)},
         inputs={"x": Link(PORTS_NODE_ID, "xs")},
@@ -69,7 +69,7 @@ def test_region_execution_target_wire_and_hierarchical_placement() -> None:
             {
                 "inner": inner,
                 "auto_child": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=Graph({"cpu_op": GraphNode("cpu.op", {})}),
                     ports={"v": TypeExpr.concrete(CORE_INT)},
                     inputs={"v": [1]},

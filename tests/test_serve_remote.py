@@ -862,7 +862,7 @@ def test_region_hint_is_recursive_and_residency_conflict_is_loud(tmp_path: Path)
                 engine = composer.composition.make_engine(events.append)
                 string = TypeExpr.concrete(CORE_STRING)
                 region = RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=Graph(
                         nodes={
                             "chat": GraphNode(

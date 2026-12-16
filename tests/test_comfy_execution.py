@@ -113,7 +113,7 @@ def test_mixed_lazy_results(cache_enabled: bool) -> None:
     async def scenario() -> None:
         weight = Link(PORTS_NODE_ID, "weight")
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 {
                     "black": GraphNode("dev.execution.value", {"value": 0}),
@@ -309,7 +309,7 @@ def test_admission_receives_plain_typed_literal_and_region_link_types() -> None:
         )
         assert result.outputs["check"]["value"].resolve() == 4.5
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             ports={"item": TypeExpr.concrete("FLOAT")},
             inputs={"item": [2.5, 3.5]},
             element_ports=("item",),
@@ -347,7 +347,7 @@ def test_admission_rejects_inside_region_before_any_producer() -> None:
             {
                 "source": GraphNode("dev.execution.admission_source", {"value": 5}),
                 "region": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     ports={"item": TypeExpr.concrete("INT")},
                     inputs={"item": [1]},
                     element_ports=("item",),

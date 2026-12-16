@@ -336,9 +336,7 @@ _REGION_FIELDS = frozenset(
         "elementPorts",
         "statePorts",
         "outputRoles",
-        "continueOutput",
         "binding",
-        "maxIterations",
         "cachePolicy",
         "executionTarget",
     }
@@ -498,9 +496,9 @@ def _region_problems(region: object) -> list[str]:
         return ["expected an object"]
     fields = cast("dict[str, object]", region)
     problems = [f"unknown region property {key!r}" for key in fields if key not in _REGION_FIELDS]
-    if fields.get("kind") not in ("map", "fold", "while", "repeat"):
-        problems.append("kind expects 'map'|'fold'|'while'|'repeat'")
-    for name in ("countPort", "untilOutput", "continueOutput"):
+    if fields.get("kind") != "repeat":
+        problems.append("kind expects 'repeat'")
+    for name in ("countPort", "untilOutput"):
         if name in fields and not _is_text(fields[name]):
             problems.append(f"{name} expects a non-empty string")
     for name in ("elementPorts", "statePorts"):
@@ -545,8 +543,6 @@ def _region_problems(region: object) -> list[str]:
                     )
     if "binding" in fields and fields["binding"] not in ("zip", "cross", "broadcast"):
         problems.append("binding expects 'zip', 'cross', or 'broadcast'")
-    if "maxIterations" in fields and not _is_safe_integer(fields["maxIterations"], 0):
-        problems.append("maxIterations expects a safe integer >= 0")
     if "cachePolicy" in fields and fields["cachePolicy"] not in ("reuse", "rerun"):
         problems.append("cachePolicy expects 'reuse' or 'rerun'")
     if "executionTarget" in fields and not _is_execution_target(fields["executionTarget"]):

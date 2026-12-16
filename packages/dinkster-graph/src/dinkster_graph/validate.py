@@ -1188,12 +1188,12 @@ def _validate_region(
     def shape_error(message: str, input_id: str | None = None, code: str = "region-shape") -> None:
         diags.append(Diagnostic("error", code, message, where, input_id))
 
-    if region.kind not in ("map", "fold", "while", "repeat"):
+    if region.kind != "repeat":
         diags.append(
             Diagnostic(
                 "error",
                 "unknown-region-kind",
-                f"unknown region kind {region.kind!r}; expected map, fold, while, or repeat",
+                f"unknown region kind {region.kind!r}; expected repeat",
                 where,
             )
         )
@@ -1264,63 +1264,27 @@ def _validate_region(
     for port in sorted(overlap):
         shape_error(f"port '{port}' cannot be both an element and a state port", port)
 
-    if region.kind == "map":
-        if not region.element_ports:
-            shape_error("map region requires at least one element port")
-        if region.state_ports:
-            shape_error("map region declares state ports; use a fold region")
-        if region.continue_source is not None:
-            shape_error("map region declares a continue source; use a while region")
-    elif region.kind == "fold":
-        if not region.element_ports:
-            shape_error("fold region requires at least one element port")
-        if region.continue_source is not None:
-            shape_error("fold region declares a continue source; use a while region")
-    elif region.kind == "while":
+    if not region.element_ports and region.count_port is None:
+        shape_error("Repeat needs a number of times or each-item lists.", code="limit-missing")
+    if region.count_port is not None:
+        port = region.count_port
+        if region.ports.get(port) != TypeExpr.concrete(CORE_INT):
+            shape_error("count port must be declared INT", port)
+        if port not in region.inputs:
+            shape_error("count port requires an input", port)
+        if port in (*region.element_ports, *region.state_ports):
+            shape_error("count port cannot be an element or state port", port)
         if region.element_ports:
-            shape_error(
-                "while region binds no element ports; feed data through state or broadcast ports"
-            )
-        if not region.state_ports:
-            shape_error("while region requires at least one state port")
-        if region.continue_source is None:
-            shape_error("while region requires a continue source")
-        if region.max_iterations is None:
-            shape_error("while region requires max_iterations (no infinite graphs)")
-        if region.binding in ("cross", "broadcast"):
-            shape_error(f"while region has no element bindings to {region.binding}")
-    elif region.kind == "repeat":
-        if not region.element_ports and region.count_port is None:
-            shape_error("Repeat needs a number of times or each-item lists.", code="limit-missing")
-        if region.continue_source is not None:
-            shape_error("repeat region uses until_source, not continue_source")
-        if region.max_iterations is not None:
-            shape_error("Repeat uses its number of times or list length, not a second limit.")
-        if region.count_port is not None:
-            port = region.count_port
-            if region.ports.get(port) != TypeExpr.concrete(CORE_INT):
-                shape_error("count port must be declared INT", port)
-            if port not in region.inputs:
-                shape_error("count port requires an input", port)
-            if port in (*region.element_ports, *region.state_ports):
-                shape_error("count port cannot be an element or state port", port)
-            if region.element_ports:
-                shape_error("repeat uses either a count or element lists, not both", port)
-            raw_count = region.inputs.get(port)
-            if not isinstance(raw_count, Link | AbsentInput):
-                count = literal_value(raw_count)
-                if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                    shape_error(
-                        "The number of times must be a nonnegative whole number.", port, "bad-count"
-                    )
-                elif count == 0 and region.until_source is not None:
-                    shape_error("Until needs a number of times of at least 1.", port, "bad-count")
-    if region.kind != "repeat" and (
-        region.count_port is not None or region.until_source is not None
-    ):
-        shape_error("count and until are only supported by repeat regions")
-    if region.max_iterations is not None and region.max_iterations < 1:
-        shape_error("max_iterations must be >= 1")
+            shape_error("repeat uses either a count or element lists, not both", port)
+        raw_count = region.inputs.get(port)
+        if not isinstance(raw_count, Link | AbsentInput):
+            count = literal_value(raw_count)
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                shape_error(
+                    "The number of times must be a nonnegative whole number.", port, "bad-count"
+                )
+            elif count == 0 and region.until_source is not None:
+                shape_error("Until needs a number of times of at least 1.", port, "bad-count")
 
     if region.binding == "zip":
         lengths = {
@@ -1449,15 +1413,14 @@ def _validate_region(
                     )
                 )
 
-    condition_source = region.until_source or region.continue_source
-    condition_name = "until" if region.until_source is not None else "continue"
+    condition_source = region.until_source
     if condition_source is not None:
         if not _body_output_exists(region, data, condition_source):
             diags.append(
                 Diagnostic(
                     "error",
                     "dangling-output",
-                    f"{condition_name} source references missing body output "
+                    f"until source references missing body output "
                     f"'{condition_source.node_id}/{condition_source.output_id}'",
                     where,
                 )
@@ -1475,7 +1438,7 @@ def _validate_region(
                             else "warning"
                         ),
                         "type-mismatch",
-                        f"{condition_name} source produces {cont_runtime}, expected BOOLEAN",
+                        f"until source produces {cont_runtime}, expected BOOLEAN",
                         where,
                     )
                 )
@@ -1508,8 +1471,6 @@ def _validate_region(
     if not find_cycle(region.body):
         targets = [output.source.node_id for output in region.outputs.values()]
         targets.extend(output_node_targets(region.body, level.schemas))
-        if region.continue_source is not None:
-            targets.append(region.continue_source.node_id)
         if region.until_source is not None:
             targets.append(region.until_source.node_id)
         _, loop_diags = validate_loops(region.body, targets)

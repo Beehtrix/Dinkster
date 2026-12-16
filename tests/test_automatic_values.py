@@ -956,7 +956,7 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                 ("flatten", GraphNode("unknown"), 91 if iterations else 0),
             ):
                 region = RegionNode(
-                    "map",
+                    "repeat",
                     Graph({"source": source}),
                     ports={"left": INT, "right": INT},
                     inputs={"left": left, "right": right},
@@ -983,7 +983,7 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
 
         for source_type, expected in (("counted", 3), ("counted", 0), ("unknown", 91)):
             inner = RegionNode(
-                "map",
+                "repeat",
                 Graph({"read": GraphNode("read", {"items": Link("$region", "items")})}),
                 ports={"value": INT, "items": items},
                 inputs={"value": [2], "items": Link("$region", "items")},
@@ -995,7 +995,7 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                         source_type, {"size": expected} if source_type == "counted" else {}
                     ),
                     "region": RegionNode(
-                        "map",
+                        "repeat",
                         Graph({"inner": inner}),
                         ports={"value": INT, "items": items},
                         inputs={"value": [2, 7], "items": Link("source", "out")},
@@ -1053,7 +1053,7 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
         for mode in ("gather", "compact", "flatten", "last"):
             for values in ([], [2, 7]):
                 region = RegionNode(
-                    "map",
+                    "repeat",
                     Graph(
                         {
                             "source": GraphNode(

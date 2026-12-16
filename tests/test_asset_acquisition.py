@@ -1332,7 +1332,7 @@ def test_preflight_scans_region_bodies(tmp_path: Path) -> None:
             graph = Graph(
                 nodes={
                     "r": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=body_graph,
                         ports={"xs": INT},
                         inputs={"xs": [1, 2]},

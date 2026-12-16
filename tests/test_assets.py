@@ -476,7 +476,7 @@ def test_missing_model_names_offer_template_leads_without_download_authority(
             "unknown": GraphNode("model/vae", {"file": "not-declared.safetensors"}),
         }
     )
-    graph = Graph({"region": RegionNode(kind="map", body=inner, ports={}, inputs={})})
+    graph = Graph({"region": RegionNode(kind="repeat", body=inner, ports={}, inputs={})})
     bound, missing = bind_model_names(graph, schemas, library)
     region = bound.nodes["region"]
     assert isinstance(region, RegionNode)

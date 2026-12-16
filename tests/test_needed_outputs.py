@@ -409,7 +409,7 @@ def test_caller_and_region_bindings_select_only_needed_outputs(dynamic: bool) ->
             "cheap": 17
         }
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph({"source": GraphNode("demand.components")}),
             ports={"item": TypeExpr.concrete(CORE_INT)},
             inputs={"item": [3, 5]},

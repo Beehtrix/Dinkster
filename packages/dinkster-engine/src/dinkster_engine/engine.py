@@ -3623,8 +3623,6 @@ class Engine:
             if needed_outputs is None or name in needed_outputs or output.mode == "state"
         }
         sources = [out.source for out in selected_outputs.values()]
-        if region.continue_source is not None:
-            sources.append(region.continue_source)
         if region.until_source is not None:
             sources.append(region.until_source)
         body_targets = sorted(
@@ -3690,14 +3688,6 @@ class Engine:
                 ]
             else:  # pragma: no cover - validation rejects this
                 raise region_error(f"unknown binding mode {region.binding!r}")
-            if (
-                region.until_source is None
-                and region.max_iterations is not None
-                and len(bindings) > region.max_iterations
-            ):
-                raise region_error(
-                    f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
-                )
             round_count = len(bindings)
         elif region.count_port is not None:
             count_value = inputs[region.count_port]
@@ -3726,11 +3716,7 @@ class Engine:
                 {
                     "kind": region.kind,
                     "binding": region.binding,
-                    "iterations": (
-                        None
-                        if region.kind == "while" or region.until_source is not None
-                        else round_count
-                    ),
+                    "iterations": None if region.until_source is not None else round_count,
                 },
             )
         )
@@ -3743,7 +3729,7 @@ class Engine:
         last_values: dict[str, Value] = {}
 
         transient_cache_nodes: frozenset[str] = frozenset()
-        if region.state_ports or region.kind == "while":
+        if region.state_ports:
             varying_ports = set(region.state_ports) | {REGION_INDEX_PORT_ID}
             varying: set[str] = set()
             changed = True
@@ -3848,9 +3834,7 @@ class Engine:
 
         iterations_done = 0
         stopped_at_limit = False
-        if region.kind == "map" or (
-            region.kind == "repeat" and not region.state_ports and region.until_source is None
-        ):
+        if not region.state_ports and region.until_source is None:
             # Independent iterations dispatch concurrently; admission lanes
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
@@ -3874,14 +3858,7 @@ class Engine:
                 collect(body_produced)
                 body_produced.clear()
             iterations_done = round_count
-        elif region.kind == "fold":
-            for index, binding in enumerate(bindings):
-                body_produced = await run_iteration(index, binding, state)
-                collect(body_produced)
-                advance_state(body_produced)
-                body_produced.clear()
-            iterations_done = len(bindings)
-        elif region.kind == "repeat":
+        else:
             for index in range(round_count):
                 body_produced = await run_iteration(
                     index, bindings[index] if region.element_ports else {}, state
@@ -3903,46 +3880,9 @@ class Engine:
                     body_produced.clear()
             else:
                 stopped_at_limit = region.until_source is not None and region.count_port is not None
-        elif region.kind == "while":
-            assert region.continue_source is not None
-            assert region.max_iterations is not None
-            while True:
-                body_produced = {}
-                cont_value = None
-                cont = None
-                try:
-                    body_produced = await run_iteration(iterations_done, {}, state)
-                    cont_value = source_value(body_produced, region.continue_source)
-                    if is_absent(cont_value):
-                        raise region_error("continue source produced no value (absent)")
-                    cont = cont_value.resolve()
-                    if not isinstance(cont, bool):
-                        raise region_error(
-                            f"continue source produced {type(cont).__name__}, expected a boolean"
-                        )
-                    collect(body_produced)
-                    advance_state(body_produced)
-                    iterations_done += 1
-                    if not cont:
-                        break
-                    if iterations_done >= region.max_iterations:
-                        raise region_error(
-                            f"reached max_iterations={region.max_iterations} with continue "
-                            "still true (infinite-loop guard)"
-                        )
-                except BaseException:
-                    gathered.clear()
-                    state.clear()
-                    raise
-                finally:
-                    body_produced.clear()
-                    cont_value = None
-                    cont = None
-        else:  # pragma: no cover - validation rejects this
-            raise region_error(f"unknown region kind {region.kind!r}")
 
-        # Repeat gather keeps absent round positions; compact omits them.
-        # Other profiles and flatten keep whole-collection absence.
+        # Gather keeps absent round positions; compact omits them; flatten
+        # keeps whole-collection absence.
         outputs: dict[str, Value] = {}
         for out_id, out in selected_outputs.items():
             if out.mode == "state":
@@ -3969,7 +3909,7 @@ class Engine:
             assert element_type is not None
             iteration_values = gathered[out_id]
             absent_child = next((c for c in iteration_values if is_absent(c)), None)
-            keep_positions = region.kind == "repeat" and out.mode == "gather"
+            keep_positions = out.mode == "gather"
             if absent_child is not None and out.mode != "compact" and not keep_positions:
                 outputs[out_id] = make_absent_value(
                     origin=str(absent_child.meta.get(ABSENT_ORIGIN_META_KEY, "")),

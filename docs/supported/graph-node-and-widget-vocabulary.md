@@ -246,13 +246,15 @@
   bindings; conventional model/checkpoint assets with ordered declarative
   component manifests; input/output/temp categories; deterministic single-file
   BitTorrent v2 descriptor derivation and validation with no networking
-- Regions: map, fold, while; bindings zip/cross/broadcast; outputs
-  gather/compact/state/flatten, including generic body outputs whose type is
-  fixed by linked concrete inputs. Gather and flatten preserve whole-output
-  absence; compact gathers only present iteration values in iteration order.
+- Regions: Repeat over each-item lists or a count, with optional state and
+  Until; bindings zip/cross/broadcast; outputs gather/compact/state/flatten/
+  last, including generic body outputs whose type is fixed by linked concrete
+  inputs. Gather keeps the place of a round that gave nothing, flatten
+  preserves whole-output absence, and compact gathers only present round
+  values in round order.
   Declared output nodes in a body execute each iteration, including nested
   regions containing output nodes. A region needs an exported output or a
-  declared output node; sink-only maps need no dummy exported output.
+  declared output node; sink-only regions need no dummy exported output.
   Lazy routing resolves independently for each iteration; unselected branch
   nodes and nested regions neither prepare nor execute.
   Each body exposes its immediate zero-based `$region.index`; an explicitly
@@ -260,6 +262,4 @@
   Images, latents, conditioning, masks, audio, video, assets, strings,
   integers, floats, and pack-defined values use the same generic region path.
   Expansion and per-iteration start/completion events expose real occurrence
-  progress. The foundation template catalog includes executable map, gather,
-  fold/scan, while/until, and per-item image-spawn workflows. See
-  [Loop regions](../loops.md).
+  progress. See [Loop regions](../loops.md).

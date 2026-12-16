@@ -514,11 +514,7 @@ def _migrate(
                 schemas,
                 rules,
                 tuple(output.source for output in original.outputs.values())
-                + tuple(
-                    link
-                    for link in (original.continue_source, original.until_source)
-                    if link is not None
-                ),
+                + (() if original.until_source is None else (original.until_source,)),
             )
 
             def moved(link: Link, moves: Mapping[str, dict[str, Link]] = body_moves) -> Link:
@@ -540,9 +536,6 @@ def _migrate(
                                 key: replace(output, source=moved(output.source))
                                 for key, output in original.outputs.items()
                             },
-                            continue_source=None
-                            if original.continue_source is None
-                            else moved(original.continue_source),
                             until_source=None
                             if original.until_source is None
                             else moved(original.until_source),

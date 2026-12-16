@@ -133,7 +133,7 @@ def normalize_execution_target(target: str | None) -> str | None:
     return stripped
 
 
-RegionKind = Literal["map", "fold", "while", "repeat"]
+RegionKind = Literal["repeat"]
 
 BindingMode = Literal["zip", "cross", "broadcast"]
 
@@ -161,20 +161,12 @@ class RegionOutput:
 class RegionNode:
     """A repetition boundary in the document (DESIGN 3.13).
 
-    One engine primitive under all kinds: expand ``body`` once per binding
-    set, with an optional sequential state chain. The kinds are validation
-    profiles over that primitive:
-
-    - ``map``: >=1 element ports, no state ports. Iterations are independent
-      and may run in parallel.
-    - ``fold``: >=1 element ports. Iterations run sequentially and may chain
-      through state ports.
-    - ``while``: no element ports, >=1 state ports, a ``continue_source``
-      (boolean body output checked after each iteration) and a mandatory
-      ``max_iterations`` cap.
-    - ``repeat``: element ports or a ``count_port``, with optional state and
-      post-round ``until_source``. Reaching the count with Until still false
-      is a successful limit stop, not a failure.
+    Expand ``body`` once per binding set or once per counted round, with an
+    optional sequential state chain. A ``repeat`` region has element ports or
+    a ``count_port``, optional state ports, and an optional post-round
+    ``until_source``. Rounds without state or Until are independent and may
+    run in parallel; otherwise they run in order. Reaching the count with
+    Until still false is a successful limit stop, not a failure.
 
     Ports are the region's declared interface: every key of ``inputs`` must
     be declared in ``ports`` with the type the BODY sees. An element port
@@ -199,11 +191,6 @@ class RegionNode:
     cache_policy: Literal["reuse", "rerun"] = "reuse"
     """Body occurrence cache behavior. ``reuse`` preserves ordinary cache and
     single-flight behavior; ``rerun`` invokes every occurrence independently."""
-    max_iterations: int | None = None
-    """Mandatory cap for ``while``; still-true continuation at the cap fails.
-    Optional map/fold binding bound. Repeat uses count_port or list length."""
-    continue_source: Link | None = None
-    """while only: the body's boolean output deciding whether to iterate."""
     count_port: str | None = None
     """Repeat's INT input giving its number of rounds instead of element lists."""
     until_source: Link | None = None
@@ -290,8 +277,6 @@ def snapshot_graph(graph: Graph) -> Graph:
                 outputs=MappingProxyType(dict(node.outputs)),
                 binding=node.binding,
                 cache_policy=node.cache_policy,
-                max_iterations=node.max_iterations,
-                continue_source=node.continue_source,
                 count_port=node.count_port,
                 until_source=node.until_source,
                 execution_target=node.execution_target,

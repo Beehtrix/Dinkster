@@ -247,7 +247,6 @@ def _paths_and_counts(graph: Graph) -> tuple[set[str], int, int, int]:
             link_count += sum(isinstance(value, Link) for value in node.inputs.values())
             if isinstance(node, RegionNode):
                 link_count += len(node.outputs)
-                link_count += node.continue_source is not None
                 link_count += node.until_source is not None
                 pending.append((node.body, path, depth + 1))
     return paths, node_count, link_count, max_depth

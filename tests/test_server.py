@@ -1655,7 +1655,7 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             nested = Graph(
                 nodes={
                     "group": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=graph,
                         ports={"index": TypeExpr.concrete("INT")},
                         inputs={"index": [1]},

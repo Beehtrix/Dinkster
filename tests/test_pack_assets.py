@@ -610,7 +610,7 @@ def test_region_bodies_reach_node_declared_assets(tmp_path: Path) -> None:
             graph = Graph(
                 nodes={
                     "n": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=body_graph,
                         ports={"xs": INT},
                         inputs={"xs": [1, 2]},

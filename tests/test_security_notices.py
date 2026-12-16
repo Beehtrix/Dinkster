@@ -1114,7 +1114,7 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                         nodes={
                             **graph.nodes,
                             "unused": RegionNode(
-                                kind="map",
+                                kind="repeat",
                                 body=Graph(
                                     nodes={"nested": GraphNode("control-pack.run", {"nonce": job})}
                                 ),

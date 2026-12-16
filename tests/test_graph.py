@@ -144,7 +144,7 @@ def test_saved_wire_type_guard_does_not_guess_from_native_values_or_schemas(
 
 
 @pytest.mark.parametrize(
-    "consumer", ["none", "other-output", "input", "region-input", "export", "continue", "until"]
+    "consumer", ["none", "other-output", "input", "region-input", "export", "until"]
 )
 def test_output_connected_selects_loss_case_only_for_the_named_live_output(consumer: str) -> None:
     integer = TypeExpr.concrete("INT")
@@ -187,9 +187,9 @@ def test_output_connected_selects_loss_case_only_for_the_named_live_output(consu
             "sink", {"value": Link("old", "other" if consumer == "other-output" else "lost")}
         )
     elif consumer == "region-input":
-        nodes["sink"] = RegionNode("map", Graph({}), inputs={"value": Link("old", "lost")})
+        nodes["sink"] = RegionNode("repeat", Graph({}), inputs={"value": Link("old", "lost")})
     graph = Graph(nodes)
-    nested = consumer in ("export", "continue", "until")
+    nested = consumer in ("export", "until")
     if nested:
         graph = Graph(
             {
@@ -199,7 +199,6 @@ def test_output_connected_selects_loss_case_only_for_the_named_live_output(consu
                     outputs={"result": RegionOutput(Link("old", "lost"))}
                     if consumer == "export"
                     else {},
-                    continue_source=Link("old", "lost") if consumer == "continue" else None,
                     until_source=Link("old", "lost") if consumer == "until" else None,
                 ),
                 "old": GraphNode("unrelated"),
@@ -212,8 +211,6 @@ def test_output_connected_selects_loss_case_only_for_the_named_live_output(consu
         expected = Link("old", "kept")
         if consumer == "export":
             assert frame.outputs["result"].source == expected
-        elif consumer == "continue":
-            assert frame.continue_source == expected
         else:
             assert frame.until_source == expected
         migrated = frame.body
@@ -382,7 +379,7 @@ def test_retired_node_refuses_to_silently_drop_live_connections(lost: str) -> No
     elif lost == "outgoing":
         nodes["sink"] = GraphNode("current", {"value": Link("old", "unmapped")})
     else:
-        nodes["region"] = RegionNode("map", Graph({}), inputs={"input": Link("old", "unmapped")})
+        nodes["region"] = RegionNode("repeat", Graph({}), inputs={"input": Link("old", "unmapped")})
     original = Graph(nodes)
     with pytest.raises(ValueError, match="connection"):
         migrate_node_replacements(original, schemas)
@@ -738,7 +735,7 @@ def test_retired_family_node_keeps_order_links_helpers_and_region_exports_on_reo
     graph = Graph(
         {
             "region": RegionNode(
-                "map",
+                "repeat",
                 body,
                 outputs={"result": RegionOutput(Link("old", "final"))},
             )
@@ -757,7 +754,7 @@ def test_retired_family_node_keeps_order_links_helpers_and_region_exports_on_reo
     reopened = graph_from_wire(graph_to_wire(migrated))
     assert migrate_node_replacements(reopened, schemas) == migrated
     assert graph.nodes["region"] == RegionNode(
-        "map",
+        "repeat",
         body,
         outputs={"result": RegionOutput(Link("old", "final"))},
     )
@@ -1220,7 +1217,7 @@ def test_loop_boundary_diagnostics_are_structural(nodes, targets, expected, insi
         graph = Graph(
             {
                 "region": RegionNode(
-                    "fold",
+                    "repeat",
                     graph,
                     ports={"item": TypeExpr.concrete("INT")},
                     inputs={"item": [1]},

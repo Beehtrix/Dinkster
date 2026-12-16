@@ -1,6 +1,6 @@
 """Explicit graph regions (DESIGN 3.13): the single repetition primitive.
 
-Map/fold/while as validation profiles over one engine expansion;
+Repeat over element lists or a count, with optional state and Until;
 zip/cross/broadcast bindings; gather/compact/state/flatten outputs; per-iteration
 caching through ordinary input fingerprints; whole-region absence; the wire
 shape frontends submit.
@@ -36,7 +36,6 @@ from dinkster_graph import (
     snapshot_graph,
     validate,
 )
-from dinkster_graph.model import BindingMode
 from dinkster_schema import (
     ABSENT,
     AbsentOutput,
@@ -432,7 +431,7 @@ def port(port_id: str) -> Link:
 def map_region(**overrides: object) -> RegionNode:
     """A canonical map region: add one to every element."""
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "body": Graph(nodes={"add": GraphNode("test.add_one", {"value": port("item")})}),
         "ports": {"item": INT},
         "inputs": {"item": [10, 20, 30]},
@@ -446,7 +445,7 @@ def map_region(**overrides: object) -> RegionNode:
 def broadcast_region(**overrides: object) -> RegionNode:
     """A canonical broadcast map region: add aligned list elements."""
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "binding": "broadcast",
         "body": Graph(
             nodes={"add": GraphNode("test.add_pair", {"a": port("left"), "b": port("right")})}
@@ -462,7 +461,7 @@ def broadcast_region(**overrides: object) -> RegionNode:
 
 def flatten_region(**overrides: object) -> RegionNode:
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "body": Graph(nodes={}),
         "ports": {"items": TypeExpr.list_of(INT)},
         "inputs": {"items": [[1], [2, 3], [4, 5, 6]]},
@@ -476,7 +475,7 @@ def flatten_region(**overrides: object) -> RegionNode:
 def fold_region(**overrides: object) -> RegionNode:
     """A canonical fold region: sum elements through a state chain."""
     fields: dict[str, object] = {
-        "kind": "fold",
+        "kind": "repeat",
         "body": Graph(
             nodes={"acc": GraphNode("test.add_pair", {"a": port("total"), "b": port("item")})}
         ),
@@ -490,29 +489,6 @@ def fold_region(**overrides: object) -> RegionNode:
     return RegionNode(**fields)  # type: ignore[arg-type]
 
 
-def while_region(**overrides: object) -> RegionNode:
-    """A canonical while region: count up to a limit."""
-    fields: dict[str, object] = {
-        "kind": "while",
-        "body": Graph(
-            nodes={
-                "step": GraphNode(
-                    "test.counter_step",
-                    {"count": port("count"), "limit": port("limit")},
-                )
-            }
-        ),
-        "ports": {"count": INT, "limit": INT},
-        "inputs": {"count": 0, "limit": 5},
-        "state_ports": ("count",),
-        "outputs": {"count": RegionOutput(Link("step", "next"), mode="state")},
-        "continue_source": Link("step", "keep_going"),
-        "max_iterations": 100,
-    }
-    fields.update(overrides)
-    return RegionNode(**fields)  # type: ignore[arg-type]
-
-
 # -- wire roundtrips ---------------------------------------------------------
 
 
@@ -521,7 +497,7 @@ def test_map_region_wire_roundtrip() -> None:
     wire = graph_to_wire(graph)
     assert graph_from_wire(wire) == graph
     region = wire["nodes"]["m"]["region"]
-    assert region["kind"] == "map"
+    assert region["kind"] == "repeat"
     assert region["elementPorts"] == ["item"]
     assert "binding" not in region  # zip is the default, omitted on the wire
     assert region["ports"]["item"] == {"kind": "concrete", "types": ["INT"]}
@@ -550,20 +526,17 @@ def test_implicit_region_index_wire_roundtrip() -> None:
     assert graph_from_wire(wire) == graph
 
 
-def test_fold_and_while_region_wire_roundtrip() -> None:
-    graph = Graph(nodes={"f": fold_region(), "w": while_region()})
+def test_state_region_wire_roundtrip() -> None:
+    graph = Graph(nodes={"f": fold_region()})
     wire = graph_to_wire(graph)
     assert graph_from_wire(wire) == graph
-    w = wire["nodes"]["w"]["region"]
-    assert w["statePorts"] == ["count"]
-    assert w["maxIterations"] == 100
-    assert w["continueSource"] == {"node": "step", "output": "keep_going"}
+    assert wire["nodes"]["f"]["region"]["statePorts"] == ["total"]
 
 
 def test_nested_region_wire_roundtrip() -> None:
     inner = map_region(inputs={"item": port("row")})
     outer = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"inner": inner}),
         ports={"row": TypeExpr.list_of(INT)},
         inputs={"row": [[1, 2], [3, 4]]},
@@ -600,8 +573,6 @@ def test_last_output_and_rerun_cache_policy_wire_roundtrip() -> None:
         ({"kind": "loop"}, "unknown kind"),
         ({"binding": "diagonal"}, "unknown binding"),
         ({"cachePolicy": "sometimes"}, "cache policy"),
-        ({"maxIterations": True}, "maxIterations"),
-        ({"maxIterations": "5"}, "maxIterations"),
         ({"elementPorts": "item"}, "elementPorts"),
         ({"ports": {"item": {"kind": "nope", "types": []}}}, "malformed port type"),
         ({"outputs": {"r": {"source": {"node": "add"}, "mode": "gather"}}}, "source"),
@@ -620,7 +591,7 @@ def test_snapshot_graph_deep_copies_regions() -> None:
     inputs: dict[str, object] = {"item": [1, 2]}
     body_inputs: dict[str, object] = {"value": port("item")}
     region = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"add": GraphNode("test.add_one", body_inputs)}),
         ports={"item": INT},
         inputs=inputs,
@@ -678,8 +649,8 @@ def codes(graph: Graph, targets: list[str]) -> dict[str, list[str]]:
 
 
 def test_valid_regions_pass_validation() -> None:
-    graph = Graph(nodes={"m": map_region(), "f": fold_region(), "w": while_region()})
-    diags = validate(graph, schemas(), ["m", "f", "w"])
+    graph = Graph(nodes={"m": map_region(), "f": fold_region()})
+    diags = validate(graph, schemas(), ["m", "f"])
     assert not has_errors(diags), [d.message for d in diags]
 
 
@@ -700,25 +671,9 @@ def test_element_port_requires_declaration_and_input() -> None:
     assert "missing-input" in by_code
 
 
-def test_kind_profiles_are_enforced() -> None:
-    bad_map = map_region(
-        ports={"item": INT, "s": INT},
-        inputs={"item": [1], "s": 0},
-        state_ports=("s",),
-        outputs={
-            "results": RegionOutput(Link("add", "out")),
-            "s": RegionOutput(Link("add", "out"), mode="state"),
-        },
-    )
-    assert "region-shape" in codes(Graph(nodes={"m": bad_map}), ["m"])
-
-    bad_while = while_region(continue_source=None, max_iterations=None)
-    shape = codes(Graph(nodes={"w": bad_while}), ["w"])["region-shape"]
-    assert len(shape) == 2  # missing continue source AND missing cap
-
-    for binding in ("cross", "broadcast"):
-        bound_while = while_region(binding=cast("BindingMode", binding))
-        assert "region-shape" in codes(Graph(nodes={"w": bound_while}), ["w"])
+def test_repeat_needs_items_or_a_count() -> None:
+    region = map_region(element_ports=())
+    assert "limit-missing" in codes(Graph(nodes={"m": region}), ["m"])
 
 
 def test_state_chain_must_close() -> None:
@@ -849,7 +804,7 @@ def test_nested_region_bodies_validate_recursively() -> None:
         body=Graph(nodes={"add": GraphNode("test.add_one", {"value": port("ghost")})}),
     )
     outer = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"inner": inner, "broken": broken_inner}),
         ports={"row": TypeExpr.list_of(INT)},
         inputs={"row": [[1]]},
@@ -976,7 +931,7 @@ def test_map_gather_preserves_generic_payload_type_and_exact_values(
     async def scenario() -> None:
         value_type = TypeExpr.concrete(type_id)
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"identity": GraphNode("test.generic_identity", {"value": port("item")})}
             ),
@@ -1003,7 +958,7 @@ def test_fold_state_preserves_heterogeneous_list_backed_value() -> None:
         heterogeneous_type_id = "test.heterogeneous"
         heterogeneous = TypeExpr.concrete(heterogeneous_type_id)
         region = RegionNode(
-            kind="fold",
+            kind="repeat",
             body=Graph(
                 nodes={"identity": GraphNode("test.generic_identity", {"value": port("carry")})}
             ),
@@ -1235,7 +1190,7 @@ def test_lazy_gate_preserves_gather_absence_and_explicit_compaction() -> None:
         gathered_result = await engine.run(Graph(nodes={"m": gathered}), ["m"])
         compact_result = await engine.run(Graph(nodes={"m": compact}), ["m"])
 
-        assert is_absent(gathered_result.outputs["m"]["results"])
+        assert gathered_result.outputs["m"]["results"].resolve() == [2, None]
         assert compact_result.outputs["m"]["results"].resolve() == [2]
         assert "m[1]/add" not in gathered_result.executed
         assert "m[1]/add" not in compact_result.executed
@@ -1273,45 +1228,6 @@ def test_fold_region_selects_lazy_branch_from_prior_state() -> None:
         assert "f[1]/add" not in result.executed
         assert "f[2]/multiply" not in result.executed
         assert "f[3]/add" not in result.executed
-
-    run_scenario(scenario())
-
-
-def test_while_region_selects_lazy_continuation_branch() -> None:
-    async def scenario() -> None:
-        region = while_region(
-            body=Graph(
-                nodes={
-                    "next": GraphNode("test.add_one", {"value": port("count")}),
-                    "even": GraphNode("test.is_even", {"value": Link("next", "out")}),
-                    "short": GraphNode(
-                        "test.below_limit", {"value": Link("next", "out"), "limit": 3}
-                    ),
-                    "long": GraphNode(
-                        "test.below_limit", {"value": Link("next", "out"), "limit": 4}
-                    ),
-                    "select": GraphNode(
-                        "dinkster.value.select",
-                        {
-                            "condition": Link("even", "result"),
-                            "branch.on_false": Link("short", "result"),
-                            "branch.on_true": Link("long", "result"),
-                        },
-                    ),
-                }
-            ),
-            outputs={"count": RegionOutput(Link("next", "out"), mode="state")},
-            continue_source=Link("select", "value"),
-        )
-
-        result = await make_engine(extra_nodes=(ValueSelect,)).run(
-            Graph(nodes={"w": region}), ["w"]
-        )
-
-        assert result.outputs["w"]["count"].resolve() == 3
-        assert "w[0]/long" not in result.executed
-        assert "w[1]/short" not in result.executed
-        assert "w[2]/long" not in result.executed
 
     run_scenario(scenario())
 
@@ -1507,7 +1423,7 @@ def test_map_region_zero_items_yields_typed_empty_list() -> None:
     run_scenario(scenario())
 
 
-def test_region_index_counts_map_fold_and_while_iterations() -> None:
+def test_region_index_counts_rounds_with_and_without_state() -> None:
     async def scenario() -> None:
         map_loop = map_region(
             body=Graph(nodes={}),
@@ -1519,19 +1435,12 @@ def test_region_index_counts_map_fold_and_while_iterations() -> None:
                 "indexes": RegionOutput(port(REGION_INDEX_PORT_ID)),
             }
         )
-        while_loop = while_region(
-            outputs={
-                "count": RegionOutput(Link("step", "next"), mode="state"),
-                "indexes": RegionOutput(port(REGION_INDEX_PORT_ID)),
-            }
-        )
-        graph = Graph(nodes={"map": map_loop, "fold": fold_loop, "while": while_loop})
+        graph = Graph(nodes={"map": map_loop, "fold": fold_loop})
 
-        result = await make_engine().run(graph, ["map", "fold", "while"])
+        result = await make_engine().run(graph, ["map", "fold"])
 
         assert result.outputs["map"]["indexes"].resolve() == [0, 1, 2]
         assert result.outputs["fold"]["indexes"].resolve() == [0, 1, 2, 3]
-        assert result.outputs["while"]["indexes"].resolve() == [0, 1, 2, 3, 4]
 
     run_scenario(scenario())
 
@@ -1539,7 +1448,7 @@ def test_region_index_counts_map_fold_and_while_iterations() -> None:
 def test_nested_region_index_belongs_to_the_immediate_region() -> None:
     async def scenario() -> None:
         inner = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={}),
             ports={"item": INT},
             inputs={"item": port("row")},
@@ -1547,7 +1456,7 @@ def test_nested_region_index_belongs_to_the_immediate_region() -> None:
             outputs={"indexes": RegionOutput(port(REGION_INDEX_PORT_ID))},
         )
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[10, 20], [30, 40, 50]]},
@@ -1565,7 +1474,7 @@ def test_nested_region_index_belongs_to_the_immediate_region() -> None:
 def test_declared_index_state_shadows_the_implicit_region_index() -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="while",
+            kind="repeat",
             body=Graph(
                 nodes={
                     "step": GraphNode(
@@ -1574,17 +1483,16 @@ def test_declared_index_state_shadows_the_implicit_region_index() -> None:
                     )
                 }
             ),
-            ports={"index": INT, "limit": INT},
-            inputs={"index": 10, "limit": 13},
+            ports={"index": INT, "limit": INT, "times": INT},
+            inputs={"index": 10, "limit": 13, "times": 3},
             state_ports=("index",),
+            count_port="times",
             outputs={"index": RegionOutput(Link("step", "next"), mode="state")},
-            continue_source=Link("step", "keep_going"),
-            max_iterations=5,
         )
 
-        result = await make_engine().run(Graph(nodes={"while": region}), ["while"])
+        result = await make_engine().run(Graph(nodes={"r": region}), ["r"])
 
-        assert result.outputs["while"]["index"].resolve() == 13
+        assert result.outputs["r"]["index"].resolve() == 13
 
     run_scenario(scenario())
 
@@ -1620,7 +1528,7 @@ def test_zip_binding_requires_equal_lengths() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"add": GraphNode("test.add_pair", {"a": port("xs"), "b": port("ys")})}
             ),
@@ -1699,7 +1607,7 @@ def test_cross_binding_is_deterministic_cartesian_product() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"mul": GraphNode("test.mul", {"a": port("xs"), "b": port("ys")})}),
             ports={"xs": INT, "ys": INT},
             inputs={"xs": [1, 2, 3], "ys": [10, 100, 1000, 10000]},
@@ -1714,16 +1622,6 @@ def test_cross_binding_is_deterministic_cartesian_product() -> None:
         assert len(values) == 12  # 3 x 4, last port varying fastest
         assert values[:4] == [10, 100, 1000, 10000]
         assert values[4:8] == [20, 200, 2000, 20000]
-
-    run_scenario(scenario())
-
-
-def test_map_binding_count_respects_max_iterations() -> None:
-    async def scenario() -> None:
-        engine = make_engine()
-        region = map_region(inputs={"item": [1, 2, 3]}, max_iterations=2)
-        with pytest.raises(ExecutionError, match="max_iterations"):
-            await engine.run(Graph(nodes={"m": region}), ["m"])
 
     run_scenario(scenario())
 
@@ -1746,42 +1644,6 @@ def test_fold_with_zero_elements_returns_initial_state() -> None:
         region = fold_region(inputs={"item": [], "total": 42})
         result = await engine.run(Graph(nodes={"f": region}), ["f"])
         assert result.outputs["f"]["total"].resolve() == 42
-
-    run_scenario(scenario())
-
-
-def test_while_region_iterates_until_continue_false() -> None:
-    async def scenario() -> None:
-        events: list[EngineEvent] = []
-        engine = make_engine(events)
-        result = await engine.run(Graph(nodes={"w": while_region()}), ["w"])
-        assert result.outputs["w"]["count"].resolve() == 5
-        assert [e.detail["iteration"] for e in events if e.kind == "region_iteration_started"] == [
-            0,
-            1,
-            2,
-            3,
-            4,
-        ]
-        assert [e.detail["iteration"] for e in events if e.kind == "region_iteration_finished"] == [
-            0,
-            1,
-            2,
-            3,
-            4,
-        ]
-        finished = next(e for e in events if e.kind == "region_finished")
-        assert finished.detail["iterations"] == 5
-
-    run_scenario(scenario())
-
-
-def test_while_region_cap_with_continue_true_is_loud() -> None:
-    async def scenario() -> None:
-        engine = make_engine()
-        region = while_region(max_iterations=3)  # limit 5 is unreachable
-        with pytest.raises(ExecutionError, match="max_iterations=3"):
-            await engine.run(Graph(nodes={"w": region}), ["w"])
 
     run_scenario(scenario())
 
@@ -1850,31 +1712,6 @@ def test_region_index_participates_in_cache_identity_when_consumed() -> None:
         assert AddPair.calls == []
         assert second.executed == ()
         assert sorted(second.cached) == ["m[0]/add", "m[1]/add", "m[2]/add"]
-
-    run_scenario(scenario())
-
-
-def test_stateless_fold_executes_in_iteration_order() -> None:
-    async def scenario() -> None:
-        AddPair.calls.clear()
-        region = RegionNode(
-            kind="fold",
-            body=Graph(
-                nodes={
-                    "add": GraphNode(
-                        "test.add_pair",
-                        {"a": port("item"), "b": port(REGION_INDEX_PORT_ID)},
-                    )
-                }
-            ),
-            ports={"item": INT},
-            inputs={"item": [30, 10, 20]},
-            element_ports=("item",),
-            outputs={"results": RegionOutput(Link("add", "out"))},
-        )
-        result = await make_engine().run(Graph(nodes={"f": region}), ["f"])
-        assert AddPair.calls == [(30, 0), (10, 1), (20, 2)]
-        assert result.outputs["f"]["results"].resolve() == [30, 11, 22]
 
     run_scenario(scenario())
 
@@ -1958,7 +1795,7 @@ def test_inner_reuse_overrides_outer_rerun() -> None:
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={
                     "inner": inner,
@@ -2002,7 +1839,7 @@ def test_native_nested_reuse_coalesces_identical_inputs_across_iterations() -> N
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[7, 7], [7, 7]]},
@@ -2032,7 +1869,7 @@ def test_nested_reuse_coalesces_matching_iteration_inputs() -> None:
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[0, 1], [0, 1]]},
@@ -2098,11 +1935,8 @@ def test_region_input_whose_wire_gives_nothing_skips_the_whole_region() -> None:
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("kind", ["map", "repeat"])
 @pytest.mark.parametrize("generic_gate", [False, True])
-def test_gather_absence_preserves_repeat_positions(
-    kind: Literal["map", "repeat"], generic_gate: bool
-) -> None:
+def test_gather_absence_preserves_repeat_positions(generic_gate: bool) -> None:
     async def scenario() -> None:
         engine = make_engine(extra_nodes=(ListElement, RouteGate))
         body = (
@@ -2112,7 +1946,7 @@ def test_gather_absence_preserves_repeat_positions(
         )
         output = "value" if generic_gate else "out"
         region = RegionNode(
-            kind=kind,
+            kind="repeat",
             body=Graph(nodes={"maybe": body}),
             ports={"item": INT, "keep": BOOL},
             inputs={"item": [2, 3, 4], "keep": [True, False, True]},
@@ -2131,19 +1965,15 @@ def test_gather_absence_preserves_repeat_positions(
         )
         result = await engine.run(graph, ["m", "first", "missing", "last"])
         out = result.outputs["m"]["results"]
-        if kind == "map":
-            assert is_absent(out)
-            assert out.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
-        else:
-            first, last = (2, 4) if generic_gate else (4, 8)
-            assert out.type_id == "list<INT>"
-            assert out.resolve() == [first, None, last]
-            assert result.outputs["first"]["item"].resolve() == first
-            assert result.outputs["last"]["item"].resolve() == last
-            missing = result.outputs["missing"]["item"]
-            assert is_absent(missing)
-            assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
-            assert missing.meta.get(ABSENT_STANDS_FOR_META_KEY) == "INT"
+        first, last = (2, 4) if generic_gate else (4, 8)
+        assert out.type_id == "list<INT>"
+        assert out.resolve() == [first, None, last]
+        assert result.outputs["first"]["item"].resolve() == first
+        assert result.outputs["last"]["item"].resolve() == last
+        missing = result.outputs["missing"]["item"]
+        assert is_absent(missing)
+        assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
+        assert missing.meta.get(ABSENT_STANDS_FOR_META_KEY) == "INT"
 
     run_scenario(scenario())
 
@@ -2151,7 +1981,7 @@ def test_gather_absence_preserves_repeat_positions(
 def test_compact_gather_omits_absent_iterations_in_order() -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": [6, 3, 2, 5, 4]},
@@ -2170,7 +2000,7 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
     async def scenario() -> None:
         events: list[EngineEvent] = []
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"fail": GraphNode("test.fail_on_odd", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": [2, 3, 4]},
@@ -2198,7 +2028,7 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
 def test_compact_gather_all_absent_or_zero_iterations_is_typed_empty(items: list[int]) -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": items},
@@ -2213,7 +2043,7 @@ def test_compact_gather_all_absent_or_zero_iterations_is_typed_empty(items: list
     run_scenario(scenario())
 
 
-def test_compact_gather_is_legal_for_fold_and_while() -> None:
+def test_compact_gather_is_legal_with_state() -> None:
     async def scenario() -> None:
         fold = fold_region(
             body=Graph(
@@ -2231,31 +2061,13 @@ def test_compact_gather_is_legal_for_fold_and_while() -> None:
         fold_result = await make_engine().run(Graph(nodes={"f": fold}), ["f"])
         assert fold_result.outputs["f"]["present"].resolve() == [4, 8]
 
-        while_loop = while_region(
-            body=Graph(
-                nodes={
-                    "step": GraphNode(
-                        "test.counter_step",
-                        {"count": port("count"), "limit": port("limit")},
-                    ),
-                    "maybe": GraphNode("test.maybe_double", {"value": Link("step", "next")}),
-                }
-            ),
-            outputs={
-                "count": RegionOutput(Link("step", "next"), mode="state"),
-                "present": RegionOutput(Link("maybe", "out"), mode="compact"),
-            },
-        )
-        while_result = await make_engine().run(Graph(nodes={"w": while_loop}), ["w"])
-        assert while_result.outputs["w"]["present"].resolve() == [4, 8]
-
     run_scenario(scenario())
 
 
 def test_nested_compact_gathers_preserve_region_boundaries() -> None:
     async def scenario() -> None:
         inner = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": port("row")},
@@ -2263,7 +2075,7 @@ def test_nested_compact_gathers_preserve_region_boundaries() -> None:
             outputs={"present": RegionOutput(Link("maybe", "out"), mode="compact")},
         )
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[3, 2, 6], [1, 5], [8, 7]]},
@@ -2278,26 +2090,18 @@ def test_nested_compact_gathers_preserve_region_boundaries() -> None:
 
 def test_absent_body_output_makes_whole_flatten_absent() -> None:
     async def scenario() -> None:
-        inner = RegionNode(
-            kind="map",
-            body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
-            ports={"item": INT},
-            inputs={"item": port("row")},
-            element_ports=("item",),
-            outputs={"values": RegionOutput(Link("maybe", "out"))},
+        region = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"maybe": GraphNode("test.maybe_list", {"produce": port("produce")})}),
+            ports={"produce": BOOL},
+            inputs={"produce": [True, False, True]},
+            element_ports=("produce",),
+            outputs={"values": RegionOutput(Link("maybe", "values"), mode="flatten")},
         )
-        outer = RegionNode(
-            kind="map",
-            body=Graph(nodes={"inner": inner}),
-            ports={"row": TypeExpr.list_of(INT)},
-            inputs={"row": [[2], [3], [4]]},
-            element_ports=("row",),
-            outputs={"values": RegionOutput(Link("inner", "values"), mode="flatten")},
-        )
-        result = await make_engine().run(Graph(nodes={"o": outer}), ["o"])
+        result = await make_engine().run(Graph(nodes={"o": region}), ["o"])
         out = result.outputs["o"]["values"]
         assert is_absent(out)
-        assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "o[1]/inner[0]/maybe/out"
+        assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "o[1]/maybe/values"
 
     run_scenario(scenario())
 
@@ -2324,7 +2128,7 @@ def test_broadcast_ports_pass_unchanged_into_every_iteration() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"add": GraphNode("test.add_pair", {"a": port("item"), "b": port("offset")})}
             ),
@@ -2346,7 +2150,7 @@ def test_nested_regions_execute() -> None:
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")})
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[1, 2], [3, 4, 5]]},
@@ -2374,7 +2178,7 @@ def test_occurrence_ids_compose_and_terminate_exactly_once() -> None:
         engine = make_engine(events)
         inner = map_region(inputs={"item": port("row")})
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[1, 2], [3, 4, 5]]},

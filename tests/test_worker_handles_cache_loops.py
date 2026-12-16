@@ -410,7 +410,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
             return Graph(
                 nodes={
                     "m": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=Graph(
                             nodes={
                                 "work": GraphNode(
