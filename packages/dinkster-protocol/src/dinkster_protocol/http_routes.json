@@ -3234,6 +3234,107 @@
     },
     {
       "listener": "engine",
+      "area": "packExtensions",
+      "name": "callFunction",
+      "method": "POST",
+      "path": "/api/node-functions/call",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576,
+      "contentType": "application/json",
+      "packSurface": "function",
+      "responseFormat": "ndjson"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "frontendModule",
+      "method": "GET",
+      "path": "/api/extension-assets/{pack_id}/{digest}/{entry_id}.js",
+      "params": [
+        "pack_id",
+        "digest",
+        "entry_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "packSurface": "frontend-module",
+      "responseFormat": "javascript"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "getRoute",
+      "method": "GET",
+      "path": "/api/extensions/{pack_id}/routes/{route_id}",
+      "params": [
+        "pack_id",
+        "route_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "allowHead": false,
+      "packSurface": "route"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "lookup",
+      "method": "POST",
+      "path": "/api/lookups",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 65536,
+      "contentType": "application/json",
+      "packSurface": "lookup"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "postRoute",
+      "method": "POST",
+      "path": "/api/extensions/{pack_id}/routes/{route_id}",
+      "params": [
+        "pack_id",
+        "route_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 65536,
+      "contentType": "application/json",
+      "packSurface": "route"
+    },
+    {
+      "listener": "engine",
       "area": "packs",
       "name": "activate",
       "method": "POST",

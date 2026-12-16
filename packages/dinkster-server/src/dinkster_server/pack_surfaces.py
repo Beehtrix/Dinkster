@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable, Mapping
+from typing import cast
 
 from aiohttp import web
 from dinkster_protocol import ExtensionSnapshot, extension_behavior_hash
-from dinkster_protocol.frontend_modules import FRONTEND_ASSET_PATH, FrontendModule
+from dinkster_protocol.frontend_modules import FrontendModule
 from dinkster_protocol.pack_surfaces import (
-    PACK_JSON_MAX_BYTES,
-    PACK_ROUTE_PATH,
     PACK_ROUTE_TIMEOUT,
     PackRoute,
+)
+from dinkster_store.http_endpoints import (
+    EndpointError,
+    Handler,
+    JsonBody,
+    endpoint_for,
+    install_routes,
 )
 
 PackRouteDispatch = Callable[
@@ -27,17 +32,30 @@ def install_pack_surfaces(
     snapshot: Callable[[], ExtensionSnapshot],
     dispatch: PackRouteDispatch | None,
     read_module: FrontendModuleRead | None,
-) -> dict[tuple[str, str], str]:
+) -> None:
     """Static host paths resolve only entries selected by the current snapshot."""
+    from .routes.pack_extensions import (
+        SURFACES_KEY,
+        ModuleParams,
+        RouteParams,
+        SurfaceControls,
+        routes,
+    )
 
-    async def route(request: web.Request) -> web.Response:
-        pack = request.match_info["pack_id"]
-        route_id = request.match_info["route_id"]
+    selected_key: web.RequestKey[tuple[str, PackRoute, str]] = web.RequestKey("selected_pack_route")
+
+    async def guard(request: web.Request, handler: Handler) -> web.StreamResponse:
+        endpoint = endpoint_for(request)
+        assert endpoint is not None
+        if endpoint.pack_surface != "route":
+            return await handler(request)
+        params = cast(RouteParams, endpoint.parameters(request))
+        pack, route_id = params.pack_id, params.route_id
         selected = snapshot()
         digest = "sha256:" + extension_behavior_hash(selected)
         expected = request.headers.get("If-Match")
         if expected is not None and expected != digest:
-            raise web.HTTPPreconditionFailed()
+            raise EndpointError(412, "precondition-failed", "The extension snapshot has changed.")
         declaration = next(
             (
                 item
@@ -49,29 +67,25 @@ def install_pack_surfaces(
             None,
         )
         if declaration is None or dispatch is None:
-            raise web.HTTPNotFound()
+            raise EndpointError(404, "not-found", "The pack route is not available.")
         if request.method != declaration.method:
-            raise web.HTTPMethodNotAllowed(request.method, [declaration.method])
-        if request.query:
-            return web.json_response({"error": "pack-route-invalid-request"}, status=400)
+            error = EndpointError(405, "method-not-allowed", "The pack route uses another method.")
+            error.headers = {"Allow": declaration.method}
+            raise error
+        request[selected_key] = (pack, declaration, digest)
+        return await handler(request)
+
+    async def route(request: web.Request, params: RouteParams, body: JsonBody) -> web.Response:
+        pack, declaration, digest = request[selected_key]
+        assert dispatch is not None
         try:
-            body: object = {}
-            if request.method == "POST":
-                if request.content_type != "application/json":
-                    raise web.HTTPUnsupportedMediaType()
-                data = bytearray()
-                async for chunk in request.content.iter_chunked(PACK_JSON_MAX_BYTES + 1):
-                    data.extend(chunk)
-                    if len(data) > PACK_JSON_MAX_BYTES:
-                        raise web.HTTPRequestEntityTooLarge(
-                            max_size=PACK_JSON_MAX_BYTES, actual_size=len(data)
-                        )
-                body = json.loads(data)
-            elif request.can_read_body:
-                raise ValueError("GET request bodies are not supported")
-            payload = declaration.request.validate(body)
-        except (ValueError, UnicodeError):
-            return web.json_response({"error": "pack-route-invalid-request"}, status=400)
+            payload = declaration.request.validate(body.value)
+        except ValueError:
+            raise EndpointError(
+                400,
+                "pack-route-invalid-request",
+                "The request does not match the pack route schema.",
+            ) from None
         try:
             async with asyncio.timeout(PACK_ROUTE_TIMEOUT):
                 result = await dispatch(pack, declaration, payload, digest)
@@ -80,16 +94,22 @@ def install_pack_surfaces(
                 headers={"X-Dinkster-Extension-Snapshot": digest},
             )
         except TimeoutError:
-            return web.json_response({"error": "pack-route-timeout"}, status=504)
+            raise EndpointError(
+                504, "pack-route-timeout", "The pack route exceeded its time limit."
+            ) from None
         except KeyError:
             if "sha256:" + extension_behavior_hash(snapshot()) != digest:
-                raise web.HTTPPreconditionFailed() from None
-            raise web.HTTPNotFound() from None
+                raise EndpointError(
+                    412, "precondition-failed", "The extension snapshot has changed."
+                ) from None
+            raise EndpointError(404, "not-found", "The pack route is not available.") from None
         except Exception:
-            return web.json_response({"error": "pack-route-failed"}, status=502)
+            raise EndpointError(
+                502, "pack-route-failed", "The pack route could not return a valid answer."
+            ) from None
 
-    async def module(request: web.Request) -> web.Response:
-        pack, entry, digest = (request.match_info[key] for key in ("pack_id", "entry_id", "digest"))
+    async def module(request: web.Request, params: ModuleParams) -> web.Response:
+        pack, entry, digest = params.pack_id, params.entry_id, params.digest
         declaration = next(
             (
                 item
@@ -101,11 +121,11 @@ def install_pack_surfaces(
             None,
         )
         if declaration is None or read_module is None:
-            raise web.HTTPNotFound()
+            raise EndpointError(404, "not-found", "The frontend module is not available.")
         try:
             body = await read_module(pack, declaration)
         except (OSError, ValueError, KeyError):
-            raise web.HTTPNotFound() from None
+            raise EndpointError(404, "not-found", "The frontend module is not available.") from None
         return web.Response(
             body=body,
             content_type="text/javascript",
@@ -117,12 +137,5 @@ def install_pack_surfaces(
             },
         )
 
-    app.router.add_get(PACK_ROUTE_PATH, route, allow_head=False)
-    app.router.add_post(PACK_ROUTE_PATH, route)
-    app.router.add_get(FRONTEND_ASSET_PATH, module)
-    return {
-        ("GET", PACK_ROUTE_PATH): "jobs:read",
-        ("POST", PACK_ROUTE_PATH): "jobs:submit",
-        ("GET", FRONTEND_ASSET_PATH): "jobs:read",
-        ("HEAD", FRONTEND_ASSET_PATH): "jobs:read",
-    }
+    app[SURFACES_KEY] = SurfaceControls(route, module)
+    install_routes(app, routes, guard=guard)

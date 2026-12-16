@@ -18,17 +18,15 @@ from aiohttp import web
 from dinkster_protocol.lookups import (
     LOOKUP_ANSWER_MAX_BYTES,
     LOOKUP_ERRORS,
-    LOOKUP_REQUEST_MAX_BYTES,
     LOOKUP_SNAPSHOT_HEADER,
-    LOOKUPS_PATH,
     LookupCallError,
     LookupRequest,
     lookup_names,
-    lookup_request_from_wire,
 )
 from dinkster_protocol.pack_functions import value_to_wire
 from dinkster_schema import NodeSchema
 from dinkster_schema.body import LookupMark
+from dinkster_store.http_endpoints import EndpointError, Handler, install_routes
 
 from .auth import principal_for
 from .call_budget import CallBudgets, call_budgets
@@ -141,40 +139,48 @@ def install_lookups(
     budgets: CallBudgets | None = None,
     marks: LookupMarks | None = None,
     publish: Callable[[Mapping[str, object]], None] | None = None,
-) -> dict[tuple[str, str], str]:
+) -> None:
     """``POST /api/lookups``: one declared lookup's answer for the editor."""
+    from .routes.pack_extensions import LOOKUP_KEY, lookup_routes
+
     calls = None if dispatch is None else LookupCalls(dispatch, budgets)
     if dispatch is not None:
         app[LOOKUP_DISPATCH_KEY] = dispatch
 
-    def failure(code: str) -> web.Response:
-        return web.json_response(
-            {"error": code},
-            status=LOOKUP_ERRORS[code],
-            headers={LOOKUP_SNAPSHOT_HEADER: str(epoch())},
-        )
+    messages = {
+        "lookup-unknown": "The node does not declare this lookup.",
+        "lookup-invalid-arguments": "The lookup arguments do not match its declaration.",
+        "lookup-file-unchecked": "The lookup asset has not been verified.",
+        "lookup-paused": "The lookup budget is exhausted; try again later.",
+        "lookup-wrong-shape": "The lookup answer does not match its declaration or size limit.",
+        "lookup-failed": "The pack could not complete this lookup.",
+        "lookup-timeout": "The lookup exceeded its time limit.",
+    }
 
-    async def handle(request: web.Request) -> web.Response:
+    def failure(code: str) -> EndpointError:
+        return EndpointError(LOOKUP_ERRORS[code], code, messages[code])
+
+    epoch_key: web.RequestKey[int] = web.RequestKey("lookup_epoch")
+
+    async def guard(request: web.Request, handler: Handler) -> web.StreamResponse:
         current = epoch()
+        request[epoch_key] = current
         expected = request.headers.get("If-Match")
-        if expected is not None and expected != str(current):
-            raise web.HTTPPreconditionFailed(headers={LOOKUP_SNAPSHOT_HEADER: str(current)})
-        if request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType()
-        data = bytearray()
-        async for chunk in request.content.iter_chunked(LOOKUP_REQUEST_MAX_BYTES + 1):
-            data.extend(chunk)
-            if len(data) > LOOKUP_REQUEST_MAX_BYTES:
-                raise web.HTTPRequestEntityTooLarge(
-                    max_size=LOOKUP_REQUEST_MAX_BYTES, actual_size=len(data)
-                )
         try:
-            parsed = lookup_request_from_wire(json.loads(data))
-        except (ValueError, UnicodeError):
-            return failure("lookup-invalid-arguments")
+            if expected is not None and expected != str(current):
+                raise EndpointError(412, "precondition-failed", "The lookup snapshot has changed.")
+            response = await handler(request)
+        except EndpointError as error:
+            error.headers = {**(error.headers or {}), LOOKUP_SNAPSHOT_HEADER: str(current)}
+            raise
+        response.headers[LOOKUP_SNAPSHOT_HEADER] = str(current)
+        return response
+
+    async def handle(request: web.Request, parsed: LookupRequest) -> web.Response:
+        current = request[epoch_key]
         schema = schemas().get(parsed.node_type)
         if calls is None or schema is None or parsed.function not in lookup_names(schema):
-            return failure("lookup-unknown")
+            raise failure("lookup-unknown")
         try:
             answer = await calls.call(
                 principal_for(request).authority_id,
@@ -187,14 +193,16 @@ def install_lookups(
                 len(json.dumps(typed_answer, ensure_ascii=False).encode("utf-8"))
                 > LOOKUP_ANSWER_MAX_BYTES
             ):
-                return failure("lookup-wrong-shape")
+                raise failure("lookup-wrong-shape")
+        except EndpointError:
+            raise
         except LookupCallError as exc:
             if exc.detail:
                 _log.info("lookup %s: %s", parsed.function, exc.detail)
-            return failure(exc.code)
+            raise failure(exc.code) from exc
         except Exception:
             _log.warning("lookup %s failed", parsed.function, exc_info=True)
-            return failure("lookup-failed")
+            raise failure("lookup-failed") from None
         return web.json_response(
             {"answer": answer, "typedAnswer": typed_answer},
             headers={LOOKUP_SNAPSHOT_HEADER: str(current)},
@@ -214,5 +222,5 @@ def install_lookups(
                 publish({"type": "lookups_changed", "functions": changed})
 
         app[ASSET_KINDS_CHANGED_KEY] = asset_kinds_changed
-    app.router.add_post(LOOKUPS_PATH, handle)
-    return {("POST", LOOKUPS_PATH): "jobs:read"}
+    app[LOOKUP_KEY] = handle
+    install_routes(app, lookup_routes, guard=guard)

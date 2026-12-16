@@ -56,6 +56,16 @@ Decoding rules, shared by path, query, and body:
   ``socketTicket``, and only those routes redeem a ticket.
 - A route only a person may call, never an agent whatever its switches,
   declares ``person_only=True``; the catalog records it as ``personOnly``.
+- ``field(metadata={"wire_name": "pack_id"})`` preserves an existing wire
+  name instead of camel-casing it. ``allow_head=False`` keeps GET-only pack
+  handlers from acquiring HEAD dispatch. ``require_json=True`` refuses other
+  media types before decoding. Both policies are recorded in the catalog.
+- ``pack_surface`` identifies snapshot-selected extension dispatch for a front
+  door: lookups and functions resolve the body's nodeType to its owning pack;
+  routes resolve pack_id/route_id; frontend modules resolve pack_id/entry_id
+  and digest without starting a worker. These are not arbitrary HTTP proxies.
+  The pack's domain schema still validates the seam-decoded JSON value.
+  ``response_format`` describes non-JSON success streams or module bytes.
 
 Programmatic errors produced by the seam or raised by a handler default to::
 
@@ -119,6 +129,8 @@ not the process hosting it."""
 Handler = Callable[..., Awaitable[web.StreamResponse]]
 RouteGuard = Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]
 ErrorEnvelope = Literal["dinkster", "openai"]
+PackSurface = Literal["lookup", "function", "route", "frontend-module"]
+ResponseFormat = Literal["json", "ndjson", "javascript"]
 
 _PLACEHOLDER = re.compile(r"\{([^}:]+)(?::[^}]+)?\}")
 _CAMEL = re.compile(r"_([a-z0-9])")
@@ -255,13 +267,23 @@ class Endpoint:
     body_decoder: Callable[[object], object] | None = None
     path_config: str | None = None
     error_envelope: ErrorEnvelope = "dinkster"
+    allow_head: bool = True
+    require_json: bool = False
+    pack_surface: PackSurface | None = None
+    response_format: ResponseFormat = "json"
+
+    def parameters(self, request: web.Request) -> object:
+        """Decode the path model for a guard that pins domain state before the body."""
+        return _decode(self.params, request.match_info, strings=True) if self.params else None
 
     def path_value(self, request: web.Request, field: str) -> str | None:
         """The matched path value of the params model's ``field``, or None when
         the route declares no such field."""
         if self.params is None or field not in {f.name for f in _fields(self.params)}:
             return None
-        return request.match_info[_wire(field)]
+        return request.match_info[
+            next(_field_wire(f) for f in _fields(self.params) if f.name == field)
+        ]
 
     def catalog_entry(self, listener: Listener) -> dict[str, object]:
         return {
@@ -281,6 +303,10 @@ class Endpoint:
             **({"bodyLimitPolicy": self.body_limit.name} if self.body_limit.name else {}),
             **({"pathConfig": self.path_config} if self.path_config else {}),
             **({"errorEnvelope": self.error_envelope} if self.error_envelope != "dinkster" else {}),
+            **({"allowHead": False} if self.method == "GET" and not self.allow_head else {}),
+            **({"contentType": "application/json"} if self.require_json else {}),
+            **({"packSurface": self.pack_surface} if self.pack_surface else {}),
+            **({"responseFormat": self.response_format} if self.response_format != "json" else {}),
         }
 
 
@@ -329,10 +355,14 @@ class Routes:
         body_decoder: Callable[[object], object] | None = None,
         path_config: str | None = None,
         error_envelope: ErrorEnvelope = "dinkster",
+        allow_head: bool = True,
+        require_json: bool = False,
+        pack_surface: PackSurface | None = None,
+        response_format: ResponseFormat = "json",
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
-            declared = [_wire(f.name) for f in _fields(params)] if params is not None else []
+            declared = [_field_wire(f) for f in _fields(params)] if params is not None else []
             if sorted(placeholders) != sorted(declared):
                 raise TypeError(
                     f"{method} {path}: path placeholders {placeholders} "
@@ -344,6 +374,8 @@ class Routes:
                 raise TypeError(f"{method} {path}: body_limit needs a body model")
             if body is StreamBody and (body_optional or body_limit is not DEFAULT_BODY_LIMIT):
                 raise TypeError(f"{method} {path}: a streaming consumer owns its body policy")
+            if require_json and body in (None, StreamBody):
+                raise TypeError("require_json needs a JSON body model")
             if body_decoder is not None and (
                 body in (None, JsonBody, StreamBody) or not dataclasses.is_dataclass(body)
             ):
@@ -384,6 +416,10 @@ class Routes:
                 body_decoder=body_decoder,
                 path_config=path_config,
                 error_envelope=error_envelope,
+                allow_head=allow_head,
+                require_json=require_json,
+                pack_surface=pack_surface,
+                response_format=response_format,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")
@@ -450,7 +486,7 @@ def install_routes(
             raise ValueError(f"{endpoint.method} {endpoint.path} is declared twice")
         endpoints[key] = endpoint
         app.router.add_route(endpoint.method, endpoint.path, _dispatch(endpoint, guard))
-        if endpoint.method == "GET":
+        if endpoint.method == "GET" and endpoint.allow_head:
             app.router.add_route("HEAD", endpoint.path, _dispatch(endpoint, guard))
 
 
@@ -543,7 +579,7 @@ def _dispatch(
         try:
             arguments: dict[str, object] = {}
             if endpoint.params is not None:
-                arguments["params"] = _decode(endpoint.params, request.match_info, strings=True)
+                arguments["params"] = endpoint.parameters(request)
             if endpoint.query is not None:
                 arguments["query"] = _decode(
                     endpoint.query,
@@ -556,6 +592,10 @@ def _dispatch(
             if endpoint.body is StreamBody:
                 arguments["body"] = StreamBody(request.content, request.content_length)
             elif endpoint.body is not None:
+                if endpoint.require_json and request.content_type != "application/json":
+                    raise EndpointError(
+                        415, "unsupported-media-type", "The request body must be application/json."
+                    )
                 raw = (
                     dict[str, object]()
                     if endpoint.body_optional and not request.can_read_body
@@ -564,7 +604,7 @@ def _dispatch(
                 if endpoint.body_decoder is not None:
                     try:
                         arguments["body"] = endpoint.body_decoder(raw)
-                    except ValueError as error:
+                    except (ValueError, OverflowError, RecursionError) as error:
                         raise invalid_request(str(error)) from error
                 elif endpoint.body is JsonBody:
                     arguments["body"] = JsonBody(raw)
@@ -639,12 +679,16 @@ async def _json_value(request: web.Request, limit: BodyLimit) -> object:
         raise EndpointError(
             413, limit.code, f"The request body is larger than {request.client_max_size} bytes."
         ) from exc
-    except (ValueError, UnicodeError) as exc:
+    except (ValueError, UnicodeError, OverflowError, RecursionError) as exc:
         raise invalid_request(f"invalid JSON: {exc}") from exc
 
 
 def _wire(name: str) -> str:
     return _CAMEL.sub(lambda match: match.group(1).upper(), name)
+
+
+def _field_wire(field: dataclasses.Field[Any]) -> str:
+    return cast(str, field.metadata.get("wire_name", _wire(field.name)))
 
 
 def _fields(model: type) -> tuple[dataclasses.Field[Any], ...]:
@@ -687,13 +731,13 @@ def _decode(
     hints = typing.get_type_hints(model)
     values: dict[str, object] = {}
     if strict and not any(f.metadata.get("query_extra") for f in dataclasses.fields(model)):
-        unknown = set(raw) - {_wire(f.name) for f in dataclasses.fields(model)}
+        unknown = set(raw) - {_field_wire(f) for f in dataclasses.fields(model)}
         if unknown:
             raise invalid_request(f"unknown field: {sorted(unknown)[0]}")
     for field in dataclasses.fields(model):
         if field.metadata.get("query_extra"):
             known = {
-                _wire(f.name)
+                _field_wire(f)
                 for f in dataclasses.fields(model)
                 if not f.metadata.get("query_extra")
             }
@@ -701,7 +745,7 @@ def _decode(
                 key: cast(MultiMapping[str], raw).getall(key) for key in raw if key not in known
             }
             continue
-        wire = _wire(field.name)
+        wire = _field_wire(field)
         if field.metadata.get("required") and wire not in raw:
             raise invalid_request(f"'{wire}' is required")
         kind, optional = _field_kind(hints[field.name], field.name)

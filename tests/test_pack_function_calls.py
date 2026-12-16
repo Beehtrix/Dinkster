@@ -283,7 +283,7 @@ def test_the_route_refuses_agents_and_over_budget_presses() -> None:
     async def scenario() -> None:
         app = web.Application()
         budget = CallBudget()
-        capabilities = install_pack_functions(app, dispatch, budget)
+        install_pack_functions(app, dispatch, budget)
         auth = StaticBearerAuthenticator(
             {
                 "person": Principal("person", grants={"local": frozenset({"jobs:submit"})}),
@@ -293,7 +293,7 @@ def test_the_route_refuses_agents_and_over_budget_presses() -> None:
                 "reader": Principal("reader", grants={"local": frozenset({"jobs:read"})}),
             }
         )
-        install_auth(app, auth, route_capabilities=capabilities)
+        install_auth(app, auth)
         async with TestClient(TestServer(app)) as client:
             wire = _probe("answer")
             reader = await client.post(
@@ -303,7 +303,7 @@ def test_the_route_refuses_agents_and_over_budget_presses() -> None:
             agent = await client.post(
                 PACK_FUNCTION_PATH, json=wire, headers={"Authorization": "Bearer agent"}
             )
-            assert agent.status == 403 and (await agent.json())["error"] == "headless"
+            assert agent.status == 403 and (await agent.json())["error"] == "person-required"
             client.session.headers["Authorization"] = "Bearer person"
             held = [budget.admit("person") for _ in range(LOOKUP_CALLS_UNDER_WAY - 1)]
             running = asyncio.ensure_future(client.post(PACK_FUNCTION_PATH, json=wire))
@@ -415,8 +415,8 @@ def test_call_arguments_and_answers_keep_formula_integers_above_the_decimal_digi
             return PackFunctionAnswer(check_answer({"count": request.args[0]}, ("count",)), None)
 
         app = web.Application()
-        capabilities = install_pack_functions(app, dispatch, CallBudget())
-        install_auth(app, route_capabilities=capabilities)
+        install_pack_functions(app, dispatch, CallBudget())
+        install_auth(app)
         async with TestClient(TestServer(app)) as client:
             for sign in (1, -1):
                 text = digits if sign == 1 else "-" + digits
@@ -537,10 +537,10 @@ def test_secret_calls_use_the_pressers_account_without_reporting_or_returning_ke
             header, blobs = sent[-1]
             return PackFunctionAnswer.from_reply(header, blobs, request)
 
-        capabilities = install_pack_functions(
+        install_pack_functions(
             app, dispatch, CallBudget(), schemas=lambda: {schema.node_type: schema}
         )
-        install_auth(app, StaticBearerAuthenticator(people), route_capabilities=capabilities)
+        install_auth(app, StaticBearerAuthenticator(people))
         async with TestClient(TestServer(app)) as client:
             for account in people:
                 client.session.headers["Authorization"] = "Bearer " + account

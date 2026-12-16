@@ -5035,28 +5035,24 @@ def create_app(
     install_runtime_network_policy(app, offline=runtime_offline)
     if response_compression:
         install_response_compression(app)
-    route_capabilities = install_pack_surfaces(
+    install_pack_surfaces(
         app, lambda: state.engine.extension_snapshot, pack_route_dispatch, frontend_module_read
     )
-    route_capabilities.update(
-        install_pack_functions(
-            app,
-            pack_function_dispatch,
-            app[CALL_BUDGETS_KEY]["press"],
-            schemas=lambda: state.schemas,
-        )
+    install_pack_functions(
+        app,
+        pack_function_dispatch,
+        app[CALL_BUDGETS_KEY]["press"],
+        schemas=lambda: state.schemas,
     )
-    route_capabilities.update(
-        install_lookups(
-            app,
-            schemas=lambda: state.schemas,
-            node_pack=lambda node_type: state.node_packs.get(node_type, CORE_PACK_ID),
-            epoch=lambda: state.schema_epoch,
-            dispatch=lookup_dispatch,
-            budgets=app[CALL_BUDGETS_KEY],
-            marks=lookup_marks,
-            publish=lambda event: state.hub.publish(dict(event), client_id=None, droppable=False),
-        )
+    install_lookups(
+        app,
+        schemas=lambda: state.schemas,
+        node_pack=lambda node_type: state.node_packs.get(node_type, CORE_PACK_ID),
+        epoch=lambda: state.schema_epoch,
+        dispatch=lookup_dispatch,
+        budgets=app[CALL_BUDGETS_KEY],
+        marks=lookup_marks,
+        publish=lambda event: state.hub.publish(dict(event), client_id=None, droppable=False),
     )
     federated_paths = frozenset[str]()
     if federated_asset_paths is not None:
@@ -5075,7 +5071,6 @@ def create_app(
     install_auth(
         app,
         authenticator,
-        route_capabilities=route_capabilities,
         federated_asset_paths=federated_paths,
         permission_store=permission_store,
         agent_presence_seconds=lambda: state.settings.agent_presence_seconds,

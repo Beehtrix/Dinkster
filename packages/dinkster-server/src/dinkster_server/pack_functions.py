@@ -20,8 +20,6 @@ from aiohttp import web
 from dinkster_protocol.lookups import LookupCallError
 from dinkster_protocol.pack_functions import (
     FAILED_MESSAGE,
-    PACK_FUNCTION_PATH,
-    PACK_FUNCTION_REQUEST_MAX_BYTES,
     PAUSED_MESSAGE,
     TIMEOUT_MESSAGE,
     PackFunctionAnswer,
@@ -31,6 +29,7 @@ from dinkster_protocol.pack_functions import (
 )
 from dinkster_schema import NodeSchema
 from dinkster_schema.body import MAX_PACK_FUNCTION_TIME_LIMIT
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .auth import principal_for
 from .call_budget import CallBudget
@@ -48,41 +47,20 @@ def _line(data: dict[str, object]) -> bytes:
     return json.dumps(data, separators=(",", ":")).encode() + b"\n"
 
 
-def _refusal(status: int, code: str, message: str) -> web.Response:
-    return web.json_response({"error": code, "message": message}, status=status)
-
-
 def install_pack_functions(
     app: web.Application,
     dispatch: PackFunctionDispatch | None,
     budget: CallBudget,
     *,
     schemas: Callable[[], Mapping[str, NodeSchema]] | None = None,
-) -> dict[tuple[str, str], str]:
-    """Add the call route; the result maps it to the capability a request needs."""
+) -> None:
+    """Install the declared call route without changing its worker dispatch."""
+    from .routes.pack_extensions import FUNCTION_KEY, function_routes
 
-    async def call(request: web.Request) -> web.StreamResponse:
+    async def call(request: web.Request, call_request: PackFunctionRequest) -> web.StreamResponse:
         if dispatch is None:
-            raise web.HTTPNotFound()
+            raise EndpointError(404, "not-found", "Pack function dispatch is not available.")
         principal = principal_for(request)
-        if principal.kind != "human":
-            return _refusal(403, "headless", "Buttons are pressed by a person in the editor.")
-        if request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType()
-        # read(n) answers what is buffered, so read until the end or past the limit.
-        data = bytearray()
-        while len(data) <= PACK_FUNCTION_REQUEST_MAX_BYTES and (
-            chunk := await request.content.read(PACK_FUNCTION_REQUEST_MAX_BYTES + 1 - len(data))
-        ):
-            data += chunk
-        if len(data) > PACK_FUNCTION_REQUEST_MAX_BYTES:
-            raise web.HTTPRequestEntityTooLarge(
-                max_size=PACK_FUNCTION_REQUEST_MAX_BYTES, actual_size=len(data)
-            )
-        try:
-            call_request = PackFunctionRequest.from_wire(json.loads(data))
-        except (ValueError, UnicodeError, OverflowError, RecursionError):
-            return _refusal(400, "invalid", FAILED_MESSAGE)
         store = request.app.get(SECRETS_KEY)
         if store is not None and not store.execution_available and schemas is not None:
             try:
@@ -91,7 +69,7 @@ def install_pack_functions(
                 pass
             else:
                 if positions:
-                    return _refusal(
+                    raise EndpointError(
                         409,
                         "secret-channel-unavailable",
                         "This dependency base does not support secret execution",
@@ -99,7 +77,7 @@ def install_pack_functions(
         try:
             release = budget.admit(principal.authority_id)
         except LookupCallError:
-            return _refusal(429, "paused", PAUSED_MESSAGE)
+            raise EndpointError(429, "paused", PAUSED_MESSAGE) from None
         try:
             if store is not None:
                 call_request = replace(
@@ -109,8 +87,8 @@ def install_pack_functions(
         finally:
             release()
 
-    app.router.add_post(PACK_FUNCTION_PATH, call)
-    return {("POST", PACK_FUNCTION_PATH): "jobs:submit"}
+    app[FUNCTION_KEY] = call
+    install_routes(app, function_routes)
 
 
 async def _stream(

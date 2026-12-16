@@ -301,6 +301,16 @@ def test_body_limit_defaults_for_every_route_and_a_route_can_raise_it() -> None:
         install_routes(app, routes)
         text = "x" * DEFAULT_BODY_LIMIT.size
         async with TestClient(TestServer(app)) as client:
+            # The limit counts bytes on the wire, including JSON syntax.
+            boundary = b'{"text":"' + b"x" * (DEFAULT_BODY_LIMIT.size - 11) + b'"}'
+            assert len(boundary) == DEFAULT_BODY_LIMIT.size
+            response = await client.post("/note", data=boundary)
+            assert (response.status, await response.json()) == (
+                200,
+                {"length": DEFAULT_BODY_LIMIT.size - 11},
+            )
+            response = await client.post("/note", data=boundary + b" ")
+            assert response.status == 413
             response = await client.post("/note", json={"text": text})
             assert response.status == 413
             assert await response.json() == {

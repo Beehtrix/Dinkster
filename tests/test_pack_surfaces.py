@@ -193,6 +193,50 @@ def test_module_symlinks_and_digest_changes_are_rejected(
             path.unlink()
 
 
+def test_http_route_keeps_snapshot_selection_while_body_arrives() -> None:
+    schema = JsonObjectSchema((JsonField("count", "integer"),))
+    route = PackRoute("count", "POST", "example:count", schema, schema)
+    original = ExtensionSnapshot((ActiveExtension("example", "1", "digest", routes=(route,)),))
+    current = original
+
+    async def scenario() -> None:
+        selected = asyncio.Event()
+        seen: list[object] = []
+
+        def snapshot() -> ExtensionSnapshot:
+            selected.set()
+            return current
+
+        async def dispatch(pack, declaration, data, digest):
+            seen.append((pack, declaration, data, digest))
+            return data
+
+        async def body():
+            nonlocal current
+            yield b'{"count":'
+            await selected.wait()
+            current = ExtensionSnapshot()
+            yield b"7}"
+
+        app = web.Application()
+        install_pack_surfaces(app, snapshot, dispatch, None)
+        async with TestClient(TestServer(app)) as client:
+            async with asyncio.timeout(2):
+                response = await client.post(
+                    "/api/extensions/example/routes/count",
+                    data=body(),
+                    headers={"Content-Type": "application/json"},
+                )
+                assert (response.status, await response.json()) == (200, {"count": 7})
+            from dinkster_protocol import extension_behavior_hash
+
+            assert seen == [
+                ("example", route, {"count": 7}, "sha256:" + extension_behavior_hash(original))
+            ]
+
+    run_scenario(scenario())
+
+
 def test_http_route_capabilities_json_validation_and_generation_retraction() -> None:
     schema = JsonObjectSchema((JsonField("count", "integer"),))
     route = PackRoute("count", "POST", "example:count", schema, schema)
@@ -206,14 +250,14 @@ def test_http_route_capabilities_json_validation_and_generation_retraction() -> 
     async def scenario() -> None:
         nonlocal snapshot
         app = web.Application()
-        capabilities = install_pack_surfaces(app, lambda: snapshot, dispatch, None)
+        install_pack_surfaces(app, lambda: snapshot, dispatch, None)
         auth = StaticBearerAuthenticator(
             {
                 "reader": Principal("reader", grants={"local": frozenset({"jobs:read"})}),
                 "writer": Principal("writer", grants={"local": frozenset({"jobs:submit"})}),
             }
         )
-        install_auth(app, auth, route_capabilities=capabilities)
+        install_auth(app, auth)
         path = "/api/extensions/example/routes/count"
         async with TestClient(TestServer(app)) as client:
             assert (await client.post(path, json={"count": 1})).status == 401
@@ -273,12 +317,18 @@ def test_http_route_request_and_response_enforce_safe_integer_bounds(field_type:
                 count = len(calls)
                 response = await client.post(path, json={"value": value})
                 assert response.status == 400
-                assert await response.json() == {"error": "pack-route-invalid-request"}
+                assert await response.json() == {
+                    "error": "pack-route-invalid-request",
+                    "message": "The request does not match the pack route schema.",
+                }
                 assert len(calls) == count
                 response_value = value
                 response = await client.post(path, json={"value": 0})
                 assert response.status == 502
-                assert await response.json() == {"error": "pack-route-failed"}
+                assert await response.json() == {
+                    "error": "pack-route-failed",
+                    "message": "The pack route could not return a valid answer.",
+                }
                 assert len(calls) == count + 1
 
     run_scenario(scenario())

@@ -1,7 +1,0 @@
-{
-  "files": {
-    "packages/dinkster-server/src/dinkster_server/lookups.py": 1,
-    "packages/dinkster-server/src/dinkster_server/pack_functions.py": 1,
-    "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3
-  }
-}
