@@ -1122,13 +1122,14 @@ async def wait_for_state(
     timeout: float = 5.0,
     *,
     project: str = "default",
+    error_contains: str = "",
 ) -> None:
     async with asyncio.timeout(timeout):
         while True:
             resp = await client.get("/api/mounts", params={"project": project})
             rows = (await resp.json())["mounts"]
             row = next((r for r in rows if r["id"] == mount_id), None)
-            if row is not None and row["state"] == state:
+            if row is not None and row["state"] == state and error_contains in row.get("error", ""):
                 return
             await asyncio.sleep(0.02)
 
