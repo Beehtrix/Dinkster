@@ -106,20 +106,16 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
         (root / "engine-state").resolve(),
         (Path.home() / "Dinkster/Models").resolve(),
     ]
-    for directory, names in (
-        (dinkster_home(), ("model-settings.json",)),
-        (library, ("mounts.toml", "project-folders.json", "settings.json")),
-    ):
-        for name in names:
-            path = directory / name
-            if path.exists():
-                _unlinked(path)
-                value = (
-                    tomllib.loads(read_text(path, encoding="utf-8"))
-                    if path.suffix == ".toml"
-                    else read_document(path)
-                )
-                result.extend(_paths(value, root))
+    for name in ("mounts.toml", "project-folders.json", "settings.json"):
+        path = library / name
+        if path.exists():
+            _unlinked(path)
+            value = (
+                tomllib.loads(read_text(path, encoding="utf-8"))
+                if path.suffix == ".toml"
+                else read_document(path)
+            )
+            result.extend(_paths(value, root))
     for path, query in (
         (dinkster_home() / "model-settings.sqlite", "SELECT document FROM preferences"),
         (library / "records.sqlite", "SELECT document FROM settings_records"),

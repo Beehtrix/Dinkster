@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import socket
 import ssl
@@ -165,19 +164,18 @@ def _isolate_remote_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    from tests.account_model_settings import save_model_settings
+
     settings = tmp_path / "model-settings"
     settings.mkdir()
     models = tmp_path / "shared-models"
-    (settings / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "shared",
-                "locations": [{"id": "shared", "path": str(models), "mode": "readwrite"}],
-            }
-        )
-    )
     monkeypatch.setenv("DINKSTER_HOME", str(settings))
+    save_model_settings(
+        {
+            "downloadLocation": "shared",
+            "locations": [{"id": "shared", "path": str(models), "mode": "readwrite"}],
+        }
+    )
     return {
         "shared-checkpoint": models / "checkpoints",
         "shared-lora": models / "loras",

@@ -935,27 +935,6 @@ def test_model_preferences_refuse_access_during_account_migration(
         }
 
 
-@pytest.mark.parametrize("legacy", ["model-settings.json", "model-file-selections.json"])
-def test_model_preferences_refuse_unmigrated_account_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str
-) -> None:
-    home = tmp_path / "account"
-    home.mkdir()
-    monkeypatch.setenv("DINKSTER_HOME", str(home))
-    original = b"legacy model preferences must not be overwritten"
-    (home / legacy).write_bytes(original)
-    with LibraryClient(tmp_path / "library") as helper:
-        for operation, arguments in (
-            ("folders.models.get", {}),
-            ("folders.models.patch", {"revision": 0, "patch": {}}),
-        ):
-            with pytest.raises(LibraryError) as error:
-                helper.call(operation, **arguments)
-            assert error.value.code == "migration"
-    assert (home / legacy).read_bytes() == original
-    assert not (home / "model-settings.sqlite").exists()
-
-
 def test_finished_history_is_shared_immutable_paged_and_does_not_resurrect(tmp_path: Path) -> None:
     def record(identifier: str, finished: float, scope: str = "local") -> dict[str, object]:
         return {

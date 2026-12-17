@@ -29,6 +29,7 @@ from dinkster_supervisor.environment_state import (
     set_current,
 )
 
+from tests.account_model_settings import save_model_settings
 from tests.fixtures.environments.build import channel_json, read_channel
 
 pytestmark = pytest.mark.usefixtures("signed_channels")
@@ -1340,12 +1341,8 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
             monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
             monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user-data"))
-            model_home = tmp_path / "model-settings"
-            model_home.mkdir()
-            (model_home / "model-settings.json").write_text(
-                json.dumps({"version": 1, "downloadLocation": None, "locations": []})
-            )
-            monkeypatch.setenv("DINKSTER_HOME", str(model_home))
+            monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "model-settings"))
+            save_model_settings({"downloadLocation": None, "locations": []})
             set_current(root, 1)
             (root / "store").write_text(str(store) + "\n")
             write_document(

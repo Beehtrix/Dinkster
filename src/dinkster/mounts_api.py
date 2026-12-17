@@ -305,14 +305,7 @@ class MountService:
 
     @staticmethod
     def _file_selections_key(settings: ModelSettings) -> object:
-        if settings.library is not None:
-            return ("shared", settings.revision)
-        path = settings.path().with_name("model-file-selections.json")
-        try:
-            st = path.stat()
-            return ("legacy", settings.revision, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-        except OSError:
-            return ("legacy", settings.revision, None)
+        return ("shared", settings.revision)
 
     def invalidate_mounts_cache(self) -> None:
         self._mounts_list_cache.clear()

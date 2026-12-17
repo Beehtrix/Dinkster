@@ -19,6 +19,7 @@ from dinkster_supervisor.home import Home, create_home_app
 from test_environment_collection import cleanup_project as cleanup_project
 from test_environment_runtime import free_port
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 from tests.fixtures.environments.build import KEYS, build, wheel
 
@@ -146,9 +147,8 @@ def test_home_removal_guards_and_preserves_user_files(
         def add_reference(stage: str, completed: int = 0, total: int = 0) -> None:
             if stage == "preparing-removal" and completed == total:
                 if case == "late-model":
-                    write_document(
-                        root / "account/model-settings.json",
-                        {"version": 1, "locations": [{"path": str(root / "builds/3/models")}]},
+                    save_model_settings(
+                        {"locations": [{"id": "models", "path": str(root / "builds/3/models")}]}
                     )
                 else:
                     directory_link(peer / "builds/3/shared-python", root / "builds/3/python")
@@ -156,15 +156,13 @@ def test_home_removal_guards_and_preserves_user_files(
 
         monkeypatch.setattr(environment_removal, "preparation_progress", add_reference)
     if case == "model":
-        write_document(
-            root / "account/model-settings.json",
+        save_model_settings(
             {
-                "version": 1,
                 "locations": [
                     {"id": "models", "path": str(root / "builds/3/models"), "mode": "readwrite"}
                 ],
                 "downloadLocation": "models",
-            },
+            }
         )
     elif case == "mount":
         (root / "library").mkdir()
@@ -263,10 +261,7 @@ def test_home_removal_guards_and_preserves_user_files(
                     configured = root / ".removal/builds-3/models"
                     configured.mkdir()
                     (configured / "sentinel").write_bytes(b"user model")
-                    write_document(
-                        root / "account/model-settings.json",
-                        {"version": 1, "locations": [{"path": str(configured)}]},
-                    )
+                    save_model_settings({"locations": [{"id": "models", "path": str(configured)}]})
                 monkeypatch.setattr(environment_removal.shutil, "rmtree", original_delete)
                 retry = (
                     await (

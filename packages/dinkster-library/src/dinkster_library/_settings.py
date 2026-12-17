@@ -106,17 +106,6 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
         raise LibraryError("invalid", "unknown model preference field")
     patch, paths = _changes(arguments, writing=writing)
     with model_settings_lock():
-        if any(
-            os.path.lexists(home / name)
-            for name in (
-                "model-settings.json",
-                "model-file-selections.json",
-                "model-settings-migration.json",
-            )
-        ):
-            raise LibraryError(
-                "migration", "Finish the complete account model settings migration first"
-            )
         db_path = home / "model-settings.sqlite"
         if not writing and db_path.exists():
             with closing(open_sqlite(db_path, timeout=30)) as db:

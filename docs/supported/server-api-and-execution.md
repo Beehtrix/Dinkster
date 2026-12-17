@@ -334,7 +334,7 @@
   With fixed pack sandboxes, folder grant edits persist as restart-required
   changes without altering live worker authority or restarting the server.
 - Shared model locations accept `always-on`, `default-on` and `opt-in`
-  visibility in `model-settings.json`. Omitted visibility is `default-on`.
+  visibility in the account model settings. Omitted visibility is `default-on`.
   Project folder lists and filename selection honor those defaults and saved
   project choices. An always-on model location cannot be disabled through
   project folder updates. Changing the shared mode updates project selection

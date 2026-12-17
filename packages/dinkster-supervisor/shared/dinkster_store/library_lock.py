@@ -181,18 +181,13 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
     else:
         raise ValueError("invalid managed environment identity")
     engine = hashlib.sha256((environment + "\n" + str(state.resolve())).encode()).hexdigest()[:32]
-    account = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
     journal = library / "record-migration.json"
     publication: object = json.loads(read_text(journal, "utf-8")) if journal.is_file() else None
     complete = (
         isinstance(publication, dict)
         and cast("dict[str, object]", publication).get("complete") is True
     )
-    if (
-        not complete
-        or not (library / "library-format.json").is_file()
-        or (account / "model-settings-migration.json").exists()
-    ):
+    if not complete or not (library / "library-format.json").is_file():
         configured = os.environ.get("DINKSTER_LIBRARY_COMMAND")
         command: object = (
             json.loads(configured)

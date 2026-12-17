@@ -23,6 +23,7 @@ from dinkster_assets.fetch import HTTPSResponse
 from dinkster_assets.huggingface import select_huggingface_file
 from dinkster_library import LibraryClient
 
+from tests.account_model_settings import save_model_settings
 from tests.platform_support import symlink_or_skip
 from tests.test_asset_writer import one_mount_snapshot
 
@@ -62,14 +63,11 @@ def test_download_through_kind_symlink_uses_destination_disk(
         models = tmp_path / "models"
         models.mkdir()
         symlink_or_skip(models / "diffusion_models", destination, target_is_directory=True)
-        (tmp_path / "model-settings.json").write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "downloadLocation": "studio",
-                    "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
-                }
-            )
+        save_model_settings(
+            {
+                "downloadLocation": "studio",
+                "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+            }
         )
         table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
         for mount in shared_model_mounts():
@@ -205,36 +203,25 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     (earlier / "duplicate.safetensors").write_bytes(payload)
     path.write_bytes(payload)
     (root / "keep.safetensors").write_bytes(b"different model stays visible")
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": None,
-                "locations": [
-                    {
-                        "id": "earlier",
-                        "path": str(earlier),
-                        "kind": "model/checkpoint",
-                        "mode": "read",
-                        "visibility": "default-on",
-                    },
-                    {
-                        "id": "studio",
-                        "path": str(root),
-                        "kind": "model/checkpoint",
-                        "mode": "read",
-                        "visibility": "default-on",
-                    },
-                ],
-            }
-        )
-    )
-
+    locations = [
+        {
+            "id": "earlier",
+            "path": str(earlier),
+            "kind": "model/checkpoint",
+            "mode": "read",
+            "visibility": "default-on",
+        },
+        {
+            "id": "studio",
+            "path": str(root),
+            "kind": "model/checkpoint",
+            "mode": "read",
+            "visibility": "default-on",
+        },
+    ]
     if hidden_first:
-        settings_path = tmp_path / "model-settings.json"
-        settings = json.loads(settings_path.read_text())
-        settings["locations"].reverse()
-        settings_path.write_text(json.dumps(settings))
+        locations.reverse()
+    save_model_settings({"downloadLocation": None, "locations": locations})
 
     def start() -> MountService:
         table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
@@ -563,21 +550,18 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
     from tests.test_mounts import SCHEMAS, make_engine
 
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "studio",
-                "locations": [
-                    {
-                        "id": "studio",
-                        "path": str(tmp_path / "models"),
-                        "mode": "readwrite",
-                        "visibility": "opt-in",
-                    }
-                ],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "studio",
+            "locations": [
+                {
+                    "id": "studio",
+                    "path": str(tmp_path / "models"),
+                    "mode": "readwrite",
+                    "visibility": "opt-in",
+                }
+            ],
+        }
     )
     table = MountTable()
     for mount in shared_model_mounts():
@@ -1157,24 +1141,21 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
     from tests.test_mounts import SCHEMAS, make_engine
 
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "studio",
-                "locations": [
-                    {"id": "studio", "path": str(tmp_path / "studio"), "mode": "readwrite"},
-                    {"id": "archive", "path": str(tmp_path / "archive"), "mode": "readwrite"},
-                    {"id": "readonly", "path": str(tmp_path / "readonly"), "mode": "read"},
-                    {
-                        "id": "vae",
-                        "path": str(tmp_path / "vae"),
-                        "kind": "model/vae",
-                        "mode": "readwrite",
-                    },
-                ],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "studio",
+            "locations": [
+                {"id": "studio", "path": str(tmp_path / "studio"), "mode": "readwrite"},
+                {"id": "archive", "path": str(tmp_path / "archive"), "mode": "readwrite"},
+                {"id": "readonly", "path": str(tmp_path / "readonly"), "mode": "read"},
+                {
+                    "id": "vae",
+                    "path": str(tmp_path / "vae"),
+                    "kind": "model/vae",
+                    "mode": "readwrite",
+                },
+            ],
+        }
     )
     table = MountTable()
     for mount in shared_model_mounts():
@@ -1332,20 +1313,17 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
     if outcome == "reuse-outside":
         monkeypatch.setattr("dinkster_assets.integrity._stat_scheme", lambda: "windows-v2")
     root = tmp_path / "models"
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "studio",
-                "locations": [
-                    {
-                        "id": "studio",
-                        "path": str(root),
-                        "mode": "readwrite",
-                    }
-                ],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "studio",
+            "locations": [
+                {
+                    "id": "studio",
+                    "path": str(root),
+                    "mode": "readwrite",
+                }
+            ],
+        }
     )
     table = MountTable()
     for mount in shared_model_mounts():
@@ -1990,14 +1968,11 @@ def test_model_folders_discover_kinds_aliases_and_exclude_download_metadata(
             append_write_record(
                 directory, sidecar.name, digest, metadata.st_size, metadata.st_mtime_ns, record
             )
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": None,
-                "locations": [{"id": "models", "path": str(root), "mode": "read"}],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": None,
+            "locations": [{"id": "models", "path": str(root), "mode": "read"}],
+        }
     )
     table = MountTable()
     for mount in shared_model_mounts():
@@ -2032,6 +2007,7 @@ def test_fresh_model_settings_are_shared_without_changing_existing_folders(
     from dinkster_assets import MountTable
 
     from dinkster.model_downloads import shared_model_mounts
+    from dinkster.model_settings import ModelSettings
     from dinkster.mounts_api import MountService
 
     home = tmp_path / "home"
@@ -2039,7 +2015,7 @@ def test_fresh_model_settings_are_shared_without_changing_existing_folders(
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("DINKSTER_HOME", str(home / ".dinkster"))
     first = shared_model_mounts()
-    saved = (home / ".dinkster" / "model-settings.json").read_bytes()
+    saved = ModelSettings.load().revision
     assert {mount.path.name for mount in first} == {
         "checkpoints",
         "loras",
@@ -2075,10 +2051,40 @@ def test_fresh_model_settings_are_shared_without_changing_existing_folders(
             table.add(mount, source="shared-models")
         service = MountService(table, tmp_path / project / "mounts.toml")
         assert set(service.project_context(project).mounts) == {mount.id for mount in first}
-    assert (home / ".dinkster" / "model-settings.json").read_bytes() == saved
+    assert ModelSettings.load().revision == saved
 
 
-@pytest.mark.parametrize("invalid", ["mode", "duplicate", "default"])
+def test_engine_without_library_shares_account_settings_and_ignores_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster.model_settings import ModelLocation, ModelSettings
+
+    home = tmp_path / "account"
+    home.mkdir()
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    first, second = tmp_path / "first-models", tmp_path / "second-models"
+    with LibraryClient(tmp_path / "library") as helper:
+        current = ModelSettings.load(helper)
+        ModelSettings((ModelLocation("first", first, "readwrite"),), "first", library=helper).save(
+            current.revision
+        )
+        assert (home / "model-settings.sqlite").is_file()
+        stale = home / "model-settings.json"
+        stale_bytes = json.dumps({"version": 1, "locations": [], "downloadLocation": None}).encode()
+        stale.write_bytes(stale_bytes)
+        # An engine without a library reads and writes the same account settings.
+        alone = ModelSettings.load()
+        assert [(row.id, row.path) for row in alone.locations] == [("first", first)]
+        ModelSettings((ModelLocation("second", second, "readwrite"),), "second").save(
+            alone.revision
+        )
+        shared = ModelSettings.load(helper)
+        assert [(row.id, row.path) for row in shared.locations] == [("second", second)]
+        assert shared.download_location == "second"
+    assert stale.read_bytes() == stale_bytes
+
+
+@pytest.mark.parametrize("invalid", ["mode", "default"])
 def test_invalid_model_settings_create_no_model_folders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
 ) -> None:
@@ -2086,26 +2092,21 @@ def test_invalid_model_settings_create_no_model_folders(
 
     from dinkster.model_downloads import shared_model_mounts
 
-    home = tmp_path / "settings"
-    home.mkdir()
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "settings"))
     locations = [
         {"id": "valid", "path": str(tmp_path / "valid"), "mode": "readwrite"},
         {
-            "id": "valid" if invalid == "duplicate" else "other",
+            "id": "other",
             "path": str(tmp_path / "other"),
             "mode": "invalid" if invalid == "mode" else "readwrite",
         },
     ]
-    (home / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "absent" if invalid == "default" else "valid",
-                "locations": locations,
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "absent" if invalid == "default" else "valid",
+            "locations": locations,
+        }
     )
-    monkeypatch.setenv("DINKSTER_HOME", str(home))
     with pytest.raises(MountsError):
         shared_model_mounts()
     assert not (tmp_path / "valid").exists()
@@ -2177,8 +2178,7 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
             )
         ],
     }
-    path = settings / "model-settings.json"
-    path.write_text(json.dumps(document))
+    save_model_settings(document)
     model_settings = ModelSettings.load()
     table = MountTable()
     for mount in model_settings.prepare():
@@ -2271,7 +2271,7 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
     # Shared mode edits take effect in both running project libraries, not only on restart.
     document["locations"][1]["visibility"] = "always-on"
     document["locations"][2]["visibility"] = "default-on"
-    path.write_text(json.dumps(document))
+    save_model_settings(document)
     for owner in (service, restarted):
         assert set(owner.project_context("first").mounts) == set(required + common + optional)
         assert set(owner.project_context("second").mounts) == set(required + common + optional)
@@ -2299,9 +2299,7 @@ def test_invalid_model_folder_modes_leave_existing_bytes_untouched(
             "visibility": "hidden" if invalid == "visibility" else "opt-in",
         },
     ]
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps({"version": 1, "downloadLocation": "first", "locations": rows})
-    )
+    save_model_settings({"downloadLocation": "first", "locations": rows})
     with pytest.raises(MountsError):
         shared_model_mounts()
     assert sorted(path.name for path in existing.iterdir()) == ["keep.bin"]
@@ -2325,22 +2323,19 @@ def test_explicit_digest_requires_enabled_folder_before_consent(
     payload = b"model in an opt-in folder"
     (root / "model.safetensors").write_bytes(payload)
     digest = digest_bytes(payload)
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": None,
-                "locations": [
-                    {
-                        "id": "studio",
-                        "path": str(root),
-                        "kind": "model/checkpoint",
-                        "mode": "read",
-                        "visibility": "opt-in",
-                    }
-                ],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": None,
+            "locations": [
+                {
+                    "id": "studio",
+                    "path": str(root),
+                    "kind": "model/checkpoint",
+                    "mode": "read",
+                    "visibility": "opt-in",
+                }
+            ],
+        }
     )
     table = MountTable()
     for mount in shared_model_mounts():
@@ -2439,13 +2434,10 @@ def test_model_layout_edits_preserve_whole_location_project_choices(
         "kind": "model/checkpoint",
         "visibility": visibility,
     }
-    settings_path = tmp_path / "model-settings.json"
 
     def configure(kind: str) -> None:
         location["kind"] = kind
-        settings_path.write_text(
-            json.dumps({"version": 1, "downloadLocation": None, "locations": [location]})
-        )
+        save_model_settings({"downloadLocation": None, "locations": [location]})
 
     configure("model/checkpoint")
     service = MountService(MountTable(), tmp_path / "mounts.toml", shared_models=True)
@@ -2486,8 +2478,7 @@ def test_model_group_refresh_preserves_similarly_named_config_grants(
             }
         ],
     }
-    path = tmp_path / "model-settings.json"
-    path.write_text(json.dumps(settings))
+    save_model_settings(settings)
     table = MountTable()
     table.add(MountDef("studio-vae", tmp_path / "unrelated", "read"))
     service = MountService(table, tmp_path / "mounts.toml", shared_models=True)
@@ -2495,8 +2486,8 @@ def test_model_group_refresh_preserves_similarly_named_config_grants(
     service.update_project("model-only", ["studio-checkpoint"], None)
     service.update_project("config-only", ["studio-vae"], None)
     settings["downloadLocation"] = "studio"
-    path.write_text(
-        json.dumps({**settings, "locations": [{**settings["locations"][0], "mode": "readwrite"}]})
+    save_model_settings(
+        {**settings, "locations": [{**settings["locations"][0], "mode": "readwrite"}]}
     )
     assert service.project_context("model-only").mounts == ("studio-checkpoint",)
     assert service.project_context("config-only").mounts == ("studio-vae",)
@@ -2543,7 +2534,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         "visibility": "default-on",
     }
     settings = {"version": 1, "downloadLocation": None, "locations": [location, other]}
-    (tmp_path / "model-settings.json").write_text(json.dumps(settings))
+    save_model_settings(settings)
 
     def start() -> MountService:
         table = MountTable()
@@ -2689,23 +2680,20 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
     monkeypatch.setattr(Path, "mkdir", refuse_kind_creation)
     invalid = tmp_path / "not-a-folder"
     invalid.write_bytes(b"not a directory")
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "studio" if denied_mode == "readwrite" else None,
-                "locations": [
-                    {"id": "studio", "path": str(root), "mode": denied_mode},
-                    {"id": "permitted", "path": str(permitted), "mode": "read"},
-                    {
-                        "id": "invalid",
-                        "path": str(invalid),
-                        "mode": "read",
-                        "kind": "model/vae",
-                    },
-                ],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "studio" if denied_mode == "readwrite" else None,
+            "locations": [
+                {"id": "studio", "path": str(root), "mode": denied_mode},
+                {"id": "permitted", "path": str(permitted), "mode": "read"},
+                {
+                    "id": "invalid",
+                    "path": str(invalid),
+                    "mode": "read",
+                    "kind": "model/vae",
+                },
+            ],
+        }
     )
     service = MountService(
         MountTable(index_root=tmp_path / "indexes"),
@@ -2893,7 +2881,6 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
     outside.mkdir()
     (outside / "secret-name").mkdir()
     symlink_or_skip(root / "linked", outside, target_is_directory=True)
-    saved = home / "model-settings.json"
     settings = {
         "version": 1,
         "downloadLocation": None,
@@ -2904,13 +2891,11 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
     helper = LibraryClient(tmp_path / "library") if helper_storage else None
 
     def write_settings(value: dict[str, object]) -> None:
-        if helper is None:
-            saved.write_text(json.dumps(value))
-        else:
-            current = ModelSettings.load(helper)
-            replace(ModelSettings.from_wire(value), library=helper).save(current.revision)
+        current = ModelSettings.load(helper)
+        replace(ModelSettings.from_wire(value), library=helper).save(current.revision)
 
     write_settings(settings)
+    written = ModelSettings.load(helper).revision
     service = MountService(
         MountTable(),
         tmp_path / "mounts.toml",
@@ -2977,8 +2962,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 assert entries[name] == {"name": name, "kinds": kinds, "state": status}
             assert "plain.bin" not in entries and "nested" not in entries
             assert "secret-name" not in json.dumps(observed)
-            if helper is None:
-                assert saved.read_text() == json.dumps(settings)
+            assert ModelSettings.load(helper).revision == written
             denied = await client.get(path, headers={"Authorization": "Bearer viewer"})
             assert denied.status == 403
             assert (await denied.json())["error"] == "operator-required"
@@ -2992,7 +2976,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert (await client.get(path.replace("studio", "missing"))).status == 404
             assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
 
-            before_inspect = saved.read_text() if helper is None else None
+            before_inspect = ModelSettings.load(helper).revision
             response = await client.post("/api/models/inspect", json={"path": str(root)})
             assert response.status == 200, await response.text()
             assert response.headers["Cache-Control"] == "no-store"
@@ -3056,8 +3040,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 assert (await locked.json())["error"] == "model-settings-disabled"
             finally:
                 service.allow_changes = True
-            if helper is None:
-                assert saved.read_text() == before_inspect
+            assert ModelSettings.load(helper).revision == before_inspect
             assert (await (await client.get("/api/models/settings")).json())["settings"] == state[
                 "settings"
             ]
@@ -3109,9 +3092,6 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             write_settings({**settings, "locations": []})
             assert (await client.get(path)).status == 409
             write_settings(settings)
-            if helper is None:
-                saved.write_text(json.dumps(settings, indent=2))
-                assert (await client.get(path)).status == 409
             state = await (await client.get("/api/models/settings")).json()
             path = f"/api/models/locations/studio/children?revision={state['revision']}"
             assert (await client.get(path)).status == 200
@@ -3281,6 +3261,7 @@ def test_model_settings_report_each_location_space_without_changing_settings(
 
     from dinkster_assets import MountTable
 
+    from dinkster.model_settings import ModelSettings
     from dinkster.mounts_api import MountService
     from tests.async_scenarios import run_scenario
     from tests.test_mounts import make_client
@@ -3299,9 +3280,8 @@ def test_model_settings_report_each_location_space_without_changing_settings(
             for root in roots
         ],
     }
-    saved = home / "model-settings.json"
-    saved.write_text(json.dumps(settings))
-    original = saved.read_bytes()
+    save_model_settings(settings)
+    original = ModelSettings.load().revision
     measured = {roots[0]: 9000, roots[1]: 120}
     monkeypatch.setattr(
         "dinkster.model_settings.shutil.disk_usage",
@@ -3327,7 +3307,7 @@ def test_model_settings_report_each_location_space_without_changing_settings(
             monkeypatch.setattr("dinkster.model_settings.shutil.disk_usage", unavailable)
             state = await (await client.get("/api/models/settings")).json()
             assert [row["space"] for row in state["locations"]] == [{"status": "unavailable"}] * 2
-            assert saved.read_bytes() == original
+            assert ModelSettings.load().revision == original
         finally:
             await service.close()
             await client.close()
@@ -3364,9 +3344,7 @@ def test_model_management_shares_locations_without_deleting_files(
             patch={"locations": {}, "order": [], "downloadLocation": None},
         )
     else:
-        (home / "model-settings.json").write_text(
-            json.dumps({"version": 1, "downloadLocation": None, "locations": []})
-        )
+        save_model_settings({"downloadLocation": None, "locations": []})
     first = MountService(
         MountTable(),
         tmp_path / "first" / "mounts.toml",
@@ -3532,21 +3510,6 @@ def test_model_management_shares_locations_without_deleting_files(
                 assert response.status == 200
                 assert (await response.json())["locations"] == []
             if a_helper is not None:
-                before = ModelSettings.load(a_helper)
-                legacy = home / "model-settings.json"
-                original_legacy = b"legacy settings must not become a fallback"
-                legacy.write_bytes(original_legacy)
-                for method in ("get", "put"):
-                    response = await getattr(a, method)(
-                        "/api/models/settings",
-                        **(
-                            {"json": {"settings": settings, "revision": before.revision}}
-                            if method == "put"
-                            else {}
-                        ),
-                    )
-                    assert response.status == 503
-                assert legacy.read_bytes() == original_legacy
                 live = first.model_settings()
                 assert live is not None and live.locations == ()
                 a_helper.close()
@@ -4207,14 +4170,11 @@ def test_model_downloads_publish_change_events(
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
     models = tmp_path / "models"
     (models / "diffusion_models").mkdir(parents=True)
-    (tmp_path / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "studio",
-                "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
-            }
-        )
+    save_model_settings(
+        {
+            "downloadLocation": "studio",
+            "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+        }
     )
     table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
     for mount in shared_model_mounts():

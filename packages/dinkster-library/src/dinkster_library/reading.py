@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 import uuid
@@ -11,7 +10,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
-from dinkster_store.primitives import open_read
 from filelock import FileLock, Timeout
 
 from ._settings import model_preferences
@@ -61,16 +59,8 @@ def workflow_executing() -> bool:
 def wait_for_workflows(report: Callable[[bool], None]) -> None:
     waited = False
     while workflow_executing():
-        home = _directory().parent
-        legacy = home / "model-settings.json"
-        if legacy.exists():
-            with open_read(legacy, encoding="utf-8") as stream:
-                values = cast("dict[str, object]", json.load(stream))
-        else:
-            record = cast(
-                "dict[str, object]", model_preferences("folders.models.get", {})["folders"]
-            )
-            values = cast("dict[str, object]", record["values"])
+        record = cast("dict[str, object]", model_preferences("folders.models.get", {})["folders"])
+        values = cast("dict[str, object]", record["values"])
         if values.get("readFoldersWhileRunning", False) is True:
             break
         report(True)

@@ -27,6 +27,7 @@ import pytest
 from supervisor_subprocess import _request_snapshot
 from test_compose import write_iso_manifest
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 
 TESTS_DIR = Path(__file__).parent
@@ -40,11 +41,8 @@ def _use_current_python_for_standard_pack_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     monkeypatch.setenv("DINKSTER_SERVING_PYTHON", sys.executable)
-    account = tmp_path_factory.mktemp("serve-account")
-    (account / "model-settings.json").write_text(
-        '{"version":1,"locations":[],"downloadLocation":null,"disabled":true}'
-    )
-    monkeypatch.setenv("DINKSTER_HOME", str(account))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path_factory.mktemp("serve-account")))
+    save_model_settings({"locations": [], "downloadLocation": None})
 
 
 @pytest.fixture

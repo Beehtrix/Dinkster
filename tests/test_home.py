@@ -26,6 +26,7 @@ from dinkster_supervisor.home import ENGINE_CHANGED, Home, OpenTarget, create_ho
 from test_server import SCHEMAS
 from test_server import make_engine as make_execution_engine
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
 
@@ -1436,10 +1437,8 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
             }
         )
     )
-    home_folder = tmp_path / "home"
-    home_folder.mkdir()
-    (home_folder / "model-settings.json").write_text('{"version":1,"locations":[]}')
-    monkeypatch.setenv("DINKSTER_HOME", str(home_folder))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    save_model_settings({"locations": []})
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
 
     async def scenario() -> None:
@@ -1781,10 +1780,8 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
     from dinkster_supervisor.environment_runtime import start_engine, stop_engine
     from test_environment_runtime import free_port, make_generation
 
-    settings = tmp_path / "settings"
-    settings.mkdir()
-    (settings / "model-settings.json").write_text('{"version":1,"locations":[]}')
-    monkeypatch.setenv("DINKSTER_HOME", str(settings))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "settings"))
+    save_model_settings({"locations": []})
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
     roots = [tmp_path / "first", tmp_path / "second"]
     for root in roots:

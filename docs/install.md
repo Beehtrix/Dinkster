@@ -627,9 +627,10 @@ alone does not enable runtime mount editing. Managed local `dinkster-env`
 launches also enable operator folder editing; direct server launches remain
 opt-in. A deliberately unconfigured library can still report `outputMount: null`.
 
-Model downloads use folders shared by all projects. Managed first serve creates
-`~/.dinkster/model-settings.json` (`%USERPROFILE%\.dinkster\model-settings.json`
-on Windows), or the same filename under `DINKSTER_HOME` when set. Its default
+Model downloads use folders shared by all projects. Every engine, with or
+without a library, keeps them in `~/.dinkster/model-settings.sqlite`
+(`%USERPROFILE%\.dinkster\model-settings.sqlite` on Windows), or the same
+filename under `DINKSTER_HOME` when set. Its default
 location is `~/Dinkster/Models`, with ordinary ComfyUI subfolders including
 `checkpoints`, `loras`, `vae`, `text_encoders`, `diffusion_models`, `controlnet`,
 `upscale_models`, `embeddings`, and `clip_vision`. An existing `clip` folder is
