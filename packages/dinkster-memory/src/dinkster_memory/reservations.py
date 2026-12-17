@@ -13,7 +13,7 @@ of this; planning happens in worker wrappers and pack-declared policies.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
 
@@ -82,9 +82,8 @@ class ReservationService(Protocol):
 class GovernorReservationService:
     """The direct implementation: requests become governor reservations.
 
-    Duplicate residency classes are merged (one governor reservation per
-    class), and classes are acquired in sorted order - the same total-order
-    discipline the engine's admission lanes use. Nested batches must use
+    Duplicate residency classes are merged before the governor admits all
+    classes together. Nested batches must use
     wait=False so a later batch never waits for its caller's earlier lease.
     """
 
@@ -99,11 +98,8 @@ class GovernorReservationService:
         merged: dict[str, int] = {}
         for request in requests:
             merged[request.residency] = merged.get(request.residency, 0) + request.nbytes
-        async with AsyncExitStack() as stack:
-            for residency in sorted(merged):
-                await stack.enter_async_context(
-                    self._governor.reserve(
-                        residency, merged[residency], timeout=self._timeout if wait else 0
-                    )
-                )
+        if not merged:
+            yield
+            return
+        async with self._governor.reserve_batch(merged, timeout=self._timeout, wait=wait):
             yield

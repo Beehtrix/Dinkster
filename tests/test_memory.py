@@ -12,8 +12,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_memory import (
     BudgetExceeded,
     ConsumerItem,
+    GovernorReservationService,
     MemoryGovernor,
     PressureSignal,
+    ReservationRequest,
     ReservationTimeout,
     parse_size,
 )
@@ -92,6 +94,37 @@ def test_parallel_workflows_cannot_both_believe_memory_is_free() -> None:
 
         await asyncio.wait_for(asyncio.gather(first(), second()), 2)
         assert order == ["first-in", "first-out", "second-in"]
+
+    run_scenario(scenario())
+
+
+def test_worker_batch_never_holds_ram_while_waiting_for_another_gpu() -> None:
+    async def scenario() -> None:
+        other = "vram:cuda:1"
+        governor = MemoryGovernor({"ram": 100, VRAM0: 60, other: 40})
+        service = GovernorReservationService(governor)
+        observed: list[tuple[int, int, int]] = []
+
+        def observe(device: str, total: int) -> None:
+            observed.append(
+                (governor.reserved("ram"), governor.reserved(VRAM0), governor.reserved(other))
+            )
+
+        governor.subscribe_reserved(observe)
+        batch = [
+            ReservationRequest("ram", 70),
+            ReservationRequest(VRAM0, 30),
+            ReservationRequest(other, 20),
+        ]
+        async with governor.reserve(other, 40):
+            with pytest.raises(ReservationTimeout):
+                async with service.reserve(batch, wait=False):
+                    pytest.fail("second GPU is busy")
+            assert observed == [(0, 0, 40)]
+        observed.clear()
+        async with service.reserve(batch):
+            assert observed == [(70, 30, 20)] * 3
+        assert observed[3:] == [(0, 0, 0)] * 3
 
     run_scenario(scenario())
 

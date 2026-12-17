@@ -262,14 +262,13 @@ class MemoryGovernor:
         # status() unions these in so a measured but unbudgeted device is
         # visible without inventing a budget. Worker telemetry is enumeration
         # and status only. The separate local system snapshot drives the RAM
-        # headroom rule, but measured free stays out of _fits.
+        # headroom rule, but measured free stays out of explicit budget checks.
         self._telemetry_devices = telemetry_devices
         self._system_memory = system_memory
         self._ram_headroom = ram_headroom or RamHeadroom()
         self._relieving = asyncio.Lock()
         self._reserved: dict[str, int] = {}
         self._peaks: dict[str, int] = {}
-        self._reservations: dict[str, Reservation] = {}
         self._shedders: list[_RegisteredShedder] = []
         self._reserved_listeners: list[Callable[[str, int], None]] = []
         self._cond = asyncio.Condition()
@@ -528,108 +527,84 @@ class MemoryGovernor:
     ) -> AsyncGenerator[Reservation]:
         """Admission control for a large allocation.
 
-        A RAM request first relieves RAM to the headroom thresholds, counting
-        the request as already allocated.
-        It then grants when the declared budget fits (or no budget exists).
-        Otherwise it sheds consumers and, if that is still not enough, waits for
-        other reservations to release. Raises BudgetExceeded when the request
-        can never fit and ReservationTimeout when a declared-budget admission
-        reaches ``timeout``.
+        Shed consumers or wait for outstanding reservations to fit a declared
+        budget. Before granting RAM, also relieve pressure as if the incoming
+        bytes were already allocated. The deadline covers both operations.
         """
-        if nbytes < 0:
+        async with self.reserve_batch({device: nbytes}, timeout=timeout) as reservations:
+            yield reservations[0]
+
+    @asynccontextmanager
+    async def reserve_batch(
+        self, requests: Mapping[str, int], *, timeout: float | None = None, wait: bool = True
+    ) -> AsyncGenerator[tuple[Reservation, ...]]:
+        """Commit all device charges together, with one admission deadline."""
+        costs = dict(requests)
+        if any(size < 0 for size in costs.values()):
             raise ValueError("reservation size must be >= 0")
-        reservation = await self._admit(device, nbytes, timeout)
+        deadline = asyncio.timeout(timeout)
         try:
-            yield reservation
+            async with deadline:
+                reservations = await self._admit(costs, wait)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            raise ReservationTimeout(f"could not reserve {costs}") from None
+        try:
+            for device in costs:
+                self._notify_reserved(device, self.reserved(device))
+            yield reservations
         finally:
-            await self._release(reservation)
-
-    async def _admit(self, device: str, nbytes: int, timeout: float | None) -> Reservation:
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + timeout
-        budget = self._budgets.get(device)
-        if device == "ram" and (budget is None or nbytes <= budget):
-            # Granting reads available RAM first, so pressure counts with or
-            # without a declared budget; the reading never refuses a grant.
-            await self.relieve_ram(nbytes)
-        shed_attempted = False
-        while True:
-            granted: Reservation | None = None
-            granted_total = 0
-            shortfall = 0
             async with self._cond:
-                budget = self._budgets.get(device)
-                fits = budget is None or self._fits(device, nbytes, budget)
-                if budget is not None and nbytes > budget:
-                    raise BudgetExceeded(
-                        f"{nbytes} bytes exceeds the {budget}-byte budget for {device!r}"
-                    )
-                if not shed_attempted and not fits:
-                    assert budget is not None
-                    shortfall = self.reserved(device) + self.footprint(device) + nbytes - budget
-                elif fits:
-                    granted = self._record(device, nbytes)
-                    granted_total = self._reserved[device]
-                elif shed_attempted:
-                    if self.reserved(device) == 0:
-                        # Nothing is reserved, so nothing will ever release:
-                        # waiting would hang. Consumers already shed what they
-                        # could; the request honestly does not fit.
-                        raise ReservationTimeout(
-                            f"could not reserve {nbytes} bytes on {device!r}: "
-                            "consumers shed what they could and no "
-                            "reservations are outstanding"
-                        )
-                    # Wait for a release, then rescore.
-                    remaining = None if deadline is None else deadline - loop.time()
-                    if remaining is not None and remaining <= 0:
-                        raise ReservationTimeout(f"could not reserve {nbytes} bytes on {device!r}")
-                    try:
-                        await asyncio.wait_for(self._cond.wait(), remaining)
-                    except TimeoutError:
-                        raise ReservationTimeout(
-                            f"could not reserve {nbytes} bytes on {device!r}"
-                        ) from None
-                    shed_attempted = False  # released memory changes the score
-                    continue
-            if granted is not None:
-                self._notify_reserved(device, granted_total)
-                return granted
-            # Shed outside the lock: shedders run arbitrary consumer code.
-            remaining = None if deadline is None else deadline - loop.time()
-            if remaining is not None and remaining <= 0:
-                raise ReservationTimeout(f"could not reserve {nbytes} bytes on {device!r}")
-            try:
-                # A timed-out shed is cancelled. Shedder implementations must
-                # therefore be cancellation-safe: only report/free bytes for
-                # mutations completed before an await, and leave their state
-                # internally consistent when CancelledError interrupts them.
-                await asyncio.wait_for(self.shed(device, shortfall), remaining)
-            except TimeoutError:
-                raise ReservationTimeout(
-                    f"could not reserve {nbytes} bytes on {device!r}"
-                ) from None
-            shed_attempted = True
+                for reservation in reservations:
+                    self._reserved[reservation.device] -= reservation.nbytes
+                self._cond.notify_all()
+            for device in costs:
+                self._notify_reserved(device, self.reserved(device))
 
-    def _fits(self, device: str, nbytes: int, budget: int) -> bool:
-        return self.reserved(device) + self.footprint(device) + nbytes <= budget
+    async def _admit(self, costs: Mapping[str, int], wait: bool) -> tuple[Reservation, ...]:
+        attempted: set[str] = set()
+        check_ram = "ram" in costs
+        while True:
+            async with self._cond:
+                for device, size in costs.items():
+                    budget = self._budgets.get(device)
+                    if budget is not None and size > budget:
+                        raise BudgetExceeded(
+                            f"{size} bytes exceeds the {budget}-byte budget for {device!r}"
+                        )
+                blocked = self._shortfall(costs)
+                if blocked is None and not check_ram:
+                    return tuple(self._record(key, size) for key, size in costs.items())
+                if blocked is not None and blocked[0] in attempted:
+                    device = blocked[0]
+                    if not wait or not self.reserved(device):
+                        raise ReservationTimeout(
+                            f"could not reserve {costs[device]} bytes on {device!r}"
+                        )
+                    await self._cond.wait()
+                    attempted.clear()
+                    check_ram = "ram" in costs
+                    continue
+            # Consumer callbacks may suspend. Rescore the whole batch afterwards.
+            if blocked is not None:
+                device, shortfall = blocked
+                attempted.add(device)
+                await self.shed(device, shortfall)
+            else:
+                await self.relieve_ram(costs["ram"])
+                check_ram = False
+
+    def _shortfall(self, costs: Mapping[str, int]) -> tuple[str, int] | None:
+        for device, size in costs.items():
+            available = self.available(device)
+            if available is not None and available < size:
+                return device, size - available
+        return None
 
     def _record(self, device: str, nbytes: int) -> Reservation:
         reservation = Reservation(
             reservation_id=f"r{next(self._ids)}", device=device, nbytes=nbytes
         )
-        self._reservations[reservation.reservation_id] = reservation
         self._reserved[device] = self.reserved(device) + nbytes
         return reservation
-
-    async def _release(self, reservation: Reservation) -> None:
-        released = False
-        async with self._cond:
-            if self._reservations.pop(reservation.reservation_id, None) is None:
-                return
-            self._reserved[reservation.device] -= reservation.nbytes
-            self._cond.notify_all()
-            released = True
-            total = self._reserved[reservation.device]
-        if released:
-            self._notify_reserved(reservation.device, total)
