@@ -13,7 +13,8 @@ of this; planning happens in worker wrappers and pack-declared policies.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
 
@@ -64,6 +65,20 @@ Returning () means "nothing worth reserving"; raising means the plan itself
 cannot be trusted (for example an asset that declares no byte size), which
 fails the invocation honestly instead of silently reserving zero.
 """
+
+
+planning_holds: ContextVar[ExitStack | None] = ContextVar("planning_holds", default=None)
+
+
+def plan_for_invocation(
+    planner: ReservationPlanner, invocation: InvocationView, holds: ExitStack
+) -> tuple[ReservationRequest, ...]:
+    """Only the planner may acquire holds; the worker keeps them through execution."""
+    token = planning_holds.set(holds)
+    try:
+        return tuple(planner(invocation))
+    finally:
+        planning_holds.reset(token)
 
 
 @runtime_checkable

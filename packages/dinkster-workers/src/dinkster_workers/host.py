@@ -69,6 +69,7 @@ from dinkster_memory import (
     ReservationService,
     Shedder,
 )
+from dinkster_memory.reservations import plan_for_invocation
 from dinkster_protocol import (
     WORKGROUP_CAPABILITY,
     AdmissionInvocation,
@@ -1753,7 +1754,7 @@ async def serve_connection(
             requests = (
                 ()
                 if parent_manages_reservations()
-                else tuple(planner(invocation))
+                else plan_for_invocation(planner, invocation, produced_context)
                 if planner is not None
                 else ()
             )

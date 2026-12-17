@@ -25,7 +25,7 @@ from dinkster_memory import (
     PressureSignal,
     ReservationRequest,
 )
-from dinkster_memory.resident import default_pool
+from dinkster_memory.resident import ResidentPool, default_pool
 from dinkster_schema import Input, NodeSchema, Output, TypeExpr, elaborate
 from dinkster_values import (
     CORE_FLOAT,
@@ -114,6 +114,7 @@ class FakeWorker:
         self.governor = governor
         self.reserved_during: list[int] = []
         self.prepared: list[str] = []
+        self.entered = asyncio.Event()
         self.gate: asyncio.Event | None = None
         self.fail_with: Exception | None = None
 
@@ -126,6 +127,7 @@ class FakeWorker:
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
         self.reserved_during.append(self.governor.reserved("ram"))
+        self.entered.set()
         if self.gate is not None:
             await self.gate.wait()
         if self.fail_with is not None:
@@ -167,6 +169,43 @@ def test_governed_worker_holds_reservation_across_execute() -> None:
         assert result.error is None
         assert fake.reserved_during == [60]  # held while executing
         assert governor.reserved("ram") == 0  # released after
+
+    run_scenario(scenario())
+
+
+def test_reused_resident_holds_its_decoder_until_invocation_exits() -> None:
+    async def scenario() -> None:
+        pool = ResidentPool()
+        decoder = pool.obtain("decoder", object, ram_bytes=lambda _: 0)
+
+        class Encoder:
+            _dinkster_resident_refs = (decoder,)
+
+        encoder = pool.obtain("encoder", Encoder, ram_bytes=lambda _: 80)
+        governor = MemoryGovernor({"ram": 80})
+        governor.register_shedder(pool, name="models")
+        fake = FakeWorker(governor)
+        fake.gate = asyncio.Event()
+
+        def plan(invocation: InvocationView) -> Sequence[ReservationRequest]:
+            return () if pool.pin_for_invocation("encoder") else plan_from_input(invocation)
+
+        worker = GovernedWorker(
+            fake, planner=plan, reservations=GovernorReservationService(governor)
+        )
+        pool.set_loaded(decoder, False)
+        assert (await worker.invoke(make_invocation(81))).error is not None
+        pool.set_loaded(decoder, True)
+        task = asyncio.create_task(worker.invoke(make_invocation(81)))
+        await fake.entered.wait()
+        assert fake.reserved_during == [0]
+        assert not pool.release_resident(decoder)
+        assert not pool.release_resident(encoder)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool.release_resident(decoder)
+        assert len(pool) == 0
 
     run_scenario(scenario())
 

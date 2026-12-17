@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from typing import cast
 
@@ -26,6 +27,7 @@ from dinkster_memory import (
     ReservationService,
     ReservationTimeout,
 )
+from dinkster_memory.reservations import plan_for_invocation
 from dinkster_protocol import (
     AdmissionInvocation,
     AdmissionResult,
@@ -67,32 +69,35 @@ class GovernedWorker:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
-        try:
-            requests = tuple(self._planner(invocation))
-        except Exception as exc:  # noqa: BLE001 - planner is pack code
-            return InvocationResult(
-                error=NodeError(
-                    node_id=invocation.node_id,
-                    node_type=invocation.node_type,
-                    message=f"reservation planning failed: {exc}",
-                    traceback=traceback.format_exc(),
+        with ExitStack() as holds:
+            try:
+                requests = plan_for_invocation(self._planner, invocation, holds)
+            except Exception as exc:  # noqa: BLE001 - planner is pack code
+                return InvocationResult(
+                    error=NodeError(
+                        node_id=invocation.node_id,
+                        node_type=invocation.node_type,
+                        message=f"reservation planning failed: {exc}",
+                        traceback=traceback.format_exc(),
+                    )
                 )
-            )
-        if not requests:
-            return await self._inner.invoke(invocation, on_event=on_event)
-        try:
-            async with InvocationLease(lambda: self._reservations.reserve(requests)) as lease:
-                if invocation.run_control is not None:
-                    invocation = replace(invocation, run_control=lease.bind(invocation.run_control))
+            if not requests:
                 return await self._inner.invoke(invocation, on_event=on_event)
-        except (BudgetExceeded, ReservationTimeout) as exc:
-            return InvocationResult(
-                error=NodeError(
-                    node_id=invocation.node_id,
-                    node_type=invocation.node_type,
-                    message=f"memory admission failed: {exc}",
+            try:
+                async with InvocationLease(lambda: self._reservations.reserve(requests)) as lease:
+                    if invocation.run_control is not None:
+                        invocation = replace(
+                            invocation, run_control=lease.bind(invocation.run_control)
+                        )
+                    return await self._inner.invoke(invocation, on_event=on_event)
+            except (BudgetExceeded, ReservationTimeout) as exc:
+                return InvocationResult(
+                    error=NodeError(
+                        node_id=invocation.node_id,
+                        node_type=invocation.node_type,
+                        message=f"memory admission failed: {exc}",
+                    )
                 )
-            )
 
     async def check_lazy_status(
         self,

@@ -32,6 +32,7 @@ from dinkster_memory import (
     ReservationTimeout,
     Shedder,
 )
+from dinkster_memory.reservations import plan_for_invocation
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import (
     AdmissionInvocation,
@@ -534,6 +535,7 @@ class InProcessWorker:
         started_at_ns = time.time_ns()
         with (
             self._pack_context(),
+            contextlib.ExitStack() as holds,
             use_produced_output_job(
                 invocation.job_ref or invocation.invocation_id, invocation.attempt_id
             ) as owns_adoption,
@@ -568,7 +570,11 @@ class InProcessWorker:
 
                     control = PreparedRunContext(invocation.run_control, prepare_values)
                     invocation = replace(invocation, run_control=control)
-                planned = self._planner(invocation) if self._planner is not None else ()
+                planned = (
+                    plan_for_invocation(self._planner, invocation, holds)
+                    if self._planner is not None
+                    else ()
+                )
                 async with invocation_reservations(self._reservations, planned):
                     result = await self._invoke_in_context(invocation, on_event)
                 if private_output_active() and result.error is not None:

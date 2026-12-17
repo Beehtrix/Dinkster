@@ -26,6 +26,7 @@ from .release import (
     FullReleaseResult,
     ReleaseCandidate,
 )
+from .reservations import planning_holds
 
 log = logging.getLogger("dinkster.memory.resident")
 
@@ -97,6 +98,39 @@ class ResidentPool(ResidencyTable):
         self._keyed: dict[str, str] = {}
         self._loading: dict[str, Future[object]] = {}
 
+    def pin_for_invocation(self, key: str) -> bool:
+        """After checking asset access, skip a load reservation only on a pinned hit.
+
+        A lookup outside worker planning cannot guarantee a lifetime. Treat it
+        like a miss, as with a pending load or an unloaded owner.
+        """
+        holds = planning_holds.get()
+        if holds is None:
+            return False
+        with self._coordination_lock:
+            rid = self._keyed.get(key)
+            if rid is None:
+                return False
+            pending = [rid]
+            seen: set[str] = set()
+            pins = ResourcePins()
+            while pending:
+                owner = pending.pop()
+                if owner in seen:
+                    continue
+                seen.add(owner)
+                pending.extend(self._dependent_owners.get(owner, ()))
+                entry = self._entries.get(owner)
+                if entry is None:  # A view has only its owners' storage.
+                    continue
+                if not entry.loaded:
+                    return False
+                resource = resident_resource_id(owner)
+                pins.pin(resource)
+                holds.callback(pins.unpin, resource)
+            self.register_pins(pins)
+            return True
+
     def obtain[T](
         self,
         key: str,
@@ -156,9 +190,9 @@ class ResidentPool(ResidencyTable):
                 self._invalidators.append(invalidate)
 
     def register_pins(self, pins: ResourcePins) -> None:
-        """Register one engine's live-run resource gate without retaining it."""
+        """Register a run or invocation gate without retaining it."""
         with self._coordination_lock:
-            if any(reference() is pins for reference in self._pin_registries):
+            if pins in self._live_pins():
                 return
             self._pin_registries.append(weakref.ref(pins))
 
