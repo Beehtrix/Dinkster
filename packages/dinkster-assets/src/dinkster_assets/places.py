@@ -169,17 +169,3 @@ def place_files(
         )
         for path in selected
     ]
-
-
-def image_place_files(
-    place: str, *, recursive: bool = False, sort: str = "name", start: int = 0, limit: int = 0
-) -> list[tuple[str, AssetRef | LocalAssetRef]]:
-    """Not API: the first-party packs at the pinned ref still call it."""
-    return place_files(
-        place,
-        accept=tuple(media_type for media_type in _SUFFIXES if media_type.startswith("image/")),
-        recursive=recursive,
-        sort=sort,
-        start=start,
-        limit=limit,
-    )

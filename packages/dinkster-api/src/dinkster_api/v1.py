@@ -97,11 +97,6 @@ from dinkster_assets import (
     resolve_asset_selection,
     resolver_from_env,
 )
-
-# Not API: the first-party packs at the pinned ref still call it.
-from dinkster_assets.places import (
-    image_place_files,  # noqa: F401  # pyright: ignore[reportUnusedImport]
-)
 from dinkster_memory import (
     ConsumerItem,
     FullReleaseResult,
