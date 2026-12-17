@@ -1,5 +1,35 @@
 {
   "version": 1,
+  "permissionCategories": {
+    "edit": [
+      "sessions:write"
+    ],
+    "execute": [
+      "jobs:cancel",
+      "jobs:submit",
+      "secrets:use"
+    ],
+    "read": [
+      "assets:read",
+      "cache:read",
+      "history:read",
+      "jobs:read",
+      "memory:read",
+      "sessions:read",
+      "settings:read",
+      "training:read"
+    ],
+    "assets": [
+      "assets:write"
+    ],
+    "settings": [
+      "settings:write"
+    ],
+    "queue": [
+      "queue:control"
+    ],
+    "operate": []
+  },
   "routes": [
     {
       "listener": "engine",

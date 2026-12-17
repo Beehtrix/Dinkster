@@ -5,7 +5,7 @@ declared routes and writes dinkster_protocol/http_routes.json. With
 ``--frontend-root`` it reads only that JSON (standard library, so the
 frontend's CI can run it from its pinned engine checkout) and writes the
 frontend client's tables of frontend-audience routes, one per listener, and
-the list of person-only routes.
+the list of person-only routes and agent permission categories.
 ``--check`` compares instead of writing.
 """
 
@@ -26,6 +26,7 @@ def _catalog() -> str:
     # Collaboration sessions are their own package, folded into the product
     # beside the engine rather than a dependency of it; the engine serves them.
     from dinkster_collab.routes import routes as collab_routes
+    from dinkster_server.auth import PERMISSION_CATEGORIES
     from dinkster_server.routes import ENGINE_ROUTES, LOCAL_UPLOAD_ROUTES
     from dinkster_store.http_endpoints import catalog
     from dinkster_supervisor.routes import HOME_LIBRARY_ROUTES, SUPERVISOR_ROUTES
@@ -38,7 +39,20 @@ def _catalog() -> str:
         },
         mirrors={"supervisor": HOME_LIBRARY_ROUTES},
     )
-    return json.dumps({"version": 1, "routes": routes}, indent=2) + "\n"
+    return (
+        json.dumps(
+            {
+                "version": 1,
+                "permissionCategories": {
+                    category: sorted(capabilities)
+                    for category, capabilities in PERMISSION_CATEGORIES.items()
+                },
+                "routes": routes,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 def _frontend_table() -> str:
@@ -77,6 +91,21 @@ def _frontend_table() -> str:
         "export const PERSON_ONLY_ROUTES = [",
         *sorted(person_only),
         "] as const",
+        "",
+        "// Capabilities enabled by each agent switch, still intersected with token grants.",
+        "// Operate grants no capability: it passes operator checks only while the owner",
+        "// is an operator. Required capabilities and person-only checks still apply.",
+        "export const PERMISSION_CATEGORIES = {",
+    ]
+    for category, capabilities in cast("dict[str, list[str]]", raw["permissionCategories"]).items():
+        values = ", ".join(f"'{capability}'" for capability in capabilities)
+        lines.append(f"  {_key(category)}: [{values}],")
+    lines += [
+        "} as const",
+        "",
+        "export type PermissionCategory = keyof typeof PERMISSION_CATEGORIES",
+        "export type PermissionCapability =",
+        "  (typeof PERMISSION_CATEGORIES)[PermissionCategory][number]",
     ]
     return "\n".join([*lines, ""])
 
