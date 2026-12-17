@@ -921,6 +921,14 @@ class IndexedAssetResolver:
             raise AssetError("indexed file is unavailable") from error
         return entry.ref(resolver=self)
 
+    def refs(self) -> Iterable[AssetRef]:
+        """Verified indexed files, with the same live containment checks as selection."""
+        for relative in sorted(self._entries_by_relative):
+            try:
+                yield self.ref(relative)
+            except (AssetError, OSError, RuntimeError):
+                continue
+
     def resolve(self, digest: str) -> Path | None:
         """AssetResolver: digest -> a path whose size+mtime still match the
         cached row - or a file written since the last scan,

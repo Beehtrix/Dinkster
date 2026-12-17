@@ -2132,6 +2132,31 @@ class MountSnapshotResolver:
             by_id = dict(roots)
             return tuple(by_id[mount_id] for mount_id in context.mounts if mount_id in by_id)
 
+    def indexed_names_for_kind(self, kind: str) -> tuple[str, ...]:
+        """Live directory-index names in grant order, without discovering files.
+
+        Exact-file aliases are not paths beneath the granted tokenizer roots.
+        Missing indexes stay empty; callers never fall back to scanning.
+        """
+        require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
+        rows = {
+            mount_id: (root, resolver)
+            for mount_id, row_kind, root, resolver in self._refresh()
+            if row_kind == kind
+        }
+        context = current_asset_folders()
+        order = rows if context is None else context.mounts
+        names: dict[str, None] = {}
+        for mount_id in order:
+            if mount_id not in rows:
+                continue
+            root, resolver = rows[mount_id]
+            for ref in resolver.refs():
+                if not model_is_hidden(root / ref.virtual_path, ref.digest):
+                    names.setdefault(ref.virtual_path, None)
+        return tuple(names)
+
     def model_file_refs(
         self, kind: str, *, include_unavailable: bool = False
     ) -> tuple[AssetRef, ...]:
