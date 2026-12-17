@@ -158,13 +158,9 @@ READ_EXCEPTIONS = {
         1,
         "The installed lock belongs to the fixed selected generation, never replaced in place",
     ),
-    (WORKERS + "development_sources.py", "build_inputs", ".read_bytes"): (
-        1,
-        "Selected library wheels are retained under their immutable content digest",
-    ),
     (WORKERS + "pack_lock.py", "_wheel_requirements", "open:rb"): (
         1,
-        "Wheel metadata reads immutable retained wheels or private completed downloads",
+        "Wheel metadata comes from digest-verified local wheels in place or private downloads",
     ),
     (WORKERS + "sandbox.py", "_read_sysctl", "pathlib.Path().read_text"): (
         1,

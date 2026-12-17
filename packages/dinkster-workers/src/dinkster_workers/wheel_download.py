@@ -9,6 +9,7 @@ import ssl
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,6 +61,32 @@ def fetch_wheel(wheel: LockedWheel, store: Path, *, offline: bool = False) -> Pa
     finally:
         staging.unlink(missing_ok=True)
     return target
+
+
+def local_wheel_path(url: str) -> Path | None:
+    """Return the filesystem path a local file URL names, or None for any other URL."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
+        return None
+    path = urllib.parse.unquote(parsed.path)
+    return Path(path.removeprefix("/") if os.name == "nt" else path)
+
+
+def measure_wheel(url: str, *, max_size: int | None = None) -> tuple[int, str]:
+    """Stream size and SHA-256; local wheels are read in place, remote ones staged privately."""
+    local = local_wheel_path(url)
+    with tempfile.TemporaryDirectory(prefix="dinkster-wheel-") as directory:
+        if local is None:
+            local = Path(directory) / "wheel"
+            download_wheel(url, local, max_size=max_size)
+        digest, size = hashlib.sha256(), 0
+        with open_read(local, "rb") as stream:
+            while block := stream.read(MEBIBYTE):
+                size += len(block)
+                if max_size is not None and size > max_size:
+                    raise ProvisionError(f"wheel exceeds locked size: {url}")
+                digest.update(block)
+        return size, digest.hexdigest()
 
 
 def download_wheel(url: str, path: Path, *, max_size: int | None = None) -> None:

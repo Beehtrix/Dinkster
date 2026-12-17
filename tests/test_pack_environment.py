@@ -45,6 +45,7 @@ from dinkster_workers.pack_lock import (
     resolve_pack_lock,
 )
 from dinkster_workers.provision import ProvisionError
+from dinkster_workers.wheel_download import measure_wheel
 from packaging.tags import Tag
 
 
@@ -2043,6 +2044,22 @@ def test_direct_remote_wheel_is_locked_and_verified(tmp_path: Path) -> None:
                 constraints=constraints,
                 offline=True,
             )
+
+
+@pytest.mark.parametrize("host", ["", "localhost", "example.invalid"])
+def test_local_wheel_measurement_reads_only_this_host(tmp_path: Path, host: str) -> None:
+    root = tmp_path / "local wheels"
+    root.mkdir()
+    wheel = _wheel(root, "fixture-extra", "1.2", "fixture_extra", "VALUE = 31\n")
+    url = wheel.url.replace("file://", f"file://{host}", 1)
+    assert "%20" in url
+    if host == "example.invalid":
+        with pytest.raises(urllib.error.URLError):
+            measure_wheel(url)
+        return
+    assert measure_wheel(url) == (wheel.size, wheel.sha256)
+    with pytest.raises(ProvisionError, match="exceeds locked size"):
+        measure_wheel(url, max_size=wheel.size - 1)
 
 
 def test_publisher_resolution_rejects_source_only_packages(tmp_path: Path) -> None:

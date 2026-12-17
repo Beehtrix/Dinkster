@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import unquote, urlparse
 
-from dinkster_store.primitives import read_bytes, read_text
+from dinkster_store.primitives import read_text
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import Tag
@@ -28,7 +28,7 @@ from packaging.version import Version
 
 from .manifest import load_manifest
 from .provision import ProvisionError
-from .wheel_download import download_wheel, fetch_wheel
+from .wheel_download import download_wheel, fetch_wheel, local_wheel_path, measure_wheel
 
 OPENCV_ALIASES = {
     "opencv-python": "opencv-contrib-python-headless",
@@ -104,8 +104,10 @@ class LockedDistribution:
 def _wheel_requirements(wheel: LockedWheel, source: Path | None = None) -> tuple[str, ...]:
     """Read dependency metadata from verified bytes, once per publication artifact."""
     with tempfile.TemporaryDirectory(prefix="dinkster-wheel-metadata-") as directory:
-        path = source if source is not None else Path(directory) / wheel.filename
-        if source is None:
+        # Local wheels are verified in place; only remote bytes are staged privately.
+        path = source or local_wheel_path(wheel.url)
+        if path is None:
+            path = Path(directory) / wheel.filename
             download_wheel(wheel.url, path, max_size=wheel.size)
         with path.open("rb") as stream:
             if (
@@ -664,18 +666,15 @@ def resolve_pack_lock(
                 digest = wheel.get("hashes", {}).get("sha256")
                 if size is None or digest is None or wheel in archives:
                     # uv omits integrity metadata for local find-links artifacts.
-                    downloaded = root / "resolved-wheel"
                     try:
-                        download_wheel(url, downloaded, max_size=size)
+                        measured_size, measured = measure_wheel(url, max_size=size)
                     except ProvisionError as exc:
                         raise ProvisionError(f"pack {pack}: {exc}") from exc
-                    content = read_bytes(downloaded)
-                    measured = hashlib.sha256(content).hexdigest()
                     if digest is not None and digest != measured:
                         raise ProvisionError(f"resolved wheel hash mismatch: {url}")
-                    if size is not None and size != len(content):
+                    if size is not None and size != measured_size:
                         raise ProvisionError(f"resolved wheel size mismatch: {url}")
-                    size, digest = len(content), measured
+                    size, digest = measured_size, measured
                 candidates.append(
                     LockedWheel(
                         unquote(urlparse(url).path.rsplit("/", 1)[-1]),

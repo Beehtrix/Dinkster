@@ -15,7 +15,7 @@ from typing import Any
 from dinkster_registry import LockedPack, Lockfile, artifact_digest, build_artifact
 from dinkster_schema import canonical_claim
 from dinkster_store import object_path, pack_archive_path, pack_label
-from dinkster_store.primitives import read_bytes
+from dinkster_store.primitives import open_read, read_bytes
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
@@ -30,7 +30,7 @@ def build_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
         Path(inputs[name]) for name in ("generation", "store", "artifacts")
     )
     artifacts.mkdir(parents=True, exist_ok=True)
-    library_wheels: dict[str, Path] = {}
+    library_digests: dict[str, str] = {}
     library_versions: dict[str, str] = {}
     built_wheels: list[dict[str, Any]] = []
     installed = (
@@ -53,16 +53,17 @@ def build_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             fields = email.parser.BytesParser().parsebytes(archive.read(metadata[0]))
             name = canonicalize_name(fields["Name"])
             library_versions[name] = fields["Version"]
-        if name in library_wheels:
+        if name in library_digests:
             raise ProvisionError(f"duplicate development library: {name}")
-        digest = hashlib.sha256(read_bytes(source)).hexdigest()
+        with open_read(source, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if installed.get(wheel.name) != digest or version(name) != library_versions[name]:
             raise ProvisionError(f"selected local library differs from the snapshot: {name}")
         shutil.copyfile(source, wheel)
         retained = object_path(store / "wheels", "sha256:" + digest) / wheel.name
         retained.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(wheel, retained)
-        library_wheels[name] = retained
+        library_digests[name] = digest
         built_wheels.append(
             {"filename": wheel.name, "sha256": digest, "size": wheel.stat().st_size}
         )
@@ -138,9 +139,8 @@ def build_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
             engine=compatibility.engine,
         )
         for distribution in lock.packages:
-            if distribution.name in library_wheels:
-                selected = library_wheels[distribution.name]
-                expected = hashlib.sha256(selected.read_bytes()).hexdigest()
+            if distribution.name in library_digests:
+                expected = library_digests[distribution.name]
                 if not any(wheel.sha256 == expected for wheel in distribution.wheels):
                     raise ProvisionError(
                         f"resolved {distribution.name} differs from the selected local library"
