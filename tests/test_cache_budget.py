@@ -60,6 +60,36 @@ def disk_store(root: Path) -> DiskCacheStore:
     return DiskCacheStore(root, registry)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_cropped_images_charge_the_backing_until_the_last_view_leaves(backend: str) -> None:
+    frames = np.zeros((2, 8, 12, 3), dtype=np.float32)
+    source = frames if backend == "numpy" else pytest.importorskip("torch").from_numpy(frames)
+    crop = source[:, 1:5, 3:9, :]
+    registry = TypeRegistry()
+    registry.register(
+        "test.image", fingerprint=image_array_fingerprint("test.image"), meta=image_array_meta
+    )
+
+    async def scenario() -> None:
+        cache = MemoryLRUCache(max_bytes=frames.nbytes)
+        for key, image in (("source", source), ("crop", crop)):
+            await cache.put(key, {"image": registry.wrap("test.image", image)})
+        assert await cache.get("source") is not None
+        assert await cache.get("crop") is not None
+        assert cache.footprint("ram") == frames.nbytes
+        assert await cache.shed(PressureSignal("ram", 1)) == 0
+        assert await cache.get("source") is None
+        assert cache.footprint("ram") == frames.nbytes
+        assert await cache.shed(PressureSignal("ram", 1)) == frames.nbytes
+        assert cache.footprint("ram") == 0
+        await cache.set_max_bytes(None)
+        for key in ("left", "right"):
+            await cache.put(key, {"image": registry.wrap("test.image", frames.copy())})
+        assert cache.footprint("ram") == 2 * frames.nbytes
+
+    run_scenario(scenario())
+
+
 def test_ram_budget_evicts_lru_without_dropping_other_devices() -> None:
     async def scenario() -> None:
         cache = MemoryLRUCache(max_bytes=100)

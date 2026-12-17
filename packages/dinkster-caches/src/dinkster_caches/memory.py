@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Itera
 from contextlib import asynccontextmanager, contextmanager
 from functools import partial
 from itertools import islice
-from typing import Any, Protocol, cast
+from typing import Protocol, cast
 
 from dinkster_assets.value import value_asset_references
 from dinkster_memory import LARGE_RESULT_BYTES, PressureSignal
@@ -23,6 +23,7 @@ from dinkster_values import (
     value_resource_ids,
 )
 from dinkster_values.model import PyObjPayload
+from dinkster_values.storage import array_storage_identity
 
 
 def _values_cost(values: Iterable[Value], device: str) -> int:
@@ -40,7 +41,7 @@ def _object_costs(values: Iterable[Value], device: str) -> dict[object, int]:
     handles): their cost is the owner's footprint, not this cache's, and
     counting it here would show the governor the same gigabytes twice.
     Aliases across keys and list positions count once, and so does a value
-    a node returned unchanged: envelopes holding views of one array region,
+    a node returned unchanged: envelopes holding views of one allocation,
     or naming one worker handle, are one stored object. Derived edited media
     values sharing one resident source charge that backing source once while
     still counting each entry's recipe overhead. Separate unrelated objects
@@ -74,10 +75,9 @@ def _stored_object(payload: object) -> object:
     if isinstance(payload, EncodedPayload) and (handle := payload.handle_ref) is not None:
         return handle
     if isinstance(payload, PyObjPayload):
-        array = getattr(payload.obj, "__array_interface__", None)
-        if isinstance(array, dict) and (address := cast("dict[str, Any]", array)["data"][0]):
-            # Views of one array region hold the same bytes.
-            return ("array", address, cast("Any", payload.obj).nbytes)
+        identity = array_storage_identity(payload.obj)
+        if identity is not None:
+            return identity
     return id(payload)
 
 

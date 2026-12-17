@@ -47,6 +47,29 @@ def storage_dtype(array: object) -> str:
     return {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}.get(name, name)
 
 
+def _array_backing(array: Any) -> Any:
+    while getattr(array, "base", None) is not None:
+        array = array.base
+    owner = array.obj if isinstance(array, memoryview) else None
+    return owner if isinstance(owner, (bytes, bytearray)) else cast(Any, array)
+
+
+def array_storage_identity(array: object) -> object | None:
+    """Process-local allocation identity for accounting, never a value or content key."""
+    if not hasattr(array, "untyped_storage") and not hasattr(array, "__array_interface__"):
+        return None
+    backing = _array_backing(array)
+    if hasattr(backing, "untyped_storage"):
+        address = backing.untyped_storage().data_ptr()
+    elif hasattr(backing, "__array_interface__"):
+        address = backing.__array_interface__["data"][0]
+    else:
+        return ("buffer", id(backing))
+    if not address:
+        return None
+    return ("array", str(getattr(backing, "device", "cpu")), address)
+
+
 def array_storage_meta(array: object) -> dict[str, object]:
     """Describe host or device storage without copying a device tensor to the host."""
     obj = cast(Any, array)
@@ -61,8 +84,7 @@ def array_storage_meta(array: object) -> dict[str, object]:
         cost = {f"vram:{device}": size} if size > 0 else {}
         return {"storage_dtype": storage_dtype(array), COST_META_KEY: cost}
     backing = obj if hasattr(obj, "numel") or not hasattr(obj, "nbytes") else storage_array(obj)
-    while getattr(backing, "base", None) is not None:
-        backing = backing.base
+    backing = _array_backing(backing)
     if hasattr(backing, "untyped_storage"):
         size = int(backing.untyped_storage().nbytes())
     elif hasattr(backing, "numel"):
