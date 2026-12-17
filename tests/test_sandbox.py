@@ -1088,6 +1088,56 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
 
         run_scenario(scenario())
 
+    def test_explicit_group_cannot_lend_mount_access(self, tmp_path: Path) -> None:
+        from dinkster.compose import PackSpec, ServingComposer
+
+        mount = tmp_path / "mount"
+        mount.mkdir()
+        manifests = []
+        for name in ("reader", "writer"):
+            root = tmp_path / name
+            root.mkdir()
+            manifest = root / "dinkster-pack.toml"
+            manifest.write_text(
+                f'[pack]\nname="{name}"\nnamespaces=["{name}"]\n'
+                f'[pack.entry]\nnodes="{name}:NODES"\n'
+                + ("[pack.sandbox]\nwritable-mounts=true\n" if name == "writer" else "")
+            )
+            (root / f"{name}.py").write_text(
+                "import os\n"
+                "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
+                "class Probe(Node):\n"
+                "    @classmethod\n"
+                "    def define_schema(cls):\n"
+                f"        return NodeSchema(node_type='{name}.probe', body=(\n"
+                "            Output('access', TypeExpr.concrete('STRING')),))\n"
+                "    @classmethod\n"
+                "    def execute(cls):\n"
+                f"        return cls.outputs(access=str(os.access({str(mount)!r}, os.W_OK)))\n"
+                "NODES=(Probe,)\n"
+            )
+            manifests.append(manifest)
+
+        async def scenario() -> None:
+            composer = ServingComposer(
+                sandbox_policy=SandboxPolicy(ro_binds=(str(mount),)),
+                sandbox_writable_mounts=(str(mount),),
+            )
+            try:
+                for manifest in manifests:
+                    await composer.add_pack(
+                        PackSpec(manifest, worker_group="mixed", group_manifests=tuple(manifests))
+                    )
+                nodes = {name: GraphNode(name + ".probe", {}) for name in ("reader", "writer")}
+                engine = composer.composition.make_engine(lambda _event: None)
+                result = await engine.run(Graph(nodes=nodes), list(nodes))
+                assert result.outputs["reader"]["access"].resolve() == "False"
+                assert result.outputs["writer"]["access"].resolve() == "True"
+            finally:
+                await composer.close()
+
+        run_scenario(scenario())
+
     @pytest.mark.parametrize("sandbox,granted", [(False, False), (True, False), (True, True)])
     @pytest.mark.parametrize("catalog", [False, True])
     @pytest.mark.parametrize("parts", [False, True])
