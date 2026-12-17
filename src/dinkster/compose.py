@@ -281,7 +281,6 @@ from dinkster_workers.manifest import add_pack_root_to_import_path, validate_reg
 from dinkster_workers.preview_artifacts import PreviewArtifactPublisher
 from dinkster_workers.remote import MachineIssuer
 from dinkster_workers.reservations import plan_reservations
-from dinkster_workers.resident_pool import default_pool
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
 from dinkster_workers.session import WorkerDied
 from dinkster_workers.windows_sandbox import WindowsProcessLauncher
@@ -1444,7 +1443,7 @@ class Composition:
                 clear_disk_cache(disk)
             cache = LayeredCache(memory, disk, disk_enabled=self.cache_mode == "layered")
         pins = self._resource_pins
-        for pool in (default_pool(), *self._registry.resident_tables):
+        for pool in self._registry.resident_tables:
             if isinstance(pool, ResidentPool):
                 pool.register_invalidator(cache.drop_referencing)
                 pool.register_pins(pins)
@@ -4775,16 +4774,8 @@ class ServingComposer:
                 **({"error": cache_error} if cache_error is not None else {}),
             }
         )
-        pool_result = await default_pool().full_release()
-        local_consumers.append(
-            {
-                "consumer": "comfy-models",
-                "status": pool_result.status,
-                **({"error": pool_result.error} if pool_result.error is not None else {}),
-            }
-        )
         for index, table in enumerate(self.composition._registry.resident_tables):
-            if not isinstance(table, ResidentPool) or table is default_pool():
+            if not isinstance(table, ResidentPool):
                 continue
             outcome = await table.full_release()
             local_consumers.append(

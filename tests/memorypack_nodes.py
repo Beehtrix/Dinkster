@@ -38,6 +38,7 @@ class FakeModel:
     def __init__(self, name: str, vram: int, ram: int, device: str) -> None:
         self.name = name
         self.cost = {f"vram:{device}": vram, "ram": ram}
+        self.device_state = object()
 
 
 def _cost_of(obj: object) -> Mapping[str, object]:
@@ -45,7 +46,12 @@ def _cost_of(obj: object) -> Mapping[str, object]:
     return {COST_META_KEY: dict(obj.cost)}
 
 
-POOL = ResidentPool(cost_of=_cost_of)
+def _unload(obj: object) -> None:
+    assert isinstance(obj, FakeModel)
+    obj.device_state = None
+
+
+POOL = ResidentPool(cost_of=_cost_of, unload=_unload)
 
 
 class ZeroCostConsumer:

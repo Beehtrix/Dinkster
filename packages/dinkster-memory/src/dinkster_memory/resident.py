@@ -231,11 +231,7 @@ class ResidentPool(ResidencyTable):
         obj = super().remove(rid)
         self._entries.pop(rid, None)
         self._keyed = {key: value for key, value in self._keyed.items() if value != rid}
-        self._removed(rid, obj)
         return obj
-
-    def _removed(self, rid: str, obj: object | None) -> None:
-        """Let subclasses discard state attached to every removed resident."""
 
     def release_resident(self, obj: object, *, honor_pins: bool = True) -> bool:
         """Invalidate references and terminally release one admitted resident."""
@@ -364,6 +360,8 @@ class ResidentPool(ResidencyTable):
         used since it was proposed."""
         with self._coordination_lock:
             advisory = pressure.device.startswith("vram:")
+            if advisory and self._unload is None:
+                return []
             if pressure.items is not None:
                 rids = [rid for rid in pressure.items if rid in self._entries]
             else:
@@ -461,24 +459,23 @@ class ResidentPool(ResidencyTable):
         ledger stays consistent. Already-unloaded entries free nothing."""
         with self._coordination_lock:
             entry = self._entries.get(rid)
-            if entry is None or not entry.loaded:
+            if entry is None or not entry.loaded or self._unload is None:
                 return 0
             try:
                 obj = ResidencyTable.get(self, rid)  # not a use: no last_used touch
             except Exception:  # noqa: BLE001 - entry raced away
                 return 0
-            if self._unload is not None:
-                try:
-                    self._unload(obj)
-                except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
-                    if failures is not None:
-                        failures.append(f"resident {rid} unload failed")
-                    log.warning(
-                        "DINKSTER_COMPAT_UNLOAD_FAILED: resident %s remains loaded",
-                        rid,
-                        exc_info=True,
-                    )
-                    return 0
+            try:
+                self._unload(obj)
+            except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
+                if failures is not None:
+                    failures.append(f"resident {rid} unload failed")
+                log.warning(
+                    "DINKSTER_COMPAT_UNLOAD_FAILED: resident %s remains loaded",
+                    rid,
+                    exc_info=True,
+                )
+                return 0
             entry.loaded = False
             return entry.cost.get(device, 0)
 

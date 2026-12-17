@@ -44,7 +44,6 @@ from dinkster_memory import (
     MemoryGovernor,
     ReportedTelemetry,
 )
-from dinkster_memory.resident import ResidentPool
 from dinkster_registry import LockedPack, Lockfile
 from dinkster_schema import build_schemas, schema_signature
 from dinkster_server import PackInfo, create_app
@@ -206,13 +205,6 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
     finally:
         compose.default_pack_specs.cache_clear()
         compose._default_pack_lock.cache_clear()
-
-
-@pytest.fixture
-def isolated_full_free_pool(monkeypatch: pytest.MonkeyPatch) -> ResidentPool:
-    pool = ResidentPool()
-    monkeypatch.setattr("dinkster.compose.default_pool", lambda: pool)
-    return pool
 
 
 def write_iso_manifest(
@@ -574,9 +566,7 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
     run_scenario(scenario())
 
 
-def test_full_free_clears_memory_execution_cache_but_preserves_disk(
-    tmp_path: Path, isolated_full_free_pool: ResidentPool
-) -> None:
+def test_full_free_clears_memory_execution_cache_but_preserves_disk(tmp_path: Path) -> None:
     async def scenario() -> None:
         composer = ServingComposer(
             dev=True,
@@ -621,9 +611,7 @@ def test_full_free_clears_memory_execution_cache_but_preserves_disk(
     run_scenario(scenario())
 
 
-def test_full_free_releases_tensors_held_by_memory_execution_cache(
-    isolated_full_free_pool: ResidentPool,
-) -> None:
+def test_full_free_releases_tensors_held_by_memory_execution_cache() -> None:
     torch = pytest.importorskip("torch")
 
     async def scenario() -> None:
@@ -2598,7 +2586,6 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
 
 def test_serving_composer_full_free_releases_live_worker_without_startup_guard(
     tmp_path: Path,
-    isolated_full_free_pool: ResidentPool,
 ) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 1000})

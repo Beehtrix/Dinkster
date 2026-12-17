@@ -424,7 +424,7 @@ def test_lazy_choice_dead_owner_serves_503(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("adopted", [False, True])
 def test_lazy_choices_wait_for_full_free_before_activating_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adopted: bool
+    tmp_path: Path, adopted: bool
 ) -> None:
     manifest = write_choice_manifest(
         tmp_path / "cp",
@@ -442,8 +442,6 @@ def test_lazy_choices_wait_for_full_free_before_activating_worker(
                 await finish.wait()
                 return await super().full_release()
 
-        pool = BlockingPool()
-        monkeypatch.setattr("dinkster.compose.default_pool", lambda: pool)
         composer = ServingComposer(
             worker_env={**WORKER_ENV, "CHOICEPACK_LAZY_COUNTER": str(tmp_path / "count")}
         )
@@ -457,6 +455,7 @@ def test_lazy_choices_wait_for_full_free_before_activating_worker(
             worker = composer._records["choicepack"].worker
             assert worker.cold
             composition = composer.composition
+            composition._registry.register_resident_table(BlockingPool())
             app = create_app(
                 composition.make_engine,
                 composition.schemas,

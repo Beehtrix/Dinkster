@@ -25,6 +25,7 @@ from dinkster_memory import (
     PressureSignal,
     ReservationRequest,
 )
+from dinkster_memory.resident import default_pool
 from dinkster_schema import Input, NodeSchema, Output, TypeExpr, elaborate
 from dinkster_values import (
     CORE_FLOAT,
@@ -43,7 +44,6 @@ from dinkster_workers import (
 from dinkster_workers.reservations import (
     plan_reservations,
 )
-from dinkster_workers.resident_pool import ResidentPool
 
 from tests.async_scenarios import run_scenario
 
@@ -509,30 +509,26 @@ def invocation_with_inputs(**inputs: Value) -> Invocation:
     )
 
 
-def test_checkpoint_planner_reserves_unloaded_and_unknown_residents(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pool = ResidentPool(cost_of=lambda obj: {COST_META_KEY: {"vram:cuda:0": 100, "ram": 50}})
-    rid = pool.rid_for(object())
-    run_scenario(pool.shed(PressureSignal(device="vram:cuda:0", bytes_needed=100)))
-    monkeypatch.setattr("dinkster_workers.reservations.default_pool", lambda: pool)
-    invocation = invocation_with_inputs(
-        known=resident_input(f"resident:{rid}", {"vram:cuda:0": 100, "ram": 50}),
-        unknown=resident_input("resident:old-worker", {"vram:cuda:1": 200}),
-    )
-    assert plan_reservations(invocation) == (
-        ReservationRequest("vram:cuda:0", 100),
-        ReservationRequest("vram:cuda:1", 200),
-    )
+def test_checkpoint_planner_reserves_only_missing_device_state() -> None:
+    class Model:
+        _dinkster_resident_cost: dict[str, object] = {"vram:cuda:0": 100, "ram": 50}
 
-
-def test_checkpoint_planner_skips_loaded_residents(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pool = ResidentPool(cost_of=lambda obj: {COST_META_KEY: {"vram:cuda:0": 100}})
-    rid = pool.rid_for(object())
-    monkeypatch.setattr("dinkster_workers.reservations.default_pool", lambda: pool)
-    invocation = invocation_with_inputs(
-        model=resident_input(f"resident:{rid}", {"vram:cuda:0": 100})
-    )
-    assert plan_reservations(invocation) == ()
+    pool = default_pool()
+    model = Model()
+    rid = pool.rid_for(model)
+    try:
+        invocation = invocation_with_inputs(
+            known=resident_input(f"resident:{rid}", model._dinkster_resident_cost),
+            unknown=resident_input("resident:old-worker", {"vram:cuda:1": 200}),
+        )
+        assert plan_reservations(invocation) == (ReservationRequest("vram:cuda:1", 200),)
+        pressure = PressureSignal("vram:cuda:0", 100, items=(rid,))
+        assert run_scenario(pool.shed(pressure)) == 0
+        assert pool.is_loaded(f"resident:{rid}")
+        pool.set_loaded(model, False)
+        assert plan_reservations(invocation) == (
+            ReservationRequest("vram:cuda:0", 100),
+            ReservationRequest("vram:cuda:1", 200),
+        )
+    finally:
+        pool.remove(rid)

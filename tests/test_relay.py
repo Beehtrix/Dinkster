@@ -945,7 +945,10 @@ def test_fresh_shared_resident_result_survives_competing_release(
     monkeypatch: pytest.MonkeyPatch, device: str, nbytes: int
 ) -> None:
     async def scenario() -> None:
-        pool = ResidentPool(cost_of=lambda obj: {COST_META_KEY: {"ram": 300, VRAM0: 400}})
+        unloaded: list[object] = []
+        pool = ResidentPool(
+            cost_of=lambda obj: {COST_META_KEY: {"ram": 300, VRAM0: 400}}, unload=unloaded.append
+        )
 
         class View:
             _dinkster_resident_owner = object()
@@ -1020,7 +1023,9 @@ def test_fresh_shared_resident_result_survives_competing_release(
                     )
                     assert await shedding == 0
                 assert pool.footprint(device) == nbytes
+                assert not unloaded
                 assert await proxy.shed(PressureSignal(device, nbytes)) == nbytes
+                assert len(unloaded) == 2
             finally:
                 finish.set()
                 if running is not None:

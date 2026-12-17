@@ -30,9 +30,8 @@ from contextvars import ContextVar
 from typing import cast
 
 from dinkster_memory import InvocationView, ReservationRequest, ReservationService
+from dinkster_memory.resident import default_pool
 from dinkster_values import COST_META_KEY, RESOURCE_ID_META_KEY, iter_value_tree
-
-from .resident_pool import default_pool
 
 CHECKPOINT_RAM_FACTOR = 2.6
 """Comfy-arm peak incremental RAM multiplier for load_checkpoint.

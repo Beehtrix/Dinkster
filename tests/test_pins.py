@@ -69,6 +69,7 @@ STRING = TypeExpr.concrete(CORE_STRING)
 class FakeModel:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.device_state = bytearray(600)
 
 
 class PinLoad(Node):
@@ -129,8 +130,13 @@ def build(
     cache: MemoryLRUCache,
     on_event: EventListener | None = None,
 ) -> tuple[Engine, ResidentPool]:
+    def unload(obj: object) -> None:
+        assert isinstance(obj, FakeModel)
+        obj.device_state.clear()
+
     pool = ResidentPool(
-        cost_of=lambda obj: {COST_META_KEY: {"ram": 100, "vram:cuda:0": 400, "vram:cuda:1": 200}}
+        cost_of=lambda obj: {COST_META_KEY: {"ram": 100, "vram:cuda:0": 400, "vram:cuda:1": 200}},
+        unload=unload,
     )
     if pins is not None:
         pool.register_pins(pins)
