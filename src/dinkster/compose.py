@@ -6402,8 +6402,9 @@ class ServingComposer:
         self._rebuild_asset_catalog()
         return delta
 
-    async def dial_remote(self, spec: RemoteSpec) -> RemoteWorker:
-        """Dial and handshake one RemoteWorker without holding the composition lock."""
+    def _remote_worker(
+        self, spec: RemoteSpec, *, resume_from: RemoteWorker | None = None
+    ) -> RemoteWorker:
         source = f"remote:{spec.host}:{spec.port}"
         try:
             token = read_text(spec.token_file, "utf-8").strip()
@@ -6418,7 +6419,7 @@ class ServingComposer:
                 raise CompositionError(
                     f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
                 ) from exc
-        worker = RemoteWorker(
+        return RemoteWorker(
             spec.host,
             spec.port,
             token,
@@ -6434,8 +6435,13 @@ class ServingComposer:
             value_store=self._remote_value_store,
             tls_ca_file=spec.tls_ca_file,
             engine_instance_id=self._engine_instance_id,
+            resume_from=resume_from,
             machine_issuer=self._machine_issuer,
         )
+
+    async def dial_remote(self, spec: RemoteSpec) -> RemoteWorker:
+        """Dial and handshake one RemoteWorker without holding the composition lock."""
+        worker = self._remote_worker(spec)
         await worker.start()
         return worker
 
@@ -6474,42 +6480,7 @@ class ServingComposer:
                 f"separators '-', '_' and '.' are one identity"
             )
             raise CompositionError(f"{source}: {same} {spec.name!r}")
-        if connected_worker is None:
-            try:
-                token = read_text(spec.token_file, "utf-8").strip()
-            except OSError as exc:
-                raise CompositionError(
-                    f"{source}: cannot read token file {spec.token_file}: {exc}"
-                ) from exc
-            if spec.tls_ca_file is not None:
-                # Checked before dialing so a misconfigured path fails with the
-                # file named, not a handshake error.
-                try:
-                    read_bytes(spec.tls_ca_file)
-                except OSError as exc:
-                    raise CompositionError(
-                        f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
-                    ) from exc
-            worker = RemoteWorker(
-                spec.host,
-                spec.port,
-                token,
-                composition._registry,
-                name=spec.name,
-                on_diagnostic=self._diagnostic_listener,
-                governor=self._governor,
-                release_guard=self._release_guard(),
-                reservations=self._reservations,
-                telemetry=self._telemetry,
-                asset_endpoint=self._remote_asset_endpoint,
-                asset_endpoint_token=self._remote_asset_token,
-                value_store=self._remote_value_store,
-                tls_ca_file=spec.tls_ca_file,
-                engine_instance_id=self._engine_instance_id,
-                machine_issuer=self._machine_issuer,
-            )
-        else:
-            worker = connected_worker
+        worker = connected_worker if connected_worker is not None else self._remote_worker(spec)
         composition._isolated.append(worker)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
@@ -6965,38 +6936,7 @@ class ServingComposer:
         record = self._remotes.get(spec.name)
         if record is None:
             raise UnknownPackError(f"no composed remote named {spec.name!r} to reattach")
-        try:
-            token = read_text(spec.token_file, "utf-8").strip()
-        except OSError as exc:
-            raise CompositionError(
-                f"{source}: cannot read token file {spec.token_file}: {exc}"
-            ) from exc
-        if spec.tls_ca_file is not None:
-            try:
-                read_bytes(spec.tls_ca_file)
-            except OSError as exc:
-                raise CompositionError(
-                    f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
-                ) from exc
-        worker = RemoteWorker(
-            spec.host,
-            spec.port,
-            token,
-            composition._registry,
-            name=spec.name,
-            on_diagnostic=self._diagnostic_listener,
-            governor=self._governor,
-            release_guard=self._release_guard(),
-            reservations=self._reservations,
-            telemetry=self._telemetry,
-            asset_endpoint=self._remote_asset_endpoint,
-            asset_endpoint_token=self._remote_asset_token,
-            value_store=self._remote_value_store,
-            tls_ca_file=spec.tls_ca_file,
-            engine_instance_id=self._engine_instance_id,
-            resume_from=record.worker,
-            machine_issuer=self._machine_issuer,
-        )
+        worker = self._remote_worker(spec, resume_from=record.worker)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
