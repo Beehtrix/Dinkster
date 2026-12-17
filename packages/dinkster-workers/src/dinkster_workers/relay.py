@@ -40,7 +40,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
-from dinkster_memory import ConsumerItem, PageMap, PressureSignal, Shedder
+from dinkster_memory import ConsumerItem, MemoryGovernor, PageMap, PressureSignal, Shedder
 from dinkster_values import ResourcePins
 
 from .devices import DeviceMap
@@ -158,6 +158,36 @@ def consumer_item_from_wire(
 class _ConsumerSnapshot:
     footprints: dict[str, int] = field(default_factory=dict[str, int])
     items: tuple[ConsumerItem, ...] = ()
+    revision: int = 0
+
+
+class RelayPools:
+    """One governor registration per pool in a single child process."""
+
+    def __init__(self, governor: MemoryGovernor, priority: int) -> None:
+        self.governor = governor
+        self.priority = priority
+        self.routes: dict[object, dict[Shedder, str]] = {}
+        self.snapshots: dict[object, _ConsumerSnapshot] = {}
+
+    def attach(self, key: object, proxy: Shedder, name: str) -> _ConsumerSnapshot:
+        routes = self.routes.setdefault(key, {})
+        if not routes:
+            self.governor.register_shedder(proxy, priority=self.priority, name=name)
+        routes[proxy] = name
+        return self.snapshots.setdefault(key, _ConsumerSnapshot())
+
+    def detach(self, key: object, proxy: Shedder) -> None:
+        routes = self.routes[key]
+        active = next(iter(routes)) is proxy
+        del routes[proxy]
+        if active:
+            self.governor.unregister_shedder(proxy)
+            if routes:
+                peer, name = next(iter(routes.items()))
+                self.governor.register_shedder(peer, priority=self.priority, name=name)
+            else:
+                del self.routes[key], self.snapshots[key]
 
 
 class MemoryRelay:
@@ -174,11 +204,14 @@ class MemoryRelay:
         send: SendHeader,
         device_map: DeviceMap | None,
         release_guard: ReleaseGuard | None = None,
+        pools: RelayPools | None = None,
     ) -> None:
         self._send = send
         self._device_map = device_map
         self._release_guard = release_guard
         self._snapshots: dict[str, _ConsumerSnapshot] = {}
+        self._pools = pools
+        self._registrations: dict[Shedder, object] = {}
         # Release round trips (query, commit): requestId -> reply header.
         # None resolution means the transport died - never a claim of bytes.
         self._replies: dict[str, asyncio.Future[Mapping[str, Any] | None]] = {}
@@ -204,11 +237,24 @@ class MemoryRelay:
 
     # -- snapshot --------------------------------------------------------
 
+    def register(self, pack: str, consumer: str, *, detailed: bool, pool: int | None) -> None:
+        if self._pools is None:
+            return
+        key = object() if pool is None else pool
+        proxy = self.proxy(consumer, detailed=detailed)
+        self._registrations[proxy] = key
+        self._snapshots[consumer] = self._pools.attach(key, proxy, f"{pack}:{consumer}")
+
     def apply_report(self, consumers: Mapping[str, Any]) -> None:
         for name, body_raw in consumers.items():
             if not isinstance(body_raw, Mapping):
                 continue
             body = cast("Mapping[str, Any]", body_raw)
+            snapshot = self._snapshots.setdefault(name, _ConsumerSnapshot())
+            # Independent group pipes can deliver an older observation last.
+            revision = body.get("revision", 0)
+            if not isinstance(revision, int) or revision < snapshot.revision:
+                continue
             footprints: dict[str, int] = {}
             for key, nbytes in cast("Mapping[str, object]", body.get("footprints", {})).items():
                 parent_key = self._parent_residency(str(key))
@@ -218,7 +264,7 @@ class MemoryRelay:
                 for wire in cast("Sequence[object]", body.get("items", ()))
                 if isinstance(wire, Mapping)
             )
-            self._snapshots[str(name)] = _ConsumerSnapshot(footprints, items)
+            snapshot.footprints, snapshot.items, snapshot.revision = footprints, items, revision
 
     def footprint(self, consumer: str, device: str) -> int:
         snapshot = self._snapshots.get(consumer)
@@ -676,6 +722,10 @@ class MemoryRelay:
         resolve to zero freed. Idempotent - the read loop and close() both
         call it."""
         self._alive = False
+        if self._pools is not None:
+            for proxy, key in self._registrations.items():
+                self._pools.detach(key, proxy)
+            self._registrations.clear()
         self._snapshots.clear()
         for reply in self._replies.values():
             if not reply.done():

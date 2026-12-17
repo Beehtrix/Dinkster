@@ -38,7 +38,6 @@ from dinkster_memory import (
     ReservationRequest,
     ReservationService,
     ReservationTimeout,
-    Shedder,
 )
 from dinkster_protocol import (
     AdmissionInvocation,
@@ -133,7 +132,7 @@ from .produced_assets import (
     result_asset_digests,
     source_asset_files,
 )
-from .relay import MemoryRelay, ReleaseGuard, WorkerFullReleaseResult
+from .relay import MemoryRelay, RelayPools, ReleaseGuard, WorkerFullReleaseResult
 from .resume import InvocationKey
 from .run_control import dispatch_run_control
 from .staging import StageAsset, declared_assets_from_wire
@@ -534,6 +533,7 @@ class BoundarySession:
         device_map: DeviceMap | None = None,
         governor: MemoryGovernor | None = None,
         consumer_priority: int = 10,
+        group_pools: RelayPools | None = None,
         release_guard: ReleaseGuard | None = None,
         telemetry: ReportedTelemetry | None = None,
         death_detail: Callable[[], str] | None = None,
@@ -657,7 +657,8 @@ class BoundarySession:
         # later shed priority than caches (register_shedder's convention:
         # caches shed before resource pools).
         self._governor = governor
-        self._consumer_priority = consumer_priority
+        self._group_pools = group_pools
+        self._pools = group_pools or (RelayPools(governor, consumer_priority) if governor else None)
         # The cross-process ram-release gate (relay.py): without it, ram
         # pressure on this worker's consumers is refused at the proxy. The
         # guard's pins must be the same registry the Engine pins run-held
@@ -672,7 +673,6 @@ class BoundarySession:
         self._telemetry = telemetry
         self._relay: MemoryRelay | None = None
         self._closed_relays: list[MemoryRelay] = []
-        self._relay_proxies: list[Shedder] = []
         self._memory_consumers: dict[str, bool] | None = None
         self._sent_segments: dict[str, SharedMemory] = {}
         self._send_lock = asyncio.Lock()
@@ -1355,19 +1355,12 @@ class BoundarySession:
             lambda header: self.send(header, []),
             self._device_map,
             release_guard=self._release_guard,
+            pools=self._pools,
         )
-        for name, info in cast("Mapping[str, Any]", consumers_wire).items():
-            detailed = isinstance(info, Mapping) and bool(
-                cast("Mapping[str, Any]", info).get("details")
-            )
-            proxy = self._relay.proxy(str(name), detailed=detailed)
-            self._relay_proxies.append(proxy)
-            if self._governor is not None:
-                self._governor.register_shedder(
-                    proxy,
-                    priority=self._consumer_priority,
-                    name=f"{self._pack}:{name}",
-                )
+        for name, info in cast("Mapping[str, Mapping[str, Any]]", consumers_wire).items():
+            detailed = bool(info.get("details"))
+            pool = info.get("pool") if self._group_pools is not None else None
+            self._relay.register(self._pack, name, detailed=detailed, pool=pool)
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         schemas = self.schemas
@@ -2466,10 +2459,6 @@ class BoundarySession:
         if self._relay is not None:
             self._relay.close()
             self._closed_relays.append(self._relay)
-        for proxy in self._relay_proxies:
-            if self._governor is not None:
-                self._governor.unregister_shedder(proxy)
-        self._relay_proxies.clear()
         self._relay = None
         self._memory_consumers = None
         if self._resume_timeout_task is not None:
@@ -3178,10 +3167,6 @@ class BoundarySession:
         if self._relay is not None:
             self._relay.close()
             self._closed_relays.append(self._relay)
-        for proxy in self._relay_proxies:
-            if self._governor is not None:
-                self._governor.unregister_shedder(proxy)
-        self._relay_proxies.clear()
         self._relay = None
         self._memory_consumers = None
         if self._keepalive_task is not None:

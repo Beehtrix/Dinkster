@@ -665,21 +665,58 @@ def test_full_release_refuses_pinned_resident(
     run_scenario(scenario())
 
 
-def test_group_full_release_stays_busy_until_cancelled_thread_settles(tmp_path: Path) -> None:
+@pytest.fixture
+def manifests(tmp_path: Path) -> list[Path]:
+    paths: list[Path] = []
+    for pack in ("alpha", "beta"):
+        root = tmp_path / pack
+        root.mkdir()
+        manifest = root / "dinkster-pack.toml"
+        manifest.write_text(
+            f'[pack]\nname = "{pack}"\npublisher = "dinkster"\n'
+            'type-namespaces = ["mem"]\n\n[pack.entry]\n'
+            'nodes = "memorypack_nodes:NODES"\n'
+            'types = "memorypack_nodes:register_types"\n'
+            'consumers = "memorypack_nodes:memory_consumers"\n'
+        )
+        paths.append(manifest)
+    return paths
+
+
+def test_group_charges_one_pool_across_member_lifetimes(manifests: list[Path]) -> None:
     async def scenario() -> None:
-        manifests: list[Path] = []
-        for pack in ("alpha", "beta"):
-            root = tmp_path / pack
-            root.mkdir()
-            manifest = root / "dinkster-pack.toml"
-            manifest.write_text(
-                f'[pack]\nname = "{pack}"\npublisher = "dinkster"\n'
-                'type-namespaces = ["mem"]\n\n[pack.entry]\n'
-                'nodes = "memorypack_nodes:NODES"\n'
-                'types = "memorypack_nodes:register_types"\n'
-                'consumers = "memorypack_nodes:memory_consumers"\n'
-            )
-            manifests.append(manifest)
+        registry = core_registry()
+        governor = MemoryGovernor({"ram": 1000})
+        group = GroupIsolatedWorker(
+            "shared",
+            manifests,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            release_guard=ReleaseGuard(ResourcePins(), ()),
+        )
+        await group.start()
+        try:
+            for name, available in (("alpha", 700), ("beta", 400)):
+                engine = make_engine(registry, cast("Any", group.members[name]))
+                await engine.run(load_graph(name, vram=0, ram=300), ["load"])
+                assert await eventually(
+                    lambda target=available: governor.available("ram") == target
+                )
+            await cast("Any", group.members["alpha"])._session.close()
+            assert governor.available("ram") == 400
+            assert await governor.shed("ram", 600) == 600
+            assert governor.available("ram") == 1000
+        finally:
+            await group.close()
+
+    run_scenario(scenario())
+
+
+def test_group_full_release_stays_busy_until_cancelled_thread_settles(
+    tmp_path: Path, manifests: list[Path]
+) -> None:
+    async def scenario() -> None:
         registry = core_registry()
         group = GroupIsolatedWorker(
             "shared",

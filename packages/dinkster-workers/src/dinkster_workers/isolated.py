@@ -68,7 +68,7 @@ from .headroom import HeadroomMirror, worker_vram_bytes
 from .interpreter import InterpreterPreflightError, preflight_interpreter
 from .launch import Launcher, LaunchSpec, SubprocessLauncher
 from .manifest import load_manifest
-from .relay import ReleaseGuard, WorkerFullReleaseResult
+from .relay import RelayPools, ReleaseGuard, WorkerFullReleaseResult
 from .saved_artifacts import SavedArtifactAuthority
 from .session import BoundarySession, RenditionDeclaration, SessionWorker
 from .transport import BoundaryListener, TransportChoice
@@ -647,6 +647,7 @@ class GroupIsolatedWorker:
         self._comfy_args = comfy_args
         self._headroom_mirror = headroom_mirror
         self._device_map = device_map
+        pools = RelayPools(governor, consumer_priority) if governor is not None else None
         self._sessions = tuple(
             BoundarySession(
                 registry,
@@ -657,7 +658,7 @@ class GroupIsolatedWorker:
                 reservations=reservations,
                 device_map=device_map,
                 governor=governor,
-                consumer_priority=consumer_priority,
+                group_pools=pools,
                 release_guard=release_guard,
                 telemetry=telemetry,
                 death_detail=lambda m=m: self._death_detail(m.name),

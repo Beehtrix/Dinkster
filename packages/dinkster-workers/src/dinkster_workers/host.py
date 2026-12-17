@@ -25,6 +25,7 @@ import contextlib
 import importlib
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -988,6 +989,16 @@ async def serve(
         )
 
 
+class _ProcessMemory:
+    def __init__(self) -> None:
+        self.pools: dict[int, int] = {}
+        self.revisions = itertools.count(1)
+        self.holds: dict[object, Callable[[], set[str]]] = {}
+
+    def held(self) -> set[str]:
+        return {ref for read in self.holds.values() for ref in read()}
+
+
 async def serve_many(
     endpoints: Sequence[str],
     manifest_paths: Sequence[str],
@@ -1036,6 +1047,7 @@ async def serve_many(
     connected = asyncio.Barrier(len(loaded))
     # Handle descriptors name this process, so every pack conversation shares one store.
     process_handle_store = WorkerHandleStore()
+    process_memory = _ProcessMemory()
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1087,6 +1099,7 @@ async def serve_many(
                 process_acknowledged_invocations=process_acknowledged_invocations,
                 process_maintenance_operations=process_maintenance_operations,
                 shared_handle_store=process_handle_store,
+                process_memory=process_memory,
             )
 
     await asyncio.gather(
@@ -1133,6 +1146,7 @@ async def serve_connection(
     machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
     enable_soft_handles: bool | None = None,
     shared_handle_store: WorkerHandleStore | None = None,
+    process_memory: _ProcessMemory | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
 
@@ -1207,13 +1221,17 @@ async def serve_connection(
         task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
         return await await_task_settlement(task)
 
-    def held_resource_ids() -> set[str]:
+    def local_holds() -> set[str]:
         held: set[str] = set()
         for refs in inflight_result_refs.values():
             held.update(refs)
         for refs in inflight_control_refs.values():
             held.update(refs)
         return held
+
+    if process_memory is not None:
+        process_memory.holds[connection_token] = local_holds
+    held_resource_ids = local_holds if process_memory is None else process_memory.held
 
     def finish_resumable_cancellation(invocation_id: str) -> None:
         inflight_result_refs.pop(invocation_id, None)
@@ -1302,6 +1320,8 @@ async def serve_connection(
                 if nbytes:
                     footprints[device] = nbytes
             body["footprints"] = footprints
+            if process_memory is not None:
+                body["revision"] = next(process_memory.revisions)
             report[name] = body
         return report
 
@@ -1455,13 +1475,18 @@ async def serve_connection(
         ):
             raise ValueError("workgroup handler capabilities must be unique strings")
         hello[WORKGROUP_HELLO_FIELD] = list(cast("tuple[str, ...]", advertised))
-    hello["memoryConsumers"] = {
+    memory_consumers: dict[str, dict[str, object]] = {
         name: {
             "details": isinstance(consumer, DetailedConsumer),
             "fullRelease": isinstance(consumer, (FullReleaseConsumer, FullReleasableConsumer)),
         }
         for name, consumer in consumers.items()
     }
+    if process_memory is not None:
+        pools = process_memory.pools
+        for name, pool in consumers.items():
+            memory_consumers[name]["pool"] = pools.setdefault(id(pool), len(pools))
+    hello["memoryConsumers"] = memory_consumers
     if telemetry is not None:
         # Measured device memory rides the handshake so the parent sees
         # ground truth before the first invocation; refreshed by every
@@ -3641,6 +3666,8 @@ async def serve_connection(
         for operation_id in tuple(full_release_operations - full_release_commits):
             full_release_operations.discard(operation_id)
             maintenance_operations.discard((connection_token, operation_id))
+        if process_memory is not None:
+            process_memory.holds.pop(connection_token, None)
         stage_tasks.clear()
         if blob_transfer is not None:
             blob_transfer.close()
