@@ -285,13 +285,12 @@ def test_dev_pack_lookups_through_the_route(
                     return response.status, body
 
                 assert await ask(SUMMARY, "sdxl", 0, False) == (200, {"answer": "2 LoRAs in sdxl"})
+                picker = {
+                    "nodeType": "dev.lookups.lora_picker",
+                    "function": "dinkster_nodes_dev.lookups.loras_in",
+                }
                 picked = await client.post(
-                    "/api/lookups",
-                    json={
-                        "nodeType": "dev.lookups.lora_picker",
-                        "function": "dinkster_nodes_dev.lookups.loras_in",
-                        "args": ["sdxl", 0, False],
-                    },
+                    "/api/lookups", json={**picker, "args": ["sdxl", 0, False]}
                 )
                 picked_body = await picked.json()
                 assert picked_body["typedAnswer"] == picked_body["answer"]
@@ -303,6 +302,13 @@ def test_dev_pack_lookups_through_the_route(
                         "folder": "sdxl",
                     },
                 ]
+                unfiltered = await client.post(
+                    "/api/lookups", json={**picker, "args": ["All", 0, False]}
+                )
+                assert unfiltered.status == 200
+                assert {"value": "a.safetensors", "label": "a.safetensors"} in (
+                    await unfiltered.json()
+                )["answer"]
                 assert await ask(SUMMARY, "sd", 0, True) == (
                     502,
                     {

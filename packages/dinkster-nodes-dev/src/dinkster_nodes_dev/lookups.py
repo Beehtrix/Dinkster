@@ -77,7 +77,7 @@ def loras_in(category: str, delay: float, fail: bool) -> list[ComboOption]:
     """The LoRAs of one category, labelled without their folder."""
     _wait_or_fail(delay, fail)
     return [
-        ComboOption(name, label=name.rpartition("/")[2], folder=name.rpartition("/")[0])
+        ComboOption(name, label=name.rpartition("/")[2], folder=name.rpartition("/")[0] or None)
         for name in _in(category)
     ]
 
