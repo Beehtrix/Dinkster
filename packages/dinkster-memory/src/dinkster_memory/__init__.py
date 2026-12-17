@@ -10,6 +10,7 @@ from .details import ConsumerItem, DetailedConsumer, PageMap
 from .governor import (
     LARGE_RESULT_BYTES,
     BudgetExceeded,
+    FootprintDevices,
     MeasuredMemory,
     MemoryGovernor,
     PressureSignal,
@@ -60,6 +61,7 @@ __all__ = [
     "DEFAULT_INFERENCE_RESERVE_BYTES",
     "FullReleaseConsumer",
     "FullReleaseResult",
+    "FootprintDevices",
     "FullReleasableConsumer",
     "FullReleaseCommitResult",
     "GovernorReservationService",

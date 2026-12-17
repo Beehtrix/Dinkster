@@ -116,6 +116,9 @@ def test_worker_scratch_pool_returns_only_measured_bytes_before_admission() -> N
     class Scratch:
         held = 800
 
+        def footprint_devices(self) -> tuple[str, ...]:
+            return (VRAM0,)
+
         def footprint(self, device: str) -> int:
             return self.held if device == VRAM0 else 0
 
@@ -125,9 +128,11 @@ def test_worker_scratch_pool_returns_only_measured_bytes_before_admission() -> N
             return pressure.bytes_needed
 
     async def scenario() -> None:
-        governor = MemoryGovernor({VRAM0: 1000})
+        governor = MemoryGovernor()
         async with hosted_pool(Scratch(), ReleaseGuard(ResourcePins(), ()), governor=governor):
             assert await eventually(lambda: governor.footprint(VRAM0) == 800)
+            assert governor.status()[VRAM0]["budgetBytes"] is None
+            governor.set_budget(VRAM0, 1000)
             assert await governor.shed(VRAM0, 200) == 150
             assert governor.footprint(VRAM0) == 650
             async with governor.reserve(VRAM0, 450, timeout=2):

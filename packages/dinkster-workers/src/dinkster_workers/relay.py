@@ -272,6 +272,10 @@ class MemoryRelay:
             return 0
         return snapshot.footprints.get(device, 0)
 
+    def footprint_devices(self, consumer: str) -> tuple[str, ...]:
+        snapshot = self._snapshots.get(consumer)
+        return tuple(snapshot.footprints) if snapshot is not None else ()
+
     def details(self, consumer: str) -> tuple[ConsumerItem, ...]:
         snapshot = self._snapshots.get(consumer)
         if snapshot is None:
@@ -779,6 +783,9 @@ class _RelayedConsumer:
 
     def footprint(self, device: str) -> int:
         return self._relay.footprint(self._consumer, device)
+
+    def footprint_devices(self) -> tuple[str, ...]:
+        return self._relay.footprint_devices(self._consumer)
 
     async def shed(self, pressure: PressureSignal) -> int:
         return await self._relay.shed(self._consumer, pressure)

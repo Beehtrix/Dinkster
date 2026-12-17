@@ -232,6 +232,13 @@ class Shedder(Protocol):
         ...
 
 
+@runtime_checkable
+class FootprintDevices(Protocol):
+    """Residency classes a consumer discovers independently of configured caps."""
+
+    def footprint_devices(self) -> Iterable[str]: ...
+
+
 @dataclass(frozen=True)
 class _RegisteredShedder:
     order: int
@@ -351,6 +358,9 @@ class MemoryGovernor:
         """
         # RAM is always listed: the headroom rule governs it on every host.
         devices = set(self._budgets) | set(self._reserved) | {"ram"}
+        for registered in self._shedders:
+            if isinstance(registered.shedder, FootprintDevices):
+                devices.update(registered.shedder.footprint_devices())
         if self._telemetry_devices is not None:
             try:
                 devices.update(self._telemetry_devices())

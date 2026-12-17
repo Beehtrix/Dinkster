@@ -613,7 +613,8 @@ def test_remote_relay_qualifies_devices_and_collapses_on_death(
         )
         vram_remote = "vram:cuda:0@box1"
         ram_remote = "ram@box1"
-        governor = MemoryGovernor({vram_remote: 1000, ram_remote: 1000})
+        # The worker can discover a device before the operator sets a cap.
+        governor = MemoryGovernor({vram_remote: 1000})
         proc, host, port = await start_service(manifest, tmp_path)
         try:
             registry = core_registry()
@@ -642,6 +643,7 @@ def test_remote_relay_qualifies_devices_and_collapses_on_death(
 
                 assert await eventually(lambda: footprint(vram_remote) == 400)
                 assert footprint(ram_remote) == 300
+                assert governor.status()[ram_remote]["budgetBytes"] is None
                 # Nothing unqualified: the remote's bytes never land on
                 # local-namespace lanes.
                 assert footprint("vram:cuda:0") == 0

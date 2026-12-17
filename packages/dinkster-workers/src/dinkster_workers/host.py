@@ -59,6 +59,7 @@ from dinkster_memory import (
     DEFAULT_ACCELERATOR_HEADROOM_BYTES,
     AcceleratorMemoryPolicy,
     DetailedConsumer,
+    FootprintDevices,
     FullReleasableConsumer,
     FullReleaseConsumer,
     MeasuredMemory,
@@ -1310,6 +1311,8 @@ async def serve_connection(
         report: dict[str, object] = {}
         for name, consumer in consumers.items():
             devices = set(declared_devices)
+            if isinstance(consumer, FootprintDevices):
+                devices.update(consumer.footprint_devices())
             body: dict[str, object] = {}
             if isinstance(consumer, DetailedConsumer):
                 items = tuple(consumer.details())
