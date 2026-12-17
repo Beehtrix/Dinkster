@@ -1935,7 +1935,9 @@ class Engine:
                 if not payload.is_deferred_unmaterialized:
                     continue
                 handle = payload.handle_ref
-                if handle is not None and not owner_alive(handle[0]):
+                if handle is not None and (
+                    not payload.handle_available or not owner_alive(handle[0])
+                ):
                     return (handle[1], handle[0])
         return None
 

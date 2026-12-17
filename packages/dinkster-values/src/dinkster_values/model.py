@@ -369,9 +369,11 @@ class _EncodedDeferredStorage:
         size: int,
         materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
         release: Callable[[], None],
+        available: Callable[[], bool] | None,
     ) -> None:
         self._handle_id = handle_id
         self._owner = owner
+        self.available = available
         self._size = size
         self._materialize_async = materialize_async
         self._release = release
@@ -558,6 +560,7 @@ class EncodedPayload:
         materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
         release: Callable[[], None],
         storing: str | None = None,
+        available: Callable[[], bool] | None = None,
     ) -> EncodedPayload:
         """Create a soft-resident handle payload materialized lazily on demand."""
         if size < 0:
@@ -566,9 +569,20 @@ class EncodedPayload:
         object.__setattr__(
             payload,
             "_encoded",
-            _EncodedDeferredStorage(handle_id, owner, size, materialize_async, release),
+            _EncodedDeferredStorage(handle_id, owner, size, materialize_async, release, available),
         )
         return payload
+
+    @property
+    def handle_available(self) -> bool:
+        """A daemon can outlive the conversation that held these bytes."""
+        encoded = object.__getattribute__(self, "_encoded")
+        return (
+            not isinstance(encoded, _EncodedDeferredStorage)
+            or encoded.is_materialized
+            or encoded.available is None
+            or encoded.available()
+        )
 
     @property
     def handle_ref(self) -> tuple[str, str] | None:

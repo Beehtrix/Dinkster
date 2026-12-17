@@ -6444,6 +6444,7 @@ class ServingComposer:
             asset_endpoint=self._remote_asset_endpoint,
             asset_endpoint_token=self._remote_asset_token,
             value_store=self._remote_value_store,
+            soft_handles=True,
             tls_ca_file=spec.tls_ca_file,
             engine_instance_id=self._engine_instance_id,
             resume_from=resume_from,

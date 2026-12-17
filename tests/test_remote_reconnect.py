@@ -28,8 +28,8 @@ from dinkster_server import STATE_KEY, create_app
 from dinkster_workers import TransportError
 from dinkster_workers.run_control import dispatch_run_control
 from dinkster_workers.session import WorkerDied
-from test_isolated import write_iso_manifest
-from test_remote import start_service, stop_service
+from test_isolated import DEV_MANIFEST, write_iso_manifest
+from test_remote import big_image_graph, start_service, stop_service
 from test_serve_remote import (
     composition_snapshot,
     daemon_accepts_a_client,
@@ -118,6 +118,45 @@ def test_reattach_after_daemon_restart_swaps_in_a_new_session(tmp_path: Path) ->
             await composer.close()
             if restarted is not None:
                 await stop_service(restarted)
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+def test_fresh_conversation_on_same_daemon_recomputes_only_lost_handles(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        proc, host, port = await start_service(DEV_MANIFEST, tmp_path)
+        composer = ServingComposer()
+        try:
+            spec = remote_spec(host, port, tmp_path, trust_reserved=True)
+            await composer.add_remote(spec)
+            engine = composer.composition.make_engine(lambda event: None)
+            graph = big_image_graph()
+            first = await engine.run(graph, ["s"])
+            assert first.outputs["s"]["mean"].resolve() == pytest.approx(0.5)
+            warm = await engine.run(graph, ["s"])
+            assert not warm.executed
+
+            await composer._remotes["box1"].worker.close()
+            outcome = await composer.reattach_remote(spec)
+            assert outcome.same_instance
+            again = await engine.run(graph, ["s"])
+            assert set(again.executed) == {"g", "i"}
+            assert again.cached == ("s",)
+            assert again.outputs["s"]["mean"].resolve() == pytest.approx(0.5)
+
+            image = await engine.run(graph, ["i"])
+            assert not image.executed
+            await composer._remotes["box1"].worker.close()
+            await composer.reattach_remote(spec)
+            copied = await engine.run(graph, ["i"])
+            assert copied.executed == ("g",)
+            assert copied.cached == ("i",)
+            assert (
+                copied.outputs["i"]["image"].fingerprint == image.outputs["i"]["image"].fingerprint
+            )
+        finally:
+            await composer.close()
             await stop_service(proc)
 
     run_scenario(scenario())

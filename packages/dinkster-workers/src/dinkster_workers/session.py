@@ -1631,6 +1631,8 @@ class BoundarySession:
             raise UnresolvablePayload(f"failed to materialize handle {handle_id!r}: {err}")
         transport = reply.get("transport")
         if transport == "shm":
+            if not self._codec.uses_shm:
+                raise BoundaryError("shared memory is not available on this connection")
             seg_name = str(reply.get("segment", ""))
             raw_size = reply.get("size")
             if not seg_name or type(raw_size) is not int or raw_size <= 0:

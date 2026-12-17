@@ -1101,6 +1101,7 @@ class ValueCodec:
                         materialize_handle,
                         release_cb,
                         storing=storing_str,
+                        available=lambda: self._peer_instance_token == owner,
                     ),
                 ),
                 TransferStat("handle", raw_size, codec_ms, declared_handle, False),
