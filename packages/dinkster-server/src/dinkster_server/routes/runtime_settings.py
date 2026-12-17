@@ -10,7 +10,7 @@ from uuid import UUID
 from aiohttp import web
 from dinkster_graph import GraphNode
 from dinkster_library import LibraryError
-from dinkster_library.http_routes import library_error_body
+from dinkster_library.http_routes import library_error_message
 from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes, install_routes
 
 from ..app import STATE_KEY
@@ -27,12 +27,11 @@ routes = Routes("runtimeSettings")
 
 
 def _library_error(exc: LibraryError, *, mutating: bool = False) -> EndpointError:
-    body = library_error_body(exc, mutating=mutating)
     stale = mutating and exc.code == "stale"
     return EndpointError(
         409 if stale else 503,
         "settings-stale" if stale else "settings-unavailable",
-        str(body["message"]),
+        library_error_message(exc, mutating=mutating),
     )
 
 

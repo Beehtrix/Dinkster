@@ -109,8 +109,7 @@ def saved(records: Records, operation: str, arguments: dict[str, object]) -> dic
             document.update(_fields(patch))
             name_changed = previous != (document["name"], document["mediaType"])
     media_type = document.get("mediaType")
-    document_kind = "workflow" if media_type == "application/x-dinkster-workflow+json" else None
-    if document_kind is not None and name_changed:
+    if media_type == "application/x-dinkster-workflow+json" and name_changed:
         duplicate = records.db.execute(
             "SELECT 1 FROM saved_records WHERE scope=? AND project=? AND deleted=0 "
             "AND id<>? AND json_extract(document,'$.mediaType')=? "
@@ -118,7 +117,9 @@ def saved(records: Records, operation: str, arguments: dict[str, object]) -> dic
             (scope, project, identifier, media_type, document["name"]),
         ).fetchone()
         if duplicate is not None:
-            raise LibraryError("invalid", f"A {document_kind} with this name already exists.")
+            raise LibraryError(
+                "duplicate-workflow-name", "A workflow with this name already exists."
+            )
     latest = records.db.execute("SELECT MAX(modified) FROM saved_records").fetchone()[0]
     modified = time.time()
     if latest is not None and modified <= latest:

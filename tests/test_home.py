@@ -2805,7 +2805,7 @@ def test_digest_thumbnails_draw_media_without_an_engine(
                 patch.setattr(builtins, "__import__", without_video)
                 refused = await process.get(f"/api/assets/{digests[1]}/thumbnail?size=128")
                 assert refused.status == 404
-                assert "video thumbnail runtime is unavailable" in (await refused.json())["error"]
+                assert "video thumbnail runtime is unavailable" in (await refused.json())["message"]
                 for digest in (digests[0], digests[2]):
                     assert (await process.get(f"/api/assets/{digest}/thumbnail")).status == 200
             held = library / "vault" / digests[0][7:9] / digests[0][7:]
@@ -2814,6 +2814,7 @@ def test_digest_thumbnails_draw_media_without_an_engine(
                 changed = await client.get(f"/api/assets/{digests[0]}/thumbnail")
                 assert changed.status == 409
                 assert changed.headers["Cache-Control"] == "no-store"
+                assert "no longer matches" in (await changed.json())["message"]
             project = (await (await process.get("/api/projects/film")).json())["project"]
             assert (
                 await process.delete("/api/projects/film", json={"revision": project["revision"]})

@@ -178,7 +178,7 @@ from dinkster_library.asset_identity import digest_bytes
 from dinkster_library.client import API_VERSION, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
-    library_error_body,
+    library_error_message,
 )
 from dinkster_library.previews import (
     PREVIEW_EDGE,
@@ -191,7 +191,13 @@ from dinkster_library.previews import (
 )
 from dinkster_shared_routes.library import LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
-from dinkster_store.http_endpoints import EndpointError, Handler, install_fallback, install_routes
+from dinkster_store.http_endpoints import (
+    EndpointError,
+    Handler,
+    install_fallback,
+    install_routes,
+    invalid_request,
+)
 from dinkster_store.http_policy import install_response_compression
 from dinkster_store.primitives import read_text, replace_file
 from filelock import FileLock
@@ -1310,11 +1316,11 @@ async def _served_bytes(
     except OSError:
         raise LibraryError("missing", "asset not held here") from None
     except ContentMismatch:
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
-            headers={"Cache-Control": "no-store"},
+        failure = EndpointError(
+            409, "asset-integrity-error", f"asset content on disk no longer matches {digest}"
         )
+        failure.headers = {"Cache-Control": "no-store"}
+        return failure.response()
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
     return web.Response(body=data, content_type=media_type, headers=headers)
@@ -1336,11 +1342,11 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
         role = "output" if len(parts) == 4 else "workflow"
         return await _served_bytes(library, request, parts[2], role)
     except ValueError as error:
-        return web.json_response({"error": str(error)}, status=400)
+        return invalid_request(str(error)).response()
     except LibraryError as error:
-        return web.json_response(
-            library_error_body(error), status=ERROR_STATUS.get(error.code, 503)
-        )
+        return EndpointError(
+            ERROR_STATUS.get(error.code, 503), error.code, library_error_message(error)
+        ).response()
     except _EngineOpening:
         return None
 
@@ -2177,9 +2183,10 @@ async def _project_installation(
                     result["installationId"] = identity
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
-        body = library_error_body(error, mutating=choice is not None)
         raise EndpointError(
-            ERROR_STATUS.get(error.code, 503), error.code, str(body["message"])
+            ERROR_STATUS.get(error.code, 503),
+            error.code,
+            library_error_message(error, mutating=choice is not None),
         ) from error
     except ValueError as error:
         raise EndpointError(400, "invalid-request", str(error)) from error

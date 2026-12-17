@@ -9,7 +9,7 @@ from typing import cast
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_library.http_routes import library_error_body
+from dinkster_library.http_routes import library_error_message
 from dinkster_protocol import PackSettingsSchema
 from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 
@@ -107,7 +107,7 @@ def _library_error(error: LibraryError, *, mutating: bool = False) -> EndpointEr
     return EndpointError(
         409 if mutating and error.code == "stale" else 503,
         error.code,
-        str(library_error_body(error, mutating=mutating)["message"]),
+        library_error_message(error, mutating=mutating),
     )
 
 

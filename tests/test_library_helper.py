@@ -1593,7 +1593,6 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(tmp_path: Pat
 def test_document_names_are_unique_per_project_without_renaming_existing_duplicates(
     tmp_path: Path,
 ) -> None:
-    kind = "workflow"
     media_type = "application/x-dinkster-workflow+json"
     record = {"name": "Untitled", "digest": "blake3:" + "ab" * 32, "mediaType": media_type}
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
@@ -1609,9 +1608,9 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 try:
                     accepted.append(cast("dict[str, object]", write.result()["record"]))
                 except LibraryError as error:
-                    refused.append(str(error))
+                    refused.append(error.code)
         assert len(accepted) == 1
-        assert refused == [f"A {kind} with this name already exists."]
+        assert refused == ["duplicate-workflow-name"]
         for arguments in ({"scope": "private"}, {"scope": "local", "project": "other"}):
             assert first.call("records.create", record=record, **arguments)["record"]
         original = accepted[0]
@@ -1621,7 +1620,7 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 "record"
             ],
         )
-        with pytest.raises(LibraryError, match=f"A {kind} with this name already exists."):
+        with pytest.raises(LibraryError) as duplicate:
             first.call(
                 "records.patch",
                 scope="local",
@@ -1629,6 +1628,7 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 revision=1,
                 patch={"name": "Untitled"},
             )
+        assert duplicate.value.code == "duplicate-workflow-name"
         assert first.call("records.get", scope="local", id=another["id"])["record"] == another
         with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database:
             database.execute(

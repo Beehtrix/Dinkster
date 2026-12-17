@@ -387,11 +387,30 @@ def test_http_library_records_use_borrowed_helper_without_legacy_catalog(
                 assert response.status == 200, await response.text()
                 updated = await response.json()
                 assert updated["name"] == "Renamed"
+                # A taken name is 400, never the 409 clients read as a stale revision.
+                fields = {"scope": "local", "digest": digest, "mediaType": WORKFLOW_MEDIA_TYPE}
+                response = await client.post("/api/library", json={**fields, "name": "Renamed"})
+                assert response.status == 400, await response.text()
+                assert (await response.json())["error"] == "duplicate-workflow-name"
+                response = await client.post("/api/library", json={**fields, "name": "Other"})
+                other = await response.json()
+                response = await client.patch(
+                    "/api/library/" + other["id"],
+                    json={"scope": "local", "revision": other["revision"], "name": "Renamed"},
+                )
+                assert response.status == 400, await response.text()
+                assert (await response.json())["error"] == "duplicate-workflow-name"
+                response = await client.post(
+                    "/api/library", json={**fields, "name": "Elsewhere", "project": "Not An Id"}
+                )
+                assert response.status == 400, await response.text()
+                assert (await response.json())["error"] == "invalid"
                 response = await client.patch(
                     "/api/library/" + record["id"],
                     json={"scope": "local", "revision": record["revision"], "name": "Stale"},
                 )
                 assert response.status == 409, await response.text()
+                assert (await response.json())["error"] == "stale"
                 response = await client.get(
                     "/api/library", params={"scope": "local", "q": "renamed"}
                 )

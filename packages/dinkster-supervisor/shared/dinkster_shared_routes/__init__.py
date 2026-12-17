@@ -6,7 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 from dinkster_library import LibraryError
-from dinkster_library.http_routes import ERROR_STATUS, LIST_ERROR_STATUS, library_error_body
+from dinkster_library.http_routes import ERROR_STATUS, LIST_ERROR_STATUS, library_error_message
 from dinkster_store.http_endpoints import EndpointError, invalid_request
 
 
@@ -17,7 +17,7 @@ def library_errors(*, mutating: bool = False, listing: bool = False) -> Generato
         yield
     except LibraryError as error:
         statuses = LIST_ERROR_STATUS if listing else ERROR_STATUS
-        message = str(library_error_body(error, mutating=mutating)["message"])
+        message = library_error_message(error, mutating=mutating)
         raise EndpointError(statuses.get(error.code, 503), error.code, message) from error
     except ValueError as error:
         raise invalid_request(str(error)) from error

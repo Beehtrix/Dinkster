@@ -3,16 +3,29 @@
 These CPU-only examples belong to the development pack, not the default or
 published packs. They need no torch, model files, or GPU. From a Dinkster
 checkout with the root and dev packages installed, create an empty test library
-and enable templates in its `settings.json`:
-
-```json
-{"features":{"templates":{"enabled":true}}}
-```
-
-Start the server, replacing `../dev-feature-library` with that library path:
+directory, here `../dev-feature-library`. Templates stay off until the library
+helper's settings record for this interpreter turns them on. Turn them on with
+the same Python that starts the server, because the record belongs to that
+interpreter:
 
 ```sh
-CUDA_VISIBLE_DEVICES="" DINKSTER_ACCELERATOR=cpu .venv/bin/dinkster-serve \
+.venv/bin/python - ../dev-feature-library <<'PY'
+import hashlib, sys
+from pathlib import Path
+from dinkster_library import LibraryClient
+
+environment = hashlib.sha256(str(Path(sys.prefix).resolve()).encode()).hexdigest()[:32]
+with LibraryClient(Path(sys.argv[1])) as helper:
+    record = helper.call("settings.get", environment=environment)["settings"]
+    helper.call("settings.patch", environment=environment, revision=record["revision"],
+                patch={"features": {"templates": {"enabled": True}}}, remove=[])
+PY
+```
+
+Start the server with that library:
+
+```sh
+CUDA_VISIBLE_DEVICES="" DINKSTER_ACCELERATOR=cpu .venv/bin/python -m dinkster.serve \
   --host 127.0.0.1 --port 18777 --no-default-packs \
   --pack packages/dinkster-nodes-dev --library-root ../dev-feature-library \
   --allow-settings-changes
@@ -54,7 +67,7 @@ Examples**, and open it. The node palette also finds these nodes under
 | Blueprint | Double-click empty canvas and search **Node Feature Examples**; choose the blueprint result and place it. | An independent subgraph node contains all eight examples and the source-to-mirror image link. Editing its contents does not change the existing workflow examples. Undo removes the insertion in one step. |
 | Pack setting | Open **Settings**, select the **dinkster-nodes-dev** pack category, toggle **Show example tips**, close and reopen. | The saved boolean retains its value. This demonstration preference deliberately does not affect execution. |
 | Translation catalog | Change the application locale to Chinese and find **Feature: Widget Kinds** in the node palette. | Its name and description use the pack's Chinese catalog; untranslated nodes fall back to their schema text. |
-| Template | Open **Browse starter templates**, then **Node Feature Examples**. | A new workflow contains all examples, including a connected image source and mirror. Templates require the server feature flag above. |
+| Template | Open **Browse starter templates**, then **Node Feature Examples**. | A new workflow contains all examples, including a connected image source and mirror. Templates need the setting turned on above. |
 | Buttons | Search the node palette for `dev/buttons`. On **Translate text**, press **Translate**; on **Guider parameters**, set sheet to video and press **Import XLSX**; on **Load LoRA (block weight)**, press **Pick a preset**. | Translate shows its progress and Cancel, then sets text as one undo step; redo calls nothing again. The missing sheet leaves a warning under the button and changes nothing. The preset list comes from the pack's lookup, and the chosen preset sets block_vector. |
 | Extensions panel | Open **Extensions**. | The host's extension snapshot is visible. This pack supplies content, not a frontend module, so it does not claim a loaded code extension. |
 
