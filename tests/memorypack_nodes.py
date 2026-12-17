@@ -16,7 +16,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal
+from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal, ReservationRequest
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
 from dinkster_values import (
@@ -66,6 +66,10 @@ class ZeroCostConsumer:
 
 
 ZERO_COST_CONSUMERS: list[ZeroCostConsumer] = []
+
+
+def reserve_load(invocation: object) -> tuple[ReservationRequest, ...]:
+    return (ReservationRequest("ram", 500),)
 
 
 def register_types(registry: TypeRegistry) -> None:

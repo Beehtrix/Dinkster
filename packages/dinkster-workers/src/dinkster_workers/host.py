@@ -1332,17 +1332,17 @@ async def serve_connection(
                 measured[device] = wire
         return measured
 
+    def memory_snapshot() -> dict[str, object]:
+        header: dict[str, object] = {"consumers": build_report()}
+        if telemetry is not None:
+            header["measured"] = measure()
+        return header
+
     async def send_report() -> None:
         if not consumers and telemetry is None:
             return
-        header: dict[str, object] = {
-            "type": "memoryReport",
-            "consumers": build_report(),
-        }
-        if telemetry is not None:
-            header["measured"] = measure()
         with contextlib.suppress(Exception):
-            await send(header)
+            await send({"type": "memoryReport", **memory_snapshot()})
 
     hello: dict[str, object] = {
         "type": "hello",
@@ -1567,6 +1567,23 @@ async def serve_connection(
         staging_lock = threading.RLock()
         staging_closed = threading.Event()
 
+        async def suspend_memory() -> None:
+            nonlocal reserve_sent
+            if not reserve_sent:
+                return
+            release: dict[str, object] = {"type": "memoryRelease", "requestId": invocation_id}
+            try:
+                snapshot = memory_snapshot()
+            except Exception:  # noqa: BLE001 - a broken pack probe must not strand the lease
+                log.warning("worker could not report memory at release", exc_info=True)
+                snapshot = {}
+            try:
+                await send({**release, **snapshot})
+            except BoundaryError:
+                # An oversized or unserializable report fails before any frame bytes are sent.
+                await send(release)
+            reserve_sent = False
+
         async def release_conversion(reservation_id: str) -> None:
             if reservation_id not in released_conversions:
                 await send(
@@ -1725,10 +1742,6 @@ async def serve_connection(
                     return await grant
                 finally:
                     pending_grants.pop((invocation_id, ""), None)
-
-            async def suspend_memory() -> None:
-                if requests:
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
 
             async def resume_memory() -> None:
                 denial = await reserve_memory()
@@ -2005,9 +2018,7 @@ async def serve_connection(
             if receipt is not None:
                 # The parent waits for this reservation before decoding/adopting.
                 # Execution is over, but produced-byte ownership lasts until its ack.
-                if reserve_sent:
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
-                    reserve_sent = False
+                await suspend_memory()
                 await receipt
         except asyncio.CancelledError:
             raise  # engine gave up; nothing to report
@@ -2086,18 +2097,13 @@ async def serve_connection(
                 for reservation_id in conversion_reservations:
                     with contextlib.suppress(Exception):
                         await release_conversion(reservation_id)
-                if reserve_sent:
-                    # Idempotent on the parent: releases a held lease, or tells a
-                    # still-acquiring one to let go the moment it is granted. Sent
-                    # on every exit path, including cancellation mid-grant.
-                    with contextlib.suppress(Exception):
-                        await send({"type": "memoryRelease", "requestId": invocation_id})
                 cancellation_events.pop(invocation_id, None)
                 resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
-                # Invocations are what change consumer state (a loader admitted a
-                # resident): refresh the parent's snapshot after cleanup. A report
-                # drain may suspend while the parent requests full release.
-                await send_report()
+                if reserve_sent:
+                    with contextlib.suppress(Exception):
+                        await suspend_memory()
+                else:
+                    await send_report()
                 tasks.pop(invocation_id, None)
                 terminal_invocations.discard(invocation_id)
                 if resume is not None and cancellation.is_set():

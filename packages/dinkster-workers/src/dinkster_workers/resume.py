@@ -299,7 +299,14 @@ class ResumableConversation:
             record.releases.pop(reservation_id, None)
         elif record is not None and kind == "memoryRelease":
             body = self._with_key(body, record.key)
-            record.releases[str(body.get("reservationId", ""))] = (body, payloads)
+            # Rebind sends the newest process snapshot once, never older per-invocation copies.
+            release = body.copy()
+            if "consumers" in release:
+                report = {"type": "memoryReport", "consumers": release.pop("consumers")}
+                if "measured" in release:
+                    report["measured"] = release.pop("measured")
+                self._latest_memory_report = (report, [])
+            record.releases[str(body.get("reservationId", ""))] = (release, payloads)
         elif record is not None and kind == "runControl":
             body = self._with_key(body, record.key)
             request_id = body.get("requestId")

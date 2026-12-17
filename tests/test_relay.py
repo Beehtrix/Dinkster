@@ -204,7 +204,20 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({VRAM0: 1000, "ram": 1000})
         registry = core_registry()
-        worker = relay_worker(tmp_path, registry, governor)
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_load"\n')
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            reservations=GovernorReservationService(governor),
+        )
+        available: list[int | None] = []
+        governor.subscribe_reserved(
+            lambda device, total: available.append(governor.available(device))
+        )
         await worker.start()
         try:
             # Registered from the hello handshake, before any invocation:
@@ -214,8 +227,9 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
             engine = make_engine(registry, worker)
             await engine.run(load_graph(vram=400, ram=300), ["load"])
 
-            # The post-invocation report lands: declared costs on both lanes.
-            assert await eventually(lambda: consumer_footprint(governor, VRAM0) == 400)
+            # The 500-byte load becomes a 300-byte resident, never 1000 free.
+            assert available == [500, 700]
+            assert consumer_footprint(governor, VRAM0) == 400
             assert consumer_footprint(governor, "ram") == 300
 
             # The detail contract crossed too: stable ID, human name.

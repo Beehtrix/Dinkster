@@ -643,7 +643,9 @@ class BoundarySession:
         # the peer releases it. None means grant-without-accounting - the
         # unbudgeted posture, never a block.
         self._reservations = reservations
-        self._leases: dict[tuple[str, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
+        self._leases: dict[
+            tuple[str, str], tuple[asyncio.Task[None], asyncio.Future[Mapping[str, Any]]]
+        ] = {}
         # Device namespacing (see devices.py): the peer's "cuda:0" is
         # translated into the parent's namespace as facts cross the boundary
         # - output meta (lanes, budgets) and lease residency classes.
@@ -1311,6 +1313,12 @@ class BoundarySession:
         task = asyncio.create_task(resend())
         self._result_ack_tasks[key.invocation_id] = task
         task.add_done_callback(_retrieve_future_exception)
+
+    def _apply_report(self, header: Mapping[str, Any]) -> None:
+        consumers = header.get("consumers")
+        if self._relay is not None and isinstance(consumers, dict):
+            self._relay.apply_report(cast("dict[str, Any]", consumers))
+        self._apply_measured(header)
 
     def _apply_measured(self, header: Mapping[str, Any]) -> None:
         """Land a frame's optional ``measured`` mapping in the telemetry
@@ -3075,17 +3083,14 @@ class BoundarySession:
                             raise BoundaryError("memory release names no invocation")
                     lease_key = self._lease_key(header)
                     lease = self._leases.get(lease_key)
-                    if lease is not None:
-                        lease[1].set()
+                    if lease is not None and not lease[1].done():
+                        lease[1].set_result(header)
                         decision = self._lease_decisions.get(lease_key)
                         if decision is not None and decision.get("type") == "memoryGrant":
                             await lease[0]
                     self._lease_decisions.pop(lease_key, None)
                 elif kind == "memoryReport":
-                    consumers = header.get("consumers")
-                    if self._relay is not None and isinstance(consumers, dict):
-                        self._relay.apply_report(cast("dict[str, Any]", consumers))
-                    self._apply_measured(header)
+                    self._apply_report(header)
                 elif kind in (
                     "memoryReleaseCandidates",
                     "memoryReleaseResult",
@@ -3234,8 +3239,8 @@ class BoundarySession:
 
     def _release_invocation_leases(self, invocation_id: str) -> None:
         for key, (_, released) in self._leases.items():
-            if key[0] == invocation_id:
-                released.set()
+            if key[0] == invocation_id and not released.done():
+                released.set_result({})
         for key in list(self._lease_decisions):
             if key[0] == invocation_id:
                 self._lease_decisions.pop(key)
@@ -3280,10 +3285,10 @@ class BoundarySession:
             }
             self._lease_decisions[lease_key] = malformed_decision
             task = asyncio.create_task(self.send(malformed_decision, []))
-            self._leases[lease_key] = (task, asyncio.Event())
+            self._leases[lease_key] = (task, asyncio.get_running_loop().create_future())
             task.add_done_callback(lambda _: self._leases.pop(lease_key, None))
             return
-        released = asyncio.Event()
+        released: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(self._hold_lease(lease_key, identity, requests, released))
         self._leases[lease_key] = (task, released)
 
@@ -3292,10 +3297,10 @@ class BoundarySession:
         lease_key: tuple[str, str],
         identity: dict[str, str],
         requests: tuple[ReservationRequest, ...],
-        released: asyncio.Event,
+        released: asyncio.Future[Mapping[str, Any]],
     ) -> None:
         try:
-            if released.is_set():
+            if released.done():
                 # The peer already gave up (cancellation raced ahead of this
                 # task): acquiring would grab budget only to drop it.
                 return
@@ -3312,7 +3317,7 @@ class BoundarySession:
                 self._lease_decisions[lease_key] = decision
                 await self.send(decision, [])
                 if not lease_key[1]:
-                    await released.wait()
+                    self._apply_report(await released)
                 return
             try:
                 reservation = (
@@ -3324,7 +3329,8 @@ class BoundarySession:
                     decision = {"type": "memoryGrant", **identity}
                     self._lease_decisions[lease_key] = decision
                     await self.send(decision, [])
-                    await released.wait()
+                    # Replace the grant with the resident footprint before waking waiters.
+                    self._apply_report(await released)
             except (BudgetExceeded, ReservationTimeout) as exc:
                 decision = {
                     "type": "memoryDeny",
