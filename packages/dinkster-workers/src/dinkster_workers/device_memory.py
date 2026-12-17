@@ -21,15 +21,45 @@ abstract "gpu" lane - conservative, never wrong.
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import os
 import sys
 from collections.abc import Callable, Mapping
 from functools import cache
 from typing import Any, cast
+from uuid import UUID
 
 from dinkster_memory import MeasuredMemory
 from dinkster_values.resident import comfy_resident_meta as comfy_resident_meta
+
+
+def cuda_device_uuids() -> tuple[str, ...]:
+    """Enumerate CUDA's visible order without loading torch or creating a context."""
+    if (
+        os.environ.get("DINKSTER_ACCELERATOR") == "cpu"
+        or os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+    ):
+        return ()
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError:
+        return ()
+    if driver.cuInit(0) != 0:
+        return ()
+    count = ctypes.c_int()
+    if driver.cuDeviceGetCount(ctypes.byref(count)) != 0:
+        raise RuntimeError("cannot enumerate CUDA devices")
+    identities: list[str] = []
+    for ordinal in range(count.value):
+        device = ctypes.c_int()
+        raw = ctypes.create_string_buffer(16)
+        if driver.cuDeviceGet(ctypes.byref(device), ordinal) or driver.cuDeviceGetUuid_v2(
+            raw, device
+        ):
+            raise RuntimeError(f"cannot identify cuda:{ordinal}")
+        identities.append(f"GPU-{UUID(bytes=raw.raw)}")
+    return tuple(identities)
 
 
 def _optional_counter(read: Callable[[], object]) -> int | None:

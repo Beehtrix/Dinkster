@@ -36,14 +36,54 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
-from dinkster_memory import ConsumerItem, MemoryGovernor, PageMap, PressureSignal, Shedder
+from dinkster_memory import (
+    ConsumerItem,
+    DetailedConsumer,
+    FootprintDevices,
+    MemoryGovernor,
+    PageMap,
+    PressureSignal,
+    ReleasableConsumer,
+    Shedder,
+)
 from dinkster_values import ResourcePins
 
 from .devices import DeviceMap
+
+
+def consumer_snapshot(consumer: Shedder, declared: set[str], *, details: bool) -> dict[str, object]:
+    devices = set(declared)
+    if isinstance(consumer, FootprintDevices):
+        devices.update(consumer.footprint_devices())
+    body: dict[str, object] = {}
+    if isinstance(consumer, DetailedConsumer):
+        items = tuple(consumer.details())
+        for item in items:
+            devices.update(item.bytes_by_residency)
+        if details:
+            body["items"] = [consumer_item_to_wire(item) for item in items]
+    body["footprints"] = {device: n for device in devices if (n := consumer.footprint(device))}
+    return body
+
+
+async def trim_private_pool(consumer: Shedder, device: str, needed: int) -> int:
+    """Referenced values require the owning engine's pin and invalidation gate."""
+    if isinstance(consumer, (ReleasableConsumer, DetailedConsumer)) or needed <= 0:
+        return 0
+    try:
+        before = consumer.footprint(device)
+        if before > 0:
+            reported = await consumer.shed(PressureSignal(device, needed))
+            return max(0, min(reported, before - consumer.footprint(device)))
+    except Exception:  # noqa: BLE001 - a failed trim proves no release
+        logging.getLogger(__name__).warning("worker pool could not shed memory", exc_info=True)
+    return 0
+
 
 SendHeader = Callable[[dict[str, object]], Awaitable[None]]
 """How the relay reaches the child: send one frame header (no blobs)."""
@@ -210,6 +250,7 @@ class MemoryRelay:
         self._device_map = device_map
         self._release_guard = release_guard
         self._snapshots: dict[str, _ConsumerSnapshot] = {}
+        self._private: set[str] = set()
         self._pools = pools
         self._registrations: dict[Shedder, object] = {}
         # Release round trips (query, commit): requestId -> reply header.
@@ -237,9 +278,13 @@ class MemoryRelay:
 
     # -- snapshot --------------------------------------------------------
 
-    def register(self, pack: str, consumer: str, *, detailed: bool, pool: int | None) -> None:
+    def register(
+        self, pack: str, consumer: str, *, detailed: bool, pool: int | None, private: bool = False
+    ) -> None:
         if self._pools is None:
             return
+        if private:
+            self._private.add(consumer)
         key = object() if pool is None else pool
         proxy = self.proxy(consumer, detailed=detailed)
         self._registrations[proxy] = key
@@ -300,7 +345,9 @@ class MemoryRelay:
 
     async def _shed_release(self, consumer: str, pressure: PressureSignal) -> int:
         guard = self._release_guard
-        if guard is None:
+        if guard is None and (
+            consumer not in self._private or not self.footprint(consumer, pressure.device)
+        ):
             return 0  # no gate wired: refusing beats a dangling stub
         child_device = self.to_child_residency(pressure.device)
         if child_device is None:
@@ -318,6 +365,8 @@ class MemoryRelay:
             return 0
         if reply.get("type") == "memoryReleaseResult":
             return int(reply["freedBytes"])
+        if guard is None:
+            return 0
         # The gate, per candidate: invalidate every parent cache that could
         # hand out a stub, then atomically condemn - which fails if a live
         # run has the resource pinned, and once taken makes every later

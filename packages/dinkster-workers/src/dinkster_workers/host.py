@@ -59,7 +59,6 @@ from dinkster_memory import (
     DEFAULT_ACCELERATOR_HEADROOM_BYTES,
     AcceleratorMemoryPolicy,
     DetailedConsumer,
-    FootprintDevices,
     FullReleasableConsumer,
     FullReleaseConsumer,
     MeasuredMemory,
@@ -168,6 +167,7 @@ from .execution import (
     use_execution_context,
 )
 from .governed import ReservationPlanner
+from .host_memory import HostMemoryClient
 from .in_process import (
     InProcessWorker,
     attention_route_token_matches_capabilities,
@@ -194,7 +194,7 @@ from .produced_assets import (
     rendition_values,
     source_asset_files,
 )
-from .relay import consumer_item_to_wire
+from .relay import consumer_snapshot, trim_private_pool
 from .reservations import ConversionRelease, ReservationPlanError, use_conversion_reservations
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
@@ -1150,6 +1150,7 @@ async def serve_connection(
     enable_soft_handles: bool | None = None,
     shared_handle_store: WorkerHandleStore | None = None,
     process_memory: _ProcessMemory | None = None,
+    host_memory: HostMemoryClient | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
 
@@ -1310,21 +1311,11 @@ async def serve_connection(
         in this process's namespace; the parent translates at receipt."""
         report: dict[str, object] = {}
         for name, consumer in consumers.items():
-            devices = set(declared_devices)
-            if isinstance(consumer, FootprintDevices):
-                devices.update(consumer.footprint_devices())
-            body: dict[str, object] = {}
-            if isinstance(consumer, DetailedConsumer):
-                items = tuple(consumer.details())
-                for item in items:
-                    devices.update(item.bytes_by_residency)
-                body["items"] = [consumer_item_to_wire(item) for item in items]
-            footprints: dict[str, int] = {}
-            for device in devices:
-                nbytes = consumer.footprint(device)
-                if nbytes:
-                    footprints[device] = nbytes
-            body["footprints"] = footprints
+            body = consumer_snapshot(
+                consumer,
+                declared_devices | host_memory.devices if host_memory else declared_devices,
+                details=True,
+            )
             if process_memory is not None:
                 body["revision"] = next(process_memory.revisions)
             report[name] = body
@@ -1357,8 +1348,11 @@ async def serve_connection(
                 measured[device] = wire
         return measured
 
-    def memory_snapshot() -> dict[str, object]:
-        header: dict[str, object] = {"consumers": build_report()}
+    async def memory_snapshot(release: int | None = None) -> dict[str, object]:
+        report = build_report()
+        if host_memory is not None:
+            await host_memory.report(report, release=release)
+        header: dict[str, object] = {"consumers": report}
         if telemetry is not None:
             header["measured"] = measure()
         return header
@@ -1367,7 +1361,7 @@ async def serve_connection(
         if not consumers and telemetry is None:
             return
         with contextlib.suppress(Exception):
-            await send({"type": "memoryReport", **memory_snapshot()})
+            await send({"type": "memoryReport", **await memory_snapshot()})
 
     hello: dict[str, object] = {
         "type": "hello",
@@ -1591,6 +1585,7 @@ async def serve_connection(
     ) -> None:
         invocation_id = str(header["invocationId"])
         reserve_sent = False
+        host_grants: dict[str, int] = {}
         conversion_reservations: list[str] = []
         released_conversions: set[str] = set()
         staging_session: SourceStagingSession | None = None
@@ -1603,7 +1598,7 @@ async def serve_connection(
                 return
             release: dict[str, object] = {"type": "memoryRelease", "requestId": invocation_id}
             try:
-                snapshot = memory_snapshot()
+                snapshot = await memory_snapshot(host_grants.pop("", None))
             except Exception:  # noqa: BLE001 - a broken pack probe must not strand the lease
                 log.warning("worker could not report memory at release", exc_info=True)
                 snapshot = {}
@@ -1616,6 +1611,8 @@ async def serve_connection(
 
         async def release_conversion(reservation_id: str) -> None:
             if reservation_id not in released_conversions:
+                if host_memory is not None and reservation_id in host_grants:
+                    await host_memory.release(host_grants.pop(reservation_id))
                 await send(
                     {
                         "type": "memoryRelease",
@@ -1752,26 +1749,36 @@ async def serve_connection(
                 else ()
             )
 
-            async def reserve_memory() -> str | None:
+            async def reserve_memory(
+                batch: Sequence[ReservationRequest] = requests, reservation_id: str = ""
+            ) -> str | None:
                 nonlocal reserve_sent
-                if not requests:
+                if not batch:
                     return None
+                key = (invocation_id, reservation_id)
                 grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-                pending_grants[(invocation_id, "")] = grant
-                reserve_sent = True
-                await send(
-                    {
-                        "type": "memoryReserve",
-                        "requestId": invocation_id,
-                        "requests": [
-                            {"residency": r.residency, "nbytes": r.nbytes} for r in requests
-                        ],
-                    }
-                )
+                pending_grants[key] = grant
+                if not reservation_id:
+                    reserve_sent = True
                 try:
-                    return await grant
+                    await send(
+                        {
+                            "type": "memoryReserve",
+                            "requestId": invocation_id,
+                            **({"reservationId": reservation_id} if reservation_id else {}),
+                            "requests": [
+                                {"residency": r.residency, "nbytes": r.nbytes} for r in batch
+                            ],
+                        }
+                    )
+                    denial = await grant
+                    if denial is None and host_memory is not None:
+                        host_grants[reservation_id] = await host_memory.reserve(
+                            batch, wait=not reservation_id
+                        )
+                    return denial
                 finally:
-                    pending_grants.pop((invocation_id, ""), None)
+                    pending_grants.pop(key, None)
 
             async def resume_memory() -> None:
                 denial = await reserve_memory()
@@ -1781,23 +1788,7 @@ async def serve_connection(
             async def reserve_conversion(extra: Sequence[ReservationRequest]) -> ConversionRelease:
                 reservation_id = str(len(conversion_reservations) + 1)
                 conversion_reservations.append(reservation_id)
-                key = (invocation_id, reservation_id)
-                grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-                pending_grants[key] = grant
-                try:
-                    await send(
-                        {
-                            "type": "memoryReserve",
-                            "requestId": invocation_id,
-                            "reservationId": reservation_id,
-                            "requests": [
-                                {"residency": r.residency, "nbytes": r.nbytes} for r in extra
-                            ],
-                        }
-                    )
-                    denial = await grant
-                finally:
-                    pending_grants.pop(key, None)
+                denial = await reserve_memory(extra, reservation_id)
                 if denial is not None:
                     raise ReservationPlanError(f"image storage memory admission failed: {denial}")
 
@@ -2532,17 +2523,7 @@ async def serve_connection(
             and not isinstance(consumer, (ReleasableConsumer, DetailedConsumer))
             and items_raw is None
         ):
-            # Plain shedders own only private allocations. Pages parked as
-            # reusable spares are still held, even if the backend unmapped them.
-            freed = 0
-            try:
-                needed = int(header.get("bytesNeeded", 0))
-                before = consumer.footprint(device)
-                if before > 0 and needed > 0:
-                    reported = await consumer.shed(PressureSignal(device, needed))
-                    freed = max(0, min(reported, before - consumer.footprint(device)))
-            except Exception:  # noqa: BLE001 - a failed trim proves no release
-                log.warning("worker pool %s could not shed memory", name, exc_info=True)
+            freed = await trim_private_pool(consumer, device, int(header.get("bytesNeeded", 0)))
             await send_release_result(request_id, freed, [])
             return
         if isinstance(consumer, ReleasableConsumer) and (
@@ -2654,8 +2635,7 @@ async def serve_connection(
                     "requestId": request_id,
                     "freedBytes": freed,
                     "released": released,
-                    "consumers": build_report(),
-                    **({"measured": measure()} if telemetry is not None else {}),
+                    **await memory_snapshot(),
                 }
             )
 
@@ -2900,6 +2880,8 @@ async def serve_connection(
                         }
                     )
             reply["consumers"] = results
+            if host_memory is not None:
+                await host_memory.report(build_report())
             await send(reply)
         finally:
             full_release_commits.discard(operation_id)
