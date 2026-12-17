@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "4c6b0f465a8befc2b00798121b76aabf12488ed9bc30a54143b1a6a3461e8687"
+VECTORS_SHA256 = "daa41745f0880c7f57ff5709a3b7495376dac579b3e04c118c260ed1307b68a2"
 
 
 def _decode(data: object) -> object:
@@ -66,6 +66,17 @@ def _same(actual: object, expected: object) -> bool:
     return actual == expected
 
 
+def file_counts(rows: list[list[object]]) -> Callable[[str, bool, int], int | None] | None:
+    """A host's place counts, from rows of input name, subfolders and count."""
+    if not rows:
+        return None
+    counts = {
+        (cast(str, name), cast(bool, recursive)): cast(int, count)
+        for name, recursive, count in rows
+    }
+    return lambda name, recursive, _at_most: counts.get((name, recursive))
+
+
 def _values(values_data: Mapping[str, object]) -> FormulaValues:
     previous = values_data.get("previous")
     return FormulaValues(
@@ -83,6 +94,7 @@ def _values(values_data: Mapping[str, object]) -> FormulaValues:
             for fact, name, value in cast(list[list[object]], values_data.get("facts", []))
         },
         previous=None if previous is None else _values(cast(Mapping[str, object], previous)),
+        file_count=file_counts(cast(list[list[object]], values_data.get("file_counts", []))),
     )
 
 

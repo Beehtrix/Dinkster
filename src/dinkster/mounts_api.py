@@ -84,6 +84,7 @@ from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
 from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
 from dinkster_assets.model import AssetRef, model_ref_is_hidden
+from dinkster_assets.places import check_place_folder, count_place_files, place_mount_fits
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import AssetFolderContext
@@ -107,6 +108,7 @@ from dinkster_server.routes.mounts import (
     MountControls,
     MountParams,
     OutputBody,
+    PlaceCountQuery,
     ProjectBody,
     ProjectParams,
     ProjectQuery,
@@ -1236,6 +1238,53 @@ async def handle_mount_folder(
     return web.json_response({"folders": list(listing.folders), "entries": entries})
 
 
+async def handle_place_count(
+    request: web.Request, params: MountParams, query: PlaceCountQuery
+) -> web.Response:
+    """Count a place's files from the mount's catalog, the files a node lists from disk.
+
+    The catalog is held in memory, so the count never walks the folder; it
+    stops at ``atMost``. The count is null, unknown, while the catalog is
+    incomplete or the mount does not hold files of the accepted kind; the
+    node's own run-time refusal covers those."""
+    service = request.app[MOUNTS_KEY]
+    mount_id = params.mount_id
+    await validate_project(request, query.project)
+    try:
+        context = service.project_context(query.project)
+    except MountsError as exc:
+        raise _folder_error(exc) from exc
+    if service.table.get(mount_id) is None:
+        raise EndpointError(404, "unknown-mount", f"Unknown mount: {mount_id}.")
+    if mount_id not in context.mounts:
+        raise EndpointError(
+            403, "folder-not-enabled", "The folder is not enabled for this project."
+        )
+    try:
+        check_place_folder(query.path)
+    except AssetError as exc:
+        raise EndpointError(400, "invalid-mount-path", str(exc)) from exc
+    scope = f"mounts/{mount_id}/" + (f"{query.path}/" if query.path else "")
+
+    def count() -> int | None:
+        if not service.table.ready(mount_id) or not place_mount_fits(
+            service.table.kind(mount_id), query.accept
+        ):
+            return None
+        return count_place_files(
+            (
+                entry.virtual_path[len(scope) :]
+                for entry in service.table.entries(mount_id)
+                if entry.virtual_path.startswith(scope)
+            ),
+            accept=query.accept,
+            recursive=query.recursive,
+            at_most=query.at_most,
+        )
+
+    return web.json_response({"count": await run_owned_thread(count)})
+
+
 MEDIA_KINDS = ("media/audio", "media/image", "media/video")
 TEXT_KIND = "document/text"
 LATENT_KIND = "data/latent"
@@ -1841,6 +1890,7 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
         resolve_path=handle_mount_resolve_path,
         import_file=handle_mount_import_file,
         folder=handle_mount_folder,
+        place_count=handle_place_count,
         output=handle_output_mount_update,
         project=handle_project_update,
         access=handle_mount_access,

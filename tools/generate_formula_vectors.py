@@ -105,6 +105,17 @@ def scope_of(case: Mapping[str, object]) -> FormulaScope:
     )
 
 
+def file_counts(rows: list[list[object]]) -> Callable[[str, bool, int], int | None] | None:
+    """A host's place counts, from rows of input name, subfolders and count."""
+    if not rows:
+        return None
+    counts = {
+        (cast(str, name), cast(bool, recursive)): cast(int, count)
+        for name, recursive, count in rows
+    }
+    return lambda name, recursive, _at_most: counts.get((name, recursive))
+
+
 def values_of(case: Mapping[str, object]) -> FormulaValues:
     raw = cast(Mapping[str, object], case.get("values", {}))
     previous = raw.get("previous")
@@ -125,6 +136,7 @@ def values_of(case: Mapping[str, object]) -> FormulaValues:
             if isinstance(fact, str) and isinstance(name, str)
         },
         previous=None if previous is None else values_of({"values": previous}),
+        file_count=file_counts(cast(list[list[object]], raw.get("file_counts", []))),
     )
 
 
@@ -223,6 +235,7 @@ REFERENCE: Mapping[str, Callable[..., object]] = {
 }
 
 _FACTS = {
+    "file_count",
     "linked",
     "linked_type",
     "linked_list",

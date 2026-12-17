@@ -3128,6 +3128,24 @@
     {
       "listener": "engine",
       "area": "mounts",
+      "name": "placeCount",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/place-count",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
       "name": "project",
       "method": "PUT",
       "path": "/api/mounts/projects/{project}",

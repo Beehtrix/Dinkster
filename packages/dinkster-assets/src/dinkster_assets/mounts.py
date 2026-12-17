@@ -1420,6 +1420,12 @@ class MountTable:
             library = row.library
         return library.entries() if library is not None else ()
 
+    def ready(self, mount_id: str) -> bool:
+        """Whether the mount's catalog holds all of its files."""
+        with self._lock:
+            row = self._rows.get(mount_id)
+        return row is not None and row.state == "ready"
+
     def missing_entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
         """Previously indexed identities retained after disappearance or replacement."""
         with self._lock:

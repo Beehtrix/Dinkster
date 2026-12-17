@@ -71,6 +71,21 @@ class EntriesQuery:
 
 
 @dataclass(frozen=True)
+class PlaceCountQuery:
+    accept: list[str] = field(metadata={"required": True})
+    at_most: int = field(metadata={"required": True})
+    project: str = "default"
+    path: str = ""
+    recursive: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.accept or any(not media_type for media_type in self.accept):
+            raise ValueError("accept must name at least one media type")
+        if not 0 <= self.at_most <= 1_000_000:
+            raise ValueError("atMost must be in 0..1000000")
+
+
+@dataclass(frozen=True)
 class ResolvePathBody:
     path: str
     project: str
@@ -144,6 +159,7 @@ class MountControls:
     locations: Callable[[web.Request, LocationsQuery], Awaitable[web.Response]]
     batch_locations: Callable[[web.Request, LocationsBody], Awaitable[web.Response]]
     entries: Callable[[web.Request, EntriesQuery, str | None], Awaitable[web.Response]]
+    place_count: Callable[[web.Request, MountParams, PlaceCountQuery], Awaitable[web.Response]]
     resolve_path: Callable[[web.Request, ResolvePathBody], Awaitable[web.Response]]
     import_file: Callable[
         [web.Request, ImportFileQuery, ImportFileBody], Awaitable[web.StreamResponse]
@@ -256,6 +272,21 @@ async def mount_entries(
     request: web.Request, *, params: MountParams, query: EntriesQuery
 ) -> web.Response:
     return await request.app[MOUNT_CONTROLS_KEY].entries(request, query, params.mount_id)
+
+
+@routes.get(
+    "/api/mounts/{mountId}/place-count",
+    audience={"frontend"},
+    capability="assets:read",
+    params=MountParams,
+    query=PlaceCountQuery,
+    strict=True,
+)
+async def place_count(
+    request: web.Request, *, params: MountParams, query: PlaceCountQuery
+) -> web.Response:
+    """How many files of the accepted media types a place holds, up to ``atMost``."""
+    return await request.app[MOUNT_CONTROLS_KEY].place_count(request, params, query)
 
 
 @routes.put(

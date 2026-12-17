@@ -1685,6 +1685,74 @@ def _folder_paging_table(tmp_path: Path) -> MountTable:
     return table
 
 
+def test_place_count_route_and_node_listing_count_the_same_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A place's warning and the node that reads it agree on which files count,
+    the route stops counting at the bound it is given, and a catalog that is
+    not complete yet answers unknown."""
+    from dinkster_assets import place_files
+
+    root = tmp_path / "granted"
+    seed(
+        root,
+        {
+            "shots/a.png": b"a",
+            "shots/b.JPG": b"b",
+            "shots/c.exr": b"c",
+            "shots/notes.txt": b"n",
+            "shots/.hidden.png": b"h",
+            "shots/.cache/d.png": b"d",
+            "shots/day2/e.webp": b"e",
+            "shots/day2/f.svg": b"f",
+        },
+    )
+    snapshot = tmp_path / "snap.json"
+    monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
+    table = MountTable(snapshot)
+    table.add(MountDef(id="photos", path=root))
+    table.scan("photos")
+    table.write_snapshot()
+    accept = ("image/png", "image/jpeg", "image/x-exr", "image/webp")
+    listed = {
+        recursive: [
+            name
+            for name, _ in place_files("mounts/photos/shots", accept=accept, recursive=recursive)
+        ]
+        for recursive in (False, True)
+    }
+    assert listed == {
+        False: ["a.png", "b.JPG", "c.exr"],
+        True: ["a.png", "b.JPG", "c.exr", "e.webp"],
+    }
+
+    table.add(MountDef(id="unscanned", path=root))
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+
+        async def count(recursive: bool, at_most: int, mount: str = "photos") -> int | None:
+            resp = await client.get(
+                f"/api/mounts/{mount}/place-count",
+                params=[
+                    *(("accept", media_type) for media_type in accept),
+                    ("path", "shots"),
+                    ("recursive", str(recursive).lower()),
+                    ("atMost", str(at_most)),
+                ],
+            )
+            assert resp.status == 200, await resp.text()
+            return cast("int | None", (await resp.json())["count"])
+
+        assert await count(False, 100) == len(listed[False])
+        assert await count(True, 100) == len(listed[True])
+        assert await count(True, 2) == 2
+        assert await count(True, 100, "unscanned") is None
+        await client.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     ("sort", "expected"),
     [

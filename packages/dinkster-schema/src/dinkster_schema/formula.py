@@ -145,6 +145,12 @@ class FormulaValues:
     an estimate or an unknown count has no entry.
     ``previous`` is the state before the user's change, for ``previous()``;
     without it ``previous()`` is unknown.
+    ``file_count(input, recursive, at_most)`` answers
+    ``file_count(place, include_subfolders, bound)``: how many files the
+    place held by ``input`` has of the media types its widget accepts,
+    counted no further than the bound, or None when not known. The engine
+    gives none, so the count is unknown there; an editor asks the engine's
+    place count route.
     """
 
     values: Mapping[str, object] = field(default_factory=dict[str, object])
@@ -156,6 +162,7 @@ class FormulaValues:
     facts: Mapping[tuple[str, str], object] = field(default_factory=dict[tuple[str, str], object])
     previous: FormulaValues | None = None
     group_keys: Mapping[str, Sequence[str]] = field(default_factory=dict[str, Sequence[str]])
+    file_count: Callable[[str, bool, int], int | None] | None = None
 
 
 class _Stop(Exception):
@@ -360,6 +367,7 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "linked_list": (1, 1),
     "selected_variant": (1, 1),
     "list_count": (1, 1),
+    "file_count": (3, 3),
     "index": (0, 0),
     "key": (0, 0),
     "known": (1, 1),
@@ -550,6 +558,14 @@ class _Checker:
             finally:
                 self.in_previous = False
             return
+        if name == "file_count":
+            target = _dotted(node.args[0])
+            if target is None or target not in (self.scope.assets | self.scope.inputs):
+                raise _refuse("file_count() takes the name of an input")
+            self.count()
+            self.visit(node.args[1])
+            self.visit(node.args[2])
+            return
         if name in _NAME_ARGUMENT_FACTS:
             target = _dotted(node.args[0])
             allowed = (
@@ -591,7 +607,7 @@ class _Checker:
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
                 and argument.func.id
-                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant")
+                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant", "file_count")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:
@@ -1253,6 +1269,22 @@ class _Evaluator:
 
     def call(self, node: ast.Call, formula: Formula) -> object:
         name = cast(ast.Name, node.func).id
+        if name == "file_count":
+            target = cast(str, _dotted(node.args[0]))
+            recursive = self.eval(node.args[1], formula)
+            at_most = self.eval(node.args[2], formula)
+            if type(recursive) is not bool:
+                raise _fail("file_count() takes yes or no for including subfolders")
+            if type(at_most) is not int or at_most < 0:
+                raise _fail("file_count() counts up to a whole number that is not negative")
+            count = (
+                None
+                if self.values.file_count is None
+                else self.values.file_count(target, recursive, at_most)
+            )
+            if count is None:
+                raise _Stop(UNKNOWN)
+            return min(count, at_most)
         if name in _NAME_ARGUMENT_FACTS:
             target = cast(str, _dotted(node.args[0]))
             if name == "linked":
