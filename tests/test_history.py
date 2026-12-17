@@ -839,29 +839,6 @@ def test_recover_interrupted_distinguishes_queued_from_running(
     reopened.close()
 
 
-def test_stores_from_before_workflow_names_read_and_record_runs_without_one(
-    tmp_path: Path, helper: LibraryClient
-) -> None:
-    """Accepted tables written before workflow names existed gain the column
-    on open: their runs read as unnamed, and new runs keep names."""
-    db = tmp_path / "accepted.sqlite"
-    store = HistoryStore(helper, accepted_path=db)
-    store.job_accepted(make_job("old-queued"))
-    store.close()
-    conn = sqlite3.connect(str(db))
-    with conn:
-        conn.execute("ALTER TABLE accepted DROP COLUMN workflow_name")
-    conn.close()
-
-    reopened = HistoryStore(helper, accepted_path=db)
-    (recovered,) = reopened.recover_interrupted()
-    assert recovered.run_id == "old-queued" and "workflowName" not in recovered.to_wire()
-    reopened.put(make_record("new", workflow_name="New flow"))
-    new = reopened.get("local", "new")
-    assert new is not None and new.to_wire()["workflowName"] == "New flow"
-    reopened.close()
-
-
 def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects(
     tmp_path: Path,
 ) -> None:

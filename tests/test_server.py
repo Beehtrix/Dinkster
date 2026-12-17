@@ -1962,6 +1962,8 @@ def test_secret_results_are_reused_only_within_the_paying_account() -> None:
 
 
 def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+
     schema = PackSettingsSchema.from_wire(
         {
             "type": "object",
@@ -1999,7 +2001,6 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
         ),
         "other-pack": PackInfo("Other Pack", settings_schema=other_schema),
     }
-    settings_root = tmp_path / "pack-settings"
 
     async def scenario() -> None:
         app = create_app(
@@ -2073,7 +2074,8 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
                 "values"
             ] == {"label": "other"}
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as settings_root:
+        run_scenario(scenario())
 
 
 def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_path: Path) -> None:

@@ -65,6 +65,7 @@ from dinkster_workers import InProcessWorker
 from PIL import Image
 
 from tests.async_scenarios import run_scenario
+from tests.project_routes import add_library_project_routes
 
 WORKFLOW_MEDIA_TYPE = "application/x-dinkster-workflow+json"
 
@@ -2253,7 +2254,7 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
         empty_app = create_app(
             make_engine, {}, library=empty_library, packs={"metadata": PackInfo("Metadata")}
         )
-        add_project_routes(empty_app, tmp_path / "empty", engine_version="0.0.15")
+        add_library_project_routes(empty_app, tmp_path / "empty", engine_version="0.0.15")
         async with TestClient(TestServer(empty_app)) as client:
             empty = await (await client.get("/api/projects/default/needs")).json()
             assert empty["hasInstalledNodes"] is False
@@ -2352,7 +2353,6 @@ def test_workflow_facts_keep_model_locations_without_forcing_hashing(
 def test_active_environment_is_explicit_and_does_not_bind_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity, expected
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     if identity is None:
         monkeypatch.delenv("DINKSTER_ENGINE_IDENTITY", raising=False)
@@ -2364,7 +2364,7 @@ def test_active_environment_is_explicit_and_does_not_bind_projects(
             AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
         )
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path / "library", engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path / "library", engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             before = await (await client.get("/api/projects")).json()
             response = await client.get("/api/environment")
@@ -2387,7 +2387,6 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
 ) -> None:
     from datetime import UTC, datetime
 
-    from dinkster_server.projects import add_project_routes
     from dinkster_supervisor.environment_stores import (
         installation_environment_ids,
         register_installation,
@@ -2448,7 +2447,7 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                 ),
             )
             app = create_app(make_engine, SCHEMAS)
-            add_project_routes(app, tmp_path, engine_version="0.0.17")
+            add_library_project_routes(app, tmp_path, engine_version="0.0.17")
             async with TestClient(TestServer(app)) as client:
                 before = (await (await client.get("/api/projects/default")).json())["project"]
                 if selected and index == 0:
@@ -2527,7 +2526,6 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
     tmp_path: Path,
     delete_files: bool,
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     from dinkster.serve import _add_collaboration_routes
 
@@ -2545,7 +2543,7 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
                     raise
 
         app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
-        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path, engine_version="0.0.17")
         assert _add_collaboration_routes(app, tmp_path / "sessions.sqlite")
         async with TestClient(TestServer(app)) as client:
             for identifier in ("film", "other"):
@@ -2750,7 +2748,6 @@ def test_pending_project_deletion_never_removes_a_replacement(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
         preparing, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -2767,7 +2764,7 @@ def test_pending_project_deletion_never_removes_a_replacement(
         primary_app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
         peer_app = create_app(make_engine, SCHEMAS)
         for app in (primary_app, peer_app):
-            add_project_routes(app, tmp_path, engine_version="test")
+            add_library_project_routes(app, tmp_path, engine_version="test")
         async with (
             TestClient(TestServer(primary_app)) as primary,
             TestClient(TestServer(peer_app)) as peer,
@@ -2832,11 +2829,10 @@ def test_pending_project_deletion_never_removes_a_replacement(
 def test_project_deletion_retires_other_engines_even_after_id_reuse(
     tmp_path: Path,
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     def app():
         server = create_app(make_engine, SCHEMAS)
-        add_project_routes(server, tmp_path / "library", engine_version="test")
+        add_library_project_routes(server, tmp_path / "library", engine_version="test")
         return server
 
     async def scenario() -> None:
@@ -2876,7 +2872,6 @@ def test_project_deletion_retires_other_engines_even_after_id_reuse(
 def test_queued_project_run_rechecks_association_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
@@ -2885,7 +2880,7 @@ def test_queued_project_run_rechecks_association_before_execution(
 
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS)
-        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path, engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             project = (await (await client.post("/api/projects", json={"id": "film"})).json())[
                 "project"
@@ -2951,7 +2946,6 @@ def test_project_run_never_retargets_a_reused_project_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     from dinkster_library import AsyncLibraryClient, LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
@@ -2977,7 +2971,7 @@ def test_project_run_never_retargets_a_reused_project_id(
 
         monkeypatch.setattr(AsyncLibraryClient, "call", delayed_call)
         app = create_app(make_engine, SCHEMAS)
-        add_project_routes(app, tmp_path, engine_version="test")
+        add_library_project_routes(app, tmp_path, engine_version="test")
         async with TestClient(TestServer(app)) as client:
             old = (await (await client.post("/api/projects", json={"id": "film"})).json())[
                 "project"
@@ -3036,7 +3030,6 @@ def test_concurrent_project_runs_retry_compatible_revision_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import AsyncLibraryClient
-    from dinkster_server.projects import add_project_routes
 
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
@@ -3060,7 +3053,7 @@ def test_concurrent_project_runs_retry_compatible_revision_changes(
 
         monkeypatch.setattr(AsyncLibraryClient, "call", concurrent_write)
         app = create_app(make_engine, SCHEMAS, max_running_jobs=2)
-        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path, engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             assert (await client.post("/api/queue/pause")).status == 200
             for identifier in ("first", "second"):
@@ -3101,7 +3094,6 @@ def test_cancelling_project_preparation_does_not_record_a_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import AsyncLibraryClient
-    from dinkster_server.projects import add_project_routes
 
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
@@ -3125,7 +3117,7 @@ def test_cancelling_project_preparation_does_not_record_a_run(
 
         monkeypatch.setattr(AsyncLibraryClient, "call", delayed_read)
         app = create_app(make_engine, SCHEMAS)
-        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path, engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             before = await (await client.get("/api/projects/default")).json()
             assert (await client.post("/api/queue/pause")).status == 200
@@ -3166,7 +3158,6 @@ def test_project_run_settlement_survives_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, shutdown: bool
 ) -> None:
     from dinkster_library import AsyncLibraryClient
-    from dinkster_server.projects import add_project_routes
 
     monkeypatch.setenv(
         "DINKSTER_ENGINE_IDENTITY",
@@ -3197,7 +3188,7 @@ def test_project_run_settlement_survives_cancellation(
         async def open_client() -> TestClient:
             library = ServerLibrary(AssetVault(tmp_path / "vault"), make_store(tmp_path))
             app = create_app(make_engine, SCHEMAS, library=library)
-            add_project_routes(app, tmp_path / "helper", engine_version="0.0.17")
+            add_library_project_routes(app, tmp_path / "helper", engine_version="0.0.17")
             client = TestClient(TestServer(app))
             await client.start_server()
             return client

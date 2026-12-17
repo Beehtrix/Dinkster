@@ -723,7 +723,6 @@ Persistence root. When set, the following live under it:
 | `scratch/packs/<pack>/` | Persistent scratch assigned to one solo pack |
 | `scratch/groups/<group>/` | Persistent scratch shared by one worker group |
 | `memory.toml` | Persisted memory budget defaults |
-| `settings.json` | Atomically persisted runtime settings edits |
 | `auth.toml` | Conventional operator-managed static Bearer credentials (loaded only via `--auth`) |
 
 When disabled (`''`), library persistence is not mounted, the execution cache

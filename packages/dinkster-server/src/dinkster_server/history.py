@@ -322,25 +322,14 @@ class HistoryStore:
                     fingerprint TEXT NOT NULL,
                     source_document TEXT NOT NULL,
                     execution_identity TEXT NOT NULL,
-                    attempt INTEGER NOT NULL
+                    attempt INTEGER NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    corrected TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    project_uid TEXT NOT NULL
                 )
                 """
             )
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(accepted)")}
-            if "workflow_name" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE accepted ADD COLUMN workflow_name TEXT NOT NULL DEFAULT ''"
-                )
-            if "corrected" not in columns:
-                self._conn.execute(
-                    "ALTER TABLE accepted ADD COLUMN corrected TEXT NOT NULL DEFAULT '[]'"
-                )
-            for column, default in (("project", "default"), ("project_uid", "")):
-                if column not in columns:
-                    self._conn.execute(
-                        f"ALTER TABLE accepted ADD COLUMN {column}"
-                        f" TEXT NOT NULL DEFAULT '{default}'"
-                    )
 
     def close(self) -> None:
         with self._lock:

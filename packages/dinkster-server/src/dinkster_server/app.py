@@ -4510,7 +4510,7 @@ def create_app(
     choice_owners: Mapping[str, str] | None = None,
     compat_skips: Mapping[str, Mapping[str, CompatGateDiagnostic]] | None = None,
     settings: RuntimeSettings | None = None,
-    pack_settings_root: Path | LibraryClient | None = None,
+    pack_settings_root: LibraryClient | None = None,
     secrets_root: Path | None = None,
     machine_trust_path: Path | None = None,
     secret_execution_available: bool = True,

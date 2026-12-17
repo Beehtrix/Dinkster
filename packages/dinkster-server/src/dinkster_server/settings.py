@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from pathlib import Path
 from typing import Literal, cast
 
 from aiohttp import web
@@ -18,7 +16,6 @@ from dinkster_schema import (
     LOG_OVERRIDES_ENV,
     configure_logging,
 )
-from dinkster_store.primitives import read_text, replace_file
 
 from .queue import JobQueue
 
@@ -362,44 +359,14 @@ def _normalize_override(category: str, value: object) -> object:
     return normalize_setting(category, value)
 
 
-def load_settings(
-    path: Path | LibraryClient, *, environment: str | None = None
-) -> dict[str, object]:
-    """Load validated runtime overrides from a file or an environment's helper records."""
-    if isinstance(path, LibraryClient):
-        if not environment:
-            raise ValueError("helper settings require an environment ID")
-        record = cast(
-            "dict[str, object]", path.call("settings.get", environment=environment)["settings"]
-        )
-        return _shared_settings(cast("dict[str, object]", record["values"]))
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(read_text(path, "utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SettingsError(f"{path}: invalid settings JSON: {exc}") from exc
-    body = _object(raw, str(path))
-    unknown = set(body) - (_CATEGORY_SET | {"features"})
-    if unknown:
-        raise SettingsError(f"{path}: unknown settings categories {sorted(unknown)}")
-    try:
-        return {
-            category: normalize_features(value)
-            if category == "features"
-            else normalize_setting(
-                category,
-                {
-                    **cast("dict[str, object]", SETTING_DEFAULTS[category]),
-                    **_object(value, category),
-                }
-                if category in _SETTING_FIELDS
-                else value,
-            )
-            for category, value in body.items()
-        }
-    except SettingsError as exc:
-        raise SettingsError(f"{path}: {exc}") from exc
+def load_settings(helper: LibraryClient, *, environment: str | None = None) -> dict[str, object]:
+    """Load validated runtime overrides from an environment's helper records."""
+    if not environment:
+        raise ValueError("helper settings require an environment ID")
+    record = cast(
+        "dict[str, object]", helper.call("settings.get", environment=environment)["settings"]
+    )
+    return _shared_settings(cast("dict[str, object]", record["values"]))
 
 
 def _shared_settings(document: Mapping[str, object]) -> dict[str, object]:
@@ -446,8 +413,7 @@ class RuntimeSettings:
         sources: Mapping[str, SettingsSource],
         *,
         granted: frozenset[str] = frozenset(),
-        path: Path | LibraryClient | None = None,
-        persisted_values: Mapping[str, object] | None = None,
+        helper: LibraryClient | None = None,
         features: object = None,
         environment: str | None = None,
         defaults: Mapping[str, object] | None = None,
@@ -466,8 +432,7 @@ class RuntimeSettings:
         self._granted = frozenset(granted)
         if not self._granted <= _CATEGORY_SET:
             raise ValueError("granted contains an unknown settings category")
-        self._helper = path if isinstance(path, LibraryClient) else None
-        self._path = path if isinstance(path, Path) else None
+        self._helper = helper
         self._environment = environment
         self._shared_revision = 0
         self._shared_values: dict[str, object] = {}
@@ -476,8 +441,6 @@ class RuntimeSettings:
                 raise ValueError("helper settings require an environment ID")
             if "settings" not in cast("list[str]", self._helper.hello["capabilities"]):
                 raise ValueError("library helper does not support settings")
-            if persisted_values is not None:
-                raise ValueError("helper settings load their own persisted values")
             persisted_values = self._load_shared()
             features = persisted_values.get("features", features)
             for category in _CATEGORY_SET & persisted_values.keys():
@@ -491,14 +454,16 @@ class RuntimeSettings:
                     }
                 self._values[category] = value
                 self._sources[category] = "persisted"
-        elif environment is not None:
-            raise ValueError("environment ID requires helper settings")
+        else:
+            if environment is not None:
+                raise ValueError("environment ID requires helper settings")
+            persisted_values = {}
         self.features = normalize_features({} if features is None else features)
         self._runtime_values = {
             category: normalize_features(value)
             if category == "features"
             else _normalize_override(category, value)
-            for category, value in (persisted_values or {}).items()
+            for category, value in persisted_values.items()
         }
         self._governor: MemoryGovernor | None = None
         self._queue: JobQueue | None = None
@@ -606,7 +571,7 @@ class RuntimeSettings:
         if category not in _CATEGORY_SET:
             raise SettingsError(f"unknown settings category: {category!r}")
         source = self._sources[category]
-        persistent = self._path is not None or self._helper is not None
+        persistent = self._helper is not None
         return {
             "value": deepcopy(self._values[category]),
             "default": deepcopy(self._defaults[category]),
@@ -643,8 +608,6 @@ class RuntimeSettings:
         staged = {**self._runtime_values, category: value}
         if self._helper is not None:
             self._write_shared(category, patch_value)
-        elif self._path is not None:
-            self._write(staged)
 
         self._apply(category, value)
         self._sources[category] = "runtime"
@@ -699,8 +662,6 @@ class RuntimeSettings:
             )
             self._shared_values = cast("dict[str, object]", record["values"])
             self._shared_revision = cast(int, record["revision"])
-        elif self._path is not None:
-            self._write(staged)
         self._apply(category, value)
         self._sources[category] = (
             "runtime"
@@ -749,23 +710,6 @@ class RuntimeSettings:
             and self._execution_cache_changed is not None
         ):
             self._execution_cache_changed(category, cast("dict[str, object]", value))
-
-    def _write(self, values: Mapping[str, object]) -> None:
-        assert self._path is not None
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_name(self._path.name + ".tmp")
-        data = json.dumps(values, indent=2, sort_keys=True) + "\n"
-        try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            replace_file(temporary, self._path, durable=False)
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
 
 
 SETTINGS_KEY: web.AppKey[RuntimeSettings] = web.AppKey("dinkster_settings")

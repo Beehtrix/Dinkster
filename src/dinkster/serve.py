@@ -1707,9 +1707,8 @@ def _serve(
         parser.error(
             "helper startup requires private engine state, environment and engine lifetime"
         )
-    engine_root: Path | None = args.engine_state_root or (
-        Path(args.library_root) if args.library_root else None
-    )
+    # main() derives engine state for every library root and attaches its helper.
+    engine_root: Path | None = args.engine_state_root
     upload_staging_root: Path | None = None
     try:
         services = resolve_services(
@@ -1910,7 +1909,6 @@ def _serve(
         if not sep or not name or not level:
             parser.error(f"--log expects NAME=LEVEL, got {entry!r}")
         overrides[name.strip()] = level.strip()
-    settings_path = Path(args.library_root) / "settings.json" if args.library_root else None
     cache_dir = (
         Path(args.execution_cache_dir)
         if args.execution_cache_dir is not None
@@ -1922,8 +1920,6 @@ def _serve(
         persisted_settings = (
             load_settings(library_helper, environment=environment)
             if library_helper is not None
-            else load_settings(settings_path)
-            if settings_path is not None
             else {}
         )
     except SettingsError as exc:
@@ -2145,8 +2141,7 @@ def _serve(
             else "default",
         },
         granted=granted_settings,
-        path=library_helper if library_helper is not None else settings_path,
-        persisted_values=None if library_helper is not None else persisted_settings,
+        helper=library_helper,
         features=features,
         environment=environment if library_helper is not None else None,
         defaults={"memory-budgets": default_memory_budgets},
@@ -2963,7 +2958,6 @@ def _serve(
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
                 principal_permissions=principal_permissions,
-                library=library if library_helper is None else None,
                 make_library=bind_library if library_helper is not None else None,
                 history=history,
                 training_sessions=training_sessions,
@@ -2983,13 +2977,7 @@ def _serve(
                     os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
                 ).expanduser()
                 / "node-secrets",
-                pack_settings_root=(
-                    library_helper
-                    if library_helper is not None
-                    else Path(args.library_root) / "pack-settings"
-                    if args.library_root
-                    else None
-                ),
+                pack_settings_root=library_helper,
                 redactor=redactor,
                 attention_policy=attention_policy,
                 execution_journal=execution_journal,
@@ -3022,16 +3010,12 @@ def _serve(
                 raise SystemExit(str(exc)) from None
             raise
 
-        if args.library_root:
+        if library_helper is not None:
             from dinkster_server.projects import add_project_routes
 
             from dinkster import __version__
 
-            add_project_routes(
-                app,
-                library_helper if library_helper is not None else Path(args.library_root),
-                engine_version=__version__,
-            )
+            add_project_routes(app, library_helper, engine_version=__version__)
 
         async def close_federated_assets(_: web.Application) -> None:
             close_resolution_store()

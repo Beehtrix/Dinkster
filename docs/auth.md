@@ -31,8 +31,8 @@ when that binding ends. `/api/account` exposes only a non-secret
 ## Static credentials
 
 Pass `--auth PATH` to accept v1 static Bearer credentials. The conventional
-operator-managed location is `<library-root>/auth.toml`, beside `memory.toml`
-and `settings.json`, but the file is loaded only when explicitly named. It is
+operator-managed location is `<library-root>/auth.toml`, beside `memory.toml`,
+but the file is loaded only when explicitly named. It is
 not a runtime setting and neither tokens nor the file contents appear in
 `/api/settings`, API responses, or logs. Missing, malformed, or semantically
 invalid files refuse startup.

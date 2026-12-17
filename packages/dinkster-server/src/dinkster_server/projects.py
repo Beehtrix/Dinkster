@@ -9,7 +9,6 @@ import os
 import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import cast
 
 from aiohttp import web
@@ -331,9 +330,7 @@ async def call_project(
         deleting.discard(identifier)
 
 
-def add_project_routes(
-    app: web.Application, root: Path | LibraryClient, *, engine_version: str
-) -> None:
+def add_project_routes(app: web.Application, helper: LibraryClient, *, engine_version: str) -> None:
     environment: dict[str, str] | None = None
     app[_DELETING_PROJECTS_KEY] = set()
 
@@ -384,11 +381,7 @@ def add_project_routes(
 
     async def helper_lifetime(app: web.Application) -> AsyncIterator[None]:
         nonlocal environment
-        client = (
-            AsyncLibraryClient(root)
-            if isinstance(root, LibraryClient)
-            else await AsyncLibraryClient.start(root)
-        )
+        client = AsyncLibraryClient(helper)
         relay: asyncio.Task[None] | None = None
         try:
             if not {"changes.head", "projects.pack-selection"}.issubset(
@@ -434,18 +427,14 @@ def add_project_routes(
             from .app import STATE_KEY
 
             try:
-                try:
-                    if relay is not None:
-                        relay.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await relay
-                finally:
-                    state = app.get(STATE_KEY)
-                    if state is not None:
-                        await state.queue.close()
+                if relay is not None:
+                    relay.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await relay
             finally:
-                if not isinstance(root, LibraryClient):
-                    await client.close()
+                state = app.get(STATE_KEY)
+                if state is not None:
+                    await state.queue.close()
 
     app.cleanup_ctx.append(helper_lifetime)
     from dinkster_shared_routes.library import routes as library_browse_routes

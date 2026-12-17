@@ -29,6 +29,7 @@ from test_server import make_engine as make_execution_engine
 from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
+from tests.project_routes import add_library_project_routes
 
 CANNOT_OPEN = {"error": "cannot-open", "message": "The folder cannot be opened."}
 CANNOT_CREATE = {"error": "cannot-create", "message": "The folder cannot be made."}
@@ -1347,7 +1348,6 @@ def test_home_forwards_original_project_body_when_an_engine_opens_before_library
 
 def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     library = tmp_path / "library"
     library.mkdir()
@@ -1367,7 +1367,7 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
 
     async def scenario() -> None:
         engine_app = create_app(make_execution_engine, SCHEMAS)
-        add_project_routes(engine_app, library, engine_version="0.0.17")
+        add_library_project_routes(engine_app, library, engine_version="0.0.17")
         home = Home(installations=frozenset)
         home_app = create_home_app(home, frontend=None, library=library)
         async with (
@@ -2191,7 +2191,6 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
     from dinkster_library import LibraryClient
     from dinkster_library.asset_identity import digest_bytes
     from dinkster_server import ServerLibrary
-    from dinkster_server.projects import add_project_routes
     from PIL import Image
 
     library = tmp_path / "library"
@@ -2293,7 +2292,7 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
             SCHEMAS,
             library=engine_library,
         )
-        add_project_routes(engine_app, library, engine_version="0.0.18")
+        add_library_project_routes(engine_app, library, engine_version="0.0.18")
         home_app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
         async with (
             TestClient(TestServer(engine_app)) as engine,
@@ -2831,7 +2830,6 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     library = tmp_path / "library"
     library.mkdir()
@@ -2867,7 +2865,7 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
         root = tmp_path / "installation"
         engine_app = create_app(make_execution_engine, SCHEMAS)
         engine_app.router.add_get("/supervisor/status", status)
-        add_project_routes(engine_app, library, engine_version="0.0.18")
+        add_library_project_routes(engine_app, library, engine_version="0.0.18")
         engine_server = TestServer(engine_app)
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
@@ -4301,10 +4299,8 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
     async def folder_scenario() -> None:
         import contextlib
 
-        from dinkster_server.projects import add_project_routes
-
         engine_app = create_app(make_execution_engine, SCHEMAS)
-        add_project_routes(engine_app, library, engine_version="0.0.20")
+        add_library_project_routes(engine_app, library, engine_version="0.0.20")
 
         async def opener(_path: Path) -> None:
             raise AssertionError("must not open folder on library error")

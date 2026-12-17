@@ -341,13 +341,12 @@ declared settings returns 404. Unauthenticated requests return 401; PUT also
 requires `settings:write` and returns 403 without it. Unreadable stored data or
 a persistence failure returns 500.
 
-With `python -m dinkster.serve --library-root <root>`, accepted values are atomically
-stored by the host in `<root>/pack-settings/<packId>.json`, one complete JSON
-object per pack. Packs do not read or write these files themselves. Without a
-library root, values live in memory and reset when the server restarts. A pack
-schema change does not silently coerce stored values: incompatible stored data
-causes GET to fail until a valid complete object is PUT or the operator removes
-the host-owned file.
+With `python -m dinkster.serve --library-root <root>`, the host stores accepted
+values in the library through its helper, one record per pack. Packs do not read
+or write these records themselves. Without a library root, values live in memory
+and reset when the server restarts. A pack schema change does not silently
+coerce stored values: incompatible stored data causes GET to fail until a valid
+complete object is PUT.
 
 `dinkster doctor` treats invalid asset or settings declarations as
 `manifest.invalid` publish blockers. It rejects missing, absolute, escaping,

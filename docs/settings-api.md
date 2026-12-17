@@ -135,14 +135,15 @@ parser when the worker starts.
 ## Persistence and precedence
 
 Persistence is on whenever a library root exists. Every successful edit
-rewrites all runtime-set values to `<library-root>/settings.json` using a
-temporary file followed by `os.replace`. `memory.toml` remains a read-only,
-hand-edited configuration layer and is never rewritten by this API.
+patches the engine environment's settings record through the library helper.
+Without a library root, edits last until the server stops. `memory.toml`
+remains a read-only, hand-edited configuration layer and is never rewritten by
+this API.
 
 The effective precedence is:
 
 1. an explicitly supplied managed CLI flag;
-2. persisted `settings.json`;
+2. the persisted settings record;
 3. `memory.toml` or another configuration layer;
 4. the built-in default.
 

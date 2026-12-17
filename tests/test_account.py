@@ -51,6 +51,7 @@ from dinkster.account_api import add_account_routes
 from dinkster.cli import main
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
+from tests.project_routes import add_library_project_routes
 
 PROJECT = "89790f18-fdad-4f48-bf67-823fdddb89da"
 MACHINE_CLIENT = "native-machine-client"
@@ -520,7 +521,6 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
     )
     from dinkster_server import create_app
     from dinkster_server.library import run_owned_thread
-    from dinkster_server.projects import add_project_routes
     from dinkster_values import TypeRegistry, register_core_types
     from dinkster_workers import InProcessWorker, current_execution_context
 
@@ -589,7 +589,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             prepare_remote_run=prepare,
             finish_remote_run=finish,
         )
-        add_project_routes(app, tmp_path / "library", engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path / "library", engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             helper = app[PROJECTS_KEY]
             for local, remote in (("film", PROJECT), ("other", other)):
