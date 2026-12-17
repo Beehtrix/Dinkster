@@ -615,6 +615,17 @@ class MemoryGovernor:
                         break
                     grants[device] = min(max(0, free), preferred[device])
                 if blocked is None and not check_ram:
+                    if "ram" in grants and grants["ram"] > costs["ram"]:
+                        # Inactive headroom governs idle cache retention and can equal all RAM.
+                        try:
+                            active, _, snapshot = self.ram_thresholds()
+                        except (AttributeError, OSError, RuntimeError, ValueError):
+                            grants["ram"] = costs["ram"]
+                        else:
+                            spare = (
+                                snapshot.effective_available_bytes - active - self.reserved("ram")
+                            )
+                            grants["ram"] = max(costs["ram"], min(grants["ram"], spare))
                     return tuple(self._record(key, size) for key, size in grants.items())
                 if blocked is not None and blocked[0] in attempted:
                     device = blocked[0]
@@ -632,7 +643,7 @@ class MemoryGovernor:
                 attempted.add(device)
                 await self.shed(device, shortfall)
             else:
-                await self.relieve_ram(grants["ram"])
+                await self.relieve_ram(costs["ram"])
                 check_ram = False
 
     def _record(self, device: str, nbytes: int) -> Reservation:

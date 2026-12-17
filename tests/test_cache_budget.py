@@ -147,6 +147,11 @@ def test_ram_headroom_sheds_idle_results_then_running_ones_large_first() -> None
             assert await governor.relieve_ram() == 0
             assert cache.footprint("ram") == gib + 700 * mib
 
+            # Optional workspace can use spare RAM up to the active headroom without eviction.
+            async with governor.reserve_batch({"ram": 7 * gib}, minimums={"ram": gib}) as leases:
+                assert leases[0].nbytes == 6 * gib
+                assert cache.footprint("ram") == gib + 700 * mib
+
             # 1.5 GiB short of the inactive threshold: only the idle result goes.
             available = int(2.5 * gib)
             assert await governor.relieve_ram() == gib
