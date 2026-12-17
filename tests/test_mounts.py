@@ -11,9 +11,11 @@ without a restart or a control-channel message.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -546,6 +548,7 @@ def test_missing_directory_is_a_failed_row_not_a_crash(tmp_path: Path) -> None:
         table.scan("gone")
     (row,) = table.descriptors()
     assert row["state"] == "failed"
+    assert row["errorCode"] == "folder-missing"
     assert "unplugged" in str(row["error"])
     # A failed mount serves nothing but stays visible and re-scannable.
     assert table.entries("gone") == ()
@@ -553,6 +556,7 @@ def test_missing_directory_is_a_failed_row_not_a_crash(tmp_path: Path) -> None:
     assert table.scan("gone") == 1
     (row,) = table.descriptors()
     assert row["state"] == "ready"
+    assert "errorCode" not in row
 
 
 # --- the worker snapshot: runtime changes without a restart -------------------
@@ -2249,6 +2253,16 @@ def test_mount_grant_and_revoke_at_runtime(tmp_path: Path, monkeypatch: pytest.M
         assert resp.status == 400
         resp = await client.post("/api/mounts", json={"id": "x", "path": str(tmp_path / "absent")})
         assert resp.status == 400
+        missing = await resp.json()
+        assert missing["error"] == "mount-directory-missing"
+        assert missing["folderErrorCode"] == "folder-missing"
+        resp = await client.post(
+            "/api/mounts", json={"id": "x", "path": str(granted / "nested" / "render.png")}
+        )
+        assert resp.status == 400
+        not_folder = await resp.json()
+        assert not_folder["error"] == "mount-directory-missing"
+        assert not_folder["folderErrorCode"] == "not-a-folder"
         for mount_id, priority in (("bool-priority", True), ("str-priority", "1")):
             resp = await client.post(
                 "/api/mounts",
@@ -2634,6 +2648,120 @@ def test_access_change_during_scan_keeps_catalog_readable(
             await ws.close()
             await service.close()
             await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    ("error_number", "code"),
+    [
+        (errno.ENOTDIR, "not-a-folder"),
+        (errno.EACCES, "permission-denied"),
+        (errno.EPERM, "permission-denied"),
+        (errno.EROFS, "read-only-volume"),
+        (errno.ENOENT, "folder-missing"),
+        (errno.EIO, None),
+    ],
+)
+def test_folder_diagnostics_classify_localized_failures_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int, code: str | None
+) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    root = tmp_path / "input"
+    root.mkdir()
+    table = MountTable(index_root=tmp_path / "indexes")
+    table.add(MountDef("input", root, "readwrite"))
+    table.add(MountDef("readonly", root))
+    table.add(MountDef("hidden", root, "readwrite", kind="model/vae"), source="derived")
+    service = MountService(table, tmp_path / "mounts.toml", allow_changes=True)
+    detail = "Zugriff verweigert - schreibgeschuetztes Dateisystem"
+    scandir, temporary_file = os.scandir, tempfile.NamedTemporaryFile
+    failure = "read"
+
+    def read(path):
+        if Path(path) == root and failure == "read":
+            raise OSError(error_number, detail, str(root))
+        return scandir(path)
+
+    def write(*args, **kwargs):
+        if Path(kwargs.get("dir", ".")) == root and failure == "write":
+            raise OSError(error_number, detail, str(root))
+        return temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", read)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", write)
+
+    async def scenario() -> None:
+        nonlocal failure
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "operator": Principal(
+                        "operator",
+                        {"local": frozenset({"assets:read", "assets:write", "settings:write"})},
+                    ),
+                    "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                }
+            ),
+        )
+        add_mount_routes(app, service)
+        async with TestClient(
+            TestServer(app), headers={"Authorization": "Bearer operator"}
+        ) as client:
+            try:
+                for stage, field in (("read", "error"), ("write", "saveError")):
+                    failure = stage
+                    for mount_id in ("input", "hidden"):
+                        if stage == "read":
+                            with pytest.raises(OSError):
+                                table.scan(mount_id)
+                        else:
+                            table.scan(mount_id)
+                    rows = (await (await client.get("/api/mounts")).json())["mounts"]
+                    visible = next(row for row in rows if row["id"] == "input")
+                    assert detail in visible[field]
+                    assert visible.get(field + "Code") == code
+                    hidden = next(row for row in rows if row["id"] == "hidden")
+                    assert field + "Code" not in hidden
+                    assert str(root) not in json.dumps(hidden)
+                    redacted = await client.get(
+                        "/api/mounts", headers={"Authorization": "Bearer reader"}
+                    )
+                    assert str(root) not in await redacted.text()
+                    assert all(
+                        field + "Code" not in row for row in (await redacted.json())["mounts"]
+                    )
+                    if stage == "write":
+                        refused = await client.post(
+                            "/api/mounts",
+                            json={"id": "new", "path": str(root), "mode": "readwrite"},
+                        )
+                        payload = await refused.json()
+                        assert refused.status == 400
+                        assert payload["error"] == "mount-not-writable"
+                        assert detail in payload["message"]
+                        assert payload.get("folderErrorCode") == code
+                        state = await (await client.get("/api/mounts")).json()
+                        refused = await client.put(
+                            "/api/mounts/readonly/access",
+                            json={"mode": "readwrite", "revision": state["revision"]},
+                        )
+                        payload = await refused.json()
+                        assert refused.status == 400
+                        assert payload["error"] == "invalid-mount-settings"
+                        assert detail in payload["message"]
+                        assert payload.get("folderErrorCode") == code
+                failure = "none"
+                table.scan("input")
+                recovered = (await (await client.get("/api/mounts")).json())["mounts"]
+                row = next(row for row in recovered if row["id"] == "input")
+                assert row["state"] == "ready"
+                assert not {"error", "errorCode", "saveError", "saveErrorCode"} & row.keys()
+            finally:
+                await service.close()
 
     run_scenario(scenario())
 

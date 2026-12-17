@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -105,6 +106,32 @@ _SETTINGS_KEYS = frozenset({"output-mount"})
 
 class MountsError(Exception):
     """A mount is misconfigured or unknown - named loudly, never defaulted."""
+
+
+def folder_failure_code(error: BaseException) -> str | None:
+    """Classify filesystem failures without interpreting platform-localized detail."""
+    while True:
+        if isinstance(error, NotADirectoryError):
+            return "not-a-folder"
+        if isinstance(error, PermissionError):
+            return "permission-denied"
+        if isinstance(error, FileNotFoundError):
+            return "folder-missing"
+        if isinstance(error, OSError) and error.errno is not None:
+            code = {
+                errno.ENOTDIR: "not-a-folder",
+                errno.EACCES: "permission-denied",
+                errno.EPERM: "permission-denied",
+                errno.EROFS: "read-only-volume",
+                errno.ENOENT: "folder-missing",
+            }.get(error.errno)
+            if code is not None:
+                return code
+        cause = error.__cause__
+        if cause is None:
+            break
+        error = cause
+    return None
 
 
 @dataclass(frozen=True)
@@ -644,7 +671,9 @@ class _MountRow:
         self.kind = kind
         self.state = "pending"
         self.error: str | None = None
+        self.error_code: str | None = None
         self.save_error: str | None = None
+        self.save_error_code: str | None = None
         self.library: LocalAssetLibrary | None = None
         self.entry_count: int | None = None
         self.missing_entry_count: int | None = None
@@ -1235,10 +1264,14 @@ class MountTable:
                     }
                 if row.error is not None:
                     wire["error"] = "model root unavailable" if hidden_semantic_root else row.error
+                    if not hidden_semantic_root and row.error_code is not None:
+                        wire["errorCode"] = row.error_code
                 if row.save_error is not None:
                     wire["saveError"] = (
                         "Cannot save here" if hidden_semantic_root else row.save_error
                     )
+                    if not hidden_semantic_root and row.save_error_code is not None:
+                        wire["saveErrorCode"] = row.save_error_code
                 out.append(wire)
             return out
 
@@ -1279,6 +1312,7 @@ class MountTable:
                 raise MountsError(f"unknown mount: {mount_id!r}")
             row.state = "scanning"
             row.error = None
+            row.error_code = None
             row.progress = None
             row.scan_started = time.monotonic()
             row.local_binding_capability = mount_revision_capability(row.mount.path)
@@ -1288,19 +1322,29 @@ class MountTable:
             )
             self.write_snapshot()
         try:
-            if not row.mount.path.is_dir():
-                raise AssetError(f"asset library root is not a directory: {row.mount.path}")
+            try:
+                if not stat.S_ISDIR(row.mount.path.stat().st_mode):
+                    raise NotADirectoryError(
+                        errno.ENOTDIR, "asset library root is not a directory", str(row.mount.path)
+                    )
+            except OSError as exc:
+                raise AssetError(
+                    f"asset library root is not a directory: {row.mount.path}: {exc}"
+                ) from exc
             # Recursive globbing suppresses read errors, including at the granted root.
             with os.scandir(row.mount.path) as children:
                 next(children, None)
             save_error = None
+            save_error_code = None
             if row.mount.mode == "readwrite":
                 try:
                     row.mount.require_writable()
                 except MountsError as exc:
                     save_error = str(exc)
+                    save_error_code = folder_failure_code(exc)
             with self._lock:
                 row.save_error = save_error
+                row.save_error_code = save_error_code
                 library = self._library_for(row)
 
             with self._lock:
@@ -1340,6 +1384,7 @@ class MountTable:
                 if self._rows.get(mount_id) is row:
                     row.state = "failed"
                     row.error = str(exc)
+                    row.error_code = folder_failure_code(exc)
                     row.library = None
                     row.entry_count = None
                     row.progress = None

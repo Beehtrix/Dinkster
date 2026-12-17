@@ -84,6 +84,7 @@ from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
 from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
 from dinkster_assets.model import AssetRef, model_ref_is_hidden
+from dinkster_assets.mounts import folder_failure_code
 from dinkster_assets.places import check_place_folder, count_place_files, place_mount_fits
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
@@ -158,7 +159,13 @@ def _folder_error(
         if cause.code == "stale":
             return EndpointError(409, "stale-mount-revision", str(error))
         return EndpointError(503, "mount-settings-unavailable", str(error))
-    return EndpointError(invalid_status, invalid_code, str(error))
+    folder_code = folder_failure_code(error)
+    return EndpointError(
+        invalid_status,
+        invalid_code,
+        str(error),
+        **({"folderErrorCode": folder_code} if folder_code is not None else {}),
+    )
 
 
 class MountService:
@@ -903,6 +910,8 @@ async def handle_mounts_list(request: web.Request, query: ProjectQuery) -> web.R
         body["mountChangesAllowed"] = False
         for row in cast(list[dict[str, object]], body["mounts"]):
             row.pop("path", None)
+            row.pop("errorCode", None)
+            row.pop("saveErrorCode", None)
             if "error" in row:
                 row["error"] = "mount unavailable"
             if "saveError" in row:
@@ -1586,13 +1595,21 @@ async def handle_mount_add(request: web.Request, body: AddMountBody) -> web.Resp
     # Add-time directory validation is a POST-only courtesy: the grant
     # gesture deserves immediate feedback, while a config mount whose
     # drive is unplugged degrades to a failed row instead.
-    if not mount.path.is_dir():
-        raise EndpointError(400, "mount-directory-missing", f"Not a directory: {mount.path}.")
+    try:
+        if not stat.S_ISDIR(mount.path.stat().st_mode):
+            raise NotADirectoryError(f"Not a directory: {mount.path}.")
+    except OSError as exc:
+        raise EndpointError(
+            400,
+            "mount-directory-missing",
+            str(exc),
+            **({"folderErrorCode": code} if (code := folder_failure_code(exc)) else {}),
+        ) from exc
     try:
         if mount.mode == "readwrite":
             mount.require_writable()
     except MountsError as exc:
-        raise EndpointError(400, "mount-not-writable", str(exc)) from exc
+        raise _folder_error(exc, invalid_code="mount-not-writable") from exc
     try:
         candidate = service.copy_settings()
         if service.restart_for_changes and service.table.get(mount.id) is not None:

@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, cast
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
+from dinkster_assets.mounts import folder_failure_code
 from dinkster_library import LibraryError
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
@@ -88,7 +89,13 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             409: "model-settings-changed",
             503: "model-settings-unavailable",
         }[status]
-        return EndpointError(status, code, str(error))
+        folder_code = folder_failure_code(error)
+        return EndpointError(
+            status,
+            code,
+            str(error),
+            **({"folderErrorCode": folder_code} if folder_code is not None else {}),
+        )
 
     def require_settings_access(request: web.Request, *, write: bool = False) -> None:
         if not service.shared_models or write and not service.allow_changes:
@@ -128,6 +135,8 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     next(entries, None)
             except OSError as exc:
                 row["readError"] = str(exc)
+                if (code := folder_failure_code(exc)) is not None:
+                    row["readErrorCode"] = code
         return {
             "settings": settings.to_wire(),
             "locations": document["locations"],

@@ -2712,6 +2712,7 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             assert "readError" not in state["locations"][0]
             assert "readError" not in state["locations"][1]
             assert str(invalid) in state["locations"][2]["readError"]
+            assert state["locations"][2]["readErrorCode"] == "not-a-folder"
             assert all("readError" not in row for row in state["settings"]["locations"])
             assert (permitted / "loras").is_dir()
             assert not any((permitted / "loras").iterdir())
@@ -2728,6 +2729,7 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             assert checkpoint["entryCount"] == 1
             failure = next(row for row in rows if row["id"] == "invalid-vae")
             assert str(invalid) in failure["error"]
+            assert failure["errorCode"] == "not-a-folder"
             assert not (root / "loras").exists()
 
             (root / "checkpoints").rename(tmp_path / "kept-checkpoints")
@@ -2778,6 +2780,11 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
                 "studio-custom-model",
             }
             assert (root / "loras").read_bytes() == b"invalid existing category"
+            invalid.rename(tmp_path / "old-invalid-file")
+            invalid.mkdir()
+            recovered = await (await client.get("/api/models/settings")).json()
+            assert "readError" not in recovered["locations"][2]
+            assert "readErrorCode" not in recovered["locations"][2]
             assert (root / "vae").read_bytes() == b"another invalid category"
 
             denied = {root / "controlnet", root / "private_models"}
@@ -2804,7 +2811,7 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
 
             def deny_child_read(path: str | os.PathLike[str]):
                 if Path(path) in denied:
-                    raise PermissionError(f"Permission denied: {path}")
+                    raise PermissionError(f"Zugriff verweigert: {path}")
                 return original_scandir(path)
 
             monkeypatch.setattr(os, "scandir", deny_child_read)
@@ -2816,8 +2823,16 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             failures = [
                 row for row in rows if row["id"] in {"studio-controlnet", "studio-private-models"}
             ]
-            assert all("Permission denied" in row["error"] for row in failures)
+            assert all("Zugriff verweigert" in row["error"] for row in failures)
+            assert all(row["errorCode"] == "permission-denied" for row in failures)
+            denied.add(root)
+            unavailable = await (await client.get("/api/models/settings")).json()
+            assert "Zugriff verweigert" in unavailable["locations"][0]["readError"]
+            assert unavailable["locations"][0]["readErrorCode"] == "permission-denied"
+            denied.remove(root)
             monkeypatch.setattr(os, "scandir", original_scandir)
+            recovered = await (await client.get("/api/models/settings")).json()
+            assert "readErrorCode" not in recovered["locations"][0]
             for name in ("studio-controlnet", "studio-private-models"):
                 response = await client.post(f"/api/mounts/{name}/retry")
                 assert response.status == 202, await response.text()
