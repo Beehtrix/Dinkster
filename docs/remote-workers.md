@@ -1,9 +1,8 @@
 # Remote workers
 
-A `dinkster_workers.service` daemon serves one pack over authenticated TCP;
-`dinkster-serve` composes named connections to such daemons at startup, so
-the daemon's node types join the serving surface and execute on its
-machine - indistinguishable to the engine from a local isolated pack.
+A `dinkster_workers.service` daemon serves a pack or a group of packs over
+authenticated TCP. The engine connects to named daemons at startup. Their
+nodes execute on the daemon machine, in the daemon process.
 
 ## Daemon side
 
@@ -17,17 +16,16 @@ python -m dinkster_workers.service --listen 0.0.0.0:5151 \
 ```
 
 `--listen HOST:PORT` (port `0` binds an ephemeral port, announced on
-stdout), `--manifest` names the pack to load, and the pre-shared token
-comes from `--token-file` or `$DINKSTER_REMOTE_TOKEN`. `--asset-vault DIR`
+stdout). Use `--manifest` for one pack or repeat it with `--group NAME`
+for packs that can share a process. The pre-shared token comes from
+`--token-file` or `$DINKSTER_REMOTE_TOKEN`. `--asset-vault DIR`
 and `--asset-root DIR` configure the asset store chain (see "Declared
 assets on a daemon" below). `--value-store DIR` gives the daemon a
 persistent value store so bulk boundary values cross the network once
 (see "Persistent value transport" below); `--value-store-budget SIZE`
 caps it (default `10G`), evicting least recently used blobs beyond the
-cap. The daemon outlives
-its clients: an engine disconnecting ends that conversation, never the
-process, and pack state (loaded consumers, resident models) survives
-across reconnects. One conversation at a time, held by a TTL lease
+cap. The daemon and its resident models survive transport loss. It serves
+one engine conversation at a time, held by a TTL lease
 (`--lease-ttl SECONDS`, default 45; see "Session leases and liveness"
 below).
 
@@ -69,8 +67,9 @@ lost or stolen machine:
 
 ## Engine side
 
-Point `dinkster-serve` at a `remotes.toml` with `--remote-workers PATH`, or
-place it at `<library-root>/remotes.toml`:
+For a managed engine, place the configuration at `<library-root>/remotes.toml`.
+When running the engine directly, `python -m dinkster.serve --remote-workers PATH`
+selects an explicit file. The managed launcher does not accept that flag.
 
 ```toml
 [worker.upscale-box]
@@ -203,7 +202,7 @@ the connection handshake (the engine never sees the daemon's manifest),
 so before dispatching a node type they name, the engine asks the daemon
 which digests its store already resolves and, for the missing ones,
 offers candidate HTTP(S) sources: the engine's advertised asset
-endpoint (`dinkster-serve --advertise-assets URL`, with a bearer token from
+endpoint (`python -m dinkster.serve --advertise-assets URL`, with a bearer token from
 `--advertise-assets-token-file` when the engine serves with `--auth` -
 an `auth.toml` token granting `assets:read`), then any remote URLs the
 declaration itself carries. The daemon pulls the bytes into its vault
@@ -240,18 +239,17 @@ the digest, and the remedy instead of failing later inside the node.
 
 Without persistent stores, every conversation starts cold: large
 values (images, latents, model outputs) re-cross the network on every
-reconnect and re-run. With a store on both sides they cross once, ever.
+reconnect and re-run. A receiver that still has the blob skips the transfer.
 
 Give the daemon `--value-store DIR`; the engine side is automatic -
-`dinkster-serve` keeps its store at `<library-root>/value-store` whenever
+the engine keeps its store at `<library-root>/value-store` whenever
 a library root is set. When both hellos advertise the capability, an
 encoded payload above the CAS threshold crosses as a blake3 digest
 reference; the receiver answers with the digests its store is missing
 and only those blobs stream, chunked so a multi-GB value never
 monopolizes the socket, landing digest-verified before they become
 visible. The transport is symmetric - daemon-bound inputs and
-engine-bound results use the same frames - so a blob crosses at most
-once across conversations, reconnects, and re-runs. Either side
+engine-bound results use the same frames. Either side
 without a store falls back to the conversation-scoped `cas` transport
 unchanged, so old daemons and old engines keep working.
 
@@ -282,9 +280,11 @@ per `[worker.NAME]` entry watches the composed session:
   a schema this remote owns) is refused, leaving the old surface
   served.
 
-While a remote is disconnected, invocations in flight on the dead
-session fail as node errors and placement hints naming it are refused
-at submission; nothing queues against a dead worker. After a reattach
+While a remote is disconnected, the engine refuses new placement hints
+naming it. An in-flight invocation can resume on the same engine and daemon
+processes during `--resume-grace` (default 120 seconds). If they cannot
+reconnect within that window, the invocation fails. A restarted daemon
+cannot resume the old invocation. After a reattach
 the composition row returns to "announced" at a new epoch. A reattach
 to a restarted daemon process clears the engine result cache (cache
 keys fingerprint schema signature and inputs, not implementation); a
@@ -297,8 +297,8 @@ partitioned engine leaves a half-open connection that would hold the
 daemon's one conversation slot forever. The daemon therefore leases the
 slot rather than granting it: any received traffic renews the lease, the
 engine sends small heartbeat frames while idle, and a holder silent for
-a full `--lease-ttl` (default 45 s) is evicted - its transport aborted,
-the slot freed, pack state kept warm for the next engine. A second
+a full `--lease-ttl` (default 45 s) loses its transport. A resumable
+conversation may still hold the slot through the grace period. A second
 engine dialing a held daemon is refused with a frame naming the current
 holder and how fresh its lease is (`service is busy: leased to engine
 NAME@HOST:pidN (idle 12s, lease ttl 45s)`), so an operator can see who
@@ -308,14 +308,14 @@ lasts until the holder disconnects.
 The clock is bilateral. The daemon's hello advertises `leaseTtl`, and
 the engine applies the same threshold to the daemon: heartbeats go out
 well inside the TTL while idle, and a daemon silent for a full TTL is
-declared dead - the session aborts, in-flight invocations fail as node
-errors, and the reconnect supervisor (above) redials. Renewal counts
+disconnected. The reconnect supervisor redials as described above. Renewal counts
 every received frame, not just heartbeat acks, so long-running
 invocations that stream results and reports never need separate
 liveness traffic.
 
 ## Current limitations
 
-Resuming an in-flight invocation across connection loss, concurrent
-multi-engine execution against one daemon, direct worker-to-worker
-transfer, and hot reload of remotes are not supported.
+Concurrent multi-engine execution against one daemon, direct worker-to-worker
+transfer, and hot reload of remotes are not supported. Remote memory budgets
+are tracked by the connected engine. Independent engines and daemons sharing
+a machine do not coordinate their budgets automatically.

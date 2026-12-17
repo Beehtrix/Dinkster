@@ -686,7 +686,8 @@
   execution caches and live workers' declared memory consumers without
   starting dormant workers. Results report each worker and consumer;
   persistent caches and assets remain intact, and the queue stays paused.
-- Remote workers: `dinkster-serve --remote-workers remotes.toml` composes
+- Remote workers: `<library-root>/remotes.toml` (or the direct server's
+  `python -m dinkster.serve --remote-workers PATH`) configures
   `dinkster_workers.service` daemons on other machines; their node types
   execute remotely with per-remote `@name` device budgets
 - Remote worker TLS: daemon `--tls-cert`/`--tls-key` plus `tls_ca_file`

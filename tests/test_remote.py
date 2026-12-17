@@ -511,7 +511,7 @@ def test_daemon_waits_for_detached_sync_invocation_before_handover(tmp_path: Pat
             assert not finish.exists()
 
             finish.touch()
-            with pytest.raises(ExecutionError, match="remote worker 'memorypack' is not running"):
+            with pytest.raises(ExecutionError, match="remote worker 'box1' is not running"):
                 await blocked_run
 
             second_registry = core_registry()
@@ -585,7 +585,7 @@ def test_service_death_fails_pending_invocations(tmp_path: Path) -> None:
                 await asyncio.wait_for(entered.wait(), 5)
                 proc.kill()
                 await proc.wait()
-                with pytest.raises(Exception, match="remote worker 'isopack'"):
+                with pytest.raises(ExecutionError, match="remote worker 'box1' is not running"):
                     await asyncio.wait_for(run, 30.0)
             finally:
                 await worker.close()

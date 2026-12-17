@@ -550,6 +550,8 @@ class BoundarySession:
         self._allow_soft_handles = allow_soft_handles
         self._lease_capabilities = LeaseCapabilities()
         self._role = role
+        # The handshake replaces _pack with the advertised pack, not the configured endpoint.
+        self._worker_label = f"{role} '{pack}'"
         self._pack = pack
         self._codec = codec
         self._on_diagnostic = on_diagnostic
@@ -929,7 +931,7 @@ class BoundarySession:
     ) -> ReplicaEndpoint:
         """Bind one parent endpoint to this authenticated worker lifetime."""
         if not self._alive:
-            raise RuntimeError(f"{self._role} '{self._pack}' is not running")
+            raise RuntimeError(f"{self._worker_label} is not running")
         return self._workgroup.bind(
             definition,
             replica,
@@ -2273,7 +2275,7 @@ class BoundarySession:
     ) -> AdmissionResult:
         del on_event
         if not self._alive:
-            return AdmissionResult(explanation=f"{self._role} '{self._pack}' is not running")
+            return AdmissionResult(explanation=f"{self._worker_label} is not running")
         if invocation.request_id in self._admission_pending:
             return AdmissionResult(explanation="admission-protocol-skew: duplicate request id")
         future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
@@ -2305,7 +2307,7 @@ class BoundarySession:
                 )
             return AdmissionResult(explanation=explanation)
         except WorkerDied:
-            return AdmissionResult(explanation=f"{self._role} '{self._pack}' is not running")
+            return AdmissionResult(explanation=f"{self._worker_label} is not running")
         except BoundaryError as exc:
             return AdmissionResult(explanation=f"admission-protocol-malformed: {exc}")
         except asyncio.CancelledError:
@@ -2344,7 +2346,7 @@ class BoundarySession:
                 error=NodeError(
                     invocation.node_id,
                     invocation.node_type,
-                    f"{self._role} '{self._pack}' is not running",
+                    f"{self._worker_label} is not running",
                 )
             )
         ordinary = Invocation(
@@ -2410,7 +2412,7 @@ class BoundarySession:
                 error=NodeError(
                     invocation.node_id,
                     invocation.node_type,
-                    f"{self._role} '{self._pack}' is not running",
+                    f"{self._worker_label} is not running",
                 )
             )
         except (BoundaryError, UnresolvablePayload) as exc:
@@ -2598,7 +2600,7 @@ class BoundarySession:
             error=NodeError(
                 node_id=invocation.node_id,
                 node_type=invocation.node_type,
-                message=f"{self._role} '{self._pack}' is not running{detail}",
+                message=f"{self._worker_label} is not running{detail}",
             )
         )
 

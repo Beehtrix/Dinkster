@@ -1,6 +1,7 @@
-# dinkster-serve command reference
+# Engine server command reference
 
-`dinkster-serve` runs the native protocol server. It binds a healthy zero-node
+`python -m dinkster.serve` runs the native protocol server directly. The
+managed `dinkster-serve` launcher has its own arguments. The server binds a healthy zero-node
 diagnostic host, then composes the installed default packs with their exact
 artifact provenance, each configured pack, and an optional ComfyUI
 compatibility surface. First-party packs may run in-process in the shared
@@ -8,7 +9,7 @@ Dinkster environment; each `--pack` runs in its own worker process by default.
 The default SD 1.5 workflow runs without a ComfyUI checkout. Its execution
 interpreter must contain PyTorch and the pinned `dinkster_inference` package.
 The bare `dinkster` launcher inherits that interpreter from
-`DINKSTER_EXECUTION_PYTHON`; advanced `dinkster-serve` launches can select it
+`DINKSTER_EXECUTION_PYTHON`; direct server launches can select it
 separately from the host with `--execution-python`.
 This is a complete reference for every command-line argument, grounded in
 `src/dinkster/serve.py`.
@@ -249,7 +250,7 @@ policy before importing its nodes. The server interpreter remains torch-free.
 To force CPU execution, including on a GPU-equipped machine:
 
 ```sh
-DINKSTER_ACCELERATOR=cpu dinkster-serve --comfy-root /path/to/ComfyUI \
+DINKSTER_ACCELERATOR=cpu python -m dinkster.serve --comfy-root /path/to/ComfyUI \
   --execution-python /path/to/ComfyUI/.venv/bin/python
 ```
 
@@ -310,7 +311,8 @@ this flag, fatal) and everything else serves.
 
 ### --remote-workers
 
-Syntax: `--remote-workers PATH`.
+Syntax: `python -m dinkster.serve --remote-workers PATH`. For managed
+engines, use the default file below instead of passing this flag to the launcher.
 
 Default: none on the CLI; when `--library-root` is set,
 `<library-root>/remotes.toml` loads if present (a missing file means no
