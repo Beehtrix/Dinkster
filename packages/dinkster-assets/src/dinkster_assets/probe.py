@@ -98,7 +98,7 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
         facts, reason = decoded_file_facts(handle, media_type)
         result["facts"] = facts
         if reason is not None:
-            result["factsError"] = reason
+            result.update(reason)
     except Exception as error:  # noqa: BLE001 - codec failures are author diagnostics, not metadata failures
         result["facts"] = {}
         result["factsError"] = f"Cannot read file facts: {error}"
@@ -130,7 +130,16 @@ def probe_cached(
                 pass
             else:
                 if isinstance(stored, dict):
-                    return cast(dict[str, object], stored)
+                    stored = cast(dict[str, object], stored)
+                    # Only unsupported rotation retains partial facts with an
+                    # error. Refresh old diagnostics without decoding successes
+                    # or ordinary codec failures, whose facts are empty.
+                    if not (
+                        stored.get("factsError")
+                        and stored.get("facts")
+                        and "factsErrorCode" not in stored
+                    ):
+                        return stored
             metadata = probe_handle(handle)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as pending:
             temporary = Path(pending.name)

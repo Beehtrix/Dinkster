@@ -48,7 +48,9 @@ def test_upright_image_and_animation(tmp_path: Path) -> None:
     }
 
 
-def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
+def test_video_exact_frames_and_audio_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Frames 140 and 60 ms apart sit off the even 100 ms spacing a picture
     # before a run assumes, so the facts count them as uneven.
     uneven = io.BytesIO()
@@ -141,7 +143,9 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         struct.pack_into(">9i", data, matrix_start, a, b, 0, c, d, 0, 0, 0, 1 << 30)
         path.write_bytes(data)
         expected_size = (32, 16) if b == 0 else (16, 32)
-        assert probe_file(path)["facts"] == {
+        metadata = probe_file(path)
+        assert not {"factsError", "factsErrorCode", "factsErrorParams"} & metadata.keys()
+        assert metadata["facts"] == {
             "width": expected_size[0],
             "height": expected_size[1],
             "frames": 7,
@@ -154,6 +158,23 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
     struct.pack_into(">9i", data, matrix_start, 46341, -46341, 0, 46341, 46341, 0, 0, 0, 1 << 30)
     path.write_bytes(data)
     digest = digest_bytes(bytes(data))
+    old_cache = tmp_path / "metadata" / "v4" / digest.split(":")[1][:2]
+    old_cache.mkdir(parents=True)
+    (old_cache / f"{digest.split(':')[1]}.json").write_text(
+        json.dumps({"format": "media", "facts": {"frames": 7}, "factsError": "old diagnostic"}),
+        encoding="utf-8",
+    )
+    decode_count = 0
+    codec_failure = False
+
+    def decode(handle: Any, media_type: str):
+        nonlocal decode_count
+        decode_count += 1
+        if codec_failure:
+            raise ValueError("codec detail")
+        return decoded_file_facts(handle, media_type)
+
+    monkeypatch.setattr(file_facts, "decoded_file_facts", decode)
     metadata = probe_cached(path, digest, tmp_path / "metadata")
     assert metadata["facts"] == {
         "frames": 7,
@@ -163,9 +184,22 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         "startTime": 0.0,
         "unevenFrames": 0,
     }
+    assert metadata["factsErrorCode"] == "unsupported_rotation"
+    assert metadata["factsErrorParams"] == {"degrees": 45.0}
     assert "45 degrees" in str(metadata["factsError"])
     assert "width and height are unknown" in str(metadata["factsError"])
     assert probe_cached(path, digest, tmp_path / "metadata") == metadata
+    assert decode_count == 1
+    codec_failure = True
+    path.write_bytes(source)
+    digest = digest_bytes(path.read_bytes())
+    metadata = probe_cached(path, digest, tmp_path / "metadata")
+    assert metadata["facts"] == {}
+    assert metadata["factsError"] == "Cannot read file facts: codec detail"
+    assert not {"factsErrorCode", "factsErrorParams"} & metadata.keys()
+    assert probe_cached(path, digest, tmp_path / "metadata") == metadata
+    assert decode_count == 2
+    codec_failure = False
     with wave.open(str(path), "wb") as audio:
         audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         audio.writeframes(b"\0\0" * 2400)
@@ -185,7 +219,9 @@ def test_concurrent_and_later_reads_share_decoded_answer(
     entered, release = threading.Event(), threading.Event()
     count = 0
 
-    def decode(handle: Any, media_type: str) -> tuple[dict[str, int | float], str | None]:
+    def decode(
+        handle: Any, media_type: str
+    ) -> tuple[dict[str, int | float], dict[str, object] | None]:
         nonlocal count
         count += 1
         entered.set()

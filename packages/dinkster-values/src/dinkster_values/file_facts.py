@@ -12,8 +12,8 @@ from .video_probe import probe_video
 
 def decoded_file_facts(
     handle: BinaryIO, media_type: str
-) -> tuple[dict[str, int | float], str | None]:
-    """Read applicable facts from a borrowed, verified source descriptor."""
+) -> tuple[dict[str, int | float], dict[str, object] | None]:
+    """Read applicable facts and error metadata from a borrowed, verified source descriptor."""
     handle.seek(0)
     if media_type.startswith("image/"):
         from PIL import Image
@@ -48,12 +48,16 @@ def decoded_file_facts(
         width, height = cast(int, source["width"]), cast(int, source["height"])
         rotation = cast(float, source["rotation"])
         facts = {"frames": cast(int, source["frame_count"])}
-        reason = None
+        reason: dict[str, object] | None = None
         if rotation % 90:
-            reason = (
-                f"This video is stored turned {rotation:g} degrees. Only quarter turns are "
-                "supported, so its width and height are unknown."
-            )
+            reason = {
+                "factsError": (
+                    f"This video is stored turned {rotation:g} degrees. Only quarter turns are "
+                    "supported, so its width and height are unknown."
+                ),
+                "factsErrorCode": "unsupported_rotation",
+                "factsErrorParams": {"degrees": rotation},
+            }
         else:
             if rotation % 180:
                 width, height = height, width
