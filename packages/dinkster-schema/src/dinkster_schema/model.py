@@ -1268,10 +1268,6 @@ class StringWidget:
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
 
-        # The pinned packs still pass one TextCompletions object for math.
-        completions = cast("object", self.completions)
-        if isinstance(completions, TextCompletions):
-            object.__setattr__(self, "completions", (TextCompletionSource(completions),))
         if not isinstance(cast("object", self.completions), tuple) or any(
             type(source) is not TextCompletionSource
             for source in cast("tuple[object, ...]", self.completions)

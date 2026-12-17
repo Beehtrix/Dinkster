@@ -55,6 +55,8 @@ def test_completion_sources_preserve_syntax_and_refuse_ambiguous_openings() -> N
         StringWidget(completions=(sources[1], replace(sources[2], opening="<")))
     with pytest.raises(ValueError, match="distinct openings"):
         StringWidget(completions=(sources[0], replace(sources[1], opening="")))
+    with pytest.raises(ValueError, match="immutable tuple of sources"):
+        StringWidget(completions=cast("tuple[TextCompletionSource, ...]", sources[0].items))
     wire = schema_to_wire(declared)
     rows = cast("list[dict[str, object]]", wire["body"])
     widget = cast("dict[str, object]", rows[0]["widget"])
