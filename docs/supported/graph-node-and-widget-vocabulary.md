@@ -126,7 +126,8 @@
   curve editor and graph-native image compositor,
   pack-declared custom widget types with JSON parameters for frontend extensions;
   representations with schema defaults and optional user switching;
-  schema-declared static text completions;
+  schema-declared text completion sources with literal, formula, or lookup items,
+  distinct opening text, insertion prefix/suffix, and detail labels;
   after-run modes fixed/increment/decrement/randomize;
   exact integer bounds from signed 64-bit minimum through unsigned 64-bit maximum
 - Backend schemas accept number, string, boolean, and combo widgets on one-level

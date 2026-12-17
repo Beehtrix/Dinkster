@@ -19,14 +19,20 @@ from dinkster_api.v1 import (
     CORE_STRING,
     ComboOption,
     ComboWidget,
+    Formula,
+    Group,
     Input,
+    Item,
     Lookup,
+    Members,
     Node,
     NodeSchema,
     Note,
+    Numbered,
     NumberWidget,
     Output,
     StringWidget,
+    TextCompletionSource,
     TypeExpr,
     lookup,
 )
@@ -225,7 +231,10 @@ class LookupLoraPicker(Node):
                     STRING,
                     default="",
                     widget=StringWidget(
-                        multiline=False, completions=Lookup(trigger_words, args=("lora_name",))
+                        multiline=False,
+                        completions=(
+                            TextCompletionSource(Lookup(trigger_words, args=("lora_name",))),
+                        ),
                     ),
                 ),
                 Note(
@@ -245,4 +254,45 @@ class LookupLoraPicker(Node):
         return cls.outputs(lora=f"{lora_name}:{strength:g}")
 
 
-LOOKUP_NODES = [LookupNoteExample, LookupLoraPicker]
+class PromptSlotExample(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            "dev.lookups.prompt_slots",
+            display_name="Prompt Slots",
+            category="dev/lookups",
+            description="Add reference slots and refer to them from the prompt.",
+            body=(
+                Group(
+                    "images",
+                    value=Input("image", STRING, default=""),
+                    keys=Numbered("image"),
+                    member_label=Formula('"Image " + str(index() + 1)'),
+                    min_members=1,
+                ),
+                Input(
+                    "prompt",
+                    STRING,
+                    default="",
+                    widget=StringWidget(
+                        completions=(
+                            TextCompletionSource(
+                                Formula('["Image " + str(i + 1) for i in range(len(images))]'),
+                                opening="<",
+                                prefix="<",
+                                suffix=">",
+                                detail="Reference slot",
+                            ),
+                        ),
+                    ),
+                ),
+                Output("text", STRING),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, prompt: str, images: Members[Item]) -> Mapping[str, object]:
+        return cls.outputs(text=prompt)
+
+
+LOOKUP_NODES = [LookupNoteExample, LookupLoraPicker, PromptSlotExample]

@@ -2633,8 +2633,10 @@ def _check_widget_answers(widget: object) -> None:
     """The answer of each lookup a field's widget uses must fit where it is used."""
     if isinstance(widget, ComboWidget) and isinstance(widget.options, Lookup):
         _check_answer(widget.options.function, _fits_options, "a list of options")
-    elif isinstance(widget, StringWidget) and isinstance(widget.completions, Lookup):
-        _check_answer(widget.completions.function, _fits_options, "a list of completions")
+    elif isinstance(widget, StringWidget):
+        for source in widget.completions:
+            if isinstance(source.items, Lookup):
+                _check_answer(source.items.function, _fits_options, "a list of completions")
     elif isinstance(widget, NumberWidget):
         for name in ("min", "max", "step", "offset"):
             bound = getattr(widget, name)

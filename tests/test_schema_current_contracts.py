@@ -16,10 +16,51 @@ from dinkster_schema import (
     OutputKnownValue,
     OutputListCount,
     StringWidget,
+    TextCompletionItem,
+    TextCompletions,
+    TextCompletionSource,
     TypeExpr,
     schema_from_wire,
     schema_to_wire,
 )
+
+
+def test_completion_sources_preserve_syntax_and_refuse_ambiguous_openings() -> None:
+    from dinkster_schema import schema_signature
+
+    plain = NodeSchema("test.prompt", body=(Input("text", TypeExpr.concrete("STRING")),))
+    sources = (
+        TextCompletionSource(TextCompletions((TextCompletionItem("cat"),))),
+        TextCompletionSource(
+            Formula('["Image " + str(i + 1) for i in range(3)]'),
+            opening="<",
+            prefix="<",
+            suffix=">",
+            detail="Reference slot",
+        ),
+        TextCompletionSource(
+            TextCompletions((TextCompletionItem("detail", insert_text="sd/detail"),)),
+            opening="<lora:",
+            prefix="<lora:",
+            suffix=":1.0>",
+        ),
+    )
+    declared = replace(
+        plain, body=(replace(plain.inputs[0], widget=StringWidget(completions=sources)),)
+    )
+    transported = schema_from_wire(schema_to_wire(declared))
+    assert transported == declared
+    assert schema_signature(transported) == schema_signature(plain)
+    with pytest.raises(ValueError, match="distinct openings"):
+        StringWidget(completions=(sources[1], replace(sources[2], opening="<")))
+    with pytest.raises(ValueError, match="distinct openings"):
+        StringWidget(completions=(sources[0], replace(sources[1], opening="")))
+    wire = schema_to_wire(declared)
+    rows = cast("list[dict[str, object]]", wire["body"])
+    widget = cast("dict[str, object]", rows[0]["widget"])
+    widget["completions"] = {"items": [{"value": "old shape"}]}
+    with pytest.raises(ValueError, match="array of sources"):
+        schema_from_wire(wire)
 
 
 def test_output_presentation_survives_transport_without_changing_cache_identity() -> None:

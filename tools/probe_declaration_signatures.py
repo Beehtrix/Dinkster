@@ -66,6 +66,7 @@ from dinkster_schema.model import (
     Output,
     OutputKnownValue,
     StringWidget,
+    TextCompletionSource,
     TypeExpr,
 )
 from dinkster_schema.wire import schema_signature, schema_to_wire
@@ -370,7 +371,7 @@ CASES: tuple[Case, ...] = (
     Case(
         "StringWidget",
         "completions as a formula",
-        {"string widget": {"completions": Formula('["cat", "dog"]')}},
+        {"string widget": {"completions": (TextCompletionSource(Formula('["cat", "dog"]')),)}},
         "layout",
     ),
     Case("ColorWidget", "alpha", {"color widget": {"alpha": True}}, "execution"),

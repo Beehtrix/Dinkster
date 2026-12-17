@@ -1209,6 +1209,34 @@ class TextCompletions:
 
 
 @dataclass(frozen=True)
+class TextCompletionSource:
+    """One distinguishable completion source for a text field.
+
+    With an opening, filter the text after it and replace from the opening
+    through the caret. Without one, replace the candidate's word or operator.
+    Prefix and suffix wrap the item's insertion text, independently of the
+    opening that activates the source. All fields are presentation-only.
+    """
+
+    items: TextCompletions | Formula | Lookup
+    opening: str = ""
+    prefix: str = ""
+    suffix: str = ""
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        from .body import Formula, Lookup
+
+        if not isinstance(cast("object", self.items), (TextCompletions, Formula, Lookup)):
+            raise ValueError(
+                "completion source items must be TextCompletions, a Formula or a Lookup"
+            )
+        for name in ("opening", "prefix", "suffix", "detail"):
+            if type(getattr(self, name)) is not str:
+                raise ValueError(f"completion source {name} must be a string")
+
+
+@dataclass(frozen=True)
 class StringWidget:
     """Presentation request for a string editor.
 
@@ -1225,12 +1253,11 @@ class StringWidget:
     multiline: bool | None = True
     placeholder: str | Formula | None = None
     dynamic_prompts: bool | None = None
-    completions: TextCompletions | Formula | Lookup | None = None
-    """Literal ``TextCompletions``, or a ``Formula`` or ``Lookup`` whose
-    list the editor filters while the user types."""
+    completions: tuple[TextCompletionSource, ...] = ()
+    """Sources the editor distinguishes by their opening text, longest first."""
 
     def __post_init__(self) -> None:
-        from .body import Formula, Lookup
+        from .body import Formula
 
         if self.multiline is not None and type(self.multiline) is not bool:
             raise ValueError("string widget multiline must be a bool")
@@ -1241,17 +1268,22 @@ class StringWidget:
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
 
-        if self.completions is not None and not isinstance(
-            cast("object", self.completions), (TextCompletions, Formula, Lookup)
+        # The pinned packs still pass one TextCompletions object for math.
+        completions = cast("object", self.completions)
+        if isinstance(completions, TextCompletions):
+            object.__setattr__(self, "completions", (TextCompletionSource(completions),))
+        if not isinstance(cast("object", self.completions), tuple) or any(
+            type(source) is not TextCompletionSource
+            for source in cast("tuple[object, ...]", self.completions)
         ):
-            raise ValueError(
-                "string widget completions must be TextCompletions, a Formula or a Lookup"
-            )
+            raise ValueError("string widget completions must be an immutable tuple of sources")
+        if len({source.opening for source in self.completions}) != len(self.completions):
+            raise ValueError("string widget completion sources must have distinct openings")
         if (
             self.multiline is None
             and self.placeholder is None
             and self.dynamic_prompts is None
-            and self.completions is None
+            and not self.completions
         ):
             raise ValueError("string widget needs at least one presentation field")
 

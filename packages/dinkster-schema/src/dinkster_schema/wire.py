@@ -56,6 +56,7 @@ from .model import (
     StringWidget,
     TextCompletionItem,
     TextCompletions,
+    TextCompletionSource,
     TypeExpr,
     Widget,
     WidgetDescriptor,
@@ -256,22 +257,29 @@ def _widget_descriptor_to_wire(
             string_wire["placeholder"] = _formula_to_wire(widget.placeholder)
         if widget.dynamic_prompts is not None:
             string_wire["dynamicPrompts"] = widget.dynamic_prompts
-        if isinstance(widget.completions, (body.Formula, body.Lookup)):
-            string_wire["completions"] = _formula_to_wire(widget.completions)
-        elif widget.completions is not None:
-            completions: dict[str, object] = {}
-            if widget.completions.items:
-                completions["items"] = [
-                    {
-                        "value": item.value,
-                        **({"label": item.label} if item.label else {}),
-                        **({"insertText": item.insert_text} if item.insert_text else {}),
-                        **({"detail": item.detail} if item.detail else {}),
-                        **({"kind": item.kind} if item.kind != "identifier" else {}),
-                    }
-                    for item in widget.completions.items
-                ]
-            string_wire["completions"] = completions
+        if widget.completions:
+            string_wire["completions"] = [
+                {
+                    "items": _formula_to_wire(source.items)
+                    if isinstance(source.items, (body.Formula, body.Lookup))
+                    else [
+                        {
+                            "value": item.value,
+                            **({"label": item.label} if item.label else {}),
+                            **({"insertText": item.insert_text} if item.insert_text else {}),
+                            **({"detail": item.detail} if item.detail else {}),
+                            **({"kind": item.kind} if item.kind != "identifier" else {}),
+                        }
+                        for item in source.items.items
+                    ],
+                    **{
+                        name: getattr(source, name)
+                        for name in ("opening", "prefix", "suffix", "detail")
+                        if getattr(source, name)
+                    },
+                }
+                for source in widget.completions
+            ]
         if len(string_wire) == 1:
             return None
         return string_wire
@@ -682,25 +690,40 @@ def _widget_descriptor_from_wire(
         dynamic_prompts = widget_data.get("dynamicPrompts")
         if "dynamicPrompts" in widget_data and type(dynamic_prompts) is not bool:
             raise ValueError("STRING widget dynamicPrompts must be a boolean")
-        completions: Any = None
-        completion_wire = widget_data.get("completions")
-        if isinstance(completion_wire, dict) and (
-            "formula" in completion_wire or "lookup" in completion_wire
-        ):
-            completions = _formula_from_wire(
-                cast("dict[str, object]", completion_wire), "STRING widget completions"
-            )
-        elif "completions" in widget_data:
-            completion_data = widget_data["completions"]
-            if not isinstance(completion_data, dict):
-                raise ValueError("STRING widget completions must be an object")
-            completion_data = cast("dict[str, object]", completion_data)
+        completion_wire = widget_data.get("completions", [])
+        if not isinstance(completion_wire, list):
+            raise ValueError("STRING widget completions must be an array of sources")
+        completions: list[TextCompletionSource] = []
+        for raw_source in cast("list[object]", completion_wire):
+            if not isinstance(raw_source, dict):
+                raise ValueError("STRING widget completion source must be an object")
+            source = cast("dict[str, object]", raw_source)
             _reject_unknown_fields(
-                completion_data, frozenset({"items"}), "STRING widget completions"
+                source,
+                frozenset({"items", "opening", "prefix", "suffix", "detail"}),
+                "STRING widget completion source",
             )
-            raw_items = completion_data.get("items", [])
+            presentation = {
+                name: source.get(name, "") for name in ("opening", "prefix", "suffix", "detail")
+            }
+            if not all(isinstance(value, str) for value in presentation.values()):
+                raise ValueError("STRING widget completion source text fields must be strings")
+            raw_items = source.get("items")
+            if isinstance(raw_items, dict):
+                resolved = _formula_from_wire(
+                    cast("dict[str, object]", raw_items), "STRING widget completion source items"
+                )
+                completions.append(
+                    TextCompletionSource(
+                        items=cast("body.Formula | body.Lookup", resolved),
+                        **cast("dict[str, str]", presentation),
+                    )
+                )
+                continue
             if not isinstance(raw_items, list):
-                raise ValueError("STRING widget completion items must be an array")
+                raise ValueError(
+                    "STRING widget completion items must be an array, formula or lookup"
+                )
             items: list[TextCompletionItem] = []
             for raw_item in cast("list[object]", raw_items):
                 if not isinstance(raw_item, dict):
@@ -731,12 +754,17 @@ def _widget_descriptor_from_wire(
                         kind=kind_value,
                     )
                 )
-            completions = TextCompletions(items=tuple(items))
+            completions.append(
+                TextCompletionSource(
+                    items=TextCompletions(items=tuple(items)),
+                    **cast("dict[str, str]", presentation),
+                )
+            )
         return StringWidget(
             multiline=cast("bool | None", multiline),
             placeholder=cast("str | body.Formula | None", placeholder),
             dynamic_prompts=cast("bool | None", dynamic_prompts),
-            completions=completions,
+            completions=tuple(completions),
         )
     if kind == "COLOR":
         if strict:

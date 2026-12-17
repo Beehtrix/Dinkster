@@ -2,6 +2,7 @@ from typing import Any, cast
 
 import pytest
 from dinkster_assets.model import AssetRef
+from dinkster_schema import TextCompletionSource
 from dinkster_schema.body import ASSET_REF_CLASS, CallContext, lookup, pack_function
 
 
@@ -477,7 +478,7 @@ def test_text_formula_fallbacks_round_trip_without_changing_execution_identity()
     for widget in (
         NumberWidget(min=Formula("1", fallback="one")),
         NumberWidget(step=2, offset=Formula("1", fallback="one")),
-        StringWidget(completions=Formula("['cat']", fallback="cat")),
+        StringWidget(completions=(TextCompletionSource(Formula("['cat']", fallback="cat")),)),
     ):
         socket = string if isinstance(widget, StringWidget) else TypeExpr.concrete("INT")
         with pytest.raises(ValueError, match="fallback.*text presentation"):
@@ -834,7 +835,7 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
             step=2,
             offset=Lookup(widest, args=("seen",)),
         ),
-        StringWidget(completions=Formula('split(seen, ",")')),
+        StringWidget(completions=(TextCompletionSource(Formula('split(seen, ",")')),)),
     )
     wire = schema_to_wire(loaded)
     widgets = [row.get("widget") for row in cast("list[dict[str, Any]]", wire["body"])]
@@ -847,7 +848,11 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
             "step": 2,
             "offset": {"lookup": f"{__name__}.widest", "args": ["seen"]},
         },
-        {"type": "STRING", "multiline": True, "completions": {"formula": 'split(seen, ",")'}},
+        {
+            "type": "STRING",
+            "multiline": True,
+            "completions": [{"items": {"formula": 'split(seen, ",")'}}],
+        },
     ]
     assert schema_to_wire(schema_from_wire(wire)) == wire
 
@@ -872,7 +877,11 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
     with pytest.raises(ValueError, match="a number, a Formula or a Lookup"):
         NumberWidget(min=cast("Any", "low"))
     with pytest.raises(ValueError, match="where a list of completions is used"):
-        node(prompt=StringWidget(completions=Lookup(widest, args=("folder",))))
+        node(
+            prompt=StringWidget(
+                completions=(TextCompletionSource(Lookup(widest, args=("folder",))),)
+            )
+        )
     with pytest.raises(ValueError, match="height"):
         node(width=NumberWidget(max=Formula("height")))
     with pytest.raises(ValueError, match="no other option source"):

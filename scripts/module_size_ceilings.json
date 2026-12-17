@@ -5,6 +5,7 @@
   "packages/dinkster-engine/src/dinkster_engine/engine.py::Engine._run_region": 550,
   "packages/dinkster-schema/src/dinkster_schema/model.py": 3400,
   "packages/dinkster-schema/src/dinkster_schema/replace.py::validate_replacement_references": 750,
+  "packages/dinkster-schema/src/dinkster_schema/wire.py": 3100,
   "packages/dinkster-server/src/dinkster_server/app.py": 5500,
   "packages/dinkster-server/src/dinkster_server/app.py::create_app": 750,
   "packages/dinkster-server/src/dinkster_server/app.py::handle_submit": 650,
