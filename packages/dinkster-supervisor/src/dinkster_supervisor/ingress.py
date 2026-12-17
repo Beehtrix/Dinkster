@@ -72,14 +72,17 @@ _RECONNECT_STABLE_AFTER = 5.0
 
 class _FrameQueue:
     def __init__(self, max_frames: int, max_bytes: int) -> None:
-        self._items: deque[tuple[bool, str | bytes, int]] = deque()
+        self._items: deque[tuple[bool, str | bytes | int, int]] = deque()
         self._max_frames = max_frames
         self._max_bytes = max_bytes
         self._used_bytes = 0
         self._changed = asyncio.Condition()
 
-    async def put(self, binary: bool, data: str | bytes) -> None:
-        size = len(data) if binary else len(cast("str", data).encode())
+    async def put(self, binary: bool, data: str | bytes | int) -> None:
+        # Close codes share the ordered queue so accepted frames drain first.
+        size = 0 if isinstance(data, int) else len(data.encode() if isinstance(data, str) else data)
+        if size > self._max_bytes:
+            raise ValueError("event frame exceeds queue byte limit")
         async with self._changed:
             await self._changed.wait_for(
                 lambda: (
@@ -91,7 +94,7 @@ class _FrameQueue:
             self._used_bytes += size
             self._changed.notify_all()
 
-    async def get(self) -> tuple[bool, str | bytes]:
+    async def get(self) -> tuple[bool, str | bytes | int]:
         async with self._changed:
             await self._changed.wait_for(self._items.__len__)
             binary, data, size = self._items.popleft()
@@ -487,7 +490,7 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                 url = member.link.base_url.replace("http://", "ws://").replace("https://", "wss://")
                 async with request.app[SESSION_KEY].ws_connect(
                     url + request.rel_url.path_qs,
-                    max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES,
+                    max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES + 1,
                 ) as upstream:
                     connected_at = time.monotonic()
                     async for message in upstream:
@@ -497,10 +500,7 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                                 isinstance(error, aiohttp.WebSocketError)
                                 and error.code == WSCloseCode.MESSAGE_TOO_BIG
                             ):
-                                await downstream.close(
-                                    code=WSCloseCode.MESSAGE_TOO_BIG,
-                                    message=b"upstream websocket frame exceeds limit",
-                                )
+                                await queue.put(False, int(WSCloseCode.MESSAGE_TOO_BIG))
                                 return
                             break
                         if message.type not in {WSMsgType.TEXT, WSMsgType.BINARY}:
@@ -508,11 +508,12 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
                         binary = message.type == WSMsgType.BINARY
                         if name == request.app[PRIMARY_KEY] or _correlated(message.data, binary):
                             await queue.put(binary, message.data)
-                    if upstream.close_code == WSCloseCode.MESSAGE_TOO_BIG:
-                        await downstream.close(
-                            code=WSCloseCode.MESSAGE_TOO_BIG,
-                            message=b"upstream websocket frame exceeds limit",
-                        )
+                    close_code = upstream.close_code
+                    if close_code is not None and close_code in {
+                        WSCloseCode.MESSAGE_TOO_BIG,
+                        WSCloseCode.TRY_AGAIN_LATER,
+                    }:
+                        await queue.put(False, close_code)
                         return
                 if time.monotonic() - connected_at >= _RECONNECT_STABLE_AFTER:
                     delay = _RECONNECT_INITIAL
@@ -524,6 +525,9 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     async def writer() -> None:
         while not downstream.closed:
             binary, data = await queue.get()
+            if isinstance(data, int):
+                await downstream.close(code=data, message=b"upstream event stream refused")
+                return
             if binary:
                 await downstream.send_bytes(cast("bytes", data))
             else:

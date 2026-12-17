@@ -19,6 +19,7 @@ from dinkster_supervisor import (
     LeaseStore,
     LeaseStoreError,
     create_ingress_app,
+    create_supervisor_app,
     parse_station_config,
 )
 from dinkster_supervisor import ingress as ingress_module
@@ -832,23 +833,99 @@ def test_upstream_failure_after_prepare_truncates_downstream(
     run_scenario(scenario())
 
 
-def test_oversized_upstream_ws_frame_loudly_closes_downstream(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fleet", [False, True])
+@pytest.mark.parametrize("binary", [False, True])
+def test_upstream_event_frame_boundaries_and_refusal(
+    tmp_path: Path, fleet: bool, binary: bool
+) -> None:
+    from dinkster_server.events import encode_binary_event
+
     app = web.Application()
+    sizes = (
+        4 * 1024 * 1024 + 137,
+        INGRESS_EVENT_FRAME_LIMIT_BYTES - 1,
+        INGRESS_EVENT_FRAME_LIMIT_BYTES,
+    )
+    acknowledgements = [asyncio.Event() for _ in sizes]
+
+    def payload(size: int) -> str | bytes:
+        if binary:
+            event: dict[str, object] = {
+                "type": "node_event",
+                "event": "preview",
+                "jobRef": "r",
+                "data": {"mime": "image/png"},
+                "_blob": b"",
+            }
+            event["_blob"] = b"x" * (size - len(encode_binary_event(event)))
+            return encode_binary_event(event)
+        event = {"type": "node_finished", "jobRef": "r", "resultOffers": {"out": ""}}
+        empty = json.dumps(event)
+        return empty.replace('"out": ""', '"out": "' + "x" * (size - len(empty.encode())) + '"')
 
     async def events(request: web.Request) -> web.WebSocketResponse:
+        if request.query.get("oversized"):
+            return await oversized(request)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
-        await ws.send_bytes(b"x" * (INGRESS_EVENT_FRAME_LIMIT_BYTES + 1))
+        for size, acknowledged in zip(sizes, acknowledgements, strict=True):
+            frame = payload(size)
+            if isinstance(frame, bytes):
+                await ws.send_bytes(frame)
+            else:
+                await ws.send_str(frame)
+            await acknowledged.wait()
+        # Protected-only pressure must drain accepted frames before refusing.
+        for index in range(96):
+            await ws.send_json({"type": "node_finished", "jobRef": "r", "nodeId": str(index)})
+        await ws.close(code=WSCloseCode.TRY_AGAIN_LATER)
+        return ws
+
+    async def oversized(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        frame = payload(INGRESS_EVENT_FRAME_LIMIT_BYTES + 1)
+        if isinstance(frame, bytes):
+            await ws.send_bytes(frame)
+        else:
+            await ws.send_str(frame)
         await ws.close()
         return ws
 
     app.router.add_get("/api/events", events)
 
     async def scenario() -> None:
-        client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        if fleet:
+            client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        else:
+            server = TestServer(app)
+            await server.start_server()
+            servers = [server]
+            client = TestClient(
+                TestServer(
+                    create_supervisor_app(
+                        EngineLink(state="ready", base_url=str(server.make_url("")))
+                    )
+                )
+            )
+            await client.start_server()
         try:
             ws = await client.ws_connect("/api/events", max_msg_size=0)
-            message = await asyncio.wait_for(ws.receive(), 2)
+            for size, acknowledged in zip(sizes, acknowledgements, strict=True):
+                message = await ws.receive(timeout=10)
+                assert message.type == (WSMsgType.BINARY if binary else WSMsgType.TEXT)
+                assert message.data == payload(size)
+                acknowledged.set()
+            for index in range(96):
+                assert await ws.receive_json(timeout=10) == {
+                    "type": "node_finished",
+                    "jobRef": "r",
+                    "nodeId": str(index),
+                }
+            assert (await ws.receive(timeout=10)).type == WSMsgType.CLOSE
+            assert ws.close_code == WSCloseCode.TRY_AGAIN_LATER
+            ws = await client.ws_connect("/api/events?oversized=1", max_msg_size=0)
+            message = await ws.receive(timeout=10)
             assert message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED}
             assert ws.close_code == WSCloseCode.MESSAGE_TOO_BIG
         finally:

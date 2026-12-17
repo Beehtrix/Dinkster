@@ -18,8 +18,11 @@ PACK_WHEEL_EXPANDED_LIMIT_BYTES = 256 * MEBIBYTE
 PACK_WHEEL_MANIFEST_LIMIT_BYTES = MEBIBYTE
 # Explicit saved-file claims accommodate the admitted image batch size.
 SAVED_ARTIFACT_CLAIM_LIMIT = 4096
-# Keep event WebSocket frame parsing bounded at the engine transport tier.
-ENGINE_EVENT_FRAME_LIMIT_BYTES = 4 * MEBIBYTE
+# Event frames include JSON envelopes and optional encoded preview bytes.
+# This transport ceiling is independent of worker blob/materialization limits.
+# aiohttp's parser ceiling is exclusive, so receive limits use this size + 1.
+ENGINE_EVENT_FRAME_LIMIT_BYTES = 64 * MEBIBYTE
+ENGINE_EVENT_QUEUE_LIMIT_BYTES = 2 * ENGINE_EVENT_FRAME_LIMIT_BYTES
 
 # Recorded image and mask edit limits (format, geometry, and window bounds).
 MEDIA_EDIT_LIMIT = 256

@@ -114,6 +114,7 @@ from dinkster_store.http_policy import (
     install_runtime_network_policy as install_runtime_network_policy,
 )
 from dinkster_store.primitives import read_bytes
+from dinkster_values import ENGINE_EVENT_FRAME_LIMIT_BYTES
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
@@ -759,11 +760,18 @@ async def _proxy_ws(
         headers = {name: value for name, value in headers.items() if name.lower() != "origin"}
         headers["Origin"] = origin
     try:
-        client_ws = await session.ws_connect(url, protocols=protocols, headers=headers)
+        client_ws = await session.ws_connect(
+            url,
+            protocols=protocols,
+            headers=headers,
+            max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES + 1,
+        )
     except aiohttp.ClientError as exc:
         raise web.HTTPBadGateway(text="engine websocket unavailable") from exc
     server_ws = web.WebSocketResponse(
-        heartbeat=30, protocols=(client_ws.protocol,) if client_ws.protocol else ()
+        heartbeat=30,
+        protocols=(client_ws.protocol,) if client_ws.protocol else (),
+        max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES + 1,
     )
 
     async def pump(
@@ -777,6 +785,13 @@ async def _proxy_ws(
                 await sink.send_bytes(message.data)
             elif message.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.ERROR):
                 break
+        code = source.close_code or 1000
+        error = source.exception()
+        if isinstance(error, aiohttp.WebSocketError):
+            code = error.code
+        if code == 1006:
+            code = 1001  # Abnormal closure is transport-only, never a wire close code.
+        await sink.close(code=code)
 
     sockets = request.app[WEBSOCKETS_KEY]
     sockets.add(server_ws)

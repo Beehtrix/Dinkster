@@ -892,7 +892,7 @@ database flag.
 ### 9.2 One durable typed event stream
 
 Current `InvocationEvent`/`node_event` is explicitly droppable chatter, and
-per-job replay is in-memory and soft-bounded
+per-job replay is in-memory, bounded and gap-detecting
 (`packages/dinkster-protocol/src/dinkster_protocol/__init__.py:100-115`;
 `packages/dinkster-server/src/dinkster_server/events.py:25-37,107-120`;
 `packages/dinkster-server/src/dinkster_server/app.py:582-621`). Correctness-critical

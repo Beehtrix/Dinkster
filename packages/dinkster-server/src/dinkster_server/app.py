@@ -338,6 +338,7 @@ from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
+    ENGINE_EVENT_QUEUE_LIMIT_BYTES,
     MEBIBYTE,
     VIDEO_TYPE,
     DetachedPayload,
@@ -373,6 +374,7 @@ from .events import (
     ProgressThrottle,
     encode_binary_event,
     engine_event_to_wire,
+    event_wire_size,
 )
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
@@ -1143,11 +1145,12 @@ class WorkerInfo:
 
 
 class _JobReplay:
-    """One jobRef's soft-bounded, gap-detecting event replay buffer."""
+    """One jobRef's bounded, gap-detecting event replay buffer."""
 
     def __init__(self, limit: int = JOB_EVENT_BUFFER) -> None:
         self._limit = limit
-        self._events: deque[tuple[dict[str, object], bool]] = deque()
+        self._events: deque[tuple[dict[str, object], bool, int]] = deque()
+        self._used_bytes = 0
         self.floor = 0
 
     def append(self, event: Mapping[str, object], *, droppable: bool) -> None:
@@ -1157,31 +1160,41 @@ class _JobReplay:
         if BINARY_BLOB_KEY in wire:
             del wire[BINARY_BLOB_KEY]
             wire["blobOmitted"] = True
-        if len(self._events) >= self._limit:
+        size = event_wire_size(wire)
+        if size > ENGINE_EVENT_FRAME_LIMIT_BYTES:
+            self.floor = max(self.floor, seq)
+            return
+        while (
+            len(self._events) >= self._limit
+            or self._used_bytes + size > ENGINE_EVENT_QUEUE_LIMIT_BYTES
+        ):
             # Evict the oldest queued droppable, not the incoming event: a
             # replaying client needs the newest state (the final progress
             # update has no later superseder), and evicting the oldest keeps
             # the floor as low as possible.
-            for index, (queued, queued_droppable) in enumerate(self._events):
+            for index, (queued, queued_droppable, queued_size) in enumerate(self._events):
                 if queued_droppable:
                     queued_seq = queued["seq"]
                     assert isinstance(queued_seq, int)
                     self.floor = max(self.floor, queued_seq)
                     del self._events[index]
+                    self._used_bytes -= queued_size
                     break
             else:
                 if droppable:
                     self.floor = max(self.floor, seq)
                     return
-                # With only job_state entries, exceed the soft bound rather
-                # than lose an authoritative transition.
-        self._events.append((wire, droppable))
+                oldest, _, oldest_size = self._events.popleft()
+                self.floor = max(self.floor, cast("int", oldest["seq"]))
+                self._used_bytes -= oldest_size
+        self._events.append((wire, droppable, size))
+        self._used_bytes += size
 
     def after(self, seq: int) -> list[dict[str, object]] | None:
         if seq < self.floor:
             return None
         result: list[dict[str, object]] = []
-        for event, _ in self._events:
+        for event, _, _ in self._events:
             event_seq = event["seq"]
             assert isinstance(event_seq, int)
             if event_seq > seq:
@@ -4180,7 +4193,7 @@ async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebS
     client_id = query.client_id  # absent -> observe all clients
     ws = web.WebSocketResponse(
         heartbeat=30,
-        max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES,
+        max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES + 1,
     )
     await ws.prepare(request)
 
@@ -4211,7 +4224,10 @@ async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebS
             except TimeoutError:
                 continue
             if event is None:
-                break
+                await ws.close(
+                    code=sub.close_code, message=b"event stream closed; recover job state"
+                )
+                return
             principal = principal_for(request)
             if not principal.allows("jobs:read"):
                 await ws.close(

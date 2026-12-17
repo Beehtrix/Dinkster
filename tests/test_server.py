@@ -2818,6 +2818,93 @@ def test_cancel_by_ref_matches_keyed_cancel() -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("buffer,byte_limit", [(4, 1024 * 1024), (1000, 4096)])
+def test_completed_results_survive_chatter_and_overflow_requires_recovery(
+    tmp_path: Path, buffer: int, byte_limit: int
+) -> None:
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_server import ServerLibrary
+    from dinkster_server.events import EventHub
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
+        )
+        client = TestClient(TestServer(create_app(make_engine, SCHEMAS, library=library)))
+        await client.start_server()
+        state = client.app[STATE_KEY]
+        try:
+            accepted = await (
+                await client.post("/api/jobs", json=submit_body(echo_graph(), ["s"]))
+            ).json()
+            job = state.queue.get("c1", "j1")
+            assert job is not None
+            await wait_for_state(job, "completed")
+            state.hub = EventHub(buffer=buffer, byte_limit=byte_limit)
+            sub = state.hub.subscribe("c1")
+            run_ref = accepted["jobRef"]
+            for kind in ("node_finished", "node_cached"):
+                state.on_engine_event(EngineEvent(kind, run_ref, "s"))
+            for index in range(64):
+                state.on_engine_event(
+                    EngineEvent(
+                        "node_event",
+                        run_ref,
+                        "s",
+                        {"name": "test.chatter", "data": {"text": "x" * 1024, "index": index}},
+                    )
+                )
+            assert not sub.closed
+            state.hub.unsubscribe(sub)
+            received = []
+            while (event := await sub.get()) is not None:
+                received.append(event)
+            results = [
+                event for event in received if event["type"] in {"node_finished", "node_cached"}
+            ]
+            assert [event["type"] for event in results] == ["node_finished", "node_cached"]
+            assert all(event["resultOffers"] == job.result_offers["s"] for event in results)
+
+            state.hub = (
+                EventHub(buffer=2)
+                if buffer == 4
+                else EventHub(
+                    buffer=1000,
+                    byte_limit=2 * max(len(json.dumps(event).encode()) for event in results) + 32,
+                )
+            )
+            ws = await client.ws_connect("/api/events?clientId=c1")
+            for _ in range(3):
+                state.on_engine_event(EngineEvent("node_finished", run_ref, "s"))
+            for _ in range(2):
+                message = await ws.receive(timeout=5)
+                assert message.type == aiohttp.WSMsgType.TEXT
+                assert json.loads(message.data)["resultOffers"] == job.result_offers["s"]
+            assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
+            assert ws.close_code == 1013
+
+            # Protected-only floods cannot grow replay forever; old cursors
+            # must demand a state refresh while recent results still replay.
+            for _ in range(600):
+                state.on_engine_event(EngineEvent("node_finished", run_ref, "s"))
+            response = await client.get(f"/api/jobs/by-ref/{run_ref}/events?after=0")
+            assert response.status == 410
+            response = await client.get(
+                f"/api/jobs/by-ref/{run_ref}/events?after={job.latest_seq - 2}"
+            )
+            assert response.status == 200
+            replay = (await response.json())["events"]
+            assert len(replay) == 2
+            assert all(event["resultOffers"] == job.result_offers["s"] for event in replay)
+            status = await (await client.get(f"/api/jobs/by-ref/{run_ref}")).json()
+            assert status["state"] == "completed"
+            assert status["resultOffers"] == job.result_offers
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> None:
     # Feeds synthetic progress node_events straight into the engine-event
     # listener: the throttle must collapse the flood before the replay
