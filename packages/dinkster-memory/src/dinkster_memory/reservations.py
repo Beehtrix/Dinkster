@@ -13,7 +13,13 @@ of this; planning happens in worker wrappers and pack-declared policies.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    ExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, overload, runtime_checkable
@@ -129,6 +135,18 @@ fails the invocation honestly instead of silently reserving zero.
 
 
 planning_holds: ContextVar[ExitStack | None] = ContextVar("planning_holds", default=None)
+
+
+def hold_for_invocation[T](hold: AbstractContextManager[T]) -> T:
+    """Protect storage from planning through admission and execution.
+
+    Credit only the bytes the entered hold protects from all eviction paths.
+    The worker releases it even if planning fails or admission is denied.
+    """
+    holds = planning_holds.get()
+    if holds is None:
+        raise RuntimeError("invocation holds require active reservation planning")
+    return holds.enter_context(hold)
 
 
 def plan_for_invocation(

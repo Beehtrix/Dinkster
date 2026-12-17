@@ -108,7 +108,7 @@ from dinkster_memory import (
     ReservationRequest,
     Shedder,
 )
-from dinkster_memory.reservations import granted_bytes
+from dinkster_memory.reservations import granted_bytes, hold_for_invocation
 from dinkster_memory.resident import default_pool, obtain_resident
 from dinkster_protocol import (
     EXTENSION_CAPABILITIES,
@@ -1244,6 +1244,7 @@ __all__ = [
     "ReservationPlanner",
     "ReservationRequest",
     "granted_bytes",
+    "hold_for_invocation",
     "Shedder",
     # -- assets (dinkster-assets)
     "AssetEntry",
