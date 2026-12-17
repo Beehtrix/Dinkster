@@ -11,10 +11,8 @@ runtime form its process needs (torch tensor in the worker, numpy array in
 the engine) over the SAME bytes; fingerprints hash the raw data, so cache
 identity never depends on which form a process holds (hazard H4).
 
-numpy is a call-time requirement, not a package dependency: dinkster-values
-stays dependency-free, and every interpreter that actually moves image
-arrays (the engine venv, the ComfyUI venv) already ships it. Importing
-this module without numpy installed is fine; calling into it is not.
+Image operations use numpy and raw pixel fingerprints use blake3 at call
+time. Importing dinkster-values requires neither package.
 
 Array layout contract: channels last, float values in [0, 1] -
 ``[H, W]``, ``[H, W, C]`` or batched ``[B, H, W, C]`` with C in {1, 2, 3, 4}.
@@ -999,12 +997,16 @@ def image_array_fingerprint(type_id: str) -> Callable[[object], str]:
 
 
 def _array_fingerprint(type_id: str, array: Any) -> str:
+    from blake3 import blake3
+
+    pixels = memoryview(array).cast("B") if array.size else b""
     return stable_hash(
         [
+            b"pixels:blake3",
             type_id.encode("utf-8"),
             str(array.dtype).encode("utf-8"),
             repr(array.shape).encode("utf-8"),
-            memoryview(array).cast("B") if array.size else b"",
+            blake3(pixels).digest(),
         ]
     )
 
