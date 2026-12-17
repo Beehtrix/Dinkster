@@ -106,6 +106,7 @@ from dinkster_image_document.compositor import register_compositor_type
 from dinkster_inference_wire import register_inference_types
 from dinkster_memory import (
     FullReleaseResult,
+    GovernorReservationService,
     MemoryGovernor,
     ModelTenantHandle,
     ModelTenantRegistry,
@@ -1404,6 +1405,7 @@ class Composition:
     )
     """Canonical pack-set provenance. It never participates in native numerical identity."""
     _isolated: list[Any] = field(default_factory=list)
+    _in_process: list[InProcessWorker] = field(default_factory=list)
     _tenant_registries: list[Any] = field(default_factory=list)
     choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
     """Combo choice lists across the composed surface (choice-list id ->
@@ -1486,9 +1488,10 @@ class Composition:
 
     async def _close(self) -> None:
         registries = tuple(self._tenant_registries)
-        workers = tuple(self._isolated)
+        workers = (*self._isolated, *self._in_process)
         self._tenant_registries.clear()
         self._isolated.clear()
+        self._in_process.clear()
         # Pending cache writes read values that still live in the workers.
         await self.flush_caches()
         lazy_results = await asyncio.gather(
@@ -2335,7 +2338,11 @@ class ServingComposer:
         self._headroom_mirror = (
             HeadroomMirror(governor, base_bytes=headroom_base) if governor is not None else None
         )
-        self._reservations = reservations
+        self._reservations = (
+            GovernorReservationService(governor)
+            if governor is not None and reservations is None
+            else reservations
+        )
         self._telemetry = telemetry
         self._engine_instance_id = uuid.uuid4().hex
         self._native_policy = native_policy
@@ -5955,19 +5962,6 @@ class ServingComposer:
                     f"in-process pack {manifest.name!r} may contribute nodes only; "
                     "sampler, extension, and model-registry contributions are refused"
                 )
-            needs_residency = (
-                manifest.reservations_entry is not None or manifest.consumers_entry is not None
-            )
-            if needs_residency and self._tenant_registry is None:
-                raise CompositionError(
-                    f"in-process pack {manifest.name!r} declares residency needs, but "
-                    "the engine provides no model tenant registry"
-                )
-            if needs_residency and not spec.runtime_pins:
-                raise CompositionError(
-                    f"in-process pack {manifest.name!r} has no exact torch/comfy-aimdo "
-                    "snapshot baseline"
-                )
             if spec.runtime_pins:
                 if set(spec.runtime_pins) != {"torch", "comfy-aimdo"}:
                     raise CompositionError(
@@ -6089,6 +6083,8 @@ class ServingComposer:
                     raise CompositionError(f"{manifest.name}: declarations changed; rerun doctor")
                 composition._registry.replace_from(current_registry)
                 loaded_worker.bind_registry(composition._registry)
+                if self._governor is not None:
+                    loaded_worker.bind_memory(self._governor, manifest.execution_id)
                 return loaded_worker
 
             async def close_in_process() -> None:
@@ -6328,6 +6324,9 @@ class ServingComposer:
         composition._registry.replace_from(staged_registry)
         if spec.in_process and not isinstance(worker, LazyWorker):
             cast("InProcessWorker", worker).bind_registry(composition._registry)
+            if self._governor is not None:
+                worker.bind_memory(self._governor, manifest.execution_id)
+                composition._in_process.append(worker)
         self._seen_names[canonical] = manifest.execution_id
         for claim in manifest.namespaces:
             self._claim_owners.setdefault(claim, manifest.execution_id)
@@ -8010,9 +8009,9 @@ class ServingComposer:
                 await record.tenant_registrations.close()
                 if record.tenant_registrations in composition._tenant_registries:
                     composition._tenant_registries.remove(record.tenant_registrations)
-            if record.spec.in_process:
-                pass
-            elif group_name is None:
+            if group_name is None:
+                if old_worker in composition._in_process:
+                    composition._in_process.remove(old_worker)
                 if old_worker in composition._isolated:
                     composition._isolated.remove(old_worker)
                 await cast("Any", old_worker).close()

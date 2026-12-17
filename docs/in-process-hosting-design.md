@@ -6,8 +6,8 @@ A first-class in-process hosting path for model-related packs that
 must share the dinkster-serve process, generalizing InProcessWorker
 (packages/dinkster-workers/src/dinkster_workers/in_process.py) beyond the
 builtin dev node set, with memory governance participation. Trusted
-first-party packs without model residency needs use the same path without
-introducing a torch dependency.
+first-party packs can declare memory consumers and reservation planners
+without introducing a torch dependency.
 Isolation stays the default: removing the policy returns a
 pack to its per-pack or grouped isolated placement.
 
@@ -82,8 +82,6 @@ pack to its per-pack or grouped isolated placement.
     environment -> refuse the spec at composition (the pack is NOT
     silently demoted to isolated; placement is policy, and policy that
     cannot be honored is an error).
-  - engine tenant-registry provider absent -> refuse any in-process
-    pack that declares model residency needs.
   - manifest declares sampler/extension/model-registry
     contributions -> refuse (constraint 3).
 - Declared assets: in-process packs install and resolve through the
@@ -160,8 +158,11 @@ Contract clauses, binding on the fake-registry tests and engine implementation:
   review in v1, with the doctor refusing declared aimdo dependencies
   in in-process packs.
 
-Torch-free in-process packs without residency needs use the hosting path
-without an engine tenant registry.
+An in-process pack's memory consumers register directly with the host
+governor. Overlapping pack generations share one charge per pool. The
+worker holds the planner's reservation while executing the node. Neither
+entry implies model tenancy. Calling `model_tenant_registry()` without a
+provider raises `TenantRegistryUnavailable`.
 
 ## Engine registry
 
@@ -366,8 +367,7 @@ pager's next placement decision.
   invocation results byte-identical isolated vs in-process.
 - Refusals: non-torch serve env; sampler/extension contribution;
   venv-group + in-process contradiction; doctor exact-pin refusal
-  (and its non-overridability); runtime pin drift; reload refusal;
-  registry-absent with declared residency needs.
+  (and its non-overridability); runtime pin drift; reload refusal.
 - Tenant lifecycle: register on add, unregister on remove, refused
   registration blocks the pack (fake registry).
 - Amendment contracts on the fake registry: duplicate (pack,

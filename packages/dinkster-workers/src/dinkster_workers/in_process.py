@@ -26,6 +26,8 @@ from dinkster_assets.privacy import check_secret_data, protect_secret_outputs
 from dinkster_memory import (
     BudgetExceeded,
     FullReleaseConsumer,
+    MemoryGovernor,
+    ReservationPlanner,
     ReservationService,
     ReservationTimeout,
     Shedder,
@@ -139,7 +141,7 @@ from .media import (
 )
 from .preview_artifacts import capture_saved_file_previews
 from .produced_assets import ProducedAssetAuthority, image_document_values
-from .reservations import ReservationPlanError, image_storage_reservations
+from .reservations import ReservationPlanError, invocation_reservations
 from .run_control import PreparedRunContext
 from .saved_artifacts import SavedArtifactAuthority
 
@@ -265,10 +267,13 @@ class InProcessWorker:
         registered_types: tuple[str, ...] = (),
         saved_preview_vault: AssetVault | None = None,
         reservations: ReservationService | None = None,
+        planner: ReservationPlanner | None = None,
         schemas: Mapping[str, NodeSchema] | None = None,
     ) -> None:
         self._node_types = dict(node_types)
         self._reservations = reservations
+        self._planner = planner
+        self._governor: MemoryGovernor | None = None
         self._saved_preview_vault = saved_preview_vault
         self._registry = registry
         self.registered_types = registered_types
@@ -404,8 +409,16 @@ class InProcessWorker:
         install_stream_capture()
         return None
 
+    def bind_memory(self, governor: MemoryGovernor, pack: str) -> None:
+        self._governor = governor
+        for name, consumer in self._memory_consumers.items():
+            governor.register_shedder(consumer, priority=10, name=f"{pack}:{name}")
+
     async def close(self) -> None:
-        return None
+        if self._governor is not None:
+            for consumer in self._memory_consumers.values():
+                self._governor.unregister_shedder(consumer)
+            self._governor = None
 
     async def full_release(self) -> tuple[dict[str, object], ...]:
         """Run every declared in-process consumer's explicit release operation."""
@@ -555,7 +568,8 @@ class InProcessWorker:
 
                     control = PreparedRunContext(invocation.run_control, prepare_values)
                     invocation = replace(invocation, run_control=control)
-                async with image_storage_reservations(self._reservations):
+                planned = self._planner(invocation) if self._planner is not None else ()
+                async with invocation_reservations(self._reservations, planned):
                     result = await self._invoke_in_context(invocation, on_event)
                 if private_output_active() and result.error is not None:
                     return InvocationResult(

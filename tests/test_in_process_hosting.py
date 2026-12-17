@@ -7,11 +7,14 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_engine import ExecutionError
 from dinkster_graph import Graph, GraphNode
+from dinkster_memory import MemoryGovernor
 from dinkster_server import PackInfo, create_app
 from dinkster_workers import ManifestError
 
 from dinkster.compose import (
+    CompositionError,
     PackSpec,
     ServingComposer,
     compose_serving,
@@ -62,6 +65,64 @@ def _composer(**kwargs: object) -> ServingComposer:
         runtime_versions=lambda: PINS,
         **kwargs,  # type: ignore[arg-type]
     )
+
+
+def test_in_process_memory_without_torch(tmp_path: Path) -> None:
+    manifest = tmp_path / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname = "native-test"\npublisher = "dinkster"\nnamespaces = ["native"]\n'
+        '[pack.entry]\nnodes = "native_test:NODES"\nconsumers = "native_test:pools"\n'
+        'reservations = "native_test:plan"\n'
+    )
+    (tmp_path / "native_test.py").write_text(
+        "from dinkster_memory import ReservationRequest\n"
+        "from dinkster_schema import Node, NodeSchema, Output, TypeExpr\n"
+        "class Pool:\n"
+        "    held = 30\n"
+        "    def footprint(self, device): return self.held if device == 'ram' else 0\n"
+        "    async def shed(self, pressure): return 0\n"
+        "pool = Pool()\n"
+        "def pools(): return {'native-pools': pool, 'alias': pool}\n"
+        "def plan(invocation): return (ReservationRequest('ram', 70),)\n"
+        "class Load(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('native.load',\n"
+        "            body=(Output('value', TypeExpr.concrete('INT')),))\n"
+        "    @classmethod\n"
+        "    def execute(cls):\n"
+        "        pool.held += 10\n"
+        "        return cls.outputs(value=pool.held)\n"
+        "NODES = [Load]\n"
+    )
+
+    async def scenario() -> None:
+        governor = MemoryGovernor({"ram": 99})
+        composer = ServingComposer(governor=governor, torch_capable=lambda: False)
+        try:
+            with pytest.raises(CompositionError, match="torch-capable"):
+                await composer.add_pack(PackSpec(manifest, in_process=True, runtime_pins=PINS))
+            await composer.add_pack(PackSpec(manifest, in_process=True))
+            assert governor.footprint("ram") == 30
+            engine = composer.composition.make_engine(lambda _event: None)
+            graph = Graph({"n": GraphNode("native.load")})
+            with pytest.raises(ExecutionError, match="reserve|budget"):
+                await engine.run(graph, ["n"])
+            assert governor.footprint("ram") == 30
+            governor.set_budget("ram", 100)
+            result = await engine.run(graph, ["n"])
+            assert result.outputs["n"]["value"].resolve() == 40
+            assert governor.available("ram") == 60
+            staged = composer.spawn_empty()
+            await staged.add_pack(PackSpec(manifest, in_process=True))
+            assert governor.footprint("ram") == 40
+            await composer.adopt(staged).close()
+            assert governor.footprint("ram") == 40
+        finally:
+            await composer.close()
+        assert governor.footprint("ram") == 0
+
+    run_scenario(scenario())
 
 
 def test_in_process_placement_is_byte_identical_for_schema_provenance_and_invocation(

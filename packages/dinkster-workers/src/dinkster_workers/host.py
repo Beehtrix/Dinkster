@@ -518,6 +518,7 @@ def load_pack(
                 manifest.arm_nodes_entry,
                 manifest.choices_entry,
                 manifest.consumers_entry,
+                manifest.reservations_entry,
             )
             if entry is not None
         )
@@ -600,11 +601,16 @@ def load_pack(
         # served per fetch by the in-process worker itself.
         choices = load_choices(manifest, resolve=resolve_pack_entry)
         consumers = load_consumers(manifest, resolve=resolve_pack_entry)
+        # Boundary workers acquire their lease in serve_connection instead.
+        planner = (
+            load_planner(manifest, resolve=resolve_pack_entry) if reservations is not None else None
+        )
         worker = InProcessWorker(
             build_node_types(node_classes),
             registry,
             pack_context=worker_context,
             reservations=reservations,
+            planner=planner,
             saved_preview_vault=saved_preview_vault,
             attention_capabilities=attention_capabilities,
             attention_route_token=attention_route_token,
@@ -670,6 +676,7 @@ def load_pack(
                     registry,
                     pack_context=worker_context,
                     reservations=reservations,
+                    planner=planner,
                     saved_preview_vault=saved_preview_vault,
                     attention_capabilities=attention_capabilities,
                     attention_route_token=attention_route_token,
@@ -679,10 +686,12 @@ def load_pack(
     return worker, registry, node_classes, arm_workers
 
 
-def load_planner(manifest: PackManifest) -> ReservationPlanner | None:
+def load_planner(
+    manifest: PackManifest, *, resolve: Callable[[str], object] = resolve_entry
+) -> ReservationPlanner | None:
     if manifest.reservations_entry is None:
         return None
-    planner = resolve_entry(manifest.reservations_entry)
+    planner = resolve(manifest.reservations_entry)
     if not callable(planner):
         raise ManifestError(f"entry '{manifest.reservations_entry}' is not callable")
     return cast("ReservationPlanner", planner)

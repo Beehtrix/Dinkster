@@ -239,13 +239,14 @@ class FootprintDevices(Protocol):
     def footprint_devices(self) -> Iterable[str]: ...
 
 
-@dataclass(frozen=True)
+@dataclass
 class _RegisteredShedder:
     order: int
     priority: int
     name: str
     shedder: Shedder
     results: bool
+    owners: int = 1
 
 
 class MemoryGovernor:
@@ -301,7 +302,14 @@ class MemoryGovernor:
         Ties shed in registration order. ``results`` marks a cache of run
         results, the only kind of consumer the RAM headroom rule sheds before
         available RAM falls under the active threshold.
+
+        Multiple packs or overlapping generations can own the same local
+        pool. Charge it once until the last owner unregisters.
         """
+        for registered in self._shedders:
+            if registered.shedder is shedder:
+                registered.owners += 1
+                return
         self._shedders.append(
             _RegisteredShedder(
                 order=next(self._order),
@@ -318,7 +326,12 @@ class MemoryGovernor:
         proxies). Matches by object identity, and unknown shedders are
         ignored - unregistration runs from cleanup paths that must not
         raise over already-dead state."""
-        self._shedders = [r for r in self._shedders if r.shedder is not shedder]
+        for registered in self._shedders:
+            if registered.shedder is shedder:
+                registered.owners -= 1
+                if not registered.owners:
+                    self._shedders = [r for r in self._shedders if r is not registered]
+                return
 
     def subscribe_reserved(self, callback: Callable[[str, int], None]) -> None:
         """Observe committed reserved-total changes outside the governor lock."""
