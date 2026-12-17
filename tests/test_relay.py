@@ -21,6 +21,7 @@ from dinkster_memory import (
     GovernorReservationService,
     MemoryGovernor,
     PressureSignal,
+    Shedder,
 )
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import Node, NodeSchema, Output, TypeExpr
@@ -55,9 +56,10 @@ def core_registry() -> TypeRegistry:
 
 @asynccontextmanager
 async def hosted_pool(
-    pool: ResidentPool,
+    pool: Shedder,
     guard: ReleaseGuard,
     *,
+    governor: MemoryGovernor | None = None,
     node_types: Mapping[str, type[Node]] | None = None,
     process_resource_tasks: set[asyncio.Task[None]] | None = None,
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
@@ -94,6 +96,7 @@ async def hosted_pool(
         pack="pool",
         codec=ValueCodec(parent_registry),
         release_guard=guard,
+        governor=governor,
     )
     try:
         await session.begin(reader, writer, timeout=2)
@@ -107,6 +110,30 @@ async def hosted_pool(
         finally:
             server.close()
             await server.wait_closed()
+
+
+def test_worker_scratch_pool_returns_only_measured_bytes_before_admission() -> None:
+    class Scratch:
+        held = 800
+
+        def footprint(self, device: str) -> int:
+            return self.held if device == VRAM0 else 0
+
+        async def shed(self, pressure: PressureSignal) -> int:
+            # Some discarded pages stay in the allocator's spare pool.
+            self.held -= min(pressure.bytes_needed, 150)
+            return pressure.bytes_needed
+
+    async def scenario() -> None:
+        governor = MemoryGovernor({VRAM0: 1000})
+        async with hosted_pool(Scratch(), ReleaseGuard(ResourcePins(), ()), governor=governor):
+            assert await eventually(lambda: governor.footprint(VRAM0) == 800)
+            assert await governor.shed(VRAM0, 200) == 150
+            assert governor.footprint(VRAM0) == 650
+            async with governor.reserve(VRAM0, 450, timeout=2):
+                assert governor.available(VRAM0) == 0
+
+    run_scenario(scenario())
 
 
 def write_manifest(tmp_path: Path) -> Path:

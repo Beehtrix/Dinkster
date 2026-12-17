@@ -708,7 +708,9 @@ def load_consumers(
 ) -> dict[str, Shedder]:
     """The pack's governed memory consumers, keyed by name. Names travel in
     the hello handshake and become the governor-facing identities of the
-    parent's relay proxies."""
+    parent's relay proxies. A plain Shedder may trim only private storage
+    without invalidating values. Consumers that unload or drop referenced
+    objects must implement ReleasableConsumer for the parent's pin gate."""
     if manifest.consumers_entry is None:
         return {}
     factory = resolve(manifest.consumers_entry)
@@ -2505,7 +2507,7 @@ async def serve_connection(
             await send(reply)
 
     async def run_release_query(header: dict[str, Any]) -> None:
-        """Propose unload or release candidates for the parent's gate.
+        """Trim worker-local pools or propose referenced items for the parent's gate.
 
         Residents named by results still in flight to the parent are
         excluded here AND at commit: the parent cannot pin a stub it has
@@ -2522,6 +2524,24 @@ async def serve_connection(
         )
         candidates: Sequence[ReleaseCandidate] = ()
         consumer = consumers.get(name)
+        if (
+            consumer is not None
+            and not isinstance(consumer, (ReleasableConsumer, DetailedConsumer))
+            and items_raw is None
+        ):
+            # Plain shedders own only private allocations. Pages parked as
+            # reusable spares are still held, even if the backend unmapped them.
+            freed = 0
+            try:
+                needed = int(header.get("bytesNeeded", 0))
+                before = consumer.footprint(device)
+                if before > 0 and needed > 0:
+                    reported = await consumer.shed(PressureSignal(device, needed))
+                    freed = max(0, min(reported, before - consumer.footprint(device)))
+            except Exception:  # noqa: BLE001 - a failed trim proves no release
+                log.warning("worker pool %s could not shed memory", name, exc_info=True)
+            await send_release_result(request_id, freed, [])
+            return
         if isinstance(consumer, ReleasableConsumer) and (
             items is None or isinstance(consumer, DetailedConsumer)
         ):
@@ -2621,6 +2641,9 @@ async def serve_connection(
             released = [
                 resource_by_item[item_id] for item_id in outcome if item_id in resource_by_item
             ]
+        await send_release_result(request_id, freed, released)
+
+    async def send_release_result(request_id: str, freed: int, released: list[str]) -> None:
         with contextlib.suppress(Exception):
             await send(
                 {

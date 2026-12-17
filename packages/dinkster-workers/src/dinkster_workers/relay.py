@@ -13,8 +13,8 @@ parent's governor as ordinary Shedders:
   reply. Residency is a snapshot; live use is queried from the parent's
   current pin registry using the consumer's explicit reference identity.
   Unsupported use remains absent, not a cached false.
-- **shed() is the live surface.** Both device unloading and terminal RAM
-  release require the parent's ReleaseGuard. The child proposes candidates;
+- **shed() is the live surface.** Plain worker-private pools return measured
+  release directly. For referenced resources the child proposes candidates;
   the parent refuses live-run pins and blocks new pins during the commit.
   The child rechecks use-clock tokens and in-flight result holds before
   freeing memory. Terminal release also invalidates parent caches and keeps
@@ -312,6 +312,8 @@ class MemoryRelay:
         reply = await self._round_trip(query)
         if reply is None:
             return 0
+        if reply.get("type") == "memoryReleaseResult":
+            return int(reply["freedBytes"])
         # The gate, per candidate: invalidate every parent cache that could
         # hand out a stub, then atomically condemn - which fails if a live
         # run has the resource pinned, and once taken makes every later
