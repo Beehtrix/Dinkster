@@ -77,7 +77,13 @@ from dinkster_assets import (
 )
 from dinkster_assets.declared import ROOT_ENV, VAULT_ENV
 from dinkster_caches import DEFAULT_VALUE_STORE_BYTES, BudgetedDiskCAS
-from dinkster_memory import Shedder, parse_size
+from dinkster_memory import (
+    InvocationView,
+    ReservationPlanner,
+    ReservationRequest,
+    Shedder,
+    parse_size,
+)
 from dinkster_protocol import (
     AdmissionInvocation,
     AdmissionResult,
@@ -356,7 +362,7 @@ async def run_service(
         assets_list: list[DeclaredAsset] = []
         ext_list: list[Any] = []
         reg_types: list[str] = []
-        planner = None
+        planners: dict[str, ReservationPlanner] = {}
         source_staging = None
         for m in manifests:
             add_pack_root_to_import_path(m, sys.path)
@@ -365,12 +371,18 @@ async def run_service(
             registries.append(reg)
             reg_types.extend(w.registered_types)
             with use_declared_asset_pack(m.name):
-                if planner is None:
-                    planner = load_planner(m)
+                pack_planner = load_planner(m)
+                if pack_planner is not None:
+                    planners[m.name] = pack_planner
                 if source_staging is None:
                     source_staging = load_source_staging(m)
                 for k, v in w.memory_consumers.items():
-                    merged_consumers[f"{m.name}:{k}" if k in merged_consumers else k] = v
+                    if any(v is existing for existing in merged_consumers.values()):
+                        continue
+                    name = f"{m.name}:{k}" if k in merged_consumers else k
+                    if name in merged_consumers:
+                        raise ServiceError(f"duplicate grouped memory consumer {name!r}")
+                    merged_consumers[name] = v
                 ch = load_choices(m)
                 static_choices.update(ch.static)
                 lazy_choices.update(ch.lazy)
@@ -390,6 +402,16 @@ async def run_service(
             generation_list.extend(m.generation_providers)
             ns_list.extend((*m.namespaces, *m.type_namespaces))
             assets_list.extend(m.assets)
+
+        def plan_group(invocation: InvocationView) -> Sequence[ReservationRequest]:
+            owner = node_owners[invocation.node_type]
+            plan = planners.get(owner)
+            if plan is None:
+                return ()
+            with use_declared_asset_pack(owner):
+                return plan(invocation)
+
+        planner = plan_group
         for reg in registries:
             for peer in registries:
                 if peer is not reg:

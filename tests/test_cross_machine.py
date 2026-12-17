@@ -37,6 +37,7 @@ from dinkster_server.asset_stream import open_verified_sized
 from dinkster_values import (
     CORE_INT,
     CORE_STRING,
+    ResourcePins,
     TypeRegistry,
     register_core_types,
 )
@@ -45,6 +46,7 @@ from dinkster_workers import (
     InProcessWorker,
     LeaseCapabilities,
     LeaseRequirements,
+    ReleaseGuard,
     RemoteWorker,
     StaticEndpointProvider,
     StaticWorkerEntry,
@@ -434,12 +436,16 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
     (pack_a / "dinkster-pack.toml").write_text(
         '[pack]\nname = "t5pack-a"\npublisher = "dinkster"\n'
         'namespaces = ["t5a"]\ntype-namespaces = ["t5a"]\n\n[pack.entry]\n'
-        'nodes = "t5a_mod:NODES"\ntypes = "t5a_mod:register_types"\n',
+        'nodes = "t5a_mod:NODES"\ntypes = "t5a_mod:register_types"\n'
+        'reservations = "t5a_mod:plan"\nconsumers = "memorypack_nodes:memory_consumers"\n',
         encoding="utf-8",
     )
     (pack_a / "t5a_mod.py").write_text(
         "from dinkster_schema import Node, NodeSchema, Output, TypeExpr\n"
         "from dinkster_values import TypeRegistry\n\n"
+        "def plan(invocation):\n"
+        "    assert invocation.node_type == 't5a.produce'\n"
+        "    return ()\n\n"
         "def register_types(reg: TypeRegistry) -> None:\n"
         "    reg.register(\n"
         "        't5a.IMAGE',\n"
@@ -462,12 +468,17 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
     )
     (pack_b / "dinkster-pack.toml").write_text(
         '[pack]\nname = "t5pack-b"\npublisher = "dinkster"\n'
-        'namespaces = ["t5b"]\n\n[pack.entry]\nnodes = "t5b_mod:NODES"\n',
+        'namespaces = ["t5b"]\n\n[pack.entry]\nnodes = "t5b_mod:NODES"\n'
+        'reservations = "t5b_mod:plan"\nconsumers = "memorypack_nodes:memory_consumers"\n',
         encoding="utf-8",
     )
     (pack_b / "t5b_mod.py").write_text(
         "from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr\n"
         "from dinkster_values import CORE_INT\n\n"
+        "planned = []\n"
+        "def plan(invocation):\n"
+        "    planned.append(invocation.node_type)\n"
+        "    return ()\n\n"
         "class ConsumeBulk(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls) -> NodeSchema:\n"
@@ -480,6 +491,7 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
         "        )\n"
         "    @classmethod\n"
         "    def execute(cls, *, blob: bytes):\n"
+        "        assert planned == ['t5b.consume']\n"
         "        return cls.outputs(n=len(blob))\n\n"
         "NODES = [ConsumeBulk]\n",
         encoding="utf-8",
@@ -552,6 +564,16 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
                 # Intermediate 128 KiB output stayed on the remote daemon as a soft handle!
                 assert "handle" in transports_seen
                 assert remote.last_execution_usage.compute_ms > 0.0
+                instance = remote.instance_token
+                assert instance is not None
+                release = await remote.full_release(
+                    "group", instance, release_guard=ReleaseGuard(ResourcePins(), ())
+                )
+                assert [item["consumer"] for item in release.consumers] == [
+                    "models",
+                    "zero-cost",
+                    "t5pack-b:zero-cost",
+                ]
             finally:
                 await remote.close()
         finally:
