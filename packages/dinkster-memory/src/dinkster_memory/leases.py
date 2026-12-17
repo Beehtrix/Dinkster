@@ -129,7 +129,13 @@ class LeaseBroker:
         held.task = asyncio.create_task(hold())
         self._holder_tasks.add(held.task)
         held.task.add_done_callback(self._holder_tasks.discard)
-        await granted
+        try:
+            await granted
+        except asyncio.CancelledError:
+            # The grant may already exist, but no caller received its release handle.
+            held.task.cancel()
+            await asyncio.gather(held.task, return_exceptions=True)
+            raise
         return held.lease
 
     async def release(self, lease_id: str) -> bool:
