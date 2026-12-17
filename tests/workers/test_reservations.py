@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from dinkster_api.v1 import granted_bytes
 from dinkster_engine import Invocation, InvocationResult, OnInvocationEvent
 from dinkster_memory import (
     BudgetExceeded,
@@ -42,6 +43,7 @@ from dinkster_workers import (
     IsolatedWorker,
 )
 from dinkster_workers.reservations import (
+    invocation_reservations,
     plan_reservations,
 )
 
@@ -53,6 +55,23 @@ DIGEST = "blake3:" + "ab" * 32
 
 
 # -- ReservationRequest contracts ----------------------------------------
+
+
+def test_direct_fallback_never_overrides_a_managed_zero_grant() -> None:
+    async def scenario() -> None:
+        device = "vram:cuda:0"
+        service = GovernorReservationService(MemoryGovernor({device: 0}))
+        async with invocation_reservations(service, None):
+            assert granted_bytes(device, default=None) is None
+        for plan in ((), (ReservationRequest(device, 100, minimum_bytes=0),)):
+            async with invocation_reservations(service, plan):
+                assert granted_bytes(device, default=None) == 0
+                assert granted_bytes(device, default=100) == 0
+                assert granted_bytes("ram", default=None) == 0
+        assert granted_bytes(device, default=None) is None
+        assert granted_bytes(device) == 0
+
+    run_scenario(scenario())
 
 
 # -- GovernorReservationService ------------------------------------------

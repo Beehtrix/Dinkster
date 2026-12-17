@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequen
 from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol, TypeAlias, runtime_checkable
+from typing import Protocol, TypeAlias, overload, runtime_checkable
 
 from dinkster_values import Value
 
@@ -56,10 +56,22 @@ class ReservationRequest:
 _grants: ContextVar[dict[str, int] | None] = ContextVar("memory_grants", default=None)
 
 
-def granted_bytes(residency: str) -> int:
-    """Additional bytes held for this invocation, in the worker's device namespace."""
+@overload
+def granted_bytes(residency: str, *, default: int = 0) -> int: ...
+
+
+@overload
+def granted_bytes(residency: str, *, default: int | None) -> int | None: ...
+
+
+def granted_bytes(residency: str, *, default: int | None = 0) -> int | None:
+    """Return the worker-local growth allowance, or default outside a managed plan.
+
+    A warm plan can be empty. Within a plan, an unrequested device always
+    has zero extra bytes; only a direct caller may choose its own budget.
+    """
     grants = _grants.get()
-    return grants.get(residency, 0) if grants else 0
+    return default if grants is None else grants.get(residency, 0)
 
 
 @contextmanager

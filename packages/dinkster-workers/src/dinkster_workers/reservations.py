@@ -112,16 +112,17 @@ def use_conversion_reservations(reserve: ConversionReservation) -> Generator[Non
 
 @asynccontextmanager
 async def invocation_reservations(
-    service: ReservationService | None, planned: Sequence[ReservationRequest]
+    service: ReservationService | None, planned: Sequence[ReservationRequest] | None
 ) -> AsyncGenerator[None]:
     if _conversion_reservation.get() is not None:
         # The process boundary already holds the invocation lease.
         yield
         return
     async with AsyncExitStack() as leases:
-        grants = leases.enter_context(invocation_grants())
-        if planned:
-            grants.update(await leases.enter_async_context(admit_requests(service, planned)))
+        if planned is not None:
+            grants = leases.enter_context(invocation_grants())
+            if planned:
+                grants.update(await leases.enter_async_context(admit_requests(service, planned)))
 
         async def reserve(requests: Sequence[ReservationRequest]) -> ConversionRelease:
             if service is None:

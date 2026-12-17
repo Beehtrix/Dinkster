@@ -573,7 +573,7 @@ class InProcessWorker:
                 planned = (
                     plan_for_invocation(self._planner, invocation, holds)
                     if self._planner is not None
-                    else ()
+                    else None
                 )
                 async with invocation_reservations(self._reservations, planned):
                     result = await self._invoke_in_context(invocation, on_event)

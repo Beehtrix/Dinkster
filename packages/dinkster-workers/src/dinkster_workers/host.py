@@ -1757,15 +1757,17 @@ async def serve_connection(
                 "parent_manages_invocation_reservations",
                 lambda: False,
             )
+            parent_managed = parent_manages_reservations()
             requests = (
-                ()
-                if parent_manages_reservations()
-                else plan_for_invocation(planner, invocation, produced_context)
-                if planner is not None
+                plan_for_invocation(planner, invocation, produced_context)
+                if planner is not None and not parent_managed
                 else ()
             )
-
-            grants = produced_context.enter_context(invocation_grants())
+            grants = (
+                produced_context.enter_context(invocation_grants())
+                if planner is not None or parent_managed
+                else {}
+            )
 
             async def reserve_memory(
                 batch: Sequence[ReservationRequest] = requests, reservation_id: str = ""
