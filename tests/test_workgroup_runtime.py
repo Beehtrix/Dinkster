@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any
@@ -114,11 +114,11 @@ class RecordingReservations:
     @asynccontextmanager
     async def reserve(
         self, requests: Sequence[ReservationRequest], *, wait: bool = True
-    ) -> AsyncIterator[None]:
+    ) -> AsyncGenerator[dict[str, int]]:
         self.requests = tuple(requests)
         self.events.append("reserve-enter")
         try:
-            yield
+            yield {r.residency: r.nbytes for r in requests}
         finally:
             self.events.append("reserve-exit")
 

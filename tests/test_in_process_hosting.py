@@ -75,7 +75,7 @@ def test_in_process_memory_without_torch(tmp_path: Path) -> None:
         'reservations = "native_test:plan"\n'
     )
     (tmp_path / "native_test.py").write_text(
-        "from dinkster_memory import ReservationRequest\n"
+        "from dinkster_api.v1 import ReservationRequest, granted_bytes\n"
         "from dinkster_schema import Node, NodeSchema, Output, TypeExpr\n"
         "class Pool:\n"
         "    held = 30\n"
@@ -83,7 +83,7 @@ def test_in_process_memory_without_torch(tmp_path: Path) -> None:
         "    async def shed(self, pressure): return 0\n"
         "pool = Pool()\n"
         "def pools(): return {'native-pools': pool, 'alias': pool}\n"
-        "def plan(invocation): return (ReservationRequest('ram', 70),)\n"
+        "def plan(invocation): return (ReservationRequest('ram', 90, minimum_bytes=70),)\n"
         "class Load(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
@@ -91,6 +91,7 @@ def test_in_process_memory_without_torch(tmp_path: Path) -> None:
         "            body=(Output('value', TypeExpr.concrete('INT')),))\n"
         "    @classmethod\n"
         "    def execute(cls):\n"
+        "        assert granted_bytes('ram') == 70\n"
         "        pool.held += 10\n"
         "        return cls.outputs(value=pool.held)\n"
         "NODES = [Load]\n"

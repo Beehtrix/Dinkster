@@ -30,8 +30,11 @@ from contextvars import ContextVar
 from typing import cast
 
 from dinkster_memory import InvocationView, ReservationRequest, ReservationService
+from dinkster_memory.reservations import invocation_grants, merge_requests
 from dinkster_memory.resident import default_pool
 from dinkster_values import COST_META_KEY, RESOURCE_ID_META_KEY, iter_value_tree
+
+from .devices import DeviceMap
 
 CHECKPOINT_RAM_FACTOR = 2.6
 """Comfy-arm peak incremental RAM multiplier for load_checkpoint.
@@ -52,6 +55,43 @@ stage-time placement is governed from resident-input metadata.
 
 class ReservationPlanError(Exception):
     """The invocation's envelopes do not carry enough to plan honestly."""
+
+
+@asynccontextmanager
+async def admit_requests(
+    service: ReservationService | None, requests: Sequence[ReservationRequest], *, wait: bool = True
+) -> AsyncGenerator[Mapping[str, int]]:
+    if service is None:
+        yield {key: r.nbytes for key, r in merge_requests(requests).items()}
+    else:
+        async with service.reserve(requests, wait=wait) as granted:
+            yield granted
+
+
+def grant_for_worker(grant: Mapping[str, int], devices: DeviceMap | None) -> dict[str, int]:
+    if devices is None:
+        return dict(grant)
+    return {
+        local: size
+        for key, size in grant.items()
+        if (local := devices.to_child_residency(key)) is not None
+    }
+
+
+def limit_requests(
+    batch: Sequence[ReservationRequest], grant: Mapping[str, int]
+) -> list[ReservationRequest]:
+    """A second authority may narrow a grant, never expand it or lower its floor."""
+    requests = merge_requests(batch)
+    if grant.keys() != requests.keys():
+        raise ReservationPlanError("grant does not match requested devices")
+    limited: list[ReservationRequest] = []
+    for key, request in requests.items():
+        size = grant[key]
+        if type(size) is not int or not request.required <= size <= request.nbytes:
+            raise ReservationPlanError(f"grant outside requested range for {key}")
+        limited.append(ReservationRequest(key, size, request.required))
+    return limited
 
 
 ConversionRelease = Callable[[], Awaitable[None]]
@@ -79,8 +119,9 @@ async def invocation_reservations(
         yield
         return
     async with AsyncExitStack() as leases:
-        if planned and service is not None:
-            await leases.enter_async_context(service.reserve(planned))
+        grants = leases.enter_context(invocation_grants())
+        if planned:
+            grants.update(await leases.enter_async_context(admit_requests(service, planned)))
 
         async def reserve(requests: Sequence[ReservationRequest]) -> ConversionRelease:
             if service is None:

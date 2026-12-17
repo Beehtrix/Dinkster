@@ -489,7 +489,8 @@ def test_host_cancel_and_resident_handoff(
                 scratch = Scratch()
                 await client.bind({"model": scratch, "alias": scratch})
                 batch = [ReservationRequest(local, 500)]
-                first = await client.reserve(batch, wait=True)
+                first, granted = await client.reserve(batch, wait=True)
+                assert granted == {local: 500}
                 assert governor.reserved(host) == 500
                 assert governor.reserved("vram:cuda:0") == 0
                 waiting = asyncio.create_task(client.reserve(batch, wait=True))
@@ -501,12 +502,15 @@ def test_host_cancel_and_resident_handoff(
                     await waiting
                 scratch.held = 300
                 await client.report({"model": {"footprints": {local: 300}}}, release=first)
-                exact = await client.reserve([ReservationRequest(local, 450)], wait=False)
+                exact, granted = await client.reserve(
+                    [ReservationRequest(local, 600, minimum_bytes=440)], wait=False
+                )
+                assert granted == {local: 450}
                 assert available == [250, 450, 0]
                 await client.release(exact)
                 trim = asyncio.create_task(governor.shed(host, 100))
                 await asyncio.wait_for(trimming.wait(), 5)
-                grant = await asyncio.wait_for(
+                grant, _ = await asyncio.wait_for(
                     client.reserve([ReservationRequest(local, 1)], wait=False), 5
                 )
                 await client.release(grant)
@@ -549,13 +553,23 @@ def test_execution_host_limits_services_and_stops_them_on_loss(tmp_path: Path) -
         assert host.stdout is not None
         workers: list[RemoteWorker] = []
         try:
-            for _ in range(2):
+            for cap in (620, 460):
                 line = (await asyncio.wait_for(host.stdout.readline(), 30)).decode()
                 assert line.startswith(READY_LINE_PREFIX)
                 registry = core_registry()
-                worker = remote_worker("127.0.0.1", int(line.rsplit(":", 1)[1]), registry)
+                controller = MemoryGovernor({"ram@box1": cap})
+                worker = remote_worker(
+                    "127.0.0.1",
+                    int(line.rsplit(":", 1)[1]),
+                    registry,
+                    reservations=GovernorReservationService(controller),
+                )
                 workers.append(worker)
                 await worker.start()
+                graph = Graph({"hold": GraphNode("mem.hold", {"milliseconds": 0})})
+                result = await make_engine(registry, worker).run(graph, ["hold"])
+                assert result.outputs["hold"]["grant"].resolve() == min(cap, 499)
+                controller.set_budget("ram@box1", 700)
                 with pytest.raises(ExecutionError, match="499-byte budget"):
                     await make_engine(registry, worker).run(load_graph(), ["load"])
             host.kill()

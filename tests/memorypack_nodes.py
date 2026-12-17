@@ -16,6 +16,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from dinkster_api.v1 import InvocationView, granted_bytes
 from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal, ReservationRequest
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
@@ -74,7 +75,9 @@ class ZeroCostConsumer:
 ZERO_COST_CONSUMERS: list[ZeroCostConsumer] = []
 
 
-def reserve_load(invocation: object) -> tuple[ReservationRequest, ...]:
+def reserve_load(invocation: InvocationView) -> tuple[ReservationRequest, ...]:
+    if invocation.node_type == "mem.hold":
+        return (ReservationRequest("ram", 700, minimum_bytes=400),)
     return (ReservationRequest("ram", 500),)
 
 
@@ -233,13 +236,17 @@ class MemHold(Node):
             node_type="mem.hold",
             display_name="Hold Worker",
             category="test",
-            body=(Input("milliseconds", INT, default=100), Output("done", STRING)),
+            body=(
+                Input("milliseconds", INT, default=100),
+                Output("done", STRING),
+                Output("grant", INT),
+            ),
         )
 
     @classmethod
     async def execute(cls, *, milliseconds: int) -> Mapping[str, object]:
         await asyncio.sleep(milliseconds / 1000)
-        return cls.outputs(done="done")
+        return cls.outputs(done="done", grant=granted_bytes("ram"))
 
 
 class MemConsumerState(Node):

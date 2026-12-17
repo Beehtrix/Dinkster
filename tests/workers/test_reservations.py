@@ -58,6 +58,31 @@ DIGEST = "blake3:" + "ab" * 32
 # -- GovernorReservationService ------------------------------------------
 
 
+def test_grants_merge_floors_and_use_only_available_incremental_bytes() -> None:
+    async def scenario() -> None:
+        a, b = "vram:cuda:0", "vram:cuda:1"
+        governor = MemoryGovernor({a: 100, b: 60})
+        service = GovernorReservationService(governor)
+        batch = [
+            ReservationRequest(a, 20),
+            ReservationRequest(a, 100, 50),
+            ReservationRequest(b, 47, 30),
+        ]
+        async with governor.reserve(a, 29):
+            async with service.reserve(batch) as grants:
+                assert grants == {a: 71, b: 47}
+                assert governor.reserved(a) == 100
+                async with service.reserve([ReservationRequest(a, 90, 0)]) as extra:
+                    assert extra == {a: 0}
+        governor.set_budget(a, 69)
+        with pytest.raises(BudgetExceeded):
+            async with service.reserve(batch):
+                pytest.fail("the required bytes of both requests must fit")
+        assert governor.reserved(a) == governor.reserved(b) == 0
+
+    run_scenario(scenario())
+
+
 def test_service_unwinds_partial_acquisition_on_denial() -> None:
     async def scenario() -> None:
         # disk fits, ram never can: the already-acquired disk reservation

@@ -12,8 +12,8 @@ of this; planning happens in worker wrappers and pack-declared policies.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, runtime_checkable
@@ -29,16 +29,65 @@ class ReservationRequest:
 
     residency uses the same keys budgets and COST_META_KEY use:
     ``"ram"``, ``"disk"``, ``"vram:cuda:0"``.
+
+    Request incremental bytes only. Without minimum_bytes the full nbytes
+    is required. Flexible callers must size allocations to granted_bytes().
     """
 
     residency: str
     nbytes: int
+    minimum_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not self.residency:
             raise ValueError("residency must be a non-empty string")
-        if self.nbytes < 0:
+        if type(self.nbytes) is not int or self.nbytes < 0:
             raise ValueError("nbytes must be >= 0")
+        if self.minimum_bytes is not None and (
+            type(self.minimum_bytes) is not int or not 0 <= self.minimum_bytes <= self.nbytes
+        ):
+            raise ValueError("minimum_bytes must be between zero and nbytes")
+
+    @property
+    def required(self) -> int:
+        return self.nbytes if self.minimum_bytes is None else self.minimum_bytes
+
+
+_grants: ContextVar[dict[str, int] | None] = ContextVar("memory_grants", default=None)
+
+
+def granted_bytes(residency: str) -> int:
+    """Additional bytes held for this invocation, in the worker's device namespace."""
+    grants = _grants.get()
+    return grants.get(residency, 0) if grants else 0
+
+
+@contextmanager
+def invocation_grants() -> Generator[dict[str, int]]:
+    # A suspended invocation can resume with a different grant. Copied execution
+    # contexts must see the same updates and lose access when the lease ends.
+    grants: dict[str, int] = {}
+    token = _grants.set(grants)
+    try:
+        yield grants
+    finally:
+        grants.clear()
+        _grants.reset(token)
+
+
+def merge_requests(requests: Sequence[ReservationRequest]) -> dict[str, ReservationRequest]:
+    merged: dict[str, ReservationRequest] = {}
+    for request in requests:
+        key = request.residency
+        previous = merged.get(key)
+        merged[key] = (
+            request
+            if previous is None
+            else ReservationRequest(
+                key, previous.nbytes + request.nbytes, previous.required + request.required
+            )
+        )
+    return merged
 
 
 @runtime_checkable
@@ -91,7 +140,7 @@ class ReservationService(Protocol):
 
     def reserve(
         self, requests: Sequence[ReservationRequest], *, wait: bool = True
-    ) -> AbstractAsyncContextManager[None]: ...
+    ) -> AbstractAsyncContextManager[Mapping[str, int]]: ...
 
 
 class GovernorReservationService:
@@ -109,12 +158,12 @@ class GovernorReservationService:
     @asynccontextmanager
     async def reserve(
         self, requests: Sequence[ReservationRequest], *, wait: bool = True
-    ) -> AsyncGenerator[None]:
-        merged: dict[str, int] = {}
-        for request in requests:
-            merged[request.residency] = merged.get(request.residency, 0) + request.nbytes
-        if not merged:
-            yield
-            return
-        async with self._governor.reserve_batch(merged, timeout=self._timeout, wait=wait):
-            yield
+    ) -> AsyncGenerator[Mapping[str, int]]:
+        merged = merge_requests(requests)
+        async with self._governor.reserve_batch(
+            {k: r.nbytes for k, r in merged.items()},
+            minimums={k: r.required for k, r in merged.items()},
+            timeout=self._timeout,
+            wait=wait,
+        ) as reservations:
+            yield {r.device: r.nbytes for r in reservations}

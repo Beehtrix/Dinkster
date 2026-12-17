@@ -559,16 +559,22 @@ class MemoryGovernor:
 
     @asynccontextmanager
     async def reserve_batch(
-        self, requests: Mapping[str, int], *, timeout: float | None = None, wait: bool = True
+        self,
+        requests: Mapping[str, int],
+        *,
+        minimums: Mapping[str, int] | None = None,
+        timeout: float | None = None,
+        wait: bool = True,
     ) -> AsyncGenerator[tuple[Reservation, ...]]:
-        """Commit all device charges together, with one admission deadline."""
+        """Commit together. Only the required bytes justify eviction or waiting."""
         costs = dict(requests)
-        if any(size < 0 for size in costs.values()):
-            raise ValueError("reservation size must be >= 0")
+        floors = costs if minimums is None else dict(minimums)
+        if floors.keys() != costs.keys() or any(not 0 <= floors[k] <= n for k, n in costs.items()):
+            raise ValueError("reservation minimum must be between zero and the requested size")
         deadline = asyncio.timeout(timeout)
         try:
             async with deadline:
-                reservations = await self._admit(costs, wait)
+                reservations = await self._admit(floors, costs, wait)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -585,7 +591,9 @@ class MemoryGovernor:
             for device in costs:
                 self._notify_reserved(device, self.reserved(device))
 
-    async def _admit(self, costs: Mapping[str, int], wait: bool) -> tuple[Reservation, ...]:
+    async def _admit(
+        self, costs: Mapping[str, int], preferred: Mapping[str, int], wait: bool
+    ) -> tuple[Reservation, ...]:
         attempted: set[str] = set()
         check_ram = "ram" in costs
         while True:
@@ -596,9 +604,18 @@ class MemoryGovernor:
                         raise BudgetExceeded(
                             f"{size} bytes exceeds the {budget}-byte budget for {device!r}"
                         )
-                blocked = self._shortfall(costs)
+                grants = dict(preferred)
+                blocked = None
+                for device, minimum in costs.items():
+                    free = self.available(device)
+                    if free is None:
+                        continue
+                    if free < minimum and minimum:
+                        blocked = (device, minimum - free)
+                        break
+                    grants[device] = min(max(0, free), preferred[device])
                 if blocked is None and not check_ram:
-                    return tuple(self._record(key, size) for key, size in costs.items())
+                    return tuple(self._record(key, size) for key, size in grants.items())
                 if blocked is not None and blocked[0] in attempted:
                     device = blocked[0]
                     if not wait or not self.reserved(device):
@@ -615,15 +632,8 @@ class MemoryGovernor:
                 attempted.add(device)
                 await self.shed(device, shortfall)
             else:
-                await self.relieve_ram(costs["ram"])
+                await self.relieve_ram(grants["ram"])
                 check_ram = False
-
-    def _shortfall(self, costs: Mapping[str, int]) -> tuple[str, int] | None:
-        for device, size in costs.items():
-            available = self.available(device)
-            if available is not None and available < size:
-                return device, size - available
-        return None
 
     def _record(self, device: str, nbytes: int) -> Reservation:
         reservation = Reservation(

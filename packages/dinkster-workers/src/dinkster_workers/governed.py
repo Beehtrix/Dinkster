@@ -16,8 +16,8 @@ ordinary NodeError - the engine reports it like any node failure.
 from __future__ import annotations
 
 import traceback
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from typing import cast
 
@@ -27,7 +27,7 @@ from dinkster_memory import (
     ReservationService,
     ReservationTimeout,
 )
-from dinkster_memory.reservations import plan_for_invocation
+from dinkster_memory.reservations import invocation_grants, plan_for_invocation
 from dinkster_protocol import (
     AdmissionInvocation,
     AdmissionResult,
@@ -69,7 +69,7 @@ class GovernedWorker:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
-        with ExitStack() as holds:
+        with ExitStack() as holds, invocation_grants() as grants:
             try:
                 requests = plan_for_invocation(self._planner, invocation, holds)
             except Exception as exc:  # noqa: BLE001 - planner is pack code
@@ -83,8 +83,18 @@ class GovernedWorker:
                 )
             if not requests:
                 return await self._inner.invoke(invocation, on_event=on_event)
+
+            @asynccontextmanager
+            async def acquire() -> AsyncGenerator[None]:
+                async with self._reservations.reserve(requests) as granted:
+                    grants.update(granted)
+                    try:
+                        yield
+                    finally:
+                        grants.clear()
+
             try:
-                async with InvocationLease(lambda: self._reservations.reserve(requests)) as lease:
+                async with InvocationLease(acquire) as lease:
                     if invocation.run_control is not None:
                         invocation = replace(
                             invocation, run_control=lease.bind(invocation.run_control)

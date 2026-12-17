@@ -133,6 +133,7 @@ from .produced_assets import (
     source_asset_files,
 )
 from .relay import MemoryRelay, RelayPools, ReleaseGuard, WorkerFullReleaseResult
+from .reservations import admit_requests, grant_for_worker
 from .resume import InvocationKey
 from .run_control import dispatch_run_control
 from .staging import StageAsset, declared_assets_from_wire
@@ -3260,7 +3261,8 @@ class BoundarySession:
                         if self._device_map is not None
                         else str(wire["residency"])
                     ),
-                    nbytes=int(wire["nbytes"]),
+                    nbytes=wire["nbytes"],
+                    minimum_bytes=wire.get("minimumBytes"),
                 )
                 for wire in cast("list[dict[str, Any]]", header.get("requests", []))
             )
@@ -3291,29 +3293,24 @@ class BoundarySession:
                 # The peer already gave up (cancellation raced ahead of this
                 # task): acquiring would grab budget only to drop it.
                 return
-            if self._reservations is None:
+            if self._reservations is None and lease_key[1]:
                 decision: dict[str, object] = {
-                    "type": "memoryDeny" if lease_key[1] else "memoryGrant",
+                    "type": "memoryDeny",
                     **identity,
-                    **(
-                        {"message": "image storage conversion requires memory admission"}
-                        if lease_key[1]
-                        else {}
-                    ),
+                    "message": "image storage conversion requires memory admission",
                 }
                 self._lease_decisions[lease_key] = decision
                 await self.send(decision, [])
-                if not lease_key[1]:
-                    self._apply_report(await released)
                 return
             try:
-                reservation = (
-                    self._reservations.reserve(requests, wait=False)
-                    if lease_key[1]
-                    else self._reservations.reserve(requests)
-                )
-                async with reservation:
-                    decision = {"type": "memoryGrant", **identity}
+                async with admit_requests(
+                    self._reservations, requests, wait=not lease_key[1]
+                ) as granted:
+                    decision = {
+                        "type": "memoryGrant",
+                        **identity,
+                        "granted": grant_for_worker(granted, self._device_map),
+                    }
                     self._lease_decisions[lease_key] = decision
                     await self.send(decision, [])
                     # Replace the grant with the resident footprint before waking waiters.

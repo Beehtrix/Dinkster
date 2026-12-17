@@ -69,7 +69,7 @@ from dinkster_memory import (
     ReservationService,
     Shedder,
 )
-from dinkster_memory.reservations import plan_for_invocation
+from dinkster_memory.reservations import invocation_grants, plan_for_invocation
 from dinkster_protocol import (
     WORKGROUP_CAPABILITY,
     AdmissionInvocation,
@@ -196,7 +196,12 @@ from .produced_assets import (
     source_asset_files,
 )
 from .relay import consumer_snapshot, trim_private_pool
-from .reservations import ConversionRelease, ReservationPlanError, use_conversion_reservations
+from .reservations import (
+    ConversionRelease,
+    ReservationPlanError,
+    limit_requests,
+    use_conversion_reservations,
+)
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
 from .staging import AssetStagingService, StageAsset
@@ -1201,7 +1206,7 @@ async def serve_connection(
     stage_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
     pending_secrets: dict[tuple[str, str], asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
     # Base and conversion leases have separate replies within one invocation.
-    pending_grants: dict[tuple[str, str], asyncio.Future[str | None]] = {}
+    pending_grants: dict[tuple[str, str], asyncio.Future[str | dict[str, int]]] = {}
     # Resource references named by results still in flight to the parent:
     # invocationId -> resource ids. Registered before the result frame is
     # sent, then cleared by the parent's validated resultAck or cancellation.
@@ -1606,6 +1611,7 @@ async def serve_connection(
             nonlocal reserve_sent
             if not reserve_sent:
                 return
+            grants.clear()
             release: dict[str, object] = {"type": "memoryRelease", "requestId": invocation_id}
             try:
                 snapshot = await memory_snapshot(host_grants.pop("", None))
@@ -1759,6 +1765,8 @@ async def serve_connection(
                 else ()
             )
 
+            grants = produced_context.enter_context(invocation_grants())
+
             async def reserve_memory(
                 batch: Sequence[ReservationRequest] = requests, reservation_id: str = ""
             ) -> str | None:
@@ -1766,7 +1774,9 @@ async def serve_connection(
                 if not batch:
                     return None
                 key = (invocation_id, reservation_id)
-                grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+                grant: asyncio.Future[str | dict[str, int]] = (
+                    asyncio.get_running_loop().create_future()
+                )
                 pending_grants[key] = grant
                 if not reservation_id:
                     reserve_sent = True
@@ -1777,16 +1787,26 @@ async def serve_connection(
                             "requestId": invocation_id,
                             **({"reservationId": reservation_id} if reservation_id else {}),
                             "requests": [
-                                {"residency": r.residency, "nbytes": r.nbytes} for r in batch
+                                {
+                                    "residency": r.residency,
+                                    "nbytes": r.nbytes,
+                                    "minimumBytes": r.required,
+                                }
+                                for r in batch
                             ],
                         }
                     )
-                    denial = await grant
-                    if denial is None and host_memory is not None:
-                        host_grants[reservation_id] = await host_memory.reserve(
-                            batch, wait=not reservation_id
+                    result = await grant
+                    if isinstance(result, str):
+                        return result
+                    limited = limit_requests(batch, result)
+                    if host_memory is not None:
+                        host_grants[reservation_id], result = await host_memory.reserve(
+                            limited, wait=not reservation_id
                         )
-                    return denial
+                    if not reservation_id:
+                        grants.update(result)
+                    return None
                 finally:
                     pending_grants.pop(key, None)
 
@@ -3528,7 +3548,7 @@ async def serve_connection(
                     resume.grant_received(header.get("requestId"), reservation_id)
                 grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
-                    grant_future.set_result(None)
+                    grant_future.set_result(header.get("granted", {}))
             elif kind == "aimdoHeadroom":
                 _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
             elif kind == "memoryDeny":
