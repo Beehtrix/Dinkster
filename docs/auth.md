@@ -173,8 +173,8 @@ owner) never raises an owner's total. An owner may close a generation session
 its agent opened.
 
 Each agent has its own permission switches (`edit`, `execute`, `read`,
-`assets`, `settings`, `queue`, `operate`). A new agent starts with `settings`,
-`queue` and `operate` off and the rest on, and its owner may turn any of them on
+`assets`, `settings`, `queue`, `operate`, `share`). A new agent starts with
+`settings`, `queue`, `operate` and `share` off and the rest on. Its owner may turn any of them on
 or off for that one agent. An agent starts from its owner's own row, which
 holds the switches for all of that owner's agents, and its own row overrides
 them. `GET /api/principals` lists the caller's agents, including its built-in
@@ -249,6 +249,7 @@ router-generated 404 and 405 responses remain available after authentication.
 | `settings:write` | settings writes, install activation, and dev pack reload/removal |
 | `sessions:read` | session GET and session WebSocket routes |
 | `sessions:write` | session create, op, snapshot, and close routes |
+| `sessions:share` | replace a session's sharing policy (owner role required, independent of editing) |
 | `queue:control` | queue idle, pause, and resume |
 | `memory:read` | all `/memory` routes, including shed and lease mutation; v1 has no separate memory control verb |
 | `cache:read` | all `/cache` routes, including trim; v1 has no separate cache control verb |

@@ -475,6 +475,22 @@ def test_each_agent_acts_as_itself_with_its_own_switches(
             assert (await write("second", "second-pen")).status == 200
             revision += 1
 
+            # An otherwise editable workflow is not authority to invite someone.
+            policy = {"defaultRole": "viewer", "entries": {"alice": "owner", "bob": "editor"}}
+            acl = path + "/acl"
+            assert (await client.put(acl, headers=agents["second"], json=policy)).status == 403
+            first_permissions = f"/api/principals/{ids['first']}/permissions"
+            assert (
+                await client.put(first_permissions, headers=human, json={"share": True})
+            ).status == 200
+            assert (await client.put(acl, headers=agents["first"], json=policy)).status == 200
+            assert await (await client.get(acl, headers=human)).json() == policy
+            assert (await write("first", "first-pen")).status == 403
+            assert (
+                await client.put(first_permissions, headers=human, json={"share": False})
+            ).status == 200
+            assert (await client.put(acl, headers=agents["first"], json=policy)).status == 403
+
             # The owner's own row is what every agent starts from; an agent's row overrides it.
             assert (
                 await client.put(

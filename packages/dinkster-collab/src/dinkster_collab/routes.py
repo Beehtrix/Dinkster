@@ -1116,13 +1116,13 @@ async def get_acl(request: web.Request, *, params: SessionParams) -> web.Respons
 @routes.put(
     "/api/sessions/{sessionId}/acl",
     audience={"operator"},
-    capability="sessions:write",
+    capability="sessions:share",
     params=SessionParams,
     body=JsonBody,
 )
 async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(request, params, "sessions:write")
+    session = _get_session(request, params, "sessions:share")
     if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
         raise _session_role_error()
     policy = _object(body)

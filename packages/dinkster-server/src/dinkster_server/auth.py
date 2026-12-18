@@ -48,6 +48,7 @@ CAPABILITIES = frozenset(
         "settings:write",
         "sessions:read",
         "sessions:write",
+        "sessions:share",
         "queue:control",
         "memory:read",
         "cache:read",
@@ -80,6 +81,7 @@ PERMISSION_CATEGORIES: Mapping[str, frozenset[str]] = MappingProxyType(
         # Grants no capability: it lets an agent pass the operator check while
         # its owner is an operator (see Principal.operates).
         "operate": frozenset(),
+        "share": frozenset({"sessions:share"}),
     }
 )
 AGENT_PERMISSION_DEFAULTS: Mapping[str, bool] = MappingProxyType(
@@ -91,6 +93,7 @@ AGENT_PERMISSION_DEFAULTS: Mapping[str, bool] = MappingProxyType(
         "settings": False,
         "queue": False,
         "operate": False,
+        "share": False,
     }
 )
 

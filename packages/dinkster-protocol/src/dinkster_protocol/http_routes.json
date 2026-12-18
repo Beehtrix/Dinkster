@@ -28,7 +28,10 @@
     "queue": [
       "queue:control"
     ],
-    "operate": []
+    "operate": [],
+    "share": [
+      "sessions:share"
+    ]
   },
   "routes": [
     {
@@ -853,7 +856,7 @@
       "audience": [
         "operator"
       ],
-      "capability": "sessions:write",
+      "capability": "sessions:share",
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
