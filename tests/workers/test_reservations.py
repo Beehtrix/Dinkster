@@ -12,6 +12,8 @@ death.
 from __future__ import annotations
 
 import asyncio
+import threading
+import weakref
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,6 +45,7 @@ from dinkster_workers import (
     GovernedWorker,
     IsolatedWorker,
 )
+from dinkster_workers.in_process import await_task_settlement
 from dinkster_workers.reservations import (
     invocation_reservations,
     plan_reservations,
@@ -360,6 +363,40 @@ def test_governed_worker_releases_on_cancellation() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert governor.reserved("ram") == 0
+
+    run_scenario(scenario())
+
+
+def test_cancelled_worker_releases_storage_from_discarded_sync_failure() -> None:
+    class Weights:
+        pass
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        finish = threading.Event()
+        live: weakref.WeakSet[Weights] = weakref.WeakSet()
+
+        def sample() -> None:
+            weights = Weights()
+            live.add(weights)
+            loop.call_soon_threadsafe(entered.set)
+            if not finish.wait(5):
+                raise TimeoutError
+            raise RuntimeError("sampling stopped")
+
+        child = asyncio.create_task(asyncio.to_thread(sample))
+        worker = asyncio.create_task(await_task_settlement(child))
+        try:
+            await entered.wait()
+            assert live
+            worker.cancel()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert isinstance(child.exception(), RuntimeError)
+        assert not live
 
     run_scenario(scenario())
 

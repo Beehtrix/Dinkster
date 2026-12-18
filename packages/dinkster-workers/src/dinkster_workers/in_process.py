@@ -164,7 +164,10 @@ async def await_task_settlement[T](task: asyncio.Future[T]) -> T:
             pass
     if cancelled:
         if not task.cancelled():
-            task.exception()
+            # A discarded failure can keep native weights alive through its frame locals.
+            error = task.exception()
+            if error is not None and error.__traceback__ is not None:
+                traceback.clear_frames(error.__traceback__)
         raise asyncio.CancelledError
     return task.result()
 
