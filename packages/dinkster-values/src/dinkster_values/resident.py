@@ -55,7 +55,9 @@ def comfy_resident_meta(obj: object) -> Mapping[str, object]:
         return {COST_META_KEY: cast("dict[str, int]", dict(raw_cost))}
     patcher = _patcher_of(obj)
     if patcher is None:
-        return {}
+        # A deferred load has an invocation cost but no resident weights yet.
+        plan = getattr(obj, "_dinkster_reservation_plan", None)
+        return {"reservationPlan": plan} if plan is not None else {}
     devices = _device_strings(patcher)
     nbytes = _model_nbytes(patcher)
     if not devices:
