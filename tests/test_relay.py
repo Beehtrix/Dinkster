@@ -715,10 +715,13 @@ def manifests(tmp_path: Path) -> list[Path]:
     return paths
 
 
-def test_group_charges_one_pool_across_member_lifetimes(manifests: list[Path]) -> None:
+@pytest.mark.parametrize("full_release", [False, True])
+def test_group_charges_one_pool_across_member_lifetimes(
+    manifests: list[Path], full_release: bool
+) -> None:
     async def scenario() -> None:
         registry = core_registry()
-        governor = MemoryGovernor({"ram": 1000})
+        governor = MemoryGovernor({"ram": 1000, VRAM0: 1000})
         group = GroupIsolatedWorker(
             "shared",
             manifests,
@@ -731,13 +734,23 @@ def test_group_charges_one_pool_across_member_lifetimes(manifests: list[Path]) -
         try:
             for name, available in (("alpha", 700), ("beta", 400)):
                 engine = make_engine(registry, cast("Any", group.members[name]))
-                await engine.run(load_graph(name, vram=0, ram=300), ["load"])
+                await engine.run(
+                    load_graph(name, vram=200 if full_release else 0, ram=300), ["load"]
+                )
                 assert await eventually(
                     lambda target=available: governor.available("ram") == target
                 )
             await cast("Any", group.members["alpha"])._session.close()
             assert governor.available("ram") == 400
-            assert await governor.shed("ram", 600) == 600
+            if full_release:
+                assert governor.available(VRAM0) == 600
+                beta = group.members["beta"]
+                token = beta.instance_token
+                assert token is not None
+                assert (await beta.full_release("free-group", token)).status == "complete"
+                assert governor.available(VRAM0) == 1000
+            else:
+                assert await governor.shed("ram", 600) == 600
             assert governor.available("ram") == 1000
         finally:
             await group.close()

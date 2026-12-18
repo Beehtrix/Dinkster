@@ -2912,8 +2912,8 @@ async def serve_connection(
                         }
                     )
             reply["consumers"] = results
-            if host_memory is not None:
-                await host_memory.report(build_report())
+            # The parent must apply the new footprint before it sees completion.
+            await send({"type": "memoryReport", **await memory_snapshot()})
             await send(reply)
         finally:
             full_release_commits.discard(operation_id)
