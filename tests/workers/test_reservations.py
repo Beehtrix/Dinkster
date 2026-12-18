@@ -197,16 +197,21 @@ def governed(
 
 def observe_reservation_wait(
     governor: MemoryGovernor, monkeypatch: pytest.MonkeyPatch
-) -> asyncio.Event:
+) -> tuple[asyncio.Event, asyncio.Event]:
     waiting = asyncio.Event()
+    withdrawn = asyncio.Event()
     original_wait = governor._cond.wait
 
     async def wait() -> bool:
         waiting.set()
-        return await original_wait()
+        try:
+            return await original_wait()
+        except asyncio.CancelledError:
+            withdrawn.set()
+            raise
 
     monkeypatch.setattr(governor._cond, "wait", wait)
-    return waiting
+    return waiting, withdrawn
 
 
 def test_governed_worker_holds_reservation_across_execute() -> None:
@@ -406,7 +411,7 @@ def test_governed_worker_serializes_over_a_constrained_budget(
 ) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 100})
-        waiting = observe_reservation_wait(governor, monkeypatch)
+        waiting, _ = observe_reservation_wait(governor, monkeypatch)
         fake = FakeWorker(governor)
         fake.gate = asyncio.Event()
         worker, _ = governed(governor, fake)
@@ -585,12 +590,12 @@ def test_isolated_leases_serialize_over_a_constrained_budget(tmp_path: Path) -> 
     run_scenario(scenario())
 
 
-def test_isolated_lease_survives_cancellation_while_blocked(
+def test_isolated_cancellation_withdraws_blocked_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 100})
-        waiting = observe_reservation_wait(governor, monkeypatch)
+        waiting, withdrawn = observe_reservation_wait(governor, monkeypatch)
         registry = core_registry()
         worker = iso_worker(tmp_path, registry, governor)
         await worker.start()
@@ -602,6 +607,8 @@ def test_isolated_lease_survives_cancellation_while_blocked(
                 blocked.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await blocked
+                await asyncio.wait_for(withdrawn.wait(), 5)
+                assert governor.reserved("ram") == 100
             # Budget free again and nothing leaked: a new hog runs to completion.
             async with asyncio.timeout(5):
                 while governor.reserved("ram") != 0:

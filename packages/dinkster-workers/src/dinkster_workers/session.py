@@ -3074,13 +3074,9 @@ class BoundarySession:
                         ):
                             raise BoundaryError("memory release names no invocation")
                     lease_key = self._lease_key(header)
-                    lease = self._leases.get(lease_key)
-                    if lease is not None and not lease[1].done():
-                        lease[1].set_result(header)
-                        decision = self._lease_decisions.get(lease_key)
-                        if decision is not None and decision.get("type") == "memoryGrant":
-                            await lease[0]
-                    self._lease_decisions.pop(lease_key, None)
+                    granted = self._release_lease(lease_key, header)
+                    if granted is not None:
+                        await granted
                 elif kind == "memoryReport":
                     self._apply_report(header)
                 elif kind in (
@@ -3225,13 +3221,26 @@ class BoundarySession:
             raise BoundaryError("memory reservation identity must be a string")
         return str(header.get("requestId")), reservation_id
 
+    def _release_lease(
+        self, key: tuple[str, str], report: Mapping[str, Any]
+    ) -> asyncio.Task[None] | None:
+        decision = self._lease_decisions.pop(key, None)
+        lease = self._leases.get(key)
+        if lease is None or lease[1].done():
+            return None
+        task, released = lease
+        released.set_result(report)
+        if decision is None:
+            # Admission is still waiting on the governor, not the release future.
+            task.cancel()
+        elif decision["type"] == "memoryGrant":
+            return task
+        return None
+
     def _release_invocation_leases(self, invocation_id: str) -> None:
-        for key, (_, released) in self._leases.items():
-            if key[0] == invocation_id and not released.done():
-                released.set_result({})
-        for key in list(self._lease_decisions):
+        for key in self._leases.keys() | self._lease_decisions.keys():
             if key[0] == invocation_id:
-                self._lease_decisions.pop(key)
+                self._release_lease(key, {})
 
     def _start_lease(self, header: dict[str, Any]) -> None:
         """Service one memoryReserve frame. The lease runs as its own task so
@@ -3251,6 +3260,7 @@ class BoundarySession:
             return
         if lease_key in self._leases:
             return
+        released: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
         try:
             requests = tuple(
                 ReservationRequest(
@@ -3274,12 +3284,11 @@ class BoundarySession:
             }
             self._lease_decisions[lease_key] = malformed_decision
             task = asyncio.create_task(self.send(malformed_decision, []))
-            self._leases[lease_key] = (task, asyncio.get_running_loop().create_future())
-            task.add_done_callback(lambda _: self._leases.pop(lease_key, None))
-            return
-        released: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(self._hold_lease(lease_key, identity, requests, released))
+        else:
+            task = asyncio.create_task(self._hold_lease(lease_key, identity, requests, released))
         self._leases[lease_key] = (task, released)
+        # Cancellation before the first coroutine step also needs to retire the key.
+        task.add_done_callback(lambda _: self._leases.pop(lease_key, None))
 
     async def _hold_lease(
         self,
@@ -3289,10 +3298,6 @@ class BoundarySession:
         released: asyncio.Future[Mapping[str, Any]],
     ) -> None:
         try:
-            if released.done():
-                # The peer already gave up (cancellation raced ahead of this
-                # task): acquiring would grab budget only to drop it.
-                return
             if self._reservations is None and lease_key[1]:
                 decision: dict[str, object] = {
                     "type": "memoryDeny",
@@ -3325,8 +3330,6 @@ class BoundarySession:
                 await self.send(decision, [])
         except WorkerDied:
             pass  # reservation already unwound; nobody left to notify
-        finally:
-            self._leases.pop(lease_key, None)
 
     def _emit(
         self,
