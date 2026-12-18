@@ -2818,7 +2818,8 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             for name in ("studio-controlnet", "studio-private-models"):
                 response = await client.post(f"/api/mounts/{name}/retry")
                 assert response.status == 202, await response.text()
-                await wait_for_state(client, name, "failed")
+                # The previous metadata scan can still show failed while the retry is queued.
+                await wait_for_state(client, name, "failed", error_contains="Zugriff verweigert")
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
             failures = [
                 row for row in rows if row["id"] in {"studio-controlnet", "studio-private-models"}

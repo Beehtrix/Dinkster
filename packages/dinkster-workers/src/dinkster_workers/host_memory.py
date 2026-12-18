@@ -24,6 +24,7 @@ from .boundary import read_frame, write_frame
 from .device_memory import cuda_device_uuids
 from .devices import DeviceMap
 from .relay import MemoryRelay, RelayPools, consumer_snapshot, trim_private_pool
+from .reservations import grant_for_worker, limit_requests
 from .transport import connect_endpoint
 
 
@@ -47,9 +48,11 @@ class HostAdmission:
 
         async def hold(key: int, requests: list[ReservationRequest], wait: bool) -> None:
             try:
-                async with self._reservations.reserve(requests, wait=wait):
+                async with self._reservations.reserve(requests, wait=wait) as granted:
                     try:
-                        await write_frame(writer, {"id": key}, [])
+                        await write_frame(
+                            writer, {"id": key, "granted": grant_for_worker(granted, devices)}, []
+                        )
                     except ConnectionError:
                         # The grant may already have reached the worker.
                         writer.close()
@@ -103,9 +106,11 @@ class HostAdmission:
                     if key in holds:
                         raise ValueError("duplicate host reservation")
                     requests: list[ReservationRequest] = []
-                    for device, size in header["reserve"]:
+                    for device, size, minimum in header["reserve"]:
                         check_device(device)
-                        requests.append(ReservationRequest(devices.residency(device), size))
+                        requests.append(
+                            ReservationRequest(devices.residency(device), size, minimum)
+                        )
                     holds[key] = asyncio.create_task(hold(key, requests, header["wait"]))
                 elif "release" in header:
                     # Publish the new footprint before waking blocked admissions.
@@ -144,7 +149,7 @@ class HostMemoryClient:
     ) -> None:
         self._writer = writer
         self._ids = itertools.count()
-        self._pending: dict[int, asyncio.Future[str | None]] = {}
+        self._pending: dict[int, asyncio.Future[dict[str, int] | str]] = {}
         self._consumers: Mapping[str, Shedder] = {}
         self.devices = {"ram"}
         self._on_loss: Callable[[], None] | None = on_loss
@@ -205,7 +210,9 @@ class HostMemoryClient:
                         continue
                     pending = self._pending.get(header["id"])
                     if pending is not None and not pending.done():
-                        pending.set_result(header.get("error"))
+                        pending.set_result(
+                            header["error"] if "error" in header else header["granted"]
+                        )
                 trimmer.cancel()
         finally:
             self._writer.close()
@@ -215,20 +222,23 @@ class HostMemoryClient:
             if self._on_loss is not None:
                 self._on_loss()
 
-    async def reserve(self, requests: Sequence[ReservationRequest], *, wait: bool) -> int:
+    async def reserve(
+        self, requests: Sequence[ReservationRequest], *, wait: bool
+    ) -> tuple[int, dict[str, int]]:
         if self._writer.is_closing():
             raise ConnectionError("execution host disconnected")
-        costs = [(r.residency, r.nbytes) for r in requests]
+        costs = [(r.residency, r.nbytes, r.required) for r in requests]
         self.devices.update(r.residency for r in requests)
         key = next(self._ids)
-        pending: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        pending: asyncio.Future[dict[str, int] | str] = asyncio.get_running_loop().create_future()
         self._pending[key] = pending
         try:
             await write_frame(self._writer, {"id": key, "reserve": costs, "wait": wait}, [])
-            error = await pending
-            if error is not None:
-                raise RuntimeError(f"host memory admission failed: {error}")
-            return key
+            result = await pending
+            if isinstance(result, str):
+                raise RuntimeError(f"host memory admission failed: {result}")
+            limit_requests(requests, result)
+            return key, result
         except BaseException:
             if not self._writer.is_closing():
                 await self.release(key)

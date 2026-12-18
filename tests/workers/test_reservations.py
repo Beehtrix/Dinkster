@@ -16,6 +16,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+from dinkster_api.v1 import granted_bytes
 from dinkster_engine import Invocation, InvocationResult, OnInvocationEvent
 from dinkster_memory import (
     BudgetExceeded,
@@ -25,7 +26,7 @@ from dinkster_memory import (
     PressureSignal,
     ReservationRequest,
 )
-from dinkster_memory.resident import default_pool
+from dinkster_memory.resident import ResidentPool, default_pool
 from dinkster_schema import Input, NodeSchema, Output, TypeExpr, elaborate
 from dinkster_values import (
     CORE_FLOAT,
@@ -42,6 +43,7 @@ from dinkster_workers import (
     IsolatedWorker,
 )
 from dinkster_workers.reservations import (
+    invocation_reservations,
     plan_reservations,
 )
 
@@ -55,7 +57,49 @@ DIGEST = "blake3:" + "ab" * 32
 # -- ReservationRequest contracts ----------------------------------------
 
 
+def test_direct_fallback_never_overrides_a_managed_zero_grant() -> None:
+    async def scenario() -> None:
+        device = "vram:cuda:0"
+        service = GovernorReservationService(MemoryGovernor({device: 0}))
+        async with invocation_reservations(service, None):
+            assert granted_bytes(device, default=None) is None
+        for plan in ((), (ReservationRequest(device, 100, minimum_bytes=0),)):
+            async with invocation_reservations(service, plan):
+                assert granted_bytes(device, default=None) == 0
+                assert granted_bytes(device, default=100) == 0
+                assert granted_bytes("ram", default=None) == 0
+        assert granted_bytes(device, default=None) is None
+        assert granted_bytes(device) == 0
+
+    run_scenario(scenario())
+
+
 # -- GovernorReservationService ------------------------------------------
+
+
+def test_grants_merge_floors_and_use_only_available_incremental_bytes() -> None:
+    async def scenario() -> None:
+        a, b = "vram:cuda:0", "vram:cuda:1"
+        governor = MemoryGovernor({a: 100, b: 60})
+        service = GovernorReservationService(governor)
+        batch = [
+            ReservationRequest(a, 20),
+            ReservationRequest(a, 100, 50),
+            ReservationRequest(b, 47, 30),
+        ]
+        async with governor.reserve(a, 29):
+            async with service.reserve(batch) as grants:
+                assert grants == {a: 71, b: 47}
+                assert governor.reserved(a) == 100
+                async with service.reserve([ReservationRequest(a, 90, 0)]) as extra:
+                    assert extra == {a: 0}
+        governor.set_budget(a, 69)
+        with pytest.raises(BudgetExceeded):
+            async with service.reserve(batch):
+                pytest.fail("the required bytes of both requests must fit")
+        assert governor.reserved(a) == governor.reserved(b) == 0
+
+    run_scenario(scenario())
 
 
 def test_service_unwinds_partial_acquisition_on_denial() -> None:
@@ -114,6 +158,7 @@ class FakeWorker:
         self.governor = governor
         self.reserved_during: list[int] = []
         self.prepared: list[str] = []
+        self.entered = asyncio.Event()
         self.gate: asyncio.Event | None = None
         self.fail_with: Exception | None = None
 
@@ -126,6 +171,7 @@ class FakeWorker:
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
         self.reserved_during.append(self.governor.reserved("ram"))
+        self.entered.set()
         if self.gate is not None:
             await self.gate.wait()
         if self.fail_with is not None:
@@ -167,6 +213,43 @@ def test_governed_worker_holds_reservation_across_execute() -> None:
         assert result.error is None
         assert fake.reserved_during == [60]  # held while executing
         assert governor.reserved("ram") == 0  # released after
+
+    run_scenario(scenario())
+
+
+def test_reused_resident_holds_its_decoder_until_invocation_exits() -> None:
+    async def scenario() -> None:
+        pool = ResidentPool()
+        decoder = pool.obtain("decoder", object, ram_bytes=lambda _: 0)
+
+        class Encoder:
+            _dinkster_resident_refs = (decoder,)
+
+        encoder = pool.obtain("encoder", Encoder, ram_bytes=lambda _: 80)
+        governor = MemoryGovernor({"ram": 80})
+        governor.register_shedder(pool, name="models")
+        fake = FakeWorker(governor)
+        fake.gate = asyncio.Event()
+
+        def plan(invocation: InvocationView) -> Sequence[ReservationRequest]:
+            return () if pool.pin_for_invocation("encoder") else plan_from_input(invocation)
+
+        worker = GovernedWorker(
+            fake, planner=plan, reservations=GovernorReservationService(governor)
+        )
+        pool.set_loaded(decoder, False)
+        assert (await worker.invoke(make_invocation(81))).error is not None
+        pool.set_loaded(decoder, True)
+        task = asyncio.create_task(worker.invoke(make_invocation(81)))
+        await fake.entered.wait()
+        assert fake.reserved_during == [0]
+        assert not pool.release_resident(decoder)
+        assert not pool.release_resident(encoder)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool.release_resident(decoder)
+        assert len(pool) == 0
 
     run_scenario(scenario())
 

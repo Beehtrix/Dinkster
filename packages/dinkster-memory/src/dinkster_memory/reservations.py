@@ -12,10 +12,11 @@ of this; planning happens in worker wrappers and pack-declared policies.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol, TypeAlias, runtime_checkable
+from typing import Protocol, TypeAlias, overload, runtime_checkable
 
 from dinkster_values import Value
 
@@ -28,16 +29,77 @@ class ReservationRequest:
 
     residency uses the same keys budgets and COST_META_KEY use:
     ``"ram"``, ``"disk"``, ``"vram:cuda:0"``.
+
+    Request incremental bytes only. Without minimum_bytes the full nbytes
+    is required. Flexible callers must size allocations to granted_bytes().
     """
 
     residency: str
     nbytes: int
+    minimum_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not self.residency:
             raise ValueError("residency must be a non-empty string")
-        if self.nbytes < 0:
+        if type(self.nbytes) is not int or self.nbytes < 0:
             raise ValueError("nbytes must be >= 0")
+        if self.minimum_bytes is not None and (
+            type(self.minimum_bytes) is not int or not 0 <= self.minimum_bytes <= self.nbytes
+        ):
+            raise ValueError("minimum_bytes must be between zero and nbytes")
+
+    @property
+    def required(self) -> int:
+        return self.nbytes if self.minimum_bytes is None else self.minimum_bytes
+
+
+_grants: ContextVar[dict[str, int] | None] = ContextVar("memory_grants", default=None)
+
+
+@overload
+def granted_bytes(residency: str, *, default: int = 0) -> int: ...
+
+
+@overload
+def granted_bytes(residency: str, *, default: int | None) -> int | None: ...
+
+
+def granted_bytes(residency: str, *, default: int | None = 0) -> int | None:
+    """Return the worker-local growth allowance, or default outside a managed plan.
+
+    A warm plan can be empty. Within a plan, an unrequested device always
+    has zero extra bytes; only a direct caller may choose its own budget.
+    """
+    grants = _grants.get()
+    return default if grants is None else grants.get(residency, 0)
+
+
+@contextmanager
+def invocation_grants() -> Generator[dict[str, int]]:
+    # A suspended invocation can resume with a different grant. Copied execution
+    # contexts must see the same updates and lose access when the lease ends.
+    grants: dict[str, int] = {}
+    token = _grants.set(grants)
+    try:
+        yield grants
+    finally:
+        grants.clear()
+        _grants.reset(token)
+
+
+def merge_requests(requests: Sequence[ReservationRequest]) -> dict[str, ReservationRequest]:
+    merged: dict[str, ReservationRequest] = {}
+    for request in requests:
+        key = request.residency
+        previous = merged.get(key)
+        merged[key] = (
+            request
+            if previous is None
+            else ReservationRequest(
+                key, previous.nbytes + request.nbytes, previous.required + request.required
+            )
+        )
+    return merged
 
 
 @runtime_checkable
@@ -66,6 +128,20 @@ fails the invocation honestly instead of silently reserving zero.
 """
 
 
+planning_holds: ContextVar[ExitStack | None] = ContextVar("planning_holds", default=None)
+
+
+def plan_for_invocation(
+    planner: ReservationPlanner, invocation: InvocationView, holds: ExitStack
+) -> tuple[ReservationRequest, ...]:
+    """Only the planner may acquire holds; the worker keeps them through execution."""
+    token = planning_holds.set(holds)
+    try:
+        return tuple(planner(invocation))
+    finally:
+        planning_holds.reset(token)
+
+
 @runtime_checkable
 class ReservationService(Protocol):
     """Admission for a batch of reservation requests, held as one lease.
@@ -76,7 +152,7 @@ class ReservationService(Protocol):
 
     def reserve(
         self, requests: Sequence[ReservationRequest], *, wait: bool = True
-    ) -> AbstractAsyncContextManager[None]: ...
+    ) -> AbstractAsyncContextManager[Mapping[str, int]]: ...
 
 
 class GovernorReservationService:
@@ -94,12 +170,12 @@ class GovernorReservationService:
     @asynccontextmanager
     async def reserve(
         self, requests: Sequence[ReservationRequest], *, wait: bool = True
-    ) -> AsyncGenerator[None]:
-        merged: dict[str, int] = {}
-        for request in requests:
-            merged[request.residency] = merged.get(request.residency, 0) + request.nbytes
-        if not merged:
-            yield
-            return
-        async with self._governor.reserve_batch(merged, timeout=self._timeout, wait=wait):
-            yield
+    ) -> AsyncGenerator[Mapping[str, int]]:
+        merged = merge_requests(requests)
+        async with self._governor.reserve_batch(
+            {k: r.nbytes for k, r in merged.items()},
+            minimums={k: r.required for k, r in merged.items()},
+            timeout=self._timeout,
+            wait=wait,
+        ) as reservations:
+            yield {r.device: r.nbytes for r in reservations}
