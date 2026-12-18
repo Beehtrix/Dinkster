@@ -3499,6 +3499,7 @@ class Engine:
                     transient_cache=node_id in transient_cache_nodes,
                 )
             references.finished(node_id)
+            del remaining[node_id]
             for dependent in dependents[node_id]:
                 remaining[dependent] -= 1
                 if remaining[dependent] == 0:
@@ -3507,10 +3508,13 @@ class Engine:
         try:
             async with asyncio.TaskGroup() as task_group:
                 for node_id in order:
-                    if remaining[node_id] == 0:
+                    if not deps[node_id]:
                         task_group.create_task(step(node_id, task_group))
         except* ExecutionError as group:
             raise group.exceptions[0] from None
+        # TaskGroup treats a cancelled child as success, but its dependents never ran.
+        if remaining:
+            raise asyncio.CancelledError
 
     async def _run_region(
         self,
@@ -3856,7 +3860,8 @@ class Engine:
             except* ExecutionError as group:
                 raise group.exceptions[0] from None
             for body_produced in results:
-                assert body_produced is not None
+                if body_produced is None:
+                    raise asyncio.CancelledError
                 collect(body_produced)
                 body_produced.clear()
             iterations_done = round_count

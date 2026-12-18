@@ -418,7 +418,7 @@ def test_output_publication_is_awaited_before_descriptors(reuse: str) -> None:
 
 
 @pytest.mark.parametrize("reuse", ["fresh", "cached"])
-@pytest.mark.parametrize("outcome", ["refused", "cancelled"])
+@pytest.mark.parametrize("outcome", ["refused", "cancelled", "child_cancelled"])
 def test_unpublished_outputs_never_escape_failed_or_cancelled_runs(
     reuse: str, outcome: str
 ) -> None:
@@ -435,6 +435,8 @@ def test_unpublished_outputs_never_escape_failed_or_cancelled_runs(
             if node_id == "g":
                 entered.set()
                 await release.wait()
+                if outcome == "child_cancelled":
+                    raise asyncio.CancelledError
                 raise RuntimeError("publication refused")
 
         execution = replace(engine.pin_execution(), publish_outputs=publish)
@@ -443,8 +445,11 @@ def test_unpublished_outputs_never_escape_failed_or_cancelled_runs(
             async with asyncio.timeout(10):
                 await entered.wait()
                 assert not any(e.kind in {"node_finished", "node_cached"} for e in events)
-                if outcome == "cancelled":
-                    task.cancel()
+                if outcome != "refused":
+                    if outcome == "cancelled":
+                        task.cancel()
+                    else:
+                        release.set()
                     with pytest.raises(asyncio.CancelledError):
                         await task
                 else:

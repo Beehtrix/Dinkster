@@ -12,11 +12,12 @@ death.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from dinkster_api.v1 import granted_bytes
+from dinkster_api.v1 import granted_bytes, hold_for_invocation
 from dinkster_engine import Invocation, InvocationResult, OnInvocationEvent
 from dinkster_memory import (
     BudgetExceeded,
@@ -213,6 +214,49 @@ def test_governed_worker_holds_reservation_across_execute() -> None:
         assert result.error is None
         assert fake.reserved_during == [60]  # held while executing
         assert governor.reserved("ram") == 0  # released after
+
+    run_scenario(scenario())
+
+
+def test_planner_protects_credited_storage_during_pressure_and_execution() -> None:
+    async def scenario() -> None:
+        protected = False
+
+        @contextmanager
+        def protect() -> Iterator[int]:
+            nonlocal protected
+            protected = True
+            try:
+                yield 80
+            finally:
+                protected = False
+
+        class Governor(MemoryGovernor):
+            async def relieve_ram(self, incoming: int = 0) -> int:
+                assert protected
+                return 0
+
+        def plan(invocation: InvocationView) -> Sequence[ReservationRequest]:
+            size = plan_from_input(invocation)[0].nbytes
+            return (ReservationRequest("ram", size - hold_for_invocation(protect())),)
+
+        with pytest.raises(RuntimeError, match="planning"):
+            hold_for_invocation(protect())
+        governor = Governor({"ram": 10})
+        fake = FakeWorker(governor)
+        fake.gate = asyncio.Event()
+        worker = GovernedWorker(
+            fake, planner=plan, reservations=GovernorReservationService(governor)
+        )
+        assert (await worker.invoke(make_invocation(91))).error is not None
+        assert not protected
+        task = asyncio.create_task(worker.invoke(make_invocation(90)))
+        await fake.entered.wait()
+        assert protected and fake.reserved_during == [10]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not protected
 
     run_scenario(scenario())
 
