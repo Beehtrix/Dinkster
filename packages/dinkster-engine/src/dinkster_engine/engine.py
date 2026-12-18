@@ -1270,11 +1270,21 @@ class Engine:
                 # syntax, registration, shape), so it wraps with the stamp
                 # instead of the destination type - the wildcard/union input
                 # case where the destination has no runtime type to offer.
+                try:
+                    wrapped = self._registry.wrap(raw.type_id, raw.value)
+                except Exception as exc:
+                    raise ExecutionError(
+                        NodeError(
+                            node_id,
+                            node.node_type,
+                            f"input '{spec.id}': {exc}",
+                        )
+                    ) from exc
                 resolved[spec.id] = self._admit_input_value(
                     node_id,
                     node.node_type,
                     spec,
-                    self._registry.wrap(raw.type_id, raw.value),
+                    wrapped,
                 )
             else:
                 # Literals are wrapped by the engine using the declared
@@ -1285,7 +1295,17 @@ class Engine:
                     raise ValueError(
                         f"{node_id}: literal on non-runtime-resolvable input {spec.id}"
                     )
-                resolved[spec.id] = self._registry.wrap(runtime, raw)
+                try:
+                    wrapped = self._registry.wrap(runtime, raw)
+                except Exception as exc:
+                    raise ExecutionError(
+                        NodeError(
+                            node_id,
+                            node.node_type,
+                            f"input '{spec.id}': {exc}",
+                        )
+                    ) from exc
+                resolved[spec.id] = wrapped
         return resolved
 
     def _apply_absent_policies(

@@ -1127,6 +1127,73 @@ def test_invalid_scalar_literal_is_rejected_before_execution(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (
+            None,
+            "save target inputs must be a SaveTarget or a mapping with 'mount' and 'prefix'"
+            " - got NoneType",
+        ),
+        (
+            {"mount": "Bad Id", "prefix": "x"},
+            "save target wire form requires 'mount' and 'prefix' strings",
+        ),
+    ],
+)
+def test_unusable_typed_literal_names_node_and_input(value: object, message: str) -> None:
+    class SaveTarget:
+        def __init__(self, mount: str, prefix: str) -> None:
+            self.mount = mount
+            self.prefix = prefix
+
+    def coerce(obj: object) -> SaveTarget:
+        if isinstance(obj, SaveTarget):
+            return obj
+        if isinstance(obj, Mapping):
+            if obj.get("mount") == "Bad Id":
+                raise ValueError("save target wire form requires 'mount' and 'prefix' strings")
+            return SaveTarget(str(obj.get("mount")), str(obj.get("prefix")))
+        raise ValueError(
+            "save target inputs must be a SaveTarget or a mapping with 'mount' and 'prefix' - got "
+            + type(obj).__name__
+        )
+
+    class SaveNode(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.save_target",
+                inputs=(InputSpec("target", TypeExpr.concrete("SAVE_TARGET"), required=False),),
+                outputs=(OutputSpec("value", TypeExpr.concrete(CORE_STRING)),),
+            )
+
+        @classmethod
+        def execute(cls, **_: object) -> Mapping[str, object]:
+            return cls.outputs(value="ok")
+
+    async def scenario() -> None:
+        from dinkster_workers import InProcessWorker
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register("SAVE_TARGET", coerce=coerce, encode=lambda _: b"", decode=lambda _: None)
+        worker = InProcessWorker(build_node_types([SaveNode]), registry)
+        engine = Engine(
+            schemas=build_schemas([SaveNode]),
+            registry=registry,
+            worker=worker,
+            cache=MemoryLRUCache(),
+        )
+        graph = Graph(nodes={"save": GraphNode("test.save_target", {"target": value})})
+        with pytest.raises(ExecutionError) as error:
+            await engine.run(graph, ["save"])
+        assert error.value.error.node_id == "save"
+        assert error.value.error.message == f"input 'target': {message}"
+
+    run_scenario(scenario())
+
+
 def test_typed_literal_executes_into_nonconcrete_inputs() -> None:
     """The joint-contract case end to end: typed literals wrap with their
     stamp, so variable-, wildcard- and list<T>-typed inputs execute from
