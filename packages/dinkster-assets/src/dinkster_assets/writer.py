@@ -82,6 +82,12 @@ class _BoundedWriteStream:
             raise AssetError("save source exceeds limit")
         return self._inner.write(data)
 
+    def read(self, size: int = -1) -> bytes:
+        return self._inner.read(size)
+
+    def readable(self) -> bool:
+        return self._inner.readable()
+
     def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
         return self._inner.seek(offset, whence)
 

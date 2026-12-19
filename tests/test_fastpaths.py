@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,6 +59,33 @@ def _make_sample_mp4() -> bytes:
         for packet in stream.encode():
             mux.mux(packet)
     return buf.getvalue()
+
+
+def test_direct_save_reports_encoded_format_for_small_av1(tmp_path: Path) -> None:
+    writer = AssetWriter(_SimpleWriteAuthority(tmp_path))
+    video = video_from_source(_make_sample_mp4())
+    notices: list[Mapping[str, object]] = []
+    ref = writer.save_direct(
+        {"mount": "outputs", "prefix": "Clip"},
+        lambda stream: save_video_stream(
+            video, stream, container="webm", codec="av1", on_diagnostic=notices.append
+        ),
+        limit=1024 * 1024,
+    )
+    (notice,) = notices
+    assert notice["code"] == "media_format_fallback"
+    path = writer.recover_named_asset(ref)
+    assert path is not None
+    with av.open(path) as saved:
+        assert saved.streams.video[0].codec_context.codec.canonical_name == "ffv1"
+        frames = list(saved.decode(video=0))
+        assert len(frames) == 4
+        assert notice["effective"] == {
+            "container": "mkv",
+            "codec": "ffv1",
+            "pixelFormat": frames[0].format.name,
+            "channelLayout": None,
+        }
 
 
 def test_save_direct_and_recover_named_asset_preserve_verification_without_rehash(
