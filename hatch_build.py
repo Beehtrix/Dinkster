@@ -32,6 +32,13 @@ class CustomBuildHook(BuildHookInterface):
             included[str(project)] = "pyproject.toml"
             build_data["force_include"] = included
             return
+        manifest = Path(self.root, "src/dinkster/frontend_bundle/manifest.json")
+        if manifest.is_file():
+            frontend = json.loads(manifest.read_text(encoding="utf-8"))
+            if "workflowVersion" in frontend:
+                if frontend["workflowVersion"] != frontend["version"]:
+                    raise ValueError("The workflow compiler must match the bundled frontend")
+                build_data["dependencies"].append(f"dinkster-workflow=={frontend['version']}")
         if version != "editable":
             return
         directories = self.build_config.dev_mode_dirs

@@ -45,7 +45,7 @@ def artifact(*, entry: str = "assets/app.js", **overrides: object) -> tuple[byte
 
 @pytest.mark.parametrize("version", ["0.0.2", "0.0.2.dev123+g" + "a" * 40])
 def test_wheel_preserves_the_published_bundle_and_manifest(tmp_path: Path, version: str) -> None:
-    payload, pin = artifact()
+    payload, pin = artifact(workflowVersion="0.1.0")
     published = tmp_path / "frontend.zip"
     published.write_bytes(payload)
     uv = shutil.which("uv")
@@ -59,6 +59,8 @@ def test_wheel_preserves_the_published_bundle_and_manifest(tmp_path: Path, versi
         )
     [wheel] = tmp_path.glob("*.whl")
     with zipfile.ZipFile(wheel) as installed, zipfile.ZipFile(io.BytesIO(payload)) as released:
+        metadata = installed.read(f"dinkster-{version}.dist-info/METADATA").decode()
+        assert "Requires-Dist: dinkster-workflow==0.1.0" in metadata.splitlines()
         assert {
             name.removeprefix("dinkster/frontend_bundle/static/"): installed.read(name)
             for name in installed.namelist()

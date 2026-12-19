@@ -27,6 +27,18 @@ dinkster setup --variant linux-cpu --channel nightly
 dinkster
 ```
 
+For an existing engine, releases with `workflowVersion` in their bundled
+frontend manifest install the matching `dinkster-workflow` runtime with
+`dinkster` on Linux x86-64 (glibc 2.28+), Windows x64 and Apple Silicon.
+No local engine setup, browser or separate Node.js install is needed:
+
+```sh
+dinkster workflow check example.json --engine http://127.0.0.1:3639 --project default
+dinkster workflow run example.json --engine http://127.0.0.1:3639 --project default --target n3
+```
+
+See [saved file formats, targets and permissions](supported/server-api-and-execution.md).
+
 Use `win-cpu` on Windows or `mac-arm64` on Apple Silicon. Other published
 variants can be selected explicitly. Setup prints the engine, Python/base,
 default packs, exact source and dependency-lock identities, installation paths,
@@ -706,6 +718,13 @@ original manifest alongside them; `bundle_path()` still returns `static`.
 No Node or pnpm toolchain builds the frontend during release packaging.
 The wheel version follows the engine release; the manifest retains the
 independently pinned frontend package version and commit.
+
+For a frontend with `workflowVersion`, verify all three same-version
+`dinkster-workflow` wheels are available before pinning it. Run
+`uv add --group engine-base "dinkster-workflow==VERSION"` and commit the
+updated project and lock with the frontend pin. This gives managed snapshots
+the platform-specific hashes and URLs; the bundled manifest supplies the
+same exact requirement to pip. A release must not select a different compiler.
 
 To bump the frontend, update the commit and sha256 together. Public CI
 artifacts expire after 90 days. A missing or expired artifact fails the

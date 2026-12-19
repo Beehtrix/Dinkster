@@ -595,6 +595,16 @@ def build(
         frontend = verify_and_extract(
             frontend_artifact.read_bytes(), sources, staged / "src/dinkster/frontend_bundle/static"
         )
+        if "workflowVersion" in frontend:
+            # Managed snapshots install the lock's selected wheels without resolving pip metadata.
+            groups = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+                "dependency-groups"
+            ]
+            requirement = f"dinkster-workflow=={frontend['version']}"
+            if requirement not in groups["engine-base"]:
+                raise ValueError(
+                    f"Pin the managed compiler with uv add --group engine-base {requirement}"
+                )
         schema = (root / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
         schema_api = re.search(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", schema)
         if schema_api is None:

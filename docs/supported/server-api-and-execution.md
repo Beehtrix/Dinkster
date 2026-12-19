@@ -82,14 +82,21 @@
   lift through wrappers. Hosts without enumerable validation facts omit this
   metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
-- With the platform's `dinkster-workflow` companion wheel installed, use
+- With a workflow-enabled Dinkster release, use
   `dinkster workflow check FILE --engine URL --project ID` or replace `check`
   with `run`. Use an existing project and an HTTPS engine origin (HTTP only
   on loopback). Set `DINKSTER_ENGINE_TOKEN` for a bearer-protected engine.
   Repeat `--target n0.n1` for occurrence keys (outer instance first, `.`
   inside an ID encoded as `%2E`); omit it for the workflow outputs.
-  The compiler reads a saved native document once and applies safe replacements
-  in memory. It does not upload the file or acquire missing assets. Checking
+  The compiler detects a native document, ComfyUI workflow JSON (`nodes` and
+  `links`) or ComfyUI API export (a map of node IDs to `class_type` and
+  `inputs`). Pass the export itself, not a server request wrapping `prompt`.
+  A numeric ComfyUI node ID such as `3` becomes `n3`. For nonnumeric IDs or
+  conversion helpers, inspect the imported document before selecting targets.
+  The compiler applies installed conversion rules and safe replacements in
+  memory. Review ambiguous conversions, missing inputs and import warnings
+  in the editor and save a native file. The CLI does not rewrite or upload
+  the file, acquire missing assets or grant permissions. Checking
   sends the prepared graph to `POST /api/workflows/check` with the same
   `jobs:submit` authorization and admission checks as a run. It never queues
   a job and cannot guarantee runtime success. A run submits once, then reads
