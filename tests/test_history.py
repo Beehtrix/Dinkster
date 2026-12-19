@@ -95,6 +95,7 @@ def make_engine(
         registry=registry,
         worker=InProcessWorker(build_node_types(NODES), registry),
         cache=MemoryLRUCache(),
+        resource_capacities={"compute": 2},
         on_event=on_event,
         plan_execution=plan_execution,
     )
@@ -470,6 +471,76 @@ def test_attention_diagnostic_survives_execution_cache_and_durable_history(
                 assert record.node_receipts[0]["attentionDiagnostic"] == expected
         finally:
             reopened.close()
+
+    run_scenario(scenario())
+
+
+def test_failure_interrupts_only_unfinished_siblings(
+    tmp_path: Path, helper: LibraryClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        entered = asyncio.Barrier(3)
+        release = asyncio.Event()
+
+        async def echo(*, text: str) -> Mapping[str, object]:
+            if text == "seed":
+                return Echo.outputs(out="shared")
+            await entered.wait()
+            await asyncio.Event().wait()
+            raise AssertionError("sibling should be cancelled")
+
+        async def fail(*, tag: str) -> Mapping[str, object]:
+            await entered.wait()
+            await release.wait()
+            raise ValueError(f"boom: {tag}")
+
+        monkeypatch.setattr(Echo, "execute", staticmethod(echo))
+        monkeypatch.setattr(Boom, "execute", staticmethod(fail))
+        graph = Graph(
+            nodes={
+                "source": GraphNode("test.echo", {"text": "seed"}),
+                "slow": GraphNode("test.echo", {"text": Link("source", "out")}),
+                "bad": GraphNode("test.boom", {"tag": Link("source", "out")}),
+            }
+        )
+        client, _ = await make_client(tmp_path, helper)
+        try:
+            async with asyncio.timeout(10), client.ws_connect("/api/events?clientId=c1") as ws:
+                response = await client.post("/api/jobs", json=submit_body(graph, ["slow", "bad"]))
+                ref = (await response.json())["jobRef"]
+                url = f"/api/jobs/by-ref/{ref}"
+                await entered.wait()
+                live = await (await client.get(url)).json()
+                assert live["nodeStates"] == {
+                    "source": "completed",
+                    "slow": "running",
+                    "bad": "running",
+                }
+                release.set()
+                while True:
+                    event = await ws.receive_json()
+                    if event["type"] == "job_state" and event["state"] == "failed":
+                        break
+                snapshot = await (await client.get(url)).json()
+                replay = await (await client.get(f"{url}/events?after={live['latestSeq']}")).json()
+                history = await (await client.get(f"/api/history/{ref}?scope=local")).json()
+                assert replay["events"][-1] == event
+                assert event["error"] == snapshot["error"] == history["error"]
+                assert event["error"]["nodeId"] == "bad"
+                assert "boom: shared" in event["error"]["message"]
+                assert {r["nodeId"]: r["disposition"] for r in history["nodeReceipts"]} == {
+                    "source": "executed",
+                    "slow": "interrupted",
+                    "bad": "failed",
+                }
+                assert snapshot["nodeStates"] == {
+                    "source": "completed",
+                    "slow": "interrupted",
+                    "bad": "failed",
+                }
+                assert event["nodeStates"] == snapshot["nodeStates"]
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 

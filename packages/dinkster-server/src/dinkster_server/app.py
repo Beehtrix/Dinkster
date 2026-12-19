@@ -2377,6 +2377,14 @@ class ServerState:
             "runId": job.run_id,
             "attemptId": job.attempt,
         }
+        if job.state == "failed":
+            # A node failure can race with legitimate sibling work. Only the
+            # queue's terminal transition means the run has unwound.
+            states = self.node_states(job.run_id)
+            for node_id, state in states.items():
+                if state == "running":
+                    states[node_id] = "interrupted"
+            wire["nodeStates"] = dict(states)
         if job.error is not None:
             wire["error"] = job.error
         if job.result_offers:
