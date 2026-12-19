@@ -1272,7 +1272,7 @@ def _check_extension_consumers(manifest: PackManifest) -> list[Finding]:
                 code="extension.capability-unconsumed",
                 message=f"pack '{manifest.name}' declares capability '{capability}', "
                 "but no runtime consumer implements it",
-                fix="remove the capability until a backend runtime consumer implements it",
+                fix="remove the capability until a runtime implementation supports it",
             )
         )
     return findings
