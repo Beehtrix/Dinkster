@@ -5,7 +5,7 @@ release for every installation input.
 
 To run from source without the Desktop app, follow the
 [one-command browser quickstart](quickstart.md). Install Git and Node.js
-26.12 or newer within 26.x with npm, clone Dinkster, and run `./run.sh` on Linux
+26.15.1 or newer within 26.x with npm, clone Dinkster, and run `./run.sh` on Linux
 or Apple Silicon macOS, or `.\run.ps1` on Windows. The scripts install uv user-locally if missing;
 the selected Dinkster-Environments bundle supplies runtime Python. The scripts
 prepare execution environments, build the pinned frontend, and launch the UI

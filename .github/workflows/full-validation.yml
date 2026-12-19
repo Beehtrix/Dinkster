@@ -208,7 +208,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: matrix.os == 'linux' && matrix.run_checks
         with:
-          node-version: 26.12.1
+          node-version: 26.15.1
       - name: Decode real registries with pinned frontend
         if: matrix.os == 'linux' && matrix.run_checks
         working-directory: .frontend-validation

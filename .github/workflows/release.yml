@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: 26.15.1
       - run: node --test scripts/test-release-provenance.mjs
       - name: Require exact release source on the declaration branch
         if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-artifacts-')

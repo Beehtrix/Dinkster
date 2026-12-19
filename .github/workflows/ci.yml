@@ -408,7 +408,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: matrix.shard == 'catalog'
         with:
-          node-version: 26.12.1
+          node-version: 26.15.1
       - uses: pnpm/action-setup@v4
         if: matrix.shard == 'catalog'
         with:
