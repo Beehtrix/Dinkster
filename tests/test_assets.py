@@ -47,6 +47,7 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_values import (
+    CORE_COMBO,
     CORE_INT,
     CORE_STRING,
     TypeRegistry,
@@ -434,6 +435,50 @@ def test_text_encoder_relative_preflight_preserves_ranked_file_authority(
     next_ref = table.bind_name("vendor/encoder.bin", "model/text-encoder")
     assert next_ref is not None and next_ref.read_bytes() == b"fallback/vendor"
     assert table.bind_name("vendor/encoder.bin", "model/checkpoint") is None
+
+
+def test_vae_selection_binds_nested_filename_for_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import resolve_asset_selection
+    from dinkster_server.library import ServerLibrary
+    from dinkster_server.preflight import bind_model_names
+
+    snapshot = tmp_path / "snapshot.json"
+    monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
+    table = MountTable(snapshot, index_root=tmp_path / "indexes")
+    root = tmp_path / "vae"
+    path = root / "nested" / "audio.safetensors"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"audio VAE")
+    table.add(MountDef("vae", root, kind="model/vae"))
+    library = ServerLibrary(
+        AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite"), resolver=table
+    )
+    schema = NodeSchema(
+        "vae.load",
+        body=(
+            Input(
+                "file",
+                TypeExpr.union(CORE_COMBO, ASSET_TYPE),
+                widget=AssetWidget(kind="model/vae", selection=True),
+            ),
+        ),
+    )
+    graph = Graph({"load": GraphNode("vae.load", {"file": TypedLiteral(CORE_COMBO, path.name)})})
+    schemas = {schema.node_type: schema}
+    bound, missing = bind_model_names(graph, schemas, library)
+    assert not missing
+    literal = bound.nodes["load"].inputs["file"]
+    assert isinstance(literal, TypedLiteral) and literal.type_id == ASSET_TYPE
+    ref = asset_registry(MountSnapshotResolver(snapshot)).wrap(ASSET_TYPE, literal.value).resolve()
+    assert isinstance(ref, LocalAssetRef)
+    selected = resolve_asset_selection("model/vae", ref)
+    assert isinstance(selected, LocalAssetRef) and selected.read_bytes() == b"audio VAE"
+    assert bind_model_names(graph, schemas, library, allow_local=False)[1]
+    (root / "other").mkdir()
+    (root / "other" / path.name).write_bytes(b"different")
+    assert bind_model_names(graph, schemas, library)[1]
 
 
 def test_missing_model_names_offer_template_leads_without_download_authority(

@@ -48,7 +48,7 @@ from dinkster_assets.vault import AssetPublicationError
 from dinkster_graph import Graph, Link, RegionNode, TypedLiteral, elaborate_graph
 from dinkster_schema import AssetWidget, NodeSchema, WidgetRepresentations
 from dinkster_values import TypeRegistry, Value
-from dinkster_values.builtin_types import CORE_STRING, FILE_3D_TYPE
+from dinkster_values.builtin_types import ASSET_TYPE, CORE_STRING, FILE_3D_TYPE
 
 from .library import ServerLibrary, acquire_library_asset
 
@@ -193,9 +193,15 @@ def bind_model_names(
                 if not isinstance(raw, TypedLiteral) and spec.type.runtime_type_id() is None:
                     inputs[spec.id] = TypedLiteral("COMBO", value)
                 continue
+            # Imported VAE filenames may omit the folder shown in the picker.
+            file_selection = (
+                selection and kind == "model/vae" and spec.type.accepts_concrete(ASSET_TYPE)
+            )
             ref = (
                 resolver.bind_name(value, kind)
-                if allow_local and not selection and isinstance(resolver, NamedAssetResolver)
+                if allow_local
+                and (not selection or file_selection)
+                and isinstance(resolver, NamedAssetResolver)
                 else None
             )
             if ref is None:
@@ -268,6 +274,9 @@ def bind_model_names(
                         )
                         continue
                 wire = ref.to_wire()
+                if file_selection:
+                    inputs[spec.id] = TypedLiteral(ASSET_TYPE, wire)
+                    continue
                 inputs[spec.id] = (
                     replace(raw, value=wire) if isinstance(raw, TypedLiteral) else wire
                 )
