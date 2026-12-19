@@ -1066,6 +1066,10 @@ async def serve_many(
     # Handle descriptors name this process, so every pack conversation shares one store.
     process_handle_store = WorkerHandleStore()
     process_memory = _ProcessMemory()
+    # The allocator belongs to the process. Sampling and decoding must refresh
+    # the models pack's snapshot even when the loader never runs again.
+    probes = [item[4] for item in loaded if item[4] is not None]
+    process_probe = probes[0] if len(probes) == 1 else None
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1100,7 +1104,7 @@ async def serve_many(
                 schemas=schemas,
                 planner=planner,
                 consumers=consumers,
-                telemetry=telemetry,
+                telemetry=telemetry if telemetry is not None else process_probe,
                 schema_reload=schema_reload,
                 source_staging=source_staging,
                 choices=choices.static,

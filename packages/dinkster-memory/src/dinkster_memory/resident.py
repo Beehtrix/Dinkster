@@ -58,13 +58,33 @@ def _declared_cost(meta: Mapping[str, object]) -> dict[str, int]:
 
 
 class _PoolEntry:
-    __slots__ = ("cost", "display_name", "last_used", "loaded")
+    __slots__ = ("declared", "display_name", "last_used", "loaded", "patcher")
 
-    def __init__(self, cost: dict[str, int], *, loaded: bool = True) -> None:
-        self.cost = cost
+    def __init__(self, cost: dict[str, int]) -> None:
+        self.declared = cost
+        self.patcher: Any = None
         self.display_name: str | None = None
         self.last_used = 0
-        self.loaded = loaded
+        self.loaded = True
+
+    @property
+    def cost(self) -> dict[str, int]:
+        # Match inference model_management: dynamic host pages can coexist
+        # with device weights; classic offload moves the weights instead.
+        if self.patcher is None:
+            return self.declared
+        try:
+            gpu = max(0, int(self.patcher.loaded_size()))
+            if getattr(self.patcher, "is_dynamic", lambda: False)():
+                ram = max(0, int(self.patcher.loaded_ram_size()))
+            else:
+                ram = max(0, self.declared["ram"] - gpu)
+        except Exception:  # noqa: BLE001 - foreign counters may be unavailable during placement
+            return self.declared
+        cost = {"ram": ram} if ram else {}
+        if gpu:
+            cost[f"vram:{self.patcher.load_device}"] = gpu
+        return cost
 
 
 class ResidentPool(ResidencyTable):
@@ -72,9 +92,8 @@ class ResidentPool(ResidencyTable):
 
     Registration paths pass this wherever they would pass a table; the
     codec's rid_for/get calls become admission and use-tracking for free.
-    Costs are read once at admission - models do not move their
-    load_device mid-life, and footprint() runs on every admission so it
-    must stay a dictionary walk, never a device probe.
+    Read declared sizes once. Patcher placement counters can change between
+    invocations, so read them without walking tensors or moving weights.
     """
 
     def __init__(
@@ -89,6 +108,7 @@ class ResidentPool(ResidencyTable):
         self._unload = unload
         self._terminal_release = terminal_release
         self._entries: dict[str, _PoolEntry] = {}
+        self._aliases: dict[str, str] = {}
         self._dependent_owners: dict[str, set[str]] = {}
         self._owner_dependents: dict[str, set[str]] = {}
         self._clock = itertools.count(1)
@@ -161,8 +181,8 @@ class ResidentPool(ResidencyTable):
                 raise ValueError("resident RAM cost must be a nonnegative integer")
             with self._coordination_lock:
                 rid = self.rid_for(value)
-                owner_rid = self.rid_for(resident_owners(value)[0])
-                self._entries[owner_rid].cost["ram"] = nbytes
+                owner_rid = self.resource_rid_for(resident_owners(value)[0])
+                self._entries[owner_rid].declared["ram"] = nbytes
                 self._keyed[key] = rid
                 self._loading.pop(key)
         except BaseException as exc:
@@ -198,11 +218,42 @@ class ResidentPool(ResidencyTable):
 
     # -- table surface (admission and use-tracking) ----------------------
 
+    def resource_rid_for(self, obj: object) -> str:
+        with self._coordination_lock:
+            rid = self.rid_for(obj)
+            return self._aliases.get(rid, rid)
+
+    def _admit(self, rid: str, obj: object) -> None:
+        cost = self._read_cost(obj)
+        entry = _PoolEntry(cost)
+        if self._cost_of is comfy_resident_meta and cost:
+            entry.display_name = f"{type(obj).__name__} (estimated)"
+            patcher = getattr(obj, "patcher", obj)
+            model = getattr(patcher, "model", None)
+            if (
+                getattr(obj, "_dinkster_resident_cost", None) is None
+                and model is not None
+                and callable(getattr(patcher, "loaded_size", None))
+                and set(cost) == {"ram", f"vram:{getattr(patcher, 'load_device', None)}"}
+            ):
+                # ModelPatcher.is_clone compares the backing module by identity.
+                for key, existing in self._entries.items():
+                    if existing.patcher is not None and existing.patcher.model is model:
+                        self._aliases[rid] = key
+                        return
+                entry.patcher = patcher
+                entry.display_name = f"{type(model).__name__} (estimated weights)"
+        self._entries[rid] = entry
+
     def rid_for(self, obj: object) -> str:
         with self._coordination_lock:
             rid = super().rid_for(obj)
             owners = resident_owners(obj)
             owner_rids = {self.rid_for(owner) for owner in owners if owner is not obj}
+            if owners[0] is obj and rid not in self._entries and rid not in self._aliases:
+                self._admit(rid, obj)
+            if rid in self._aliases:
+                owner_rids.add(self._aliases[rid])
             if owner_rids:
                 previous = self._dependent_owners.get(rid)
                 if previous is not None and previous != owner_rids:
@@ -212,9 +263,7 @@ class ResidentPool(ResidencyTable):
                     self._owner_dependents.setdefault(owner_rid, set()).add(rid)
             if owners[0] is not obj:
                 return rid
-            entry = self._entries.get(rid)
-            if entry is None:
-                entry = self._entries[rid] = _PoolEntry(self._read_cost(obj))
+            entry = self._entries[self._aliases.get(rid, rid)]
             entry.last_used = next(self._clock)
             return rid
 
@@ -225,7 +274,7 @@ class ResidentPool(ResidencyTable):
             if owner is not obj:
                 self.rid_for(owner)
                 return obj
-            entry = self._entries.get(rid)
+            entry = self._entries.get(self._aliases.get(rid, rid))
             if entry is not None:
                 entry.last_used = next(self._clock)
                 entry.loaded = True
@@ -241,7 +290,7 @@ class ResidentPool(ResidencyTable):
             rid = self._ids_by_identity.get(id(obj))
             if rid is None or self._objects.get(rid) is not obj:
                 return
-            entry = self._entries.get(rid)
+            entry = self._entries.get(self._aliases.get(rid, rid))
             if entry is not None:
                 entry.loaded = loaded
 
@@ -263,6 +312,7 @@ class ResidentPool(ResidencyTable):
         for dependent_rid in tuple(self._owner_dependents.pop(rid, set())):
             self._remove_tree(dependent_rid, removing)
         obj = super().remove(rid)
+        self._aliases.pop(rid, None)
         self._entries.pop(rid, None)
         self._keyed = {key: value for key, value in self._keyed.items() if value != rid}
         return obj
@@ -273,7 +323,10 @@ class ResidentPool(ResidencyTable):
             rid = self._ids_by_identity.get(id(obj))
             if rid is None or self._objects.get(rid) is not obj:
                 return False
-            return self._release_entry(rid, "ram", honor_pins=honor_pins) is not None
+            return (
+                self._release_entry(self._aliases.get(rid, rid), "ram", honor_pins=honor_pins)
+                is not None
+            )
 
     def _live_invalidators(self) -> tuple[InvalidateFn, ...]:
         live: list[InvalidateFn] = []
@@ -303,7 +356,7 @@ class ResidentPool(ResidencyTable):
         """Name a resident for humans (the loader knows the asset's name);
         admits the object if it is not yet resident. Returns its rid."""
         with self._coordination_lock:
-            rid = self.rid_for(obj)
+            rid = self.resource_rid_for(obj)
             self._entries[rid].display_name = display_name
             return rid
 
@@ -499,6 +552,7 @@ class ResidentPool(ResidencyTable):
                 obj = ResidencyTable.get(self, rid)  # not a use: no last_used touch
             except Exception:  # noqa: BLE001 - entry raced away
                 return 0
+            freed = entry.cost.get(device, 0)
             try:
                 self._unload(obj)
             except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
@@ -511,7 +565,7 @@ class ResidentPool(ResidencyTable):
                 )
                 return 0
             entry.loaded = False
-            return entry.cost.get(device, 0)
+            return freed
 
     def _release_entry(
         self,
@@ -551,6 +605,7 @@ class ResidentPool(ResidencyTable):
                             accepted.absolve(resource_id)
                         return None
                     condemned.append(pins)
+            freed = entry.cost.get(device, 0)
             terminal_handled = False
             if self._terminal_release is not None:
                 try:
@@ -574,7 +629,7 @@ class ResidentPool(ResidencyTable):
                         pins.absolve(resource_id)
                     return None
             self.remove(rid)
-            return entry.cost.get(device, 0)
+            return freed
 
     def details(self) -> list[ConsumerItem]:
         with self._coordination_lock:

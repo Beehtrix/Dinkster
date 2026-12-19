@@ -31,17 +31,64 @@ from dinkster_values import (
     CORE_INT,
     CORE_STRING,
     COST_META_KEY,
+    RESOURCE_ID_META_KEY,
+    ResidentCodec,
     ResourcePins,
     TypeRegistry,
     register_core_types,
     register_resident_type,
     resident_resource_id,
 )
+from dinkster_values.resident import comfy_resident_meta
 from dinkster_workers import InProcessWorker
 
 from tests.async_scenarios import run_scenario
 
 # --- ResourcePins semantics ----------------------------------------------
+
+
+def test_shared_weights_keep_distinct_stubs_and_one_pinned_release_identity() -> None:
+    class VideoModel:
+        loaded = 60
+
+    class Patcher:
+        load_device = "cuda:0"
+
+        def __init__(self, model: VideoModel) -> None:
+            self.model = model
+
+        def model_size(self) -> int:
+            return 100
+
+        def loaded_size(self) -> int:
+            return self.model.loaded
+
+    pool = ResidentPool(cost_of=comfy_resident_meta)
+    pins = ResourcePins()
+    pool.register_pins(pins)
+    codec = ResidentCodec(pool, comfy_resident_meta)
+    base = Patcher(VideoModel())
+    variant = Patcher(base.model)
+    other = Patcher(VideoModel())
+    first, second, independent = map(codec.encode, (base, variant, other))
+    assert first != second and codec.decode(second) is variant
+    resource = codec.metadata(variant)[RESOURCE_ID_META_KEY]
+    assert isinstance(resource, str) and resource == codec.metadata(base)[RESOURCE_ID_META_KEY]
+    assert resource != codec.metadata(other)[RESOURCE_ID_META_KEY]
+    assert pool.footprint("vram:cuda:0") == 120
+    base.model.loaded = 15
+    assert pool.footprint("ram") == 125
+    assert pool.footprint("vram:cuda:0") == 75
+    rows = pool.details()
+    assert len(rows) == 2 and all("VideoModel" in row.display_name for row in rows)
+    assert sum(row.bytes_by_residency["ram"] for row in rows) == 125
+    pins.pin(resource)
+    assert not pool.release_resident(base)
+    assert codec.decode(first) is base and codec.decode(second) is variant
+    pins.unpin(resource)
+    assert pool.release_resident(variant)
+    assert len(pool) == 1 and codec.decode(independent) is other
+    assert pool.footprint("ram") == 40
 
 
 def test_condemn_refuses_while_pinned() -> None:
