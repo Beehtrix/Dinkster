@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, cast
@@ -729,28 +729,43 @@ def temporal_video_frames(value: Mapping[str, object]) -> Generator[tuple[Fracti
             yield t, pixels
 
 
-def preview_frame(frame: Any, scales: Sequence[Mapping[str, object]]) -> Any:
-    """Keep simple browser scales in decoder space; exact stills use the full RGB path."""
-    for index, edit in enumerate(scales):
+def preview_scaler(value: Mapping[str, object]) -> Callable[[Any], Any] | None:
+    """Reuse each scale's conversion context within a single browser rendition."""
+    from av.video.reformatter import VideoReformatter
+
+    scales = deferred_frame_scales(value)
+    if scales is None:
+        return None
+    stages: list[tuple[VideoReformatter, int, int]] = []
+    for edit in scales:
         scale = mapping(edit["scale"], "scale")
         if scale.get("fit", "stretch") != "stretch":
-            pixels = frame.to_ndarray(format="rgb24")
-            for remaining in scales[index:]:
-                pixels = _apply_single_spatial(pixels, remaining, 8)
-            return pixels
-        frame = frame.reformat(
-            width=scale["width"], height=scale["height"], interpolation="BILINEAR"
-        )
-    return frame
+            break
+        stages.append((VideoReformatter(), cast(int, scale["width"]), cast(int, scale["height"])))
+    remaining = scales[len(stages) :]
+
+    def convert(frame: Any) -> Any:
+        for converter, width, height in stages:
+            frame = converter.reformat(
+                frame, width=width, height=height, interpolation="BILINEAR", threads=4
+            )
+        if not remaining:
+            return frame
+        pixels = frame.to_ndarray(format="rgb24")
+        for edit in remaining:
+            pixels = _apply_single_spatial(pixels, edit, 8)
+        return pixels
+
+    return convert
 
 
 def temporal_encode_frames(
     value: Mapping[str, object],
-    scales: Sequence[Mapping[str, object]] | None,
+    convert: Callable[[Any], Any] | None,
 ) -> Generator[tuple[Fraction, tuple[Fraction | None, Any]]]:
-    with closing(_timed_frames(value, raw=scales is not None)) as stream:
+    with closing(_timed_frames(value, raw=convert is not None)) as stream:
         for t, duration, frame in stream:
-            yield t, (duration, preview_frame(frame, scales) if scales else frame)
+            yield t, (duration, convert(frame) if convert is not None else frame)
 
 
 def deferred_frame_pixels(value: Mapping[str, object]) -> Generator[tuple[Fraction, Any]]:
