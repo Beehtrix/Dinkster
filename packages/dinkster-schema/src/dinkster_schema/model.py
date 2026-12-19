@@ -2017,7 +2017,8 @@ class OutputRepresents:
     ``input`` names a top-level asset-widget input holding a selected asset,
     or a top-level state row holding a value drawn in the node, such as its
     boxes. ``rendition`` names the client-side conversion from that value to
-    this output; clients render only rendition kinds they understand.
+    this output. A formula can select the conversion from the node's inputs;
+    clients render only known, supported rendition kinds.
     ``applies`` limits the promise to declared required combo values, and
     ``when`` to the node states where the formula is true, such as while an
     input that would replace the held value is not wired. This is
@@ -2026,22 +2027,22 @@ class OutputRepresents:
     """
 
     input: str
-    rendition: str
+    rendition: TextOrFormula
     applies: Mapping[str, tuple[str, ...]] | None = None
     when: Formula | None = None
 
     def __post_init__(self) -> None:
+        from .body import Formula
+
         if not isinstance(cast("object", self.input), str) or not self.input:
             raise ValueError("output represents input must be a non-empty string")
-        if not isinstance(cast("object", self.rendition), str) or not self.rendition:
-            raise ValueError("output represents rendition must be a non-empty string")
+        if not isinstance(cast("object", self.rendition), (str, Formula)) or not self.rendition:
+            raise ValueError("output represents rendition must be a non-empty string or formula")
         object.__setattr__(
             self,
             "applies",
             _freeze_applies(self.applies, "output represents"),
         )
-        from .body import Formula
-
         if self.when is not None and not isinstance(cast("object", self.when), Formula):
             raise ValueError("output represents when must be a Formula")
 

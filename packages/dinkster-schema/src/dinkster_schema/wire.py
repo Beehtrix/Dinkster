@@ -1095,7 +1095,7 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
     if out.represents is not None:
         represents: dict[str, object] = {
             "input": out.represents.input,
-            "rendition": out.represents.rendition,
+            "rendition": _formula_to_wire(out.represents.rendition),
         }
         if out.represents.applies is not None:
             represents["applies"] = {
@@ -1892,7 +1892,9 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
                 raise ValueError("output.represents.when must be a formula")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
-            rendition=_expect_str(data.get("rendition"), "output.represents.rendition"),
+            rendition=_text_or_formula_from_wire(
+                data.get("rendition"), "output.represents.rendition"
+            ),
             applies=applies,
             when=when,
         )

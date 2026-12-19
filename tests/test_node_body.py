@@ -1864,7 +1864,9 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
     )
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
-    def boxes(input_id: str, when: Formula | None) -> NodeSchema:
+    def boxes(
+        input_id: str, when: Formula | None, rendition: str | Formula = "regions"
+    ) -> NodeSchema:
         return NodeSchema(
             "test.boxes",
             body=(
@@ -1875,7 +1877,7 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
                 Output(
                     "regions",
                     TypeExpr.concrete("REGION"),
-                    represents=OutputRepresents(input_id, "regions", when=when),
+                    represents=OutputRepresents(input_id, rendition, when=when),
                 ),
             ),
         )
@@ -1893,6 +1895,9 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
         "when": {"formula": "not linked(incoming) or keep"},
     }
     assert schema_from_wire(wire).outputs[0].represents == schema.outputs[0].represents
+    conditional = boxes("drawn", None, Formula("'regions' if keep else 'outline'"))
+    restored = schema_from_wire(schema_to_wire(conditional))
+    assert restored.outputs[0].represents == conditional.outputs[0].represents
     # A plain input is neither a chosen asset nor a drawn value.
     with pytest.raises(ValueError, match="asset widget or be a state row"):
         boxes("keep", None)
