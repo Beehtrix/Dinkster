@@ -290,11 +290,12 @@ def deferred_frame_scales(value: Mapping[str, object]) -> list[Mapping[str, obje
         return None
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
-    if idx < 0 or any("frames" not in edit for edit in edits[: idx + 1]):
+    if idx < 0 or "frames" not in edits[0]:
         return None
+    # A fit can resize between sampling and limiting. Neither window reads pixels.
     scales: list[Mapping[str, object]] = []
-    for edit in edits[idx + 1 :]:
-        if "trim" in edit:
+    for index, edit in enumerate(edits):
+        if "frames" in edit or (index > idx and "trim" in edit):
             continue
         if "scale" not in edit:
             return None
