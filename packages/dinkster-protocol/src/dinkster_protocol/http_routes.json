@@ -938,6 +938,24 @@
     {
       "listener": "engine",
       "area": "execution",
+      "name": "checkWorkflow",
+      "method": "POST",
+      "path": "/api/workflows/check",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
       "name": "clear",
       "method": "POST",
       "path": "/api/queue/clear",

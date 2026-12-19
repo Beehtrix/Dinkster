@@ -386,6 +386,10 @@ def main(argv: list[str] | None = None) -> int:
     from zipfile import BadZipFile
 
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] in (["check"], ["run"]):
+        from .workflow_cli import saved_workflow
+
+        return saved_workflow(arguments)
     if arguments[:1] in (["project-plan"], ["project-apply"]):
         from dinkster_assets import AssetError
         from dinkster_assets.vault import AssetPublicationError
@@ -461,7 +465,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"project plan failed: {exc}", file=sys.stderr)
             return 1
 
-    parser = argparse.ArgumentParser(description="Print workflow requirements without installing")
+    parser = argparse.ArgumentParser(
+        description="Print workflow requirements without installing",
+        epilog="workflow {check,run} FILE --engine URL --project ID [--target OCCURRENCE]",
+    )
     parser.add_argument("workflows", nargs="+", type=Path)
     parser.add_argument("--server", default="http://127.0.0.1:3639")
     parser.add_argument("--variant", required=True)

@@ -3229,7 +3229,9 @@ async def _with_source_document(
     )
 
 
-async def handle_submit(request: web.Request, payload: object) -> web.Response:
+async def handle_submit(
+    request: web.Request, payload: object, *, check_only: bool = False
+) -> web.Response:
     state = request.app[STATE_KEY]
     if not isinstance(payload, dict):
         raise invalid_request("request body must be an object")
@@ -3346,6 +3348,8 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
     if isinstance(parsed, str):
         raise invalid_request(parsed)
     consented, hinted_sources = parsed
+    if check_only and (consented or hinted_sources):
+        raise invalid_request("workflow checks cannot acquire assets")
 
     observations_recovered = False
     verified_local_digests: set[str] = set()
@@ -3453,7 +3457,7 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
-        if existing is not None and existing.state not in TERMINAL_STATES:
+        if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
             if (
                 existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
@@ -3774,6 +3778,8 @@ async def handle_submit(request: web.Request, payload: object) -> web.Response:
                     "Required model licenses need approval.",
                     models=license_problems,
                 )
+        if check_only:
+            return web.json_response({"checked": True, "targets": targets})
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )

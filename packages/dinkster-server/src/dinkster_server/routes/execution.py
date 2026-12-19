@@ -54,6 +54,17 @@ async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
     return await handle_submit(request, body.value)
 
 
+@routes.post(
+    "/api/workflows/check",
+    audience={"frontend", "operator"},
+    capability="jobs:submit",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
+async def check_workflow(request: web.Request, *, body: JsonBody) -> web.Response:
+    return await handle_submit(request, body.value, check_only=True)
+
+
 @dataclass(frozen=True)
 class ValueQuery:
     client_id: str

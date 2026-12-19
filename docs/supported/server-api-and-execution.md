@@ -81,7 +81,21 @@
   lift through wrappers. Hosts without enumerable validation facts omit this
   metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
-- Whole-workflow bodies on `POST /api/jobs`, `POST /api/workflows/plan` and
+- With the platform's `dinkster-workflow` companion wheel installed, use
+  `dinkster workflow check FILE --engine URL --project ID` or replace `check`
+  with `run`. Use an existing project and an HTTPS engine origin (HTTP only
+  on loopback). Set `DINKSTER_ENGINE_TOKEN` for a bearer-protected engine.
+  Repeat `--target n0.n1` for occurrence keys (outer instance first, `.`
+  inside an ID encoded as `%2E`); omit it for the workflow outputs.
+  The compiler reads a saved native document once and applies safe replacements
+  in memory. It does not upload the file or acquire missing assets. Checking
+  sends the prepared graph to `POST /api/workflows/check` with the same
+  `jobs:submit` authorization and admission checks as a run. It never queues
+  a job and cannot guarantee runtime success. A run submits once, then reads
+  job status. JSON results include diagnostics and, for finished jobs, the
+  job reference, state and output descriptors. Interrupting the command does
+  not cancel a job. Check history before retrying an unknown outcome.
+- Whole-workflow bodies on `POST /api/jobs`, `POST /api/workflows/check`, `POST /api/workflows/plan` and
   `POST /api/sessions` share the `workflow` request policy, defaulting to
   104857600 bytes. Operators set `--workflow-body-limit BYTES` on
   `dinkster-serve` or `dinkster-station` (for ingress submission); the ingress

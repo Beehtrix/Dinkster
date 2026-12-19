@@ -675,6 +675,11 @@ def test_queue_selected_asset_defaults_require_scope_grants(
             graph = Graph(
                 {"s": GraphNode("test.asset.selected_default", {}, slot_variants={"mode": "file"})}
             )
+            check = "/api/workflows/check"
+            body = submit_body(graph, scope="b")
+            assert (await client.post(check, json=body, headers=b)).status == 409
+            consent = {**body, "acquireAssets": [MODEL_DIGEST]}
+            assert (await client.post(check, json=consent, headers=b)).status == 400
             refused = await client.post("/api/jobs", json=submit_body(graph, scope="b"), headers=b)
             assert refused.status == 409, await refused.text()
             assert [row["digest"] for row in (await refused.json())["assets"]] == [MODEL_DIGEST]
@@ -683,6 +688,9 @@ def test_queue_selected_asset_defaults_require_scope_grants(
             unselected = Graph(
                 {"s": GraphNode("test.asset.selected_default", {}, slot_variants={"mode": "none"})}
             )
+            checked = await client.post(check, json=submit_body(unselected, scope="b"), headers=b)
+            assert checked.status == 200, await checked.text()
+            assert (await client.get("/api/jobs/c1/j1", headers=b)).status == 404
             accepted = await client.post(
                 "/api/jobs", json=submit_body(unselected, scope="b", jobId="empty"), headers=b
             )
