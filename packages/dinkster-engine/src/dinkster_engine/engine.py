@@ -2769,7 +2769,7 @@ class Engine:
                         label,
                         selection,
                         duration_ms=round(duration_ms, 3),
-                        cache_key=key,
+                        cache_key=key if use_cache else None,
                         outputs=output_summary(produced[node_id], self._registry),
                         unmadeOutputs=[
                             out.id for out in schema.outputs if out.id not in produced[node_id]

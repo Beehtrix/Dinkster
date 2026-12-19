@@ -3886,23 +3886,29 @@ def test_values_endpoint_identity_refusals() -> None:
     run_scenario(scenario())
 
 
-def test_values_endpoint_refuses_running_job() -> None:
-    """Frozen-view contract: values are served once the job is terminal;
-    live values ride the event stream."""
-
+def test_values_endpoint_serves_only_finished_nodes_during_a_run() -> None:
     async def scenario() -> None:
         reset_sleeper()
         client = await make_values_client()
         try:
-            graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
+            graph = Graph(
+                nodes={
+                    "e": GraphNode("test.echo", {"text": "early"}),
+                    "n": GraphNode("test.sleeper", {"tag": Link("e", "out")}),
+                }
+            )
             resp = await client.post("/api/jobs", json=submit_body(graph, ["n"]))
             assert resp.status == 202
             await Sleeper.entered.wait()
             resp = await client.get(values_url("n"))
             data = await resp.json()
             assert (resp.status, data["reason"]) == (409, "not-complete")
-            Sleeper.gate.set()
+            early = await client.get(values_url("e"))
+            assert (await early.json())["descriptor"]["value"] == "early"
+            text = await client.get(values_url("e", rendition="default"))
+            assert await text.text() == "early"
         finally:
+            Sleeper.gate.set()
             await client.close()
 
     run_scenario(scenario())

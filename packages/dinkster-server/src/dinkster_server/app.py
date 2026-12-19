@@ -3841,7 +3841,7 @@ def _rendition_problem(status: int, reason: str, message: str) -> Never:
 
 
 async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Response:
-    """GET /api/values - completed-run output value retrieval (DESIGN 3.5).
+    """GET /api/values - finished node output retrieval (DESIGN 3.5).
 
     Query: clientId, jobId, nodeId (runtime id, region iteration paths
     included), outputId; optional element (comma-separated list indices),
@@ -3861,20 +3861,18 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
     job = state.queue.get(query.client_id, query.job_id)
     if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
         return _value_unavailable(404, "unknown-job", "no such job")
-    if job.state not in TERMINAL_STATES:
-        # Frozen-view contract: peek serves finished runs. Live values ride
-        # the event stream; serving a mid-run snapshot here would blur the
-        # "exact value this run saw" guarantee while states still mutate.
-        return _value_unavailable(
-            409, "not-complete", f"job is {job.state}; values are served once terminal"
-        )
 
     outputs: Mapping[str, Value] | None = None
     if job.result is not None and node_id in job.result.outputs:
         outputs = job.result.outputs[node_id]
     else:
+        # Only node_finished and node_cached publish a run-scoped key.
         cache_key = state.run_cache_key(job.run_id, node_id)
         if cache_key is None:
+            if job.state not in TERMINAL_STATES and state.node_states(job.run_id).get(
+                node_id
+            ) not in {"completed", "cached"}:
+                return _value_unavailable(409, "not-complete", "node output is not available yet")
             return _value_unavailable(
                 404,
                 "not-retained",
