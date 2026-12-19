@@ -15,6 +15,7 @@ from pathlib import Path
 from dinkster_memory import MemoryGovernor, parse_budgets
 from dinkster_store.primitives import read_text
 
+from .device_memory import cuda_free_bytes
 from .host_memory import HostAdmission, reap_service
 from .interpreter import module_command
 from .transport import BoundaryListener
@@ -79,7 +80,7 @@ def main() -> None:
     if not all(services):
         parser.error("expected service arguments for each daemon")
     data = tomllib.loads(read_text(args.memory, encoding="utf-8"))
-    governor = MemoryGovernor(parse_budgets(data, str(args.memory)))
+    governor = MemoryGovernor(parse_budgets(data, str(args.memory)), free_vram=cuda_free_bytes)
     raise SystemExit(asyncio.run(run(governor, services)))
 
 

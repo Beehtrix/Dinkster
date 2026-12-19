@@ -125,6 +125,7 @@ from .manifest import (
     generation_providers_from_wire,
     vision_providers_from_wire,
 )
+from .pressure import PeerPressure
 from .produced_assets import (
     DOCUMENT_RENDITION_MIME,
     ProducedAssetAuthority,
@@ -133,7 +134,7 @@ from .produced_assets import (
     source_asset_files,
 )
 from .relay import MemoryRelay, RelayPools, ReleaseGuard, WorkerFullReleaseResult
-from .reservations import admit_requests, grant_for_worker
+from .reservations import ReservationPlanError, admit_requests, grant_for_worker, worker_requests
 from .resume import InvocationKey
 from .run_control import dispatch_run_control
 from .staging import StageAsset, declared_assets_from_wire
@@ -647,6 +648,7 @@ class BoundarySession:
         self._leases: dict[
             tuple[str, str], tuple[asyncio.Task[None], asyncio.Future[Mapping[str, Any]]]
         ] = {}
+        self._pressure: dict[str, PeerPressure] = {}
         # Device namespacing (see devices.py): the peer's "cuda:0" is
         # translated into the parent's namespace as facts cross the boundary
         # - output meta (lanes, budgets) and lease residency classes.
@@ -3056,6 +3058,11 @@ class BoundarySession:
                         # A misbehaving listener must not kill the read loop.
                         with contextlib.suppress(Exception):
                             stage_sink(header)
+                elif kind == "memoryPressure":
+                    pressure = self._pressure.get(str(header.get("requestId")))
+                    if pressure is None:
+                        raise BoundaryError("memory pressure requires a streaming lease")
+                    pressure.start(header)
                 elif kind == "memoryReserve":
                     if self._resumable:
                         key = InvocationKey.from_header(header)
@@ -3262,20 +3269,7 @@ class BoundarySession:
             return
         released: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
         try:
-            requests = tuple(
-                ReservationRequest(
-                    # The peer asks in its own device namespace; the governor
-                    # accounts in the parent's.
-                    residency=(
-                        self._device_map.residency(str(wire["residency"]))
-                        if self._device_map is not None
-                        else str(wire["residency"])
-                    ),
-                    nbytes=wire["nbytes"],
-                    minimum_bytes=wire.get("minimumBytes"),
-                )
-                for wire in cast("list[dict[str, Any]]", header.get("requests", []))
-            )
+            requests = worker_requests(header.get("requests", []), self._device_map, self._relay)
         except (KeyError, TypeError, ValueError) as exc:
             malformed_decision: dict[str, object] = {
                 "type": "memoryDeny",
@@ -3316,11 +3310,28 @@ class BoundarySession:
                         **identity,
                         "granted": grant_for_worker(granted, self._device_map),
                     }
+                    pressure = None
+                    if not lease_key[1] and not self._resumable and self._governor and self._relay:
+                        pressure = PeerPressure(
+                            self._governor,
+                            self._relay,
+                            self._device_map,
+                            requests,
+                            granted,
+                            lambda h: self.send(h, []),
+                        )
+                        if pressure.limits:
+                            self._pressure[lease_key[0]] = pressure
+                            decision["pressureDevices"] = list(pressure.limits)
                     self._lease_decisions[lease_key] = decision
-                    await self.send(decision, [])
-                    # Replace the grant with the resident footprint before waking waiters.
-                    self._apply_report(await released)
-            except (BudgetExceeded, ReservationTimeout) as exc:
+                    try:
+                        await self.send(decision, [])
+                        # Replace the grant with the resident footprint before waking waiters.
+                        self._apply_report(await released)
+                    finally:
+                        if pressure and pressure.limits:
+                            self._pressure.pop(lease_key[0]).close()
+            except (BudgetExceeded, ReservationTimeout, ReservationPlanError) as exc:
                 decision = {
                     "type": "memoryDeny",
                     **identity,

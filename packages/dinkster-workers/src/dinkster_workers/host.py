@@ -189,6 +189,7 @@ from .manifest import (
 )
 from .pack_functions import run_pack_function
 from .pack_wheel import import_root_modules
+from .pressure import AllocatorPressure
 from .produced_assets import (
     image_document_values,
     offer_source_assets,
@@ -1282,6 +1283,7 @@ async def serve_connection(
             else:
                 await write_frame(writer, header, blobs)
 
+    pressure = AllocatorPressure(send)
     blob_transfer = (
         BlobTransfer(
             value_store,
@@ -1616,6 +1618,7 @@ async def serve_connection(
             if not reserve_sent:
                 return
             grants.clear()
+            pressure.release(invocation_id)
             release: dict[str, object] = {"type": "memoryRelease", "requestId": invocation_id}
             try:
                 snapshot = await memory_snapshot(host_grants.pop("", None))
@@ -1768,7 +1771,7 @@ async def serve_connection(
                 else ()
             )
             grants = (
-                produced_context.enter_context(invocation_grants())
+                produced_context.enter_context(invocation_grants(pressure.hook(invocation_id)))
                 if planner is not None or parent_managed
                 else {}
             )
@@ -1797,6 +1800,9 @@ async def serve_connection(
                                     "residency": r.residency,
                                     "nbytes": r.nbytes,
                                     "minimumBytes": r.required,
+                                    "reusableBytes": r.reusable_bytes,
+                                    "deviceCapacity": r.device_capacity,
+                                    "workingSet": r.working_set,
                                 }
                                 for r in batch
                             ],
@@ -3548,12 +3554,16 @@ async def serve_connection(
                     cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
                     shed_tasks.add(cancel_task)
                     cancel_task.add_done_callback(shed_tasks.discard)
+            elif kind == "memoryPressureResult":
+                pressure.reply(header)
             elif kind == "memoryGrant":
                 reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:
                     resume.grant_received(header.get("requestId"), reservation_id)
                 grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
+                    if not reservation_id:
+                        pressure.grant(header)
                     grant_future.set_result(header.get("granted", {}))
             elif kind == "aimdoHeadroom":
                 _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
@@ -3679,6 +3689,7 @@ async def serve_connection(
                 break
     finally:
         codec.clear_handles()
+        pressure.close()
         pending = (
             list(tasks.values())
             + list(shed_tasks)

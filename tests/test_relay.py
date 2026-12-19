@@ -282,6 +282,46 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_allocator_reclaims_on_mapped_gpu_within_existing_grant(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        governor = MemoryGovernor({VRAM1: 1000})
+        calls = []
+
+        class Peer:
+            def footprint(self, device: str) -> int:
+                return 300 if device == VRAM1 else 0
+
+            async def shed(self, pressure: PressureSignal) -> int:
+                calls.append((pressure.device, pressure.bytes_needed, governor.reserved(VRAM1)))
+                return 125
+
+        governor.register_shedder(Peer())
+        registry = core_registry()
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_stream"\n')
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            reservations=GovernorReservationService(governor),
+            device_map=DeviceMap({"cuda:0": "cuda:1"}),
+        )
+        await worker.start()
+        try:
+            graph = Graph(nodes={"hold": GraphNode("mem.hold", {"milliseconds": 0})})
+            result = await make_engine(registry, worker).run(graph, ["hold"])
+            assert calls == [(VRAM1, 200, 700)]
+            assert result.outputs["hold"]["done"].resolve() == "125"
+            assert result.outputs["hold"]["grant"].resolve() == 700
+            assert governor.reserved(VRAM1) == 0
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
+
+
 def test_vram_shed_crosses_and_rescores_immediately(tmp_path: Path) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({VRAM0: 1000, "ram": 1000})
@@ -321,12 +361,20 @@ def test_vram_shed_crosses_and_rescores_immediately(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_compat_vram_reservation_gates_isolated_admission(tmp_path: Path) -> None:
-    """The compat planner's child-local request crosses the real lease
-    protocol and is refused by a parent budget smaller than the model."""
+@pytest.mark.parametrize("probe_failure", [False, True])
+def test_compat_vram_reservation_gates_isolated_admission(
+    tmp_path: Path, probe_failure: bool
+) -> None:
+    """A failed parent admission must reply even if a device probe raises."""
+
+    def unavailable(_: str) -> int:
+        raise OSError("device query failed")
 
     async def scenario() -> None:
-        governor = MemoryGovernor({VRAM0: 300, "ram": 1000})
+        governor = MemoryGovernor(
+            {VRAM0: 500 if probe_failure else 300, "ram": 1000},
+            free_vram=unavailable if probe_failure else None,
+        )
         registry = core_registry()
         worker = IsolatedWorker(
             write_reserved_manifest(tmp_path),
@@ -351,6 +399,8 @@ def test_compat_vram_reservation_gates_isolated_admission(tmp_path: Path) -> Non
             )
             assert result.error is not None
             assert "memory admission failed" in result.error.message
+            if probe_failure:
+                assert "OSError" in result.error.message
             assert governor.reserved(VRAM0) == 0
         finally:
             await worker.close()
@@ -1165,6 +1215,12 @@ def test_device_map_translates_snapshot_and_gates_wrong_silicon(
             # Snapshot keys crossed into the parent's namespace.
             assert await eventually(lambda: consumer_footprint(governor, VRAM1) == 400)
             assert consumer_footprint(governor, VRAM0) == 0
+            status = governor.status()
+            assert "unmeasuredProcessConsumers" not in status.get(VRAM0, {})
+            missing = status[VRAM1]["unmeasuredProcessConsumers"]
+            assert isinstance(missing, list) and len(missing) == 1
+            assert missing[0].endswith(":zero-cost")
+            assert governor.available(VRAM1) == 600
 
             # Pressure on the parent's cuda:0 has no counterpart inside this
             # child; forwarding the string through would unload the wrong

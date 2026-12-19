@@ -16,7 +16,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from dinkster_api.v1 import InvocationView, granted_bytes
+from dinkster_api.v1 import InvocationView, device_reclaimer, granted_bytes
 from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal, ReservationRequest
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
@@ -59,6 +59,10 @@ class ZeroCostConsumer:
     def __init__(self) -> None:
         self.released = False
 
+    def unmeasured_process_devices(self) -> tuple[str, ...]:
+        device = "vram:cuda:0"
+        return (device,) if not self.released and POOL.footprint(device) else ()
+
     def footprint(self, device: str) -> int:
         del device
         return 0
@@ -73,6 +77,14 @@ class ZeroCostConsumer:
 
 
 ZERO_COST_CONSUMERS: list[ZeroCostConsumer] = []
+
+
+def reserve_stream(invocation: InvocationView) -> tuple[ReservationRequest, ...]:
+    return (
+        ReservationRequest(
+            "vram:cuda:0", 1000, 0, reusable_bytes=0, device_capacity=1000, working_set=200
+        ),
+    )
 
 
 def reserve_load(invocation: InvocationView) -> tuple[ReservationRequest, ...]:
@@ -246,6 +258,13 @@ class MemHold(Node):
     @classmethod
     async def execute(cls, *, milliseconds: int) -> Mapping[str, object]:
         await asyncio.sleep(milliseconds / 1000)
+        device = "vram:cuda:0"
+        if granted_bytes(device):
+            reclaim = device_reclaimer()
+            assert reclaim is not None
+            assert reclaim(device, 500) == 0
+            freed = await asyncio.to_thread(reclaim, device, 500)
+            return cls.outputs(done=str(freed), grant=granted_bytes(device))
         return cls.outputs(done="done", grant=granted_bytes("ram"))
 
 

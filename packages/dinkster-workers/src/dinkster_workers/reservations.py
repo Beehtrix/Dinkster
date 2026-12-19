@@ -23,18 +23,29 @@ Policies:
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 
-from dinkster_memory import InvocationView, ReservationRequest, ReservationService
+from dinkster_memory import (
+    BudgetExceeded,
+    InvocationView,
+    ReservationRequest,
+    ReservationService,
+    ReservationTimeout,
+)
 from dinkster_memory.reservations import invocation_grants, merge_requests
 from dinkster_memory.resident import default_pool
 from dinkster_values import COST_META_KEY, RESOURCE_ID_META_KEY, iter_value_tree
 
 from .devices import DeviceMap
+
+if TYPE_CHECKING:
+    from .relay import MemoryRelay
 
 CHECKPOINT_RAM_FACTOR = 2.6
 """Comfy-arm peak incremental RAM multiplier for load_checkpoint.
@@ -64,8 +75,41 @@ async def admit_requests(
     if service is None:
         yield {key: r.nbytes for key, r in merge_requests(requests).items()}
     else:
-        async with service.reserve(requests, wait=wait) as granted:
+        async with AsyncExitStack() as stack:
+            # A failed probe or shedder must answer the waiting worker. Once a
+            # grant has been sent, a release failure cannot turn it into a denial.
+            try:
+                granted = await stack.enter_async_context(service.reserve(requests, wait=wait))
+            except (BudgetExceeded, ReservationTimeout):
+                raise
+            except Exception as exc:
+                logging.getLogger(__name__).exception("Memory admission failed")
+                raise ReservationPlanError(
+                    f"Memory admission failed ({type(exc).__name__})"
+                ) from exc
             yield granted
+
+
+def worker_requests(
+    wires: Sequence[Mapping[str, Any]], devices: DeviceMap | None, relay: MemoryRelay | None
+) -> tuple[ReservationRequest, ...]:
+    # Device identities and reusable pools belong to the parent, not the wire.
+    pools = relay.worker_pools() if relay else ()
+    return tuple(
+        ReservationRequest(
+            residency=devices.residency(str(wire["residency"]))
+            if devices
+            else str(wire["residency"]),
+            nbytes=wire["nbytes"],
+            minimum_bytes=wire.get("minimumBytes"),
+            reusable_bytes=wire.get("reusableBytes"),
+            device_capacity=wire.get("deviceCapacity"),
+            working_set=wire.get("workingSet"),
+            current_footprint=relay.worker_footprint if relay else None,
+            reusable_pools=pools,
+        )
+        for wire in wires
+    )
 
 
 def grant_for_worker(grant: Mapping[str, int], devices: DeviceMap | None) -> dict[str, int]:
@@ -90,7 +134,7 @@ def limit_requests(
         size = grant[key]
         if type(size) is not int or not request.required <= size <= request.nbytes:
             raise ReservationPlanError(f"grant outside requested range for {key}")
-        limited.append(ReservationRequest(key, size, request.required))
+        limited.append(replace(request, nbytes=size))
     return limited
 
 

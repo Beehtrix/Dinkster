@@ -24,7 +24,7 @@ from .boundary import read_frame, write_frame
 from .device_memory import cuda_device_uuids
 from .devices import DeviceMap
 from .relay import MemoryRelay, RelayPools, consumer_snapshot, trim_private_pool
-from .reservations import grant_for_worker, limit_requests
+from .reservations import ReservationPlanError, admit_requests, grant_for_worker, limit_requests
 from .transport import connect_endpoint
 
 
@@ -48,7 +48,7 @@ class HostAdmission:
 
         async def hold(key: int, requests: list[ReservationRequest], wait: bool) -> None:
             try:
-                async with self._reservations.reserve(requests, wait=wait) as granted:
+                async with admit_requests(self._reservations, requests, wait=wait) as granted:
                     try:
                         await write_frame(
                             writer, {"id": key, "granted": grant_for_worker(granted, devices)}, []
@@ -57,7 +57,7 @@ class HostAdmission:
                         # The grant may already have reached the worker.
                         writer.close()
                     await asyncio.Future[None]()
-            except (BudgetExceeded, ReservationTimeout) as exc:
+            except (BudgetExceeded, ReservationTimeout, ReservationPlanError) as exc:
                 await write_frame(writer, {"id": key, "error": str(exc)}, [])
 
         try:
@@ -96,6 +96,8 @@ class HostAdmission:
                         )
                 if "consumers" in header:
                     for body in header["consumers"].values():
+                        for device in body.get("unmeasuredProcessDevices", ()):
+                            check_device(device)
                         for device, size in body["footprints"].items():
                             check_device(device)
                             if type(size) is not int or size < 0:
@@ -106,10 +108,20 @@ class HostAdmission:
                     if key in holds:
                         raise ValueError("duplicate host reservation")
                     requests: list[ReservationRequest] = []
+                    reusable = header.get("reusableBytes", {})
                     for device, size, minimum in header["reserve"]:
                         check_device(device)
                         requests.append(
-                            ReservationRequest(devices.residency(device), size, minimum)
+                            ReservationRequest(
+                                devices.residency(device),
+                                size,
+                                minimum,
+                                reusable.get(device),
+                                relay.worker_footprint,
+                                header.get("deviceCapacities", {}).get(device),
+                                header.get("workingSets", {}).get(device),
+                                relay.worker_pools(),
+                            )
                         )
                     holds[key] = asyncio.create_task(hold(key, requests, header["wait"]))
                 elif "release" in header:
@@ -228,12 +240,27 @@ class HostMemoryClient:
         if self._writer.is_closing():
             raise ConnectionError("execution host disconnected")
         costs = [(r.residency, r.nbytes, r.required) for r in requests]
+        reusable = {r.residency: r.reusable_bytes for r in requests if r.reusable_bytes is not None}
+        capacities = {r.residency: r.device_capacity for r in requests if r.device_capacity}
         self.devices.update(r.residency for r in requests)
         key = next(self._ids)
         pending: asyncio.Future[dict[str, int] | str] = asyncio.get_running_loop().create_future()
         self._pending[key] = pending
         try:
-            await write_frame(self._writer, {"id": key, "reserve": costs, "wait": wait}, [])
+            await write_frame(
+                self._writer,
+                {
+                    "id": key,
+                    "reserve": costs,
+                    "wait": wait,
+                    "reusableBytes": reusable,
+                    "deviceCapacities": capacities,
+                    "workingSets": {
+                        r.residency: r.working_set for r in requests if r.working_set is not None
+                    },
+                },
+                [],
+            )
             result = await pending
             if isinstance(result, str):
                 raise RuntimeError(f"host memory admission failed: {result}")
@@ -250,7 +277,12 @@ class HostMemoryClient:
         await write_frame(self._writer, {"release": key}, [])
 
     async def report(self, consumers: Mapping[str, Any], *, release: int | None = None) -> None:
-        footprints = {name: {"footprints": body["footprints"]} for name, body in consumers.items()}
+        footprints = {
+            name: {
+                key: body[key] for key in ("footprints", "unmeasuredProcessDevices") if key in body
+            }
+            for name, body in consumers.items()
+        }
         header: dict[str, object] = {"consumers": footprints}
         if release is not None:
             header["release"] = release

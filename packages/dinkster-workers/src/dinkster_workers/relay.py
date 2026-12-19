@@ -48,6 +48,7 @@ from dinkster_memory import (
     MemoryGovernor,
     PageMap,
     PressureSignal,
+    ProcessMemoryCoverage,
     ReleasableConsumer,
     Shedder,
 )
@@ -68,6 +69,8 @@ def consumer_snapshot(consumer: Shedder, declared: set[str], *, details: bool) -
         if details:
             body["items"] = [consumer_item_to_wire(item) for item in items]
     body["footprints"] = {device: n for device in devices if (n := consumer.footprint(device))}
+    if isinstance(consumer, ProcessMemoryCoverage):
+        body["unmeasuredProcessDevices"] = list(consumer.unmeasured_process_devices())
     return body
 
 
@@ -197,6 +200,7 @@ def consumer_item_from_wire(
 @dataclass
 class _ConsumerSnapshot:
     footprints: dict[str, int] = field(default_factory=dict[str, int])
+    unmeasured: tuple[str, ...] = ()
     items: tuple[ConsumerItem, ...] = ()
     revision: int = 0
 
@@ -309,7 +313,20 @@ class MemoryRelay:
                 for wire in cast("Sequence[object]", body.get("items", ()))
                 if isinstance(wire, Mapping)
             )
+            snapshot.unmeasured = tuple(
+                self._parent_residency(key) for key in body.get("unmeasuredProcessDevices", ())
+            )
             snapshot.footprints, snapshot.items, snapshot.revision = footprints, items, revision
+
+    def worker_footprint(self, device: str) -> int:
+        snapshots = {id(s): s for s in self._snapshots.values()}
+        return sum(s.footprints.get(device, 0) for s in snapshots.values())
+
+    def worker_pools(self) -> tuple[Shedder, ...]:
+        # A sibling pack may own the registered proxy for the same physical pool.
+        if self._pools is None:
+            return ()
+        return tuple(proxy for routes in self._pools.routes.values() for proxy in routes)
 
     def footprint(self, consumer: str, device: str) -> int:
         snapshot = self._snapshots.get(consumer)
@@ -320,6 +337,10 @@ class MemoryRelay:
     def footprint_devices(self, consumer: str) -> tuple[str, ...]:
         snapshot = self._snapshots.get(consumer)
         return tuple(snapshot.footprints) if snapshot is not None else ()
+
+    def unmeasured_process_devices(self, consumer: str) -> tuple[str, ...]:
+        snapshot = self._snapshots.get(consumer)
+        return snapshot.unmeasured if snapshot is not None else ()
 
     def details(self, consumer: str) -> tuple[ConsumerItem, ...]:
         snapshot = self._snapshots.get(consumer)
@@ -835,6 +856,9 @@ class _RelayedConsumer:
 
     def footprint_devices(self) -> tuple[str, ...]:
         return self._relay.footprint_devices(self._consumer)
+
+    def unmeasured_process_devices(self) -> tuple[str, ...]:
+        return self._relay.unmeasured_process_devices(self._consumer)
 
     async def shed(self, pressure: PressureSignal) -> int:
         return await self._relay.shed(self._consumer, pressure)

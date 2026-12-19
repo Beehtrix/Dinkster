@@ -1492,7 +1492,6 @@ class InProcessWorker:
             ):
                 continue
             cid = id(candidate)
-            has_resident_owner = hasattr(candidate, "_dinkster_resident_owner")
             if isinstance(candidate, Mapping):
                 if cid not in seen_containers:
                     seen_containers.add(cid)
@@ -1502,23 +1501,22 @@ class InProcessWorker:
                     ):
                         stack.append((f"{item_path}.{key}", child))
                 continue
-            if type(candidate) is tuple or (type(candidate) is list and not has_resident_owner):
+            if type(candidate) in (tuple, list):
                 if cid not in seen_containers:
                     seen_containers.add(cid)
                     for idx, child in enumerate(cast("Sequence[object]", candidate)):
                         stack.append((f"{item_path}[{idx}]", child))
                 continue
-            obj = cast("object", candidate)
             fp_attr = "_dinkster_resident_fingerprint"
-            static_fp = inspect.getattr_static(obj, fp_attr, None)
+            static_fp = inspect.getattr_static(candidate, fp_attr, None)
             if not isinstance(static_fp, property) and cid not in input_resident_ids:
-                existing = getattr(obj, fp_attr, None)
+                existing = getattr(candidate, fp_attr, None)
                 if not (isinstance(existing, str) and existing):
                     fp = "resident:det-" + stable_hash([*base_parts, item_path.encode("utf-8")])
                     with contextlib.suppress(AttributeError, TypeError):
-                        setattr(obj, fp_attr, fp)
+                        setattr(candidate, fp_attr, fp)
             with contextlib.suppress(AttributeError, TypeError):
-                for owner_idx, owner in enumerate(resident_owners(obj)):
+                for owner_idx, owner in enumerate(resident_owners(candidate)):
                     if owner is candidate or id(owner) in input_resident_ids:
                         continue
                     owner_static = inspect.getattr_static(owner, fp_attr, None)

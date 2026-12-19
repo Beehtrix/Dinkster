@@ -140,7 +140,28 @@ def test_conditioning_cost_meta_and_compact_image_profile() -> None:
         (PayloadBinding("p0", (1, 77, 64), "F32", "clip-l", raw_cond.tobytes()),),
     )
     encoded_cond = encode_conditioning_carrier(carrier)
-    wrapped_cond = registry.wrap(CONDITIONING_TYPE_ID, carrier)
+
+    class EncodeText(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.encode_text",
+                body=(Output("text", TypeExpr.concrete(CONDITIONING_TYPE_ID)),),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(text=carrier)
+
+    engine = Engine(
+        schemas=build_schemas([EncodeText]),
+        registry=registry,
+        worker=InProcessWorker(build_node_types([EncodeText]), registry),
+        cache=MemoryLRUCache(),
+    )
+    graph = Graph(nodes={"encode": GraphNode("test.encode_text", {})})
+    wrapped_cond = asyncio.run(engine.run(graph, ["encode"])).outputs["encode"]["text"]
+    assert wrapped_cond.fingerprint == registry.wrap(CONDITIONING_TYPE_ID, carrier).fingerprint
     cost = cast("Mapping[str, int]", wrapped_cond.meta.get(COST_META_KEY))
     assert cost["ram"] >= raw_cond.nbytes
     assert len(encoded_cond) >= raw_cond.nbytes

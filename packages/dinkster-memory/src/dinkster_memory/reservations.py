@@ -26,7 +26,7 @@ from typing import Protocol, TypeAlias, overload, runtime_checkable
 
 from dinkster_values import Value
 
-from .governor import MemoryGovernor
+from .governor import MemoryGovernor, Shedder
 
 
 @dataclass(frozen=True)
@@ -38,11 +38,23 @@ class ReservationRequest:
 
     Request incremental bytes only. Without minimum_bytes the full nbytes
     is required. Flexible callers must size allocations to granted_bytes().
+    A streaming weight pool can report reusable_bytes to ask for idle
+    capacity back before accepting a smaller grant. This hint never adds
+    credit to the grant or changes the required allocation.
     """
 
     residency: str
     nbytes: int
     minimum_bytes: int | None = None
+    reusable_bytes: int | None = None
+    # Local observation only. A peer may trim the requester while it waits.
+    current_footprint: Callable[[str], int] | None = None
+    # Physical capacity survives narrowing by a preceding admission authority.
+    device_capacity: int | None = None
+    # Spare capacity above this working set is useful but not worth evicting peers for.
+    working_set: int | None = None
+    # Local identities only. Workers cannot name another process's pools on the wire.
+    reusable_pools: tuple[Shedder, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.residency:
@@ -53,6 +65,25 @@ class ReservationRequest:
             type(self.minimum_bytes) is not int or not 0 <= self.minimum_bytes <= self.nbytes
         ):
             raise ValueError("minimum_bytes must be between zero and nbytes")
+        if self.reusable_bytes is not None and (
+            (self.residency != "ram" and not self.residency.startswith("vram:"))
+            or type(self.reusable_bytes) is not int
+            or self.reusable_bytes < 0
+        ):
+            raise ValueError("reusable_bytes requires a non-negative RAM or VRAM footprint")
+        if self.device_capacity is not None and (
+            not self.residency.startswith("vram:")
+            or self.reusable_bytes is None
+            or type(self.device_capacity) is not int
+            or self.device_capacity <= 0
+        ):
+            raise ValueError("device_capacity requires a streaming GPU and positive byte count")
+        if self.working_set is not None and (
+            self.device_capacity is None
+            or type(self.working_set) is not int
+            or self.working_set < 0
+        ):
+            raise ValueError("working_set requires device capacity and a non-negative byte count")
 
     @property
     def required(self) -> int:
@@ -60,6 +91,18 @@ class ReservationRequest:
 
 
 _grants: ContextVar[dict[str, int] | None] = ContextVar("memory_grants", default=None)
+_reclaimer: ContextVar[Callable[[str, int], int] | None] = ContextVar(
+    "device_reclaimer", default=None
+)
+
+
+def device_reclaimer() -> Callable[[str, int], int] | None:
+    """Capture the current lease's peer reclaim hook for a native allocator thread.
+
+    Call with local residency and bytes needed. The result is bytes released,
+    never extra grant capacity. Drop the hook when execution finishes.
+    """
+    return _reclaimer.get()
 
 
 @overload
@@ -81,15 +124,19 @@ def granted_bytes(residency: str, *, default: int | None = 0) -> int | None:
 
 
 @contextmanager
-def invocation_grants() -> Generator[dict[str, int]]:
+def invocation_grants(
+    reclaim: Callable[[str, int], int] | None = None,
+) -> Generator[dict[str, int]]:
     # A suspended invocation can resume with a different grant. Copied execution
     # contexts must see the same updates and lose access when the lease ends.
     grants: dict[str, int] = {}
     token = _grants.set(grants)
+    hook = _reclaimer.set(reclaim)
     try:
         yield grants
     finally:
         grants.clear()
+        _reclaimer.reset(hook)
         _grants.reset(token)
 
 
@@ -102,7 +149,30 @@ def merge_requests(requests: Sequence[ReservationRequest]) -> dict[str, Reservat
             request
             if previous is None
             else ReservationRequest(
-                key, previous.nbytes + request.nbytes, previous.required + request.required
+                key,
+                previous.nbytes + request.nbytes,
+                previous.required + request.required,
+                # Requests sharing a device can describe the same pool.
+                max(
+                    (n for n in (previous.reusable_bytes, request.reusable_bytes) if n is not None),
+                    default=None,
+                ),
+                previous.current_footprint or request.current_footprint,
+                min(
+                    (
+                        n
+                        for n in (previous.device_capacity, request.device_capacity)
+                        if n is not None
+                    ),
+                    default=None,
+                ),
+                None
+                if previous.working_set is None and request.working_set is None
+                else (
+                    (previous.working_set if previous.working_set is not None else previous.nbytes)
+                    + (request.working_set if request.working_set is not None else request.nbytes)
+                ),
+                previous.reusable_pools + request.reusable_pools,
             )
         )
     return merged
@@ -193,6 +263,7 @@ class GovernorReservationService:
         async with self._governor.reserve_batch(
             {k: r.nbytes for k, r in merged.items()},
             minimums={k: r.required for k, r in merged.items()},
+            streaming={k: r for k, r in merged.items() if r.reusable_bytes is not None},
             timeout=self._timeout,
             wait=wait,
         ) as reservations:

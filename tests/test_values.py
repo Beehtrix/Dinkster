@@ -67,6 +67,21 @@ def test_json_retains_nested_content_identities_without_binding_authority() -> N
             codec.decode(wire, blobs, [])
 
 
+def test_resident_exposes_invocation_plan_without_charging_it_as_storage() -> None:
+    from dinkster_values import COST_META_KEY, register_resident_type
+    from dinkster_values.resident import comfy_resident_meta
+
+    class Deferred:
+        _dinkster_reservation_plan = ("weights", 400, 2, 0)
+
+    registry = make_registry()
+    register_resident_type(registry, "custom.RESIDENT", meta=comfy_resident_meta)
+    value = registry.wrap("custom.RESIDENT", Deferred())
+    assert value.meta.get("reservationPlan") == Deferred._dinkster_reservation_plan
+    assert value.meta.get(COST_META_KEY) is None
+    assert registry.wrap("custom.RESIDENT", object()).meta.get("reservationPlan") is None
+
+
 def test_residency_declarations_include_mixed_and_custom_types_not_portable_sigmas() -> None:
     from dinkster_inference_wire import register_inference_types
     from dinkster_values import register_resident_type

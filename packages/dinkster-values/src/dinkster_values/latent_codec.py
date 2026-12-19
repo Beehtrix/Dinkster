@@ -648,6 +648,14 @@ def latent_storage_meta(value: object) -> Mapping[str, object]:
     if total > 0:
         meta["storage_bytes"] = total
         meta[COST_META_KEY] = costs
+    if isinstance(value, Mapping):
+        streams = _multi_stream_pairs(cast("Mapping[str, object]", value).get("samples"))
+        if streams:
+            meta["stream_shapes"] = {
+                role: [int(n) for n in dims]
+                for role, payload in streams
+                if (dims := getattr(payload, "shape", None)) is not None
+            }
     return meta
 
 

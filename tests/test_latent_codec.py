@@ -27,6 +27,7 @@ from dinkster_values import (
     decode_latent,
     encode_latent,
     latent_meta,
+    latent_storage_meta,
     validate_latent_encoded,
 )
 
@@ -381,6 +382,7 @@ def test_latent_descriptions_cross_the_value_boundary_without_shape_inference() 
     assert latent_meta({"samples": _tensor(fill=0, shape=(2, 64, 216))}) == {"shape": [2, 64, 216]}
     streams = EncodedMultiStreamLatent((("video", _tensor(fill=0, shape=(1, 2, 3))),))
     assert latent_meta({"samples": streams}) == {}
+    assert latent_storage_meta({"samples": streams})["stream_shapes"] == {"video": [1, 2, 3]}
     assert latent_meta({}) == {}
 
 

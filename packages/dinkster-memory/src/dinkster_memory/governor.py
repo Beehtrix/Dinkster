@@ -1,9 +1,6 @@
 """MemoryGovernor: budgets are declared, costs are accounted, eviction has
 one arbiter (hazard H13).
 
-ComfyUI's model_management fails because memory decisions are distributed
-guesses - every caller frees-and-hopes. The governor inverts that:
-
 - **Devices are residency classes**: ``"ram"``, ``"disk"``,
   ``"vram:cuda:0"`` - the same keys values carry in their COST_META_KEY
   metadata, so accounting is observation of envelopes, not instrumentation
@@ -17,11 +14,9 @@ guesses - every caller frees-and-hopes. The governor inverts that:
   with a priority; the governor is the only thing that tells a cache to
   evict.
 
-An unbudgeted device is tracked but never blocks: declared budgets act as caps
-only where the operator declares them. RAM also follows ComfyUI's
-available-RAM rule (``RamHeadroom``, ``relieve_ram``): a fresh effective-RAM
-read below a threshold sheds consumers, but measured availability never
-enters the grant/refusal math. Cross-instance coordination
+Streaming GPU pools share the physical capacity even without an operator
+budget. RAM headroom (``RamHeadroom``, ``relieve_ram``) triggers shedding
+and limits optional cache growth. Cross-instance coordination
 (the /memory endpoints) is a server-layer client of exactly this object.
 """
 
@@ -40,10 +35,13 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 from .details import ConsumerItem, DetailedConsumer
 from .system import SystemMemorySnapshot, system_memory_snapshot
+
+if TYPE_CHECKING:
+    from .reservations import ReservationRequest
 
 log = logging.getLogger("dinkster.memory.governor")
 
@@ -239,6 +237,13 @@ class FootprintDevices(Protocol):
     def footprint_devices(self) -> Iterable[str]: ...
 
 
+@runtime_checkable
+class ProcessMemoryCoverage(Protocol):
+    """Devices where managed bytes may omit unmeasured process allocations."""
+
+    def unmeasured_process_devices(self) -> Iterable[str]: ...
+
+
 @dataclass
 class _RegisteredShedder:
     order: int
@@ -258,6 +263,7 @@ class MemoryGovernor:
         *,
         telemetry: TelemetryProbe | None = None,
         telemetry_devices: Callable[[], Iterable[str]] | None = None,
+        free_vram: Callable[[str], int | None] | None = None,
         system_memory: Callable[[], SystemMemorySnapshot] = system_memory_snapshot,
         ram_headroom: RamHeadroom | None = None,
     ) -> None:
@@ -268,14 +274,17 @@ class MemoryGovernor:
         self._telemetry = telemetry
         # The measured device universe (e.g. ReportedTelemetry.devices):
         # status() unions these in so a measured but unbudgeted device is
-        # visible without inventing a budget. Worker telemetry is enumeration
-        # and status only. The separate local system snapshot drives the RAM
-        # headroom rule, but measured free stays out of explicit budget checks.
+        # visible without inventing a budget. Worker reports can be stale;
+        # admission uses only a live local reading.
         self._telemetry_devices = telemetry_devices
+        self._free_vram = free_vram
         self._system_memory = system_memory
         self._ram_headroom = ram_headroom or RamHeadroom()
         self._relieving = asyncio.Lock()
         self._reserved: dict[str, int] = {}
+        self._streaming_devices: set[str] = set()
+        self._device_capacities: dict[str, int] = {}
+        self._pending_vram: dict[str, Reservation] = {}
         self._peaks: dict[str, int] = {}
         self._shedders: list[_RegisteredShedder] = []
         self._reserved_listeners: list[Callable[[str, int], None]] = []
@@ -353,12 +362,20 @@ class MemoryGovernor:
     def footprint(self, device: str) -> int:
         return sum(r.shedder.footprint(device) for r in self._shedders)
 
-    def available(self, device: str) -> int | None:
-        """Bytes admittable right now, or None when the device is unbudgeted."""
+    def _limit(self, device: str, capacity: int | None = None) -> int | None:
         budget = self._budgets.get(device)
-        if budget is None:
+        if capacity is None:
+            capacity = self._device_capacities.get(device)
+        if capacity is None or budget is None:
+            return budget if capacity is None else capacity
+        return min(budget, capacity)
+
+    def available(self, device: str) -> int | None:
+        """Bytes admittable now, or None without a budget or known capacity."""
+        limit = self._limit(device)
+        if limit is None:
             return None
-        return budget - self.reserved(device) - self.footprint(device)
+        return limit - self.reserved(device) - self.footprint(device)
 
     def status(self) -> dict[str, dict[str, object]]:
         """One shape for observability and the cross-instance endpoints.
@@ -371,9 +388,14 @@ class MemoryGovernor:
         """
         # RAM is always listed: the headroom rule governs it on every host.
         devices = set(self._budgets) | set(self._reserved) | {"ram"}
+        unmeasured: dict[str, list[str]] = {}
         for registered in self._shedders:
             if isinstance(registered.shedder, FootprintDevices):
                 devices.update(registered.shedder.footprint_devices())
+            if isinstance(registered.shedder, ProcessMemoryCoverage):
+                for key in registered.shedder.unmeasured_process_devices():
+                    unmeasured.setdefault(key, []).append(registered.name)
+        devices.update(unmeasured)
         if self._telemetry_devices is not None:
             try:
                 devices.update(self._telemetry_devices())
@@ -394,6 +416,8 @@ class MemoryGovernor:
                 "peakUsedBytes": self._peaks.get(device) if used is not None else None,
                 "consumers": {r.name: r.shedder.footprint(device) for r in self._shedders},
             }
+            if device in unmeasured:
+                report[device]["unmeasuredProcessConsumers"] = unmeasured[device]
         return report
 
     @staticmethod
@@ -502,6 +526,7 @@ class MemoryGovernor:
         *,
         consumers: Collection[str] | None = None,
         items: Collection[str] | None = None,
+        exclude: tuple[Shedder, ...] = (),
     ) -> int:
         """Ask consumers, in priority order, to free ``nbytes`` on ``device``.
 
@@ -533,6 +558,8 @@ class MemoryGovernor:
                 break
             if consumers is not None and registered.name not in consumers:
                 continue
+            if any(registered.shedder is pool for pool in exclude):
+                continue
             if item_tuple is not None and not isinstance(registered.shedder, DetailedConsumer):
                 continue  # cannot resolve item IDs; must not shed instead
             freed = await registered.shedder.shed(
@@ -543,6 +570,18 @@ class MemoryGovernor:
         return freed_total
 
     # -- reservations --------------------------------------------------
+
+    async def confirm_allocation(self, reservation: Reservation) -> None:
+        """Report a fixed GPU allocation held until this reservation ends.
+
+        A drop in driver free alone cannot identify the allocating process.
+        Unconfirmed grants must still fit alongside other GPU users.
+        """
+        async with self._cond:
+            if self._pending_vram.get(reservation.reservation_id) is not reservation:
+                raise ValueError("expected a pending GPU reservation")
+            del self._pending_vram[reservation.reservation_id]
+            self._cond.notify_all()
 
     @asynccontextmanager
     async def reserve(
@@ -563,53 +602,146 @@ class MemoryGovernor:
         requests: Mapping[str, int],
         *,
         minimums: Mapping[str, int] | None = None,
+        streaming: Mapping[str, ReservationRequest] | None = None,
         timeout: float | None = None,
         wait: bool = True,
     ) -> AsyncGenerator[tuple[Reservation, ...]]:
-        """Commit together. Only the required bytes justify eviction or waiting."""
+        """Commit together, allowing streaming pools to reclaim idle capacity."""
         costs = dict(requests)
         floors = costs if minimums is None else dict(minimums)
         if floors.keys() != costs.keys() or any(not 0 <= floors[k] <= n for k, n in costs.items()):
             raise ValueError("reservation minimum must be between zero and the requested size")
         deadline = asyncio.timeout(timeout)
+        reservations: tuple[Reservation, ...] = ()
         try:
-            async with deadline:
-                reservations = await self._admit(floors, costs, wait)
-        except TimeoutError:
-            if not deadline.expired():
+            try:
+                async with deadline:
+                    reservations = await self._admit(floors, costs, wait, streaming or {})
+                    for device in costs:
+                        self._notify_reserved(device, self.reserved(device))
+                    if streaming:
+                        for reservation in reservations:
+                            request = streaming.get(reservation.device)
+                            if request is not None:
+                                await self._prepare_stream(reservation, request)
+            except TimeoutError:
+                if deadline.expired():
+                    raise ReservationTimeout(f"could not reserve {costs}") from None
                 raise
-            raise ReservationTimeout(f"could not reserve {costs}") from None
-        try:
-            for device in costs:
-                self._notify_reserved(device, self.reserved(device))
             yield reservations
         finally:
-            async with self._cond:
-                for reservation in reservations:
-                    self._reserved[reservation.device] -= reservation.nbytes
-                self._cond.notify_all()
-            for device in costs:
-                self._notify_reserved(device, self.reserved(device))
+            if reservations:
+                async with self._cond:
+                    self._streaming_devices.difference_update(streaming or {})
+                    for reservation in reservations:
+                        self._reserved[reservation.device] -= reservation.nbytes
+                        self._pending_vram.pop(reservation.reservation_id, None)
+                    self._cond.notify_all()
+                for device in costs:
+                    self._notify_reserved(device, self.reserved(device))
+
+    def _physical_room(self, device: str) -> int | None:
+        if self._free_vram is None or (free := self._free_vram(device)) is None:
+            return None
+        pending = sum(r.nbytes for r in self._pending_vram.values() if r.device == device)
+        return free - pending
+
+    async def _prepare_stream(self, reservation: Reservation, request: ReservationRequest) -> None:
+        # External allocations can consume physical pages during admission.
+        # Reclaim only for the working set without increasing the grant.
+        if request.working_set is None or self._free_vram is None:
+            return
+        device = reservation.device
+        target = min(reservation.nbytes, request.working_set)
+        peers = sum(
+            r.shedder.footprint(device)
+            for r in self._shedders
+            if not any(r.shedder is pool for pool in request.reusable_pools)
+        )
+        if not target or not peers:
+            return
+        free = self._physical_room(device)
+        if free is not None and free < target:
+            await self.shed(device, min(peers, target - free), exclude=request.reusable_pools)
+
+    async def _trim_for_admission(
+        self, device: str, shortfall: int, required_trim: int, request: ReservationRequest | None
+    ) -> None:
+        # Prefer idle peers. Only a hard deficit justifies trimming reusable pages.
+        protected = request.reusable_pools if request and request.reusable_bytes else ()
+        freed = await self.shed(device, shortfall, exclude=protected)
+        if protected and freed < required_trim:
+            await self.shed(device, required_trim - freed)
 
     async def _admit(
-        self, costs: Mapping[str, int], preferred: Mapping[str, int], wait: bool
+        self,
+        costs: Mapping[str, int],
+        preferred: Mapping[str, int],
+        wait: bool,
+        streaming: Mapping[str, ReservationRequest],
     ) -> tuple[Reservation, ...]:
         attempted: set[str] = set()
         check_ram = "ram" in costs
+        capacities = {k: r.device_capacity for k, r in streaming.items() if r.device_capacity}
+        # Even a zero-growth stream can refill its pages until release. Fixed
+        # requests share the device except while a trim or stream owns it.
+        streams = {k for k in streaming if k.startswith("vram:")}
+        devices = streams | {k for k, n in preferred.items() if n and k.startswith("vram:")}
         while True:
             async with self._cond:
+                limits: dict[str, int] = {}
                 for device, size in costs.items():
-                    budget = self._budgets.get(device)
-                    if budget is not None and size > budget:
+                    budget = self._limit(device, capacities.get(device))
+                    if budget is None:
+                        continue
+                    limits[device] = budget
+                    if size > budget:
                         raise BudgetExceeded(
                             f"{size} bytes exceeds the {budget}-byte budget for {device!r}"
                         )
+                if devices & self._streaming_devices:
+                    if not wait:
+                        raise ReservationTimeout(f"could not reserve {costs}: GPU in use")
+                    await self._cond.wait()
+                    attempted.clear()
+                    check_ram = "ram" in costs
+                    continue
                 grants = dict(preferred)
                 blocked = None
+                required_trim = 0
                 for device, minimum in costs.items():
-                    free = self.available(device)
-                    if free is None:
-                        continue
+                    request = streaming.get(device)
+                    reserved = self.reserved(device)
+                    free = preferred[device]
+                    footprint = self.footprint(device)
+                    if device in limits:
+                        free = limits[device] - reserved - footprint
+                        if device in streams:
+                            # A smaller limit can invalidate even a zero-growth lease.
+                            required_trim = max(0, minimum - free)
+                    if (minimum or reserved) and device.startswith("vram:"):
+                        physical = self._physical_room(device)
+                        if physical is not None:
+                            free = min(free, physical)
+                    if device in limits and request is not None and preferred[device]:
+                        # Reclaim once, then accept what actually became available.
+                        held = request.reusable_bytes or 0
+                        if request.current_footprint is not None:
+                            held = min(held, request.current_footprint(device))
+                        target = min(preferred[device], free + footprint - held)
+                        if request.working_set is not None:
+                            target = min(target, request.working_set)
+                        if device not in attempted and target > max(0, free):
+                            blocked = (device, max(minimum, target) - free)
+                            break
+                        # A cold pool cannot start on a zero grant. Wait only
+                        # when a live lease can return capacity.
+                        if wait and reserved and free <= 0 and not held and not minimum:
+                            blocked = (device, 0)
+                            break
+                    if required_trim:
+                        blocked = (device, required_trim)
+                        break
                     if free < minimum and minimum:
                         blocked = (device, minimum - free)
                         break
@@ -625,9 +757,31 @@ class MemoryGovernor:
                             spare = (
                                 snapshot.effective_available_bytes - active - self.reserved("ram")
                             )
+                            # Streaming can trade idle weights for fewer reloads even
+                            # without a configured RAM budget. Remeasure after shedding.
+                            if "ram" in streaming and "ram" not in attempted:
+                                held = streaming["ram"].reusable_bytes or 0
+                                reclaim = min(grants["ram"] - spare, self.footprint("ram") - held)
+                                if reclaim > 0:
+                                    blocked = ("ram", reclaim)
                             grants["ram"] = max(costs["ram"], min(grants["ram"], spare))
-                    return tuple(self._record(key, size) for key, size in grants.items())
-                if blocked is not None and blocked[0] in attempted:
+                    if blocked is None:
+                        # Warm weights outlive a streaming lease. A later fixed
+                        # request must still make room on the same physical GPU.
+                        self._device_capacities.update(capacities)
+                        self._streaming_devices.update(streams)
+                        reservations = tuple(
+                            self._record(key, size) for key, size in grants.items()
+                        )
+                        for r in reservations:
+                            if (
+                                r.device.startswith("vram:")
+                                and r.device not in streaming
+                                and r.nbytes
+                            ):
+                                self._pending_vram[r.reservation_id] = r
+                        return reservations
+                if blocked is not None and (blocked[1] == 0 or blocked[0] in attempted):
                     device = blocked[0]
                     if not wait or not self.reserved(device):
                         raise ReservationTimeout(
@@ -637,11 +791,24 @@ class MemoryGovernor:
                     attempted.clear()
                     check_ram = "ram" in costs
                     continue
+                if blocked is not None and blocked[0] in devices:
+                    self._streaming_devices.add(blocked[0])
             # Consumer callbacks may suspend. Rescore the whole batch afterwards.
             if blocked is not None:
                 device, shortfall = blocked
                 attempted.add(device)
-                await self.shed(device, shortfall)
+                try:
+                    await self._trim_for_admission(
+                        device,
+                        shortfall,
+                        required_trim,
+                        streaming.get(device) if device in streams else None,
+                    )
+                finally:
+                    if device in devices:
+                        async with self._cond:
+                            self._streaming_devices.remove(device)
+                            self._cond.notify_all()
             else:
                 await self.relieve_ram(costs["ram"])
                 check_ram = False

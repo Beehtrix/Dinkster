@@ -512,6 +512,12 @@ live; residency receives the current budget when a worker starts or reloads.
 Unbudgeted devices admit and place freely. Each CLI entry overrides the
 persisted value for that device while other persisted devices remain in effect.
 
+For native CUDA workers, `memoryGovernor` in `GET /memory/status` lists
+`unmeasuredProcessConsumers` on a device when a worker lacks a process VRAM
+reading. The governor still counts managed pages and any last known context
+charge. CUDA can retain additional memory even when the reported footprint
+is zero. Streaming continues; the budget does not guarantee a process limit.
+
 When `--library-root` is set, persisted defaults load from
 `<library-root>/memory.toml`:
 

@@ -155,6 +155,7 @@ from dinkster_workers import (
     resolve_accelerator,
 )
 from dinkster_workers.catalog import read_catalog
+from dinkster_workers.device_memory import cuda_free_bytes
 from dinkster_workers.doctor import prepare_catalog
 from dinkster_workers.manifest import add_pack_root_to_import_path
 from dinkster_workers.provision import workspace_packages_for
@@ -2499,16 +2500,17 @@ def _serve(
         # reservations; everything else is observability (footprints,
         # /memory/status, manual shed, leases).
         # Always constructed, so the memory surface exists even with no
-        # budgets - an unbudgeted device admits every reservation.
+        # budgets. Streaming workers also supply their device capacity.
         # Worker-reported measurements land in one ReportedTelemetry store,
         # feeding the governor's probe/enumeration seats: /memory/status
         # shows measured beside declared (and discovers measured-only
-        # devices). Informational only - admission stays declared math.
+        # devices). Only a fresh local reading can constrain admission.
         reported = ReportedTelemetry()
         governor = MemoryGovernor(
             memory_budgets,
             telemetry=reported.probe,
             telemetry_devices=reported.devices,
+            free_vram=cuda_free_bytes,
             ram_headroom=ram_headroom(cache_ram),
         )
         selected_upload_staging = upload_staging_root

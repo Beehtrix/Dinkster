@@ -108,7 +108,7 @@ from dinkster_memory import (
     ReservationRequest,
     Shedder,
 )
-from dinkster_memory.reservations import granted_bytes, hold_for_invocation
+from dinkster_memory.reservations import device_reclaimer, granted_bytes, hold_for_invocation
 from dinkster_memory.resident import default_pool, obtain_resident
 from dinkster_protocol import (
     EXTENSION_CAPABILITIES,
@@ -1243,6 +1243,7 @@ __all__ = [
     "ReleaseCandidate",
     "ReservationPlanner",
     "ReservationRequest",
+    "device_reclaimer",
     "granted_bytes",
     "hold_for_invocation",
     "Shedder",
