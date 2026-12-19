@@ -25,6 +25,7 @@ from .asset_identity import digest_bytes, new_hasher
 
 if TYPE_CHECKING:
     from dinkster_values.registry import Rendition
+    from PIL import Image
 
 PREVIEW_EDGE = 512
 PREVIEW_MEDIA_TYPE = "image/webp"
@@ -145,13 +146,15 @@ def thumbnail_etag(digest: str, size: int, *, preview: bool = False) -> str:
     return f'"{digest}-{representation}-{size}-{THUMBNAIL_VERSION}"'
 
 
-def _webp(image: bytes, size: int) -> bytes:
+def _webp(image: bytes | Image.Image, size: int) -> bytes:
     from PIL import Image
 
-    with Image.open(io.BytesIO(image)) as frame:
-        frame.thumbnail((size, size), Image.Resampling.LANCZOS)
-        out = io.BytesIO()
-        frame.save(out, "WEBP", quality=82)
+    if isinstance(image, bytes):
+        with Image.open(io.BytesIO(image)) as frame:
+            return _webp(frame, size)
+    image.thumbnail((size, size), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    image.save(out, "WEBP", quality=82)
     return out.getvalue()
 
 
@@ -167,6 +170,23 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
         pass
     else:
         try:
+            with source.open() as handle, Image.open(handle) as frame:
+                ordinary = frame.format == "JPEG"
+                if frame.format == "PNG":
+                    # IHDR bit depth: Pillow also exposes 16-bit RGB as RGB.
+                    handle.seek(24)
+                    ordinary = handle.read(1) == b"\x08"
+                if ordinary and frame.mode == "RGB":
+                    # PNG metadata can follow the pixels, so check after loading.
+                    frame.load()
+                    if (
+                        not frame.getexif()
+                        and not frame.info.get("icc_profile")
+                        and "transparency" not in frame.info
+                    ):
+                        # The normal codec preserves these 8-bit RGB samples unchanged.
+                        source_size = frame.size
+                        return Thumbnail(_webp(frame, size), source_size=source_size)
             pixels = cast("Any", decode_image_file(source))
             return Thumbnail(
                 _webp(render_image_png(pixels), size),

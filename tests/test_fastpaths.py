@@ -21,8 +21,9 @@ from dinkster_library import previews as library_previews
 from dinkster_library.asset_identity import new_hasher as original_new_hasher
 from dinkster_library.previews import ContentMismatch, file_thumbnail, file_video_rendition
 from dinkster_values import coerce_video, edit_video, video_from_source
+from dinkster_values.image_codec import decode_image_file, render_image_png
 from dinkster_video_runtime.runtime import iter_video_pixels, save_video_stream
-from PIL import Image
+from PIL import Image, ImageCms
 
 from dinkster import lazy_worker as lazy_worker_mod
 from dinkster.lazy_worker import LazyWorker
@@ -169,6 +170,63 @@ def test_preview_and_thumbnail_cache_hits_skip_rehash_and_detect_tamper(
     vid_path.write_bytes(b"corrupted video payload")
     with pytest.raises(ContentMismatch):
         file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
+
+
+@pytest.mark.parametrize("size", [128, 256, 512])
+@pytest.mark.parametrize(
+    "kind",
+    ["jpeg", "png", "icc", "exif", "rgba", "palette", "transparent-rgb", "late-trns", "uint16"],
+)
+def test_file_thumbnail_preserves_image_codec_output(tmp_path: Path, kind: str, size: int) -> None:
+    y, x = np.indices((293, 607))
+    pixels = np.stack(((x * 7 + y) % 256, (y * 3) % 256, (x + y * 11) % 256), axis=-1)
+    image = Image.fromarray(pixels.astype(np.uint8))
+    options: dict[str, Any] = {}
+    if kind == "icc":
+        options["icc_profile"] = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    elif kind == "exif":
+        exif = Image.Exif()
+        exif[274] = 6
+        options["exif"] = exif
+    elif kind == "rgba":
+        image.putalpha(Image.fromarray(((x * 13 + y) % 256).astype(np.uint8)))
+    elif kind == "palette":
+        image = image.quantize(colors=16)
+        options["transparency"] = 3
+    elif kind in {"transparent-rgb", "late-trns"}:
+        image.paste((0, 0, 0), (0, 0, 303, 146))
+        options["transparency"] = (0, 0, 0)
+    elif kind == "uint16":
+        image = Image.fromarray(((x * 89 + y * 31) % 65536).astype(np.uint16))
+    path = tmp_path / "image"
+    image.save(path, "JPEG" if kind == "jpeg" else "PNG", **options)
+    if kind == "late-trns":
+        data = path.read_bytes()
+        chunks: list[bytes] = []
+        offset = 8
+        while offset < len(data):
+            end = offset + int.from_bytes(data[offset : offset + 4], "big") + 12
+            chunks.append(data[offset:end])
+            offset = end
+        transparency = next(chunk for chunk in chunks if chunk[4:8] == b"tRNS")
+        # Pillow accepts metadata after IDAT and exposes it only after load().
+        path.write_bytes(
+            data[:8]
+            + b"".join(chunk for chunk in chunks[:-1] if chunk != transparency)
+            + transparency
+            + chunks[-1]
+        )
+    source = SimpleNamespace(open=lambda: path.open("rb"))
+    decoded = cast(Any, decode_image_file(source))
+    with Image.open(io.BytesIO(render_image_png(decoded))) as reference:
+        reference.thumbnail((size, size), Image.Resampling.LANCZOS)
+        expected = io.BytesIO()
+        reference.save(expected, "WEBP", quality=82)
+
+    result = file_thumbnail(path, digest_bytes(path.read_bytes()), size)
+    assert result.image == expected.getvalue()
+    assert result.source_size == (decoded.shape[-2], decoded.shape[-3])
+    assert result.media_type == "image/webp"
 
 
 def test_planar_yuv_crop_and_verified_probe_cache_preserve_pixels() -> None:
