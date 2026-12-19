@@ -314,6 +314,16 @@ def snapshot_graph(graph: Graph) -> Graph:
     )
 
 
+def placement_nodes(graph: Graph, prefix: str = "") -> dict[str, GraphNode | RegionNode]:
+    result: dict[str, GraphNode | RegionNode] = {}
+    for key, node in graph.nodes.items():
+        path = prefix + key
+        result[path] = node
+        if isinstance(node, RegionNode):
+            result.update(placement_nodes(node.body, path + "/"))
+    return result
+
+
 def _region_at_path(graph: Graph, path_segments: tuple[str, ...]) -> RegionNode | None:
     current = graph
     found: RegionNode | None = None

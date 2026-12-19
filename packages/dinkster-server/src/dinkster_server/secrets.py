@@ -17,8 +17,7 @@ from typing import Literal, NamedTuple, cast
 
 from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
-from dinkster_graph import Graph, RegionNode, elaborate_graph
-from dinkster_graph.model import top_level_node_id
+from dinkster_graph import Graph, RegionNode, elaborate_graph, resolve_hierarchical_placement
 from dinkster_protocol import AccountSecretResolver, MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
@@ -337,7 +336,7 @@ class SecretStore:
                         refusal := self._worker_refusal(
                             principal,
                             node.node_type,
-                            (placement or {}).get(top_level_node_id(path)),
+                            resolve_hierarchical_placement(placement or {}, path),
                             cast("str | None", name),
                             approved or {},
                             unproven,

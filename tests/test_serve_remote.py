@@ -545,6 +545,45 @@ def test_submission_hint_splits_workers_and_separates_worker_cache_identity(
                 assert app[STATE_KEY].run_cache_key(local_job.run_id, "cached") != (
                     app[STATE_KEY].run_cache_key(remote_job.run_id, "cached")
                 )
+
+                region = RegionNode(
+                    kind="repeat",
+                    body=Graph(
+                        nodes={
+                            "first": GraphNode(
+                                "iso.chatty", {"value": Link(PORTS_NODE_ID, "item")}
+                            ),
+                            "second": GraphNode("iso.chatty", {"value": Link("first", "value")}),
+                        }
+                    ),
+                    ports={"item": TypeExpr.concrete(CORE_STRING)},
+                    inputs={"item": ["alpha", "beta"]},
+                    element_ports=("item",),
+                    outputs={"values": RegionOutput(Link("second", "value"))},
+                )
+                nested = {
+                    "clientId": "nested",
+                    "jobId": "two",
+                    "graph": graph_to_wire(Graph(nodes={"loop": region})),
+                    "targets": ["loop"],
+                    "placement": {"loop": "local", "loop/second": "box1"},
+                }
+                assert (await client.post("/api/jobs", json=nested)).status == 202
+                assert (await wait_for_job(client, "nested", "two"))["state"] == "completed"
+                mixed = app[STATE_KEY].queue.get("nested", "two")
+                assert mixed is not None
+                for iteration in range(2):
+                    assert mixed.node_receipts[f"loop[{iteration}]/first"]["worker"] == "local"
+                    assert mixed.node_receipts[f"loop[{iteration}]/second"]["worker"] == "box1"
+
+                await composer._remotes["box1"].worker.close()
+                refused = await client.post("/api/jobs", json={**nested, "jobId": "offline"})
+                assert (
+                    refused.status == 400 and "not connected" in (await refused.json())["message"]
+                )
+                local_only = {**nested, "jobId": "here", "placement": {"loop": "local"}}
+                assert (await client.post("/api/jobs", json=local_only)).status == 202
+                assert (await wait_for_job(client, "nested", "here"))["state"] == "completed"
             finally:
                 if client is not None:
                     await client.close()

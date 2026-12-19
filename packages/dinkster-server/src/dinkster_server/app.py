@@ -72,7 +72,7 @@ Surface:
                                          singleJobMultiGpu?,
                                          sourceDocument?, workflowName?, scope?,
                                          placement?}
-                                         (placement maps top-level node ids
+                                         (placement maps document node paths
                                          to worker names; scope is
                                          selected from jobs:submit grants;
                                          sourceDocument:
@@ -266,6 +266,7 @@ from dinkster_graph import (
     migrate_node_replacements,
     resolve_hierarchical_placement,
 )
+from dinkster_graph.model import placement_nodes
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
 from dinkster_library import LibraryClient
 from dinkster_memory import (
@@ -448,7 +449,7 @@ lists it and /cache/trim targets it."""
 _EVENT_AUTHORITY_RECHECK_SECONDS = 1.0
 
 PlaceExecution = Callable[
-    [ExecutionRuntime, Mapping[str, str]],
+    [ExecutionRuntime, Mapping[str, str], Graph],
     ExecutionRuntime,
 ]
 FullFree = Callable[[str], Awaitable[Sequence[dict[str, object]]]]
@@ -1206,16 +1207,6 @@ def _placement_worker_for_node(hints: Mapping[str, str], node_id: str) -> str | 
     return resolve_hierarchical_placement(hints, node_id)
 
 
-def _region_node_types(region: RegionNode) -> set[str]:
-    result: set[str] = set()
-    for node in region.body.nodes.values():
-        if isinstance(node, GraphNode):
-            result.add(node.node_type)
-        else:
-            result.update(_region_node_types(node))
-    return result
-
-
 @dataclass(frozen=True)
 class _SurfaceValidation:
     source_epoch: int
@@ -1487,14 +1478,13 @@ class ServerState:
         *,
         submitted_graph: Graph | None = None,
     ) -> None:
+        if not hints:
+            return
         workers = {worker.name: worker for worker in self.workers()}
+        supported = {name: set(worker.node_types) for name, worker in workers.items()}
+        nodes = placement_nodes(graph)
         for node_id, worker_name in hints.items():
-            if "/" in node_id:
-                raise ValueError(
-                    f"placement hint {node_id!r} is invalid: keys must be top-level "
-                    "node ids without '/'"
-                )
-            node = graph.nodes.get(node_id)
+            node = nodes.get(node_id)
             if node is None:
                 submitted_node = (
                     None if submitted_graph is None else submitted_graph.nodes.get(node_id)
@@ -1511,47 +1501,44 @@ class ServerState:
                         f"placement hint {node_id!r} names a node that was pruned by "
                         "selector lowering"
                     )
-                raise ValueError(f"placement hint {node_id!r} names unknown top-level node id")
+                raise ValueError(f"placement hint {node_id!r} names unknown node path")
             worker = workers.get(worker_name)
-            if worker is None:
+            if worker is None or worker_name == "auto":
                 raise ValueError(f"placement hint {node_id!r} names unknown worker {worker_name!r}")
             if worker.status != "connected":
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, "
                     "which is not connected"
                 )
-            node_types = (
-                {node.node_type} if isinstance(node, GraphNode) else _region_node_types(node)
-            )
-            unsupported = sorted(node_types - set(worker.node_types))
-            if unsupported:
-                subject = "region body node type" if isinstance(node, RegionNode) else "node type"
+        for node_id, node in nodes.items():
+            if isinstance(node, RegionNode):
+                continue
+            worker_name = resolve_hierarchical_placement(hints, node_id)
+            if worker_name is None:
+                continue
+            if node.node_type not in supported[worker_name]:
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, "
-                    f"which cannot execute {subject} {unsupported[0]!r}"
+                    f"which cannot execute node type {node.node_type!r}"
                 )
-            lazy_types = sorted(
-                node_type
-                for node_type in node_types
-                if (schema := self.schemas.get(node_type)) is not None
-                and any(input_spec.lazy for input_spec in schema.inputs)
-            )
-            if worker_name != "local" and lazy_types:
+            schema = self.schemas.get(node.node_type)
+            if worker_name != "local" and schema and any(spec.lazy for spec in schema.inputs):
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, but remote "
-                    f"placement does not support lazy node type {lazy_types[0]!r}"
+                    f"placement does not support lazy node type {node.node_type!r}"
                 )
 
     def place_execution(
         self,
         execution: ExecutionRuntime,
         hints: Mapping[str, str],
+        graph: Graph,
     ) -> ExecutionRuntime:
         if not hints:
             return execution
         copied = dict(hints)
         if self._place_execution is not None:
-            return self._place_execution(execution, copied)
+            return self._place_execution(execution, copied, graph)
 
         def placement_worker(node_id: str) -> str | None:
             return _placement_worker_for_node(copied, node_id)
@@ -3560,7 +3547,7 @@ async def handle_submit(
             raise EndpointError(
                 409, "assets-missing", "Required assets are unavailable.", assets=missing_names
             )
-        execution = state.place_execution(execution, placement)
+        execution = state.place_execution(execution, placement, graph)
         if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
             source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
 

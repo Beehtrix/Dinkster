@@ -101,6 +101,7 @@ from dinkster_graph import (
     resolve_hierarchical_placement,
     top_level_node_id,
 )
+from dinkster_graph.model import placement_nodes
 from dinkster_graph.residency import ResidentRoute, ResidentTopology
 from dinkster_image_document.compositor import register_compositor_type
 from dinkster_inference_wire import register_inference_types
@@ -3775,17 +3776,16 @@ class ServingComposer:
 
         def resolve(
             current: Graph,
-            inherited_worker: str | None = None,
             prefix: str = "",
         ) -> Graph:
             nodes: dict[str, GraphNode | RegionNode] = {}
             for node_id, node in current.nodes.items():
                 stable_node_id = f"{prefix}/{node_id}" if prefix else node_id
-                preferred_worker = inherited_worker or placement.get(top_level_node_id(node_id))
+                preferred_worker = resolve_hierarchical_placement(placement, stable_node_id)
                 if isinstance(node, RegionNode):
                     nodes[node_id] = replace(
                         node,
-                        body=resolve(node.body, preferred_worker, stable_node_id),
+                        body=resolve(node.body, stable_node_id),
                     )
                     continue
                 if node.node_type in generation_nodes:
@@ -3886,11 +3886,12 @@ class ServingComposer:
             entry = requirements.setdefault(arm.remote, (worker, set()))
             entry[1].update(declaration.artifacts)
 
-        def scan(current: Graph, inherited_worker: str | None = None) -> None:
+        def scan(current: Graph, prefix: str = "") -> None:
             for node_id, node in current.nodes.items():
-                preferred_worker = inherited_worker or placement.get(top_level_node_id(node_id))
+                path = prefix + node_id
+                preferred_worker = resolve_hierarchical_placement(placement, path)
                 if isinstance(node, RegionNode):
-                    scan(node.body, preferred_worker)
+                    scan(node.body, path + "/")
                     continue
                 if node.node_type not in provider_nodes:
                     continue
@@ -4543,10 +4544,30 @@ class ServingComposer:
         self,
         runtime: ExecutionRuntime,
         hints: Mapping[str, str],
+        graph: Graph | None = None,
     ) -> ExecutionRuntime:
         """Bind immutable submission hints to one already-pinned runtime."""
         copied = MappingProxyType(dict(hints))
-        topology = self._topology
+        topology = dict(self._topology)
+        worker = runtime.worker
+        if graph is not None:
+            # Preparation stages declared assets on every routed arm. Only prepare
+            # machines selected for this type, including distinct nested choices.
+            destinations: dict[str, set[str | None]] = {}
+            for path, node in placement_nodes(graph).items():
+                if isinstance(node, GraphNode):
+                    destinations.setdefault(node.node_type, set()).add(
+                        resolve_hierarchical_placement(copied, path)
+                    )
+            restricted: list[str] = []
+            for kind, names in destinations.items():
+                if None in names or kind not in topology:
+                    continue
+                topology[kind] = tuple(
+                    arm for arm in topology[kind] if (arm.remote or "local") in names
+                )
+                restricted.append(kind)
+            worker = RoutingWorker(self._dispatch_routes(topology, restricted), default=worker)
         remote_names = frozenset(self._remotes)
         base_planner = runtime.plan_execution
         _choices, vision_provider_routes = self._validated_vision_providers(self._records, topology)
@@ -4690,6 +4711,7 @@ class ServingComposer:
 
         return replace(
             runtime,
+            worker=worker,
             plan_execution=plan_execution,
             resolve_providers=resolve_providers,
             preflight_provider_assets=preflight_provider_assets,

@@ -721,8 +721,9 @@
   idle, a silent holder is evicted so a crashed engine never wedges the
   daemon, a competing engine is refused with the holder's name, and the
   engine declares a silent daemon dead on the same clock
-- Per-job placement hints select `local` or a configured remote for top-level
-  nodes and complete region bodies; worker discovery and per-node execution
+- Per-job placement hints select `local` or a configured remote by document
+  path. A region choice covers its body except where a deeper path overrides
+  it. Iterations share the same choice. Worker discovery and per-node execution
   attribution are exposed through the server API
 - Remote worker asset staging: declared pack assets and job-referenced
   input assets a dispatched node needs are pulled onto the daemon
