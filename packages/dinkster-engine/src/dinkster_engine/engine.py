@@ -2458,17 +2458,16 @@ class Engine:
                 if entry_problem is not None:
                     detail["reason"] = entry_problem
                 self._emit(EngineEvent("cache_miss", run_id, label, detail))
-            self._emit(
-                EngineEvent(
-                    "node_started",
-                    run_id,
-                    label,
-                    self._execution_detail(label, selection),
+
+            def start_execution() -> tuple[float, int]:
+                self._emit(
+                    EngineEvent(
+                        "node_started", run_id, label, self._execution_detail(label, selection)
+                    )
                 )
-            )
-            started = time.perf_counter()
+                return time.perf_counter(), time.time_ns()
+
             warnings: list[dict[str, object]] = []
-            started_at_ns = time.time_ns()
             preview_policy = self._run_preview_policy.get(run_id)
             invocation = Invocation(
                 invocation_id=uuid.uuid4().hex,
@@ -2534,6 +2533,7 @@ class Engine:
                 ),
             )
             if schema.selector is not None:
+                started, started_at_ns = start_execution()
                 try:
                     branch = _selected_branch(schema, inputs, node)
                 except ValueError as error:
@@ -2562,6 +2562,7 @@ class Engine:
                         invocation = replace(
                             invocation, run_control=lease.bind(control_context(node_id, inputs))
                         )
+                    started, started_at_ns = start_execution()
                     result = await self._runtime().worker.invoke(invocation, on_event=on_event)
             duration_ms = (time.perf_counter() - started) * 1000.0
 

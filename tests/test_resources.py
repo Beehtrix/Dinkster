@@ -11,6 +11,8 @@ import pytest
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import (
     Engine,
+    EngineEvent,
+    EventListener,
     ExecutionError,
     Invocation,
     InvocationResult,
@@ -207,6 +209,7 @@ def make_engine(
     resource_capacities: Mapping[str, int] | None = None,
     max_concurrency: int | None = None,
     gated: bool = False,
+    on_event: EventListener | None = None,
 ) -> tuple[Engine, GatedWorker | InProcessWorker]:
     registry = TypeRegistry()
     register_core_types(registry)
@@ -233,6 +236,7 @@ def make_engine(
         cache=MemoryLRUCache(),
         max_concurrency=max_concurrency,
         resource_capacities=resource_capacities,
+        on_event=on_event,
     )
     return engine, worker
 
@@ -244,9 +248,14 @@ def fanout(node_type: str, *tags: str) -> Graph:
 def test_gpu_nodes_serialize_by_default() -> None:
     async def scenario() -> None:
         GpuSleeper.reset()
-        engine, _ = make_engine()  # "gpu" never configured -> capacity 1
+        events: list[EngineEvent] = []
+        engine, _ = make_engine(on_event=events.append)
         await engine.run(fanout("test.gpu_sleeper", "a", "b", "c"), ["a", "b", "c"])
         assert GpuSleeper.peak == 1  # one occupying invocation at a time
+        assert [e.kind for e in events if e.kind in ("node_started", "node_finished")] == [
+            "node_started",
+            "node_finished",
+        ] * 3
 
     run_scenario(scenario())
 
