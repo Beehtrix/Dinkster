@@ -187,7 +187,13 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         raise ValueError("base is missing a required torch wheel")
     for text in project["dependency-groups"]["engine-base"]:
         requirement = Requirement(text)
-        version = members.get(canonicalize_name(requirement.name))
+        name = canonicalize_name(requirement.name)
+        # The compiler follows the editor and ships in the engine overlay.
+        if name == "dinkster-workflow":
+            if name in manifest["replaces"] or name in members:
+                raise ValueError("base must not replace the workflow compiler")
+            continue
+        version = members.get(name)
         if version is None or not requirement.specifier.contains(Version(version.public)):
             raise ValueError(f"base is missing a compatible engine-base pin: {requirement.name}")
     return manifest
