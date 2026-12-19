@@ -1,6 +1,6 @@
 [project]
 name = "dinkster"
-version = "0.0.21"
+version = "0.0.22"
 description = "Dinkster - a clean-slate ComfyUI backend (umbrella dev package + demo CLI)"
 requires-python = ">=3.12"
 dependencies = [
@@ -10,8 +10,8 @@ dependencies = [
     "comfy-aimdo==0.6.2",
     "comfy-kitchen==0.2.43",
     "cryptography>=44",
-    "dinkster-api==0.0.21",
-    "dinkster-engine==0.0.21",
+    "dinkster-api==0.0.22",
+    "dinkster-engine==0.0.22",
     "dinkster-token-verifier==0.1.2",
     "dinkster-supervisor",
     "opencv-contrib-python-headless>=5.0,<5.1",
@@ -55,7 +55,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
-    "dinkster-frontend==0.1.1.dev1669",
+    "dinkster-frontend==0.1.1.dev2785",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",

@@ -1,7 +1,7 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.chain-a",
       "version": 1,
       "displayName": "",
@@ -51,7 +51,7 @@
       "searchVisibility": "deprecated"
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.chain-b",
       "version": 1,
       "displayName": "",
@@ -129,7 +129,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.chain-c",
       "version": 1,
       "displayName": "",

@@ -1,7 +1,7 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.dynamic-legacy",
       "version": 1,
       "displayName": "",
@@ -46,7 +46,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.dynamic-target",
       "version": 1,
       "displayName": "",

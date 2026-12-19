@@ -1895,9 +1895,14 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
         "when": {"formula": "not linked(incoming) or keep"},
     }
     assert schema_from_wire(wire).outputs[0].represents == schema.outputs[0].represents
+    assert schema_from_wire(schema_to_wire(schema, wire_version=2)) == schema
     conditional = boxes("drawn", None, Formula("'regions' if keep else 'outline'"))
     restored = schema_from_wire(schema_to_wire(conditional))
     assert restored.outputs[0].represents == conditional.outputs[0].represents
+    with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
+        schema_to_wire(conditional, wire_version=2)
+    with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
+        schema_from_wire({**schema_to_wire(conditional), "schemaVersion": 2})
     # A plain input is neither a chosen asset nor a drawn value.
     with pytest.raises(ValueError, match="asset widget or be a state row"):
         boxes("keep", None)

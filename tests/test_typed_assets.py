@@ -685,5 +685,5 @@ def test_current_wire_round_trips_asset_schemas() -> None:
             raise NotImplementedError
 
     wire = schema_to_wire(Loader.schema())
-    assert wire["schemaVersion"] == 2
+    assert wire["schemaVersion"] == 3
     assert schema_from_wire(wire) == Loader.schema()

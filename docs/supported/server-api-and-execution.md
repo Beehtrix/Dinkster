@@ -49,7 +49,8 @@
   Grants persist across controlled restarts. New grants default to read-only;
   writable access remains explicit. Remote connections and separately configured
   server launches do not gain mount-edit authority.
-- Schema wire version 2, which carries each node's body tree, with described
+- Schema wire version 3, which carries each node's body tree, with literal
+  or formula-selected output preview renditions, described
   rows, compact-storage and stream input declarations, alpha and mask
   policies, range-aware inputs, and chunk-safe declarations scoped to
   supported choice options. Stream

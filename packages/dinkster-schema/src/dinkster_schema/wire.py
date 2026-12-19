@@ -67,8 +67,8 @@ from .replace import rule_from_wire, rule_to_wire
 from .replace_join import join_rule_from_wire
 from .replace_repeat import repeat_rule_from_wire
 
-SCHEMA_WIRE_VERSION = 2
-"""Version 2 carries the node body tree and speaks formula language version 1."""
+SCHEMA_WIRE_VERSION = 3
+"""Version 3 permits formula renditions in the body tree using formula language version 1."""
 
 if FORMULA_LANGUAGE_VERSION != 1:
     raise ImportError("a new formula language version needs a new SCHEMA_WIRE_VERSION")
@@ -1093,6 +1093,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
     if out.type_from_first is not None:
         out_entry["typeFromFirst"] = out.type_from_first
     if out.represents is not None:
+        if wire_version == 2 and isinstance(out.represents.rendition, body.Formula):
+            raise ValueError("formula renditions require schema wire 3")
         represents: dict[str, object] = {
             "input": out.represents.input,
             "rendition": _formula_to_wire(out.represents.rendition),
@@ -1132,7 +1134,7 @@ def schema_to_wire(
     wire_version: int = SCHEMA_WIRE_VERSION,
     replacement_schemas: Mapping[str, NodeSchema] | None = None,
 ) -> dict[str, object]:
-    if type(wire_version) is not int or wire_version != SCHEMA_WIRE_VERSION:
+    if type(wire_version) is not int or wire_version not in (2, SCHEMA_WIRE_VERSION):
         raise ValueError(f"unsupported schemaVersion: {wire_version!r}")
     interface: list[dict[str, object]] = []
     # A declared schema always carries its body, rows or not; an elaborated one is flat.
@@ -1309,6 +1311,8 @@ def schema_signature(schema: NodeSchema) -> str:
         )
     )
     wire = schema_to_wire(signature_schema)
+    # Wire 3 changes only presentation. Keep gateway signatures and execution cache keys stable.
+    wire["schemaVersion"] = 2
     wire.pop("occupies", None)
     wire.pop("ioBound", None)
     wire.pop("deprecation", None)
@@ -1890,11 +1894,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
             when = _formula_from_wire(data.get("when"), "output.represents.when")
             if not isinstance(when, body.Formula):
                 raise ValueError("output.represents.when must be a formula")
+        rendition = _text_or_formula_from_wire(data.get("rendition"), "output.represents.rendition")
+        if wire_version == 2 and isinstance(rendition, body.Formula):
+            raise ValueError("formula renditions require schema wire 3")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
-            rendition=_text_or_formula_from_wire(
-                data.get("rendition"), "output.represents.rendition"
-            ),
+            rendition=rendition,
             applies=applies,
             when=when,
         )
@@ -1967,7 +1972,7 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
 
 def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
     wire_version = wire.get("schemaVersion")
-    if type(wire_version) is not int or wire_version != SCHEMA_WIRE_VERSION:
+    if type(wire_version) is not int or wire_version not in (2, SCHEMA_WIRE_VERSION):
         raise ValueError(f"unsupported schemaVersion: {wire.get('schemaVersion')!r}")
     dispatch_affinity = None
     if "dispatchAffinity" in wire:

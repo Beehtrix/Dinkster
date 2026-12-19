@@ -803,7 +803,7 @@ def managed_git_source_project(tmp_path: Path, monkeypatch, git_server):
             ),
             "nodes/healthy_nodes.py": HEALTHY_NODES + f"\nVALUE = {value}\n",
             "frontend/package.json": '{"version":"0.2.0"}',
-            "frontend/frontend-release.json": '{"engineApi":{"min":1,"max":2}}',
+            "frontend/frontend-release.json": '{"engineApi":{"min":1,"max":3}}',
         }.items():
             tree.add(
                 pygit2.IndexEntry(
@@ -1541,7 +1541,7 @@ def test_managed_git_frontend_uses_verified_ci_assets_and_retains_exact_update(
     tree = pygit2.Index()
     for name, payload in {
         "package.json": b'{"version":"0.2.0"}',
-        "frontend-release.json": b'{"engineApi":{"min":1,"max":2}}',
+        "frontend-release.json": b'{"engineApi":{"min":1,"max":3}}',
     }.items():
         tree.add(
             pygit2.IndexEntry(name, repository.create_blob(payload), pygit2.enums.FileMode.BLOB)
@@ -1810,7 +1810,7 @@ asyncio.run(serve())
                         "format": "dinkster.frontend/1",
                         "repository": "Kosinkadink/Dinkster-Frontend",
                         "version": "0.3.0",
-                        "engineApi": {"min": 1, "max": 2},
+                        "engineApi": {"min": 1, "max": 3},
                     }
                 ),
             )

@@ -1,7 +1,7 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.legacy",
       "version": 1,
       "displayName": "",
@@ -102,7 +102,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.modern",
       "version": 1,
       "displayName": "",
@@ -308,7 +308,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.alternate",
       "version": 1,
       "displayName": "",
@@ -352,7 +352,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.indexed-legacy",
       "version": 1,
       "displayName": "",
@@ -441,7 +441,7 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 3,
       "nodeType": "fixture.indexed-modern",
       "version": 1,
       "displayName": "",
