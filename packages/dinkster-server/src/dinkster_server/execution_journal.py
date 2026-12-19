@@ -10,8 +10,8 @@ the frontend orders and dedupes by - so replayed and live events are the
 same contract; the journal's own seq is only the replay cursor.
 
 Durability classes follow the run's needs, not the training ledger's:
-lifecycle events, job transitions, warning logs and log-only diagnostics are durable while the
-run lives; other info logs and progress are coalescible and pruned when the run
+lifecycle events, job transitions, operation boundaries, warnings and log-only
+diagnostics are durable; other info logs and progress are pruned when the run
 reaches a terminal state (the last progress record per node is kept).
 Whole streams then expire via retention: only the newest ``keep_runs``
 finished runs are kept, and no finished run outlives ``keep_days``. Runs
@@ -188,14 +188,18 @@ class ExecutionJournal:
         elif kind == "node_event":
             event = wire.get("event")
             if event == LOG_EVENT:
-                data = wire.get("data")
-                level: object = None
-                log_only = False
-                if isinstance(data, Mapping):
-                    level = cast("Mapping[str, object]", data).get("level")
-                    log_only = cast("Mapping[str, object]", data).get("logOnly") is True
                 name = LOG_EVENT
-                durable = level == "warning" or log_only
+                raw = wire.get("data")
+                data: Mapping[str, object] = (
+                    cast("Mapping[str, object]", raw) if isinstance(raw, Mapping) else {}
+                )
+                # The start fixes the row's position; its result supplies the final clock.
+                operation = (
+                    isinstance(data.get("operationId"), str)
+                    and data.get("operationKind") in ("loading", "sampling")
+                    and data.get("operationState") in ("running", "completed", "stopped")
+                )
+                durable = data.get("level") == "warning" or data.get("logOnly") is True or operation
             elif event == PROGRESS_EVENT:
                 name = PROGRESS_EVENT
                 durable = False
