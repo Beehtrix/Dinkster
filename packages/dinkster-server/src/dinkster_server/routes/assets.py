@@ -410,7 +410,9 @@ async def metadata(
     query=VideoQuery,
     strict="query",
 )
-async def video(request: web.Request, *, params: DigestParams, query: VideoQuery) -> web.Response:
+async def video(
+    request: web.Request, *, params: DigestParams, query: VideoQuery
+) -> web.StreamResponse:
     from ..library import handle_asset_video
 
     return await handle_asset_video(request, params, query)

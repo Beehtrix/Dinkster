@@ -2232,6 +2232,32 @@ def test_temporal_video_refuses_invalid_bounds_limits_and_audio_modes(
         edit_video(base, edit)
 
 
+def test_fragmented_preview_can_restart_after_aac_priming_without_shifting_frames() -> None:
+    from dinkster_video_runtime.renditions import render_preview
+
+    # A scene cut would insert a keyframe even without the startup fix.
+    waveform = np.sin(np.arange(48000, dtype=np.float32) * 0.1)[None, None]
+    source = assemble_video(
+        np.zeros((8, 64, 96, 3), dtype=np.float32),
+        fps=8,
+        audio={"waveform": waveform, "sample_rate": 48000},
+    )
+    chunks: list[bytes] = []
+    render_preview(source, emit=chunks.append)
+    fragmented = b"".join(chunks)
+    with av.open(io.BytesIO(fragmented), mode="r") as preview:
+        frames = list(preview.decode(video=0))
+        assert frames[1].key_frame
+        assert [frame.time for frame in frames] == [index / 8 for index in range(8)]
+
+    def audio(data: bytes) -> list[tuple[int | None, bytes]]:
+        with av.open(io.BytesIO(data), mode="r") as preview:
+            return [(packet.pts, bytes(packet)) for packet in preview.demux(audio=0) if packet.size]
+
+    packets = audio(fragmented)
+    assert packets and packets == audio(render_preview(source))
+
+
 @pytest.mark.parametrize("attached", [False, True])
 @pytest.mark.parametrize("audio_duration_ms", [390, 500])
 def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(

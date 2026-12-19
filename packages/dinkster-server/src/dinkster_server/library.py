@@ -136,6 +136,7 @@ from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
 from .paging import decode_cursor, encode_cursor
+from .video_stream import FRAGMENTED, VideoStream, stream_video
 
 if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
@@ -293,6 +294,12 @@ class ServerLibrary:
     )
     video_rendition_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
+    video_delivery_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
+    video_streams: dict[tuple[str, str], VideoStream] = field(
+        default_factory=dict[tuple[str, str], VideoStream], init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -1940,7 +1947,7 @@ async def handle_asset_metadata(
 
 async def handle_asset_video(
     request: web.Request, params: DigestParams, query: VideoQuery
-) -> web.Response:
+) -> web.StreamResponse:
     """Browser playback and indexed pictures of a chosen video, without a run."""
     from dinkster_library.previews import ContentMismatch, file_video_rendition
     from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
@@ -1988,6 +1995,8 @@ async def handle_asset_video(
             and (not isinstance(count, int) or int(frame) >= count)
         ):
             return _json_error(400, "frame is outside the video's source frames")
+        if edits and frame is None and request.headers.get("Accept") == FRAGMENTED:
+            return await stream_video(request, library, path, digest, edits)
         # Leave executor capacity for status and other reads even across multiple players.
         async with library.video_rendition_slots:
             if request.transport is None or request.transport.is_closing():
@@ -2014,6 +2023,8 @@ async def handle_asset_video(
     if rendition.frame_index is not None:
         headers["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
         headers["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
+    elif edits:
+        headers["Vary"] = "Authorization, Accept"
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
     return web.Response(body=rendition.data, content_type=rendition.mime, headers=headers)

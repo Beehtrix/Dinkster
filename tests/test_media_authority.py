@@ -2391,6 +2391,21 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
             assert edited.status == 200
             assert edited.content_type == "video/mp4"
             assert edited.headers["ETag"] != playback.headers["ETag"]
+            fragments = []
+            for _ in range(2):
+                streamed = await client.get(
+                    f"/api/assets/{digest}/video",
+                    params={"edits": json.dumps(edits)},
+                    headers={"Accept": "video/mp4;profile=fragmented"},
+                )
+                assert streamed.headers["Content-Type"] == "video/mp4;profile=fragmented"
+                fragments.append(await streamed.read())
+            assert fragments[0] == fragments[1]
+            assert b"moof" in fragments[0] and fragments[0].endswith(b"\x00\x00\x00\x08free")
+            with av.open(BytesIO(fragments[0]), mode="r") as video:
+                green, blue = video.decode(video=0)
+                assert green.to_ndarray(format="rgb24")[8, 8, 1] > 180
+                assert blue.to_ndarray(format="rgb24")[8, 8, 2] > 180
             with av.open(BytesIO(await edited.read()), mode="r") as video:
                 frames = list(video.decode(video=0))
                 assert len(frames) == 2
@@ -2431,6 +2446,56 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                 invalid = await client.get(f"/api/assets/{digest}/video?frame={index}")
                 assert invalid.status == 400
         finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_edited_video_readers_share_progress_before_encoding_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import previews
+    from dinkster_values.registry import Rendition
+
+    release = threading.Event()
+    calls = 0
+
+    def render(*args: object, emit: Callable[[bytes], None], **kwargs: object) -> Rendition:
+        nonlocal calls
+        calls += 1
+        emit(b"first")
+        assert release.wait(10)
+        emit(b"last")
+        return Rendition("preview", "video/mp4", b"firstlast")
+
+    monkeypatch.setattr(previews, "file_video_rendition", render)
+
+    async def scenario() -> None:
+        client, _ = await _media_client(tmp_path)
+        try:
+            uploaded = await client.post(
+                _media_path("local", "media/video", "movie.mp4"),
+                data=_mp4(),
+                headers=_media_headers("video/mp4"),
+            )
+            digest = (await uploaded.json())["asset"]["digest"]
+            async with asyncio.timeout(5):
+                readers = [
+                    await client.get(
+                        f"/api/assets/{digest}/video",
+                        params={"edits": json.dumps([{"frames": {"frame_count": 2}}])},
+                        headers={"Accept": "video/mp4;profile=fragmented"},
+                    )
+                    for _ in range(2)
+                ]
+                for reader in readers:
+                    assert await reader.content.readexactly(5) == b"first"
+                readers[0].close()
+                release.set()
+                assert (await readers[1].content.read()).startswith(b"last")
+                assert calls == 1
+        finally:
+            release.set()
             await client.close()
 
     run_scenario(scenario())

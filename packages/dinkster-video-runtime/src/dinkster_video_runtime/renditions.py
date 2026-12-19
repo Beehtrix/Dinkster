@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import math
-from collections.abc import Buffer, Mapping
+from collections.abc import Buffer, Callable, Mapping
 from contextlib import closing
 from fractions import Fraction
 from typing import cast
@@ -28,19 +28,37 @@ from .runtime import save_video_stream, select_video_pixels
 FRAME_EDGE = 1024
 PREVIEW_SECONDS = 120
 PREVIEW_BYTES = 32 * 1024 * 1024
+# An empty MP4 box distinguishes a completed stream from a truncated last fragment.
+PREVIEW_END = b"\x00\x00\x00\x08free"
 
 
 class _PreviewOutput(io.BytesIO):
     limit_exceeded = False
+    delivery_error: OSError | None = None
+
+    def __init__(self, emit: Callable[[bytes], None] | None):
+        super().__init__()
+        self.emit = emit
+
+    def seekable(self) -> bool:
+        return self.emit is None
 
     def write(self, data: Buffer, /) -> int:
-        if self.tell() + memoryview(data).nbytes > PREVIEW_BYTES:
+        reserved = len(PREVIEW_END) if self.emit is not None else 0
+        if self.tell() + memoryview(data).nbytes + reserved > PREVIEW_BYTES:
             self.limit_exceeded = True
             raise RenditionUnavailable("video preview exceeds 32 MiB")
-        return super().write(data)
+        size = super().write(data)
+        if self.emit is not None:
+            try:
+                self.emit(bytes(data))
+            except OSError as error:
+                self.delivery_error = error
+                raise
+        return size
 
 
-def render_preview(obj: object) -> bytes:
+def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) -> bytes:
     value = coerce_video(obj)
     facts = effective_video_facts(value)
     duration = cast(Fraction | None, facts["duration"])
@@ -59,7 +77,7 @@ def render_preview(obj: object) -> bytes:
     ratio = min(1, Fraction(FRAME_EDGE, max(width, height)))
     width, height = max(2, int(width * ratio) // 2 * 2), max(2, int(height * ratio) // 2 * 2)
     value = edit_video(value, {"scale": {"width": width, "height": height}})
-    output = _PreviewOutput()
+    output = _PreviewOutput(emit)
     try:
         with output:
             _, mime = save_video_stream(
@@ -72,6 +90,8 @@ def render_preview(obj: object) -> bytes:
             return output.getvalue()
     except Exception as error:
         # PyAV trailer cleanup can replace the exception raised by its write callback.
+        if output.delivery_error is not None:
+            raise output.delivery_error from error
         if output.limit_exceeded:
             raise RenditionUnavailable("video preview exceeds 32 MiB") from error
         if isinstance(error, (ImportError, OSError, ValueError)):

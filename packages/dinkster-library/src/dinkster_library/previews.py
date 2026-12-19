@@ -10,7 +10,7 @@ import json
 import os
 import tempfile
 from collections import OrderedDict
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -265,6 +265,8 @@ def file_video_rendition(
     cache_root: Path,
     frame: str | None = None,
     edits: Sequence[Mapping[str, object]] = (),
+    *,
+    emit: Callable[[bytes], None] | None = None,
 ) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
     from dinkster_values import edit_video
@@ -273,6 +275,8 @@ def file_video_rendition(
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, render_frame, render_preview
 
     key = "preview" if frame is None else f"frame-{frame}"
+    if emit is not None:
+        key = "fragmented"
     if edits:
         key += "-" + digest_bytes(json.dumps(edits, sort_keys=True, allow_nan=False).encode())[7:]
     root = cache_root / "v2" / digest[7:9] / digest[7:]
@@ -298,7 +302,7 @@ def file_video_rendition(
                 # Playback uses the existing bounded rendition; frame navigation
                 # remains independent and can inspect the entire source.
                 value = edit_video(value, {"trim": {"duration": PREVIEW_SECONDS}})
-                result = Rendition("preview", "video/mp4", render_preview(value))
+                result = Rendition("preview", "video/mp4", render_preview(value, emit=emit))
             else:
                 result = render_frame(value, {"frame": frame})
         files = {target: result.data}

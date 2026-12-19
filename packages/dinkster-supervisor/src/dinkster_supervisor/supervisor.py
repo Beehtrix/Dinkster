@@ -728,7 +728,12 @@ async def proxy_to_engine(request: web.Request, *, origin: str | None = None) ->
                 response.headers.add(name, value)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
-                await response.write(chunk)
+                try:
+                    await response.write(chunk)
+                except ConnectionResetError:
+                    # A departing reader no longer needs the upstream render.
+                    response.force_close()
+                    return response
             await response.write_eof()
             return response
     except aiohttp.ClientError as exc:
