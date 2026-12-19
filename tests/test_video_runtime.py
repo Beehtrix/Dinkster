@@ -377,6 +377,29 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
     assert result["fps"] == float(Fraction(5, 6))
 
 
+def test_preview_and_exact_seek_agree_after_sampling_and_limiting_frames() -> None:
+    from dinkster_video_runtime.renditions import render_frame, render_preview
+    from PIL import Image
+
+    source = video_from_source(_source())
+    sampled = edit_video(
+        source, {"frames": {"fps": 10, "start_frame": 1, "pick": {"kind": "every-nth", "nth": 3}}}
+    )
+    limited = edit_video(sampled, {"frames": {"frame_count": 4}})
+    scaled = edit_video(limited, {"scale": {"width": 48, "height": 24}})
+    still = render_frame(scaled, {"frame": "0.899s"})
+    assert (still.frame_index, still.frame_time) == (2, 0.6)
+    with Image.open(io.BytesIO(still.data)) as image:
+        assert image.size == (48, 24)
+        np.testing.assert_allclose(np.asarray(image), 70, atol=3)
+    with av.open(io.BytesIO(render_preview(scaled)), mode="r") as opened:
+        frames = list(opened.decode(video=0))
+        assert [frame.time for frame in frames] == pytest.approx([0, 0.3, 0.6, 0.9])
+        for frame, expected in zip(frames, [10, 40, 70, 100], strict=True):
+            assert (frame.width, frame.height) == (48, 24)
+            np.testing.assert_allclose(frame.to_ndarray(format="rgb24"), expected, atol=3)
+
+
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
     from PIL import Image
 

@@ -58,9 +58,13 @@ from dinkster_values.video_probe import color_space_label
 
 from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
+    deferred_frame_pixels,
+    deferred_frame_scales,
     has_temporal_edits,
+    preview_frame,
     temporal_audio_count,
     temporal_audio_frames,
+    temporal_encode_frames,
     temporal_extract_audio,
     temporal_timed_frames,
     temporal_video_facts,
@@ -1099,6 +1103,45 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
             )
 
 
+def select_video_pixels(
+    value: Mapping[str, object], target: int | None, time: Fraction | None
+) -> tuple[int, Fraction, Any] | None:
+    """Keep the selected decoded picture until its presentation interval is known."""
+    import numpy as np
+
+    temporal = has_temporal_edits(value)
+    scales = deferred_frame_scales(value) if temporal else None
+    plan = [] if temporal else _plan(value)
+    encoded = len(plan) == 1 and "source" in plan[0].value
+    if scales is not None:
+        stream = deferred_frame_pixels(value)
+    elif encoded:
+        stream = _video_frames(plan, transform_pixels=False)
+    else:
+        stream = iter_video_pixels(value)
+    selected = None
+    with closing(stream) as frames:
+        for index, (timestamp, item) in enumerate(frames):
+            if time is not None and float(timestamp) > float(time) and selected is not None:
+                break
+            selected = (index, timestamp, item if encoded or scales is not None else item.copy())
+            if target is not None and index >= target:
+                break
+    if (not encoded and scales is None) or selected is None:
+        return selected
+    index, timestamp, frame = selected
+    segment = (
+        _Segment(value, Fraction(0), None, spatial=tuple(scales)) if scales is not None else plan[0]
+    )
+    probe = mapping(segment.value["probe"], "probe")
+    depth = int(cast(int, probe["bit_depth"]) or 8)
+    if segment.spatial or probe["rotation"]:
+        frame = _FrameTransform(segment, depth).apply(frame)
+    if not isinstance(frame, np.ndarray):
+        frame = _pixels(frame, depth, bool(probe["alpha"]))
+    return index, timestamp, image_input(cast(object, frame))
+
+
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:
     """Yield edited audio frames without accumulating the complete waveform."""
     value = coerce_video(obj)
@@ -1751,7 +1794,7 @@ def save_video_stream(
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
     source_components: bool = False,
     preset: str | None = None,
-    hold_first_frame: bool = False,
+    browser_preview: bool = False,
     ping_pong: bool = False,
     loop_count: int = 0,
     bit_depth: str = "auto",
@@ -2156,7 +2199,9 @@ def save_video_stream(
         rate = Fraction(round(rate * 1000), 1000)
     audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
-    if temporal_mode and audio_count:
+    # Frame windows have an exact presentation grid, including the clipped last interval.
+    scales = deferred_frame_scales(value) if browser_preview else None
+    if temporal_mode and audio_count and scales is None:
         _, audio_duration = _measure_clip_span(value)
     if source_components:
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
@@ -2248,11 +2293,13 @@ def save_video_stream(
                 closing(
                     timeline_stream[1]
                     if timeline_stream
-                    else (
-                        (t, (duration, pixels))
-                        for t, duration, pixels in temporal_timed_frames(value)
-                    )
+                    else temporal_encode_frames(value, scales)
                     if temporal_mode
+                    else (
+                        (t, preview_frame(frame, scales))
+                        for t, frame in _video_frames(plan, transform_pixels=False)
+                    )
+                    if scales is not None
                     else _video_frames(plan)
                 )
             )
@@ -2500,7 +2547,7 @@ def save_video_stream(
                 # Browsers otherwise subtract that gap from the playable video timeline.
                 frame.pts = (
                     0
-                    if hold_first_frame and index == 0 and video_frames == 1
+                    if browser_preview and index == 0 and video_frames == 1
                     else round(t / frame.time_base)
                 )
                 if index == 0 and interval is not None:

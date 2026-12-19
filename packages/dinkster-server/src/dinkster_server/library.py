@@ -291,6 +291,9 @@ class ServerLibrary:
     image_document_render_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(1), init=False, repr=False, compare=False
     )
+    video_rendition_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         limits = self.upload_limits
@@ -1985,14 +1988,15 @@ async def handle_asset_video(
             and (not isinstance(count, int) or int(frame) >= count)
         ):
             return _json_error(400, "frame is outside the video's source frames")
-        rendition = await asyncio.to_thread(
-            file_video_rendition,
-            path,
-            digest,
-            library.vault.root / "video-renditions",
-            frame,
-            edits,
-        )
+        # Leave executor capacity for status and other reads even across multiple players.
+        async with library.video_rendition_slots:
+            if request.transport is None or request.transport.is_closing():
+                raise ConnectionResetError("video consumer disconnected")
+            rendition = await run_owned_thread(
+                lambda: file_video_rendition(
+                    path, digest, library.vault.root / "video-renditions", frame, edits
+                )
+            )
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):

@@ -23,7 +23,7 @@ from dinkster_values.registry import InvalidRenditionRequest, Rendition, Renditi
 from dinkster_values.video_edits import mapping
 
 from ._temporal import has_temporal_edits, temporal_timed_frames
-from .runtime import iter_video_pixels, save_video_stream
+from .runtime import save_video_stream, select_video_pixels
 
 FRAME_EDGE = 1024
 PREVIEW_SECONDS = 120
@@ -63,7 +63,7 @@ def render_preview(obj: object) -> bytes:
     try:
         with output:
             _, mime = save_video_stream(
-                value, output, container="mp4", codec="h264", crf=18, hold_first_frame=True
+                value, output, container="mp4", codec="h264", crf=18, browser_preview=True
             )
             if mime != "video/mp4":
                 raise RenditionUnavailable(
@@ -130,14 +130,7 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
-            with closing(iter_video_pixels(value)) as frames:
-                for index, (timestamp, pixels) in enumerate(frames):
-                    # A picture stays on screen until the next presentation timestamp.
-                    if time is not None and float(timestamp) > float(time) and selected is not None:
-                        break
-                    selected = (index, timestamp, pixels.copy())
-                    if target is not None and index >= target:
-                        break
+            selected = select_video_pixels(value, target, time)
     except (ImportError, OSError, ValueError) as error:
         raise RenditionUnavailable(f"video frame could not be decoded: {error}") from error
     if selected is None:
