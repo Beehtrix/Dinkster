@@ -797,6 +797,8 @@ class PackBlueprintAsset:
     digest: str
     description: str = ""
     tags: tuple[str, ...] = ()
+    replaces: str | None = None
+    unless_nodes: tuple[str, ...] = ()
     boundary_inputs: tuple[str, ...] = ()
     """Author-declared boundary input type ids, passed through verbatim:
     search-affordance hints so frontends can port-filter blueprints without
@@ -813,6 +815,10 @@ class PackBlueprintAsset:
             wire["description"] = self.description
         if self.tags:
             wire["tags"] = list(self.tags)
+        if self.replaces is not None:
+            wire["replaces"] = self.replaces
+            if self.unless_nodes:
+                wire["unlessNodes"] = list(self.unless_nodes)
         if self.boundary_inputs:
             wire["boundaryInputs"] = list(self.boundary_inputs)
         if self.boundary_outputs:

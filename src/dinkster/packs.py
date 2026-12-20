@@ -112,6 +112,8 @@ def blueprint_assets(
             digest=blueprint.digest,
             description=blueprint.description,
             tags=blueprint.tags,
+            replaces=blueprint.replaces,
+            unless_nodes=blueprint.unless_nodes,
             boundary_inputs=blueprint.boundary_inputs,
             boundary_outputs=blueprint.boundary_outputs,
             data=blueprint.data,

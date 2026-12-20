@@ -613,6 +613,7 @@ def _installed_pack_spec(
         assets=manifest_record.assets,
         docs=manifest_info.docs,
         locale_catalogs=manifest_info.locale_catalogs,
+        blueprints=manifest_info.blueprints,
         templates=manifest_info.templates,
         removed=manifest_info.removed,
         network_origins=manifest_info.network_origins,

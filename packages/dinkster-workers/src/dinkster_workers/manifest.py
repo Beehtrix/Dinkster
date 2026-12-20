@@ -498,6 +498,8 @@ class PackBlueprint:
     path: Path
     description: str = ""
     tags: tuple[str, ...] = ()
+    replaces: str | None = None
+    unless_nodes: tuple[str, ...] = ()
     boundary_inputs: tuple[str, ...] = ()
     """Author-declared boundary input type ids, passed through VERBATIM to
     the wire descriptor. Search-affordance hints for frontends (port
@@ -561,6 +563,13 @@ def validate_pack_blueprint(
     if boundary_outputs is None:
         return None, "'boundary_outputs' must be a list of non-empty strings"
 
+    replaces = table.get("replaces")
+    if replaces is not None and (not isinstance(replaces, str) or not replaces):
+        return None, "'replaces' must name a node in this pack"
+    unless_nodes = string_list("unless_nodes")
+    if unless_nodes is None or (unless_nodes and replaces is None):
+        return None, "'unless_nodes' must list node types that require the original node"
+
     data, path, problem = _read_document_file(
         manifest_path,
         table.get("file"),
@@ -579,6 +588,8 @@ def validate_pack_blueprint(
             path=path,
             description=description,
             tags=tags,
+            replaces=replaces,
+            unless_nodes=unless_nodes,
             boundary_inputs=boundary_inputs,
             boundary_outputs=boundary_outputs,
             data=data,

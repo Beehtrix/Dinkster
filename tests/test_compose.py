@@ -147,9 +147,12 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
         '[pack]\nname = "dinkster-text"\npublisher = "dinkster"\n'
         'version = "1.2.3"\nengine = ">=0.0.2.dev0,<2"\n'
         'namespaces = ["official"]\n'
+        '[[pack.blueprints]]\nid = "starter"\nname = "Starter"\nfile = "starter.json"\n'
+        'replaces = "official.source"\nunless_nodes = ["native.loader"]\n'
         '[pack.entry]\nnodes = "dinkster_text:NODES"\n',
         encoding="utf-8",
     )
+    (pack / "starter.json").write_text("{}", encoding="utf-8")
     module = pack / "dinkster_text"
     module.mkdir()
     origin = module / "__init__.py"
@@ -185,6 +188,9 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
         assert spec.packs["dinkster-text"].version == "1.2.3"
         assert spec.packs["dinkster-text"].artifact_digest == digest
         assert spec.packs["dinkster-text"].source == "registry:https://registry.invalid"
+        descriptor = spec.packs["dinkster-text"].blueprints[0].descriptor()
+        assert descriptor["replaces"] == "official.source"
+        assert descriptor["unlessNodes"] == ["native.loader"]
         assert Path(spec.manifest).parent == pack
 
         async def catalog_is_required() -> None:
