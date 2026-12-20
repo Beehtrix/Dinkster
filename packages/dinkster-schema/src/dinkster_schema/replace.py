@@ -1147,16 +1147,35 @@ class ReplacementRule:
     from_signature: str = ""
     from_version: str = ""
     source_body: tuple[BodyRow, ...] | None = None
+    preset_name: str = ""
+    preset_category: str = ""
+    preset_search_terms: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name, value in (
             ("from_signature", self.from_signature),
             ("from_version", self.from_version),
+            ("preset_name", self.preset_name),
+            ("preset_category", self.preset_category),
         ):
             if not isinstance(value, str):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError(f"replacement rule {field_name} must be a string")
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
+        if not isinstance(cast(object, self.preset_search_terms), tuple) or any(
+            not isinstance(cast(object, term), str) or not term for term in self.preset_search_terms
+        ):
+            raise ValueError("preset search terms must be non-empty strings")
+        if self.preset_name and (
+            self.source_body is None
+            or len(self.cases) != 1
+            or not self.cases[0].unconditional
+            or self.cases[0].nodes is not None
+            or self.cases[0].links
+            or self.cases[0].joins
+            or self.cases[0].indexed_inputs is not None
+        ):
+            raise ValueError("a preset requires a source body and one unconditional operation")
         if self.source_body is not None:
             from .model import ImportSourceSchema
 
@@ -1363,6 +1382,12 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
 
 def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
     wire: dict[str, object] = {"from": rule.from_type}
+    if rule.preset_name:
+        wire["preset"] = {
+            "name": rule.preset_name,
+            "category": rule.preset_category,
+            "searchTerms": list(rule.preset_search_terms),
+        }
     if rule.note:
         wire["note"] = rule.note
     if rule.from_signature:
@@ -1740,6 +1765,16 @@ def case_from_wire(wire: Any) -> ReplacementCase:
 
 def rule_from_wire(wire: Any) -> ReplacementRule:
     source_body = None
+    preset_wire: object = wire.get("preset", {})
+    if not isinstance(preset_wire, dict):
+        raise ValueError("replacement preset must be an object")
+    preset = cast("dict[str, Any]", preset_wire)
+    if set(preset) - {"name", "category", "searchTerms"}:
+        raise ValueError("replacement preset must contain name, category and searchTerms")
+    if preset and (not isinstance(preset.get("name"), str) or not preset["name"]):
+        raise ValueError("replacement preset requires a name")
+    if "searchTerms" in preset and not isinstance(preset["searchTerms"], list):
+        raise ValueError("replacement preset searchTerms must be an array")
     if "sourceBody" in wire:
         from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
 
@@ -1777,6 +1812,9 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         from_signature=wire.get("fromSignature", ""),
         from_version=wire.get("fromVersion", ""),
         source_body=source_body,
+        preset_name=preset.get("name", ""),
+        preset_category=preset.get("category", ""),
+        preset_search_terms=tuple(preset.get("searchTerms", ())),
     )
 
 

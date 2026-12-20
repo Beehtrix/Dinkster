@@ -307,6 +307,26 @@ def test_replacements_never_join_the_signature() -> None:
     invalidate the node's caches."""
     bare = dataclasses.replace(SUCCESSOR, replacements=())
     assert schema_signature(SUCCESSOR) == schema_signature(bare)
+    preset = dataclasses.replace(
+        SUCCESSOR.replacements[0],
+        source_body=(Input("picture", INT),),
+        preset_name="Image preset",
+        preset_category="image",
+        preset_search_terms=("old image",),
+    )
+    assert rule_from_wire(rule_to_wire(preset)) == preset
+    configured = dataclasses.replace(SUCCESSOR, replacements=(preset,))
+    assert schema_to_wire(configured)["presets"] == [
+        {
+            "from": "old.node",
+            "name": "Image preset",
+            "category": "image",
+            "searchTerms": ["old image"],
+        }
+    ]
+    assert schema_signature(configured) == schema_signature(bare)
+    with pytest.raises(ValueError, match="one unconditional operation"):
+        dataclasses.replace(preset, cases=(FALLBACK, FALLBACK))
 
 
 # -- cross-schema reference checks ----------------------------------------------

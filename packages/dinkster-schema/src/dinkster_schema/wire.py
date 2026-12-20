@@ -1191,6 +1191,18 @@ def schema_to_wire(
         wire["searchVisibility"] = schema.search_visibility
     if schema.search_terms:
         wire["searchTerms"] = list(schema.search_terms)
+    presets = [
+        {
+            "from": rule.from_type,
+            "name": rule.preset_name,
+            "category": rule.preset_category,
+            "searchTerms": list(rule.preset_search_terms),
+        }
+        for rule in schema.replacements
+        if rule.preset_name
+    ]
+    if presets:
+        wire["presets"] = presets
     if schema.replacements or schema.import_rules:
         wire["replacements"] = [
             *(rule_to_wire(rule) for rule in schema.replacements),
@@ -1318,6 +1330,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("deprecation", None)
     wire.pop("searchVisibility", None)
     wire.pop("searchTerms", None)
+    wire.pop("presets", None)
     wire.pop("dispatchAffinity", None)
     wire.pop("replacements", None)
     wire.pop("outputNode", None)
