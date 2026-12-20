@@ -141,6 +141,15 @@ def _verify_file_identity(
         return st.st_size, (fp if can_cache else None)
 
 
+def file_available(path: Path, digest: str) -> bool:
+    """Check the same local bytes as a preview without decoding the media."""
+    try:
+        _verify_file_identity(path, digest)
+    except (OSError, ContentMismatch):
+        return False
+    return True
+
+
 def thumbnail_etag(digest: str, size: int, *, preview: bool = False) -> str:
     representation = "preview" if preview else "thumbnail"
     return f'"{digest}-{representation}-{size}-{THUMBNAIL_VERSION}"'

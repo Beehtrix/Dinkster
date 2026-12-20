@@ -116,8 +116,10 @@ from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_shared_routes.library import (
+    AVAILABLE_ASSETS_KEY,
     LIBRARY_LIST_KEY,
     LibraryQuery,
+    availability_routes,
 )
 from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_store.primitives import open_read, read_text, replace_file
@@ -142,7 +144,6 @@ if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
     from .queue import Job
     from .routes.assets import (
-        AvailabilityQuery,
         BindingParams,
         CatalogQuery,
         CreateRecordBody,
@@ -1639,29 +1640,20 @@ def recover_asset_observations(
         library.store.backfill_asset_observations(library.vault)
 
 
-async def handle_asset_availability(request: web.Request, query: AvailabilityQuery) -> web.Response:
-    scope = resolve_scope(principal_for(request), "assets:read", query.scope)
-    if not query.digest:
-        return _json_error(400, "availability requires digest query fields and optional scope")
-    digests = list(dict.fromkeys(query.digest))
-    if any(not is_digest(digest) for digest in digests):
-        return _json_error(400, "availability requires canonical asset digests")
+async def available_assets(
+    request: web.Request, requested: str | None, digests: list[str]
+) -> set[str]:
+    scope = resolve_scope(principal_for(request), "assets:read", requested)
     library = request.app[LIBRARY_KEY]
 
-    def check() -> list[dict[str, str]]:
-        return [
-            {
-                "digest": digest,
-                "status": "available"
-                if library.store.has_asset_grant(scope, digest) and library.asset_available(digest)
-                else "missing",
-            }
+    def check() -> set[str]:
+        return {
+            digest
             for digest in digests
-        ]
+            if library.store.has_asset_grant(scope, digest) and library.asset_available(digest)
+        }
 
-    return web.json_response(
-        {"assets": await asyncio.to_thread(check)}, headers={"Cache-Control": "no-store"}
-    )
+    return await asyncio.to_thread(check)
 
 
 async def handle_asset_catalog(request: web.Request, query: CatalogQuery) -> web.Response:
@@ -2359,6 +2351,8 @@ def add_library_routes(
     app[POLICY_WAKE_KEY] = asyncio.Event()
     install_local_uploads(app, trusted_origins)
     app.cleanup_ctx.append(cleanup_policy)
+    app[AVAILABLE_ASSETS_KEY] = available_assets
+    install_routes(app, availability_routes)
     install_routes(app, asset_routes)
     app[LIBRARY_LIST_KEY] = list_library
     install_routes(app, storage_cleanup_routes)

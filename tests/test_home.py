@@ -2736,6 +2736,18 @@ def test_digest_thumbnails_draw_media_without_an_engine(
             for digest, data in zip(digests, payloads, strict=True):
                 engine_library.store.grant_asset("local", digest, data)
             for client in (engine, process):
+                absent = "blake3:" + "f" * 64
+                availability = await client.get(
+                    "/api/assets/availability",
+                    params={"scope": "local", "digest": [digests[0], absent, digests[1]]},
+                )
+                assert await availability.json() == {
+                    "assets": [
+                        {"digest": digests[0], "status": "available"},
+                        {"digest": absent, "status": "missing"},
+                        {"digest": digests[1], "status": "available"},
+                    ]
+                }
                 for digest, expected_size, source_size in (
                     (digests[0], (256, 85), "900x300"),
                     (digests[1], (96, 48), "96x48"),

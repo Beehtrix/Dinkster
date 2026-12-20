@@ -82,7 +82,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",

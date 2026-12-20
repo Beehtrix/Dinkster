@@ -8,6 +8,7 @@ Each supervisor program installs only the groups it answers.
 
 from __future__ import annotations
 
+from dinkster_shared_routes.library import availability_routes
 from dinkster_shared_routes.library import routes as library_browse_routes
 from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import Routes
@@ -27,4 +28,8 @@ SUPERVISOR_ROUTES: tuple[Routes, ...] = (
 
 # Installed by Home at engine URLs, with a pre-decode ownership guard.
 # The catalog records the engine declaration once and derives its mirror here.
-HOME_LIBRARY_ROUTES: tuple[Routes, ...] = (project_routes, library_browse_routes)
+HOME_LIBRARY_ROUTES: tuple[Routes, ...] = (
+    project_routes,
+    library_browse_routes,
+    availability_routes,
+)

@@ -186,10 +186,11 @@ from dinkster_library.previews import (
     THUMBNAIL_SIZES,
     ContentMismatch,
     ThumbnailUnavailable,
+    file_available,
     file_thumbnail,
     thumbnail_etag,
 )
-from dinkster_shared_routes.library import LIBRARY_LIST_KEY, LibraryQuery
+from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_store.http_endpoints import (
     EndpointError,
@@ -1277,6 +1278,27 @@ class HomeLibrary:
             if self._client is not None:
                 old, self._client = self._client, None
                 await old.close()
+
+
+async def _available_assets(
+    request: web.Request, scope: str | None, digests: list[str]
+) -> set[str]:
+    library = request.app[LIBRARY_KEY]
+    assert library is not None
+    if scope not in (None, "local"):
+        return set()
+    available: set[str] = set()
+    for digest in digests:
+        try:
+            served = await library.call("assets.served", digest=digest)
+        except LibraryError as error:
+            if error.code == "missing":
+                continue
+            raise
+        held = library.root / "vault" / digest[7:9] / digest[7:]
+        if served["role"] == "output" and await asyncio.to_thread(file_available, held, digest):
+            available.add(digest)
+    return available
 
 
 async def _served_bytes(
@@ -2614,6 +2636,7 @@ def create_home_app(
         install_routes(app, routes)
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
+    app[AVAILABLE_ASSETS_KEY] = _available_assets
     for routes in HOME_LIBRARY_ROUTES:
         install_routes(app, routes, guard=_library_guard)
     install_gates(

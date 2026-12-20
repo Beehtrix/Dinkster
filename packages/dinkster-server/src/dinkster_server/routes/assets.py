@@ -85,12 +85,6 @@ class CatalogQuery:
 
 
 @dataclass(frozen=True)
-class AvailabilityQuery:
-    scope: str | None = None
-    digest: list[str] = field(default_factory=list[str])
-
-
-@dataclass(frozen=True)
 class ThumbnailQuery(ScopeQuery):
     size: str = "256"
 
@@ -309,19 +303,6 @@ async def catalog(request: web.Request, *, query: CatalogQuery) -> web.Response:
     from ..library import handle_asset_catalog
 
     return await handle_asset_catalog(request, query)
-
-
-@routes.get(
-    "/api/assets/availability",
-    audience={"frontend"},
-    capability="assets:read",
-    query=AvailabilityQuery,
-    strict="query",
-)
-async def availability(request: web.Request, *, query: AvailabilityQuery) -> web.Response:
-    from ..library import handle_asset_availability
-
-    return await handle_asset_availability(request, query)
 
 
 @routes.get(
