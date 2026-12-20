@@ -55,6 +55,28 @@ def _rule(*cases: ReplacementCase, from_type: str = "old.node") -> ReplacementRu
 FALLBACK = ReplacementCase.build("new.node")
 
 
+def test_type_choice_migration_matches_variant_and_copies_literal() -> None:
+    from dinkster_graph import Graph, GraphNode, migrate_node_replacements
+
+    rule = _rule(
+        ReplacementCase.build(
+            "new.node",
+            when=ReplacementPredicate.value_equals("source", "number"),
+            inputs={"amount": MappingSource.copy("source")},
+        ),
+        ReplacementCase.build("other.node"),
+    )
+    schema = NodeSchema("new.node", body=(Input("amount", INT),), replacements=(rule,))
+    original = Graph(
+        {"n": GraphNode("old.node", {"source": 17}, slot_variants={"source": "number"})}
+    )
+    migrated = migrate_node_replacements(original, {"new.node": schema})
+    result = migrated.nodes["n"]
+    assert isinstance(result, GraphNode)
+    assert result.node_type == "new.node"
+    assert dict(result.inputs) == {"amount": 17}
+
+
 @pytest.mark.parametrize("input_id", ["execution_context", "input_values", "input_types"])
 def test_historical_source_pins_do_not_relax_native_reserved_names(input_id: str) -> None:
     body = (

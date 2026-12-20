@@ -120,6 +120,9 @@ def _matches(
     present, value = _stored_value(node, predicate.input)
     if predicate.kind == "valuePresent":
         return present
+    # TypeChoice selects a case by variant; mappings still copy the input value.
+    if predicate.input in node.slot_variants:
+        return _equal_value(node.slot_variants[predicate.input], predicate.value)
     return present and _equal_value(value, predicate.value)
 
 
