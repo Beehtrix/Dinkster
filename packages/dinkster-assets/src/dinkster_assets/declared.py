@@ -152,11 +152,11 @@ class _ProducedVault(AssetVault):
         self._job = job
         if root not in job.leases:
             job.leases[root] = ProducedScratchLease(root)
-        super().__init__(root)
         if managed_scratch and root not in job.states:
             state = ProducedScratchState(root)
-            state.bind(*job.identity)
+            state.bind_managed(*job.identity)
             job.states[root] = state
+        super().__init__(root)
 
     def writer(self, expected_digest: str) -> VaultWriter:
         with self._job.publication():

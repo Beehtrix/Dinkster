@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from threading import Event
+from typing import Literal
 
 import pytest
 from aiohttp import web
@@ -15,13 +18,61 @@ from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetVault, LibraryStore, digest_bytes
 from dinkster_assets.declared import produced_output_scratch, use_produced_output_job
 from dinkster_assets.scratch import ProducedScratchState, hold_produced_job
-from dinkster_library import LibraryClient
+from dinkster_library import LibraryClient, produced_scratch
+from dinkster_library._journal import connect_journal
 from dinkster_server import Principal, ServerLibrary, create_app
 from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.cleanup import grant_produced_publications, recover_produced_publications
 from test_server import SCHEMAS, make_engine
 
 from tests.async_scenarios import run_scenario
+
+
+@pytest.mark.parametrize("barrier", ["CREATE TABLE owner", "COMMIT"])
+def test_grant_during_sibling_first_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: str
+) -> None:
+    scratch = tmp_path / "scratch"
+    paused, resume = Event(), Event()
+
+    def trace(sql: str) -> None:
+        if sql.startswith(barrier):
+            paused.set()
+            resume.wait(20)
+
+    def observe(path: Path, *, mode: Literal["rwc", "rw", "ro"] = "rwc") -> sqlite3.Connection:
+        db = connect_journal(path, mode=mode)
+        if mode == "rwc":
+            db.set_trace_callback(trace)
+        return db
+
+    def output(pack: str) -> AssetVault:
+        vault = produced_output_scratch({"DINKSTER_PACK_SCRATCH": str(scratch / "packs" / pack)})
+        assert vault is not None
+        return vault
+
+    def bind() -> Path:
+        with use_produced_output_job("job", 1):
+            return output("initializing").root
+
+    with use_produced_output_job("job", 1), closing(LibraryStore(tmp_path / "library")) as store:
+        ready = output("ready")
+        digest = digest_bytes(b"asset")
+        with ready.writer(digest) as writer:
+            writer.write(b"asset")
+            writer.commit()
+        ProducedScratchState(ready.root).offer([digest])
+        monkeypatch.setattr(produced_scratch, "connect_journal", observe)
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(bind)
+            try:
+                assert paused.wait(10)
+                grant_produced_publications(scratch, store, job="job", attempt=1, scope="local")
+                assert store.has_asset_grant("local", digest)
+                assert not future.done()
+            finally:
+                resume.set()
+            assert ProducedScratchState(future.result()).owner() == ("job", 1)
 
 
 @pytest.mark.parametrize("temporary", [False, True])
