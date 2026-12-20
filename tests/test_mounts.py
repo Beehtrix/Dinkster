@@ -2115,6 +2115,46 @@ def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path)
             "unet": 0,
             "upscale_models": 0,
         }
+        non_models: list[str] = []
+        params = {"excludeModels": "true", "folders": "true", "limit": "2"}
+        while True:
+            response = await client.get("/api/mounts/library/entries", params=params)
+            assert response.status == 200
+            page = await response.json()
+            assert page["total"] == 7
+            non_models.extend(row["name"] for row in page["entries"])
+            if "cursor" not in params:
+                assert page["folderCounts"] == {
+                    "checkpoints": 0,
+                    "loras": 0,
+                    "unet": 0,
+                    "upscale_models": 0,
+                }
+            if "cursor" not in page:
+                break
+            params["cursor"] = page["cursor"]
+            changed = await client.get(
+                "/api/mounts/library/entries", params={**params, "excludeModels": "false"}
+            )
+            assert changed.status == 400
+        assert set(non_models) == {
+            "photo.png",
+            "voice.wav",
+            "chair.glb",
+            "points.ply",
+            "notes.txt",
+            "saved.latent",
+            "archive.zip",
+        }
+        assert len(non_models) == 7
+        searched = await (
+            await client.get(
+                "/api/mounts/entries",
+                params={"mount": "library", "excludeModels": "true", "q": "safetensors"},
+            )
+        ).json()
+        assert searched["entries"] == []
+        assert searched["total"] == 0
         listed = await (await client.get("/api/mounts")).json()
         row = next(row for row in listed["mounts"] if row["id"] == "library")
         assert row["kinds"] == [

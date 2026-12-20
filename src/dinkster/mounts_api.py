@@ -1462,6 +1462,7 @@ async def handle_mount_entries(
         "project": project,
         "q": query.lower(),
         "kind": kind,
+        "excludeModels": str(filters.exclude_models).lower(),
         "path": path,
         "recursive": str(recursive).lower(),
         "sort": sort,
@@ -1516,6 +1517,7 @@ async def handle_mount_entries(
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
+                    or (filters.exclude_models and entry_kind.startswith("model/"))
                     or (
                         kind
                         and (
