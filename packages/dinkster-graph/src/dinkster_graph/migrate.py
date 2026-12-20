@@ -459,14 +459,16 @@ def _apply_case(
             # A plain literal needs a concrete input; on a union it carries its member type.
             if stamp is not None and stamp in spec.type.types:
                 inputs[local_id][spec.id] = TypedLiteral(stamp, value)
+        # Shared rules also map editor-only state, which an executable graph never sends.
+        run_inputs = {spec.id for spec in effective.inputs}
         nodes[target_id] = GraphNode(
             target_type,
-            inputs[local_id],
+            {key: value for key, value in inputs[local_id].items() if key in run_inputs},
             output_members=membership,
             slot_variants=variants[local_id],
             schema_signature=schema_signature(schemas[target_type]),
-            automatic_inputs=frozenset(automatic_inputs[local_id]),
-            fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id])),
+            automatic_inputs=frozenset(automatic_inputs[local_id] & run_inputs),
+            fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id] & run_inputs)),
         )
     target_ids = {target_id for target_id, _ in targets.values()}
     for key, node in tuple(nodes.items()):

@@ -146,10 +146,17 @@ def test_controller_guard_keeps_resolved_executable_inputs_convertible() -> None
 
 
 def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
+    from dinkster_graph import Graph, GraphNode, migrate_node_replacements
+
     source = NodeSchema("old.preview", body=(Input("fps", INT), Output("frames", INT)))
     target = NodeSchema(
         "preview",
-        body=(State("frame_rate", INT, default=24, part_of_run=False), Output("frames", INT)),
+        body=(
+            State("frame_rate", INT, default=24, part_of_run=False),
+            Input("value", INT, default=23),
+            State("run_state", INT, default=29),
+            Output("frames", INT),
+        ),
     )
     for mapping in (
         MappingSource.from_value("fps"),
@@ -158,7 +165,10 @@ def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
     ):
         case = ReplacementCase.build(
             target.node_type,
-            inputs={"frame_rate": mapping, "helper:frame_rate": MappingSource.constant(17)},
+            inputs={
+                "frame_rate": mapping,
+                "helper:frame_rate": MappingSource.constant(17),
+            },
             nodes={"helper": ReplacementNode.build(target.node_type)},
         )
         rule = ReplacementRule(source.node_type, (case,))
@@ -167,6 +177,14 @@ def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
             target.node_type: dataclasses.replace(target, replacements=(rule,)),
         }
         assert validate_replacement_references(schemas) == ()
+        original = Graph({"n": GraphNode(source.node_type, {"fps": 7})})
+        migrated = migrate_node_replacements(
+            original, {target.node_type: schemas[target.node_type]}
+        )
+        for node in migrated.nodes.values():
+            assert isinstance(node, GraphNode)
+            assert dict(node.inputs) == {"value": 23, "run_state": 29}
+        assert original.nodes["n"] == GraphNode(source.node_type, {"fps": 7})
         for invalid in (
             dataclasses.replace(case, inputs=(("frame_rate", MappingSource.link("fps")),)),
             dataclasses.replace(
