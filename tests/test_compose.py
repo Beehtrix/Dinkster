@@ -2649,6 +2649,9 @@ def test_serving_composer_full_free_releases_live_worker_without_startup_guard(
                 nodes={"g": GraphNode("dev.image.gradient", {"width": 8, "height": 4})}
             )
             assert (await engine.run(gradient, ["g"])).executed == ("g",)
+            # Full free preserves persisted entries; run completion only
+            # admits this result to RAM and queues its disk write.
+            await composer.composition.flush_caches()
             graph = Graph(
                 nodes={
                     "load": GraphNode(
