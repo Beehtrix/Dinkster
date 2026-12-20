@@ -45,6 +45,7 @@ from dinkster_values.media_edits import (
     validate_flip,
     validate_rotate_90,
 )
+from dinkster_values.media_work import check_media_work
 from dinkster_values.storage import image_input
 from dinkster_values.video_edits import (
     crop_rectangle,
@@ -693,12 +694,15 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
         stream.codec_context.codec.canonical_name != "vp9"
         or stream.metadata.get("alpha_mode") != "1"
     ):
-        yield from container.decode(stream)
+        for frame in container.decode(stream):
+            check_media_work()
+            yield frame
         return
     decoder = cast(Any, av.CodecContext.create("libvpx-vp9", "r"))
     decoder.thread_count = threads
     decoder.extradata = stream.codec_context.extradata
     for packet in container.demux(stream):
+        check_media_work()
         if packet.dts is not None:
             yield from decoder.decode(packet)
     yield from decoder.decode(None)
@@ -749,6 +753,7 @@ def _video_frames(
 
     offset = Fraction(0)
     for segment in segments:
+        check_media_work()
         value = segment.value
         probe = mapping(value["probe"], "probe")
         depth = int(cast(int, probe["bit_depth"]) or 8)
@@ -819,6 +824,7 @@ def _video_frames(
                     chunk_size = max(1, MEDIA_DEFAULT_WINDOW_BYTES // frame_bytes)
                     with open_media_window(raw_images, max_window_bytes=window_bytes) as reader:
                         for chunk_start in range(first_index, stop_index, chunk_size):
+                            check_media_work()
                             count = min(chunk_size, stop_index - chunk_start)
                             chunk = reader.read(chunk_start, count, normalize=False)
                             for local_idx in range(count):
@@ -1122,11 +1128,13 @@ def select_video_pixels(
     selected = None
     with closing(stream) as frames:
         for index, (timestamp, item) in enumerate(frames):
+            check_media_work()
             if time is not None and float(timestamp) > float(time) and selected is not None:
                 break
             selected = (index, timestamp, item if encoded or scales is not None else item.copy())
             if target is not None and index >= target:
                 break
+    check_media_work()
     if (not encoded and scales is None) or selected is None:
         return selected
     index, timestamp, frame = selected

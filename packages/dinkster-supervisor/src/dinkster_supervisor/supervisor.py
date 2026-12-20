@@ -113,6 +113,7 @@ from dinkster_store.http_policy import install_cors as install_http_cors
 from dinkster_store.http_policy import (
     install_runtime_network_policy as install_runtime_network_policy,
 )
+from dinkster_store.http_policy import while_connected
 from dinkster_store.primitives import read_bytes
 from dinkster_values import ENGINE_EVENT_FRAME_LIMIT_BYTES
 
@@ -658,6 +659,18 @@ def _not_ready(link: EngineLink) -> web.Response:
 
 
 async def proxy_to_engine(request: web.Request, *, origin: str | None = None) -> web.StreamResponse:
+    operation = _proxy_to_engine(request, origin=origin)
+    if (
+        request.method in {"GET", "HEAD"}
+        and request.headers.get("Upgrade", "").lower() != "websocket"
+    ):
+        return await while_connected(request, operation)
+    return await operation
+
+
+async def _proxy_to_engine(
+    request: web.Request, *, origin: str | None = None
+) -> web.StreamResponse:
     link = request.app[LINK_KEY]
     if link.state != "ready":
         return _not_ready(link)

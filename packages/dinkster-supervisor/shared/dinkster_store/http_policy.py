@@ -10,6 +10,26 @@ from aiohttp import web
 from aiohttp.web_response import ContentCoding
 
 
+async def while_connected[T](request: web.Request, operation: Awaitable[T]) -> T:
+    """Cancel a read on disconnect, including while it waits for response headers."""
+    reader = asyncio.current_task()
+    assert reader is not None
+
+    async def watch() -> None:
+        while True:
+            if request.transport is None or request.transport.is_closing():
+                reader.cancel()
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(watch())
+    try:
+        return await operation
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
 def authority_hostname(authority: str) -> str | None:
     if not authority or authority != authority.strip():
         return None

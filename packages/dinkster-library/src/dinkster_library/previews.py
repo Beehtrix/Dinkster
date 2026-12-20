@@ -19,7 +19,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from dinkster_store.primitives import open_read, replace_file
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from .asset_identity import digest_bytes, new_hasher
 
@@ -109,7 +109,7 @@ def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int, int]:
 
 
 def _verify_file_identity(
-    path: Path, digest: str
+    path: Path, digest: str, check: Callable[[], None] | None = None
 ) -> tuple[int, tuple[int, int, int, int, int] | None]:
     """Verify path holds digest, reusing POSIX descriptor fingerprints without /tmp copies."""
     with open_read(path, "rb") as handle:
@@ -125,6 +125,8 @@ def _verify_file_identity(
         if actual is None:
             hasher = new_hasher()
             while chunk := handle.read(1024 * 1024):
+                if check is not None:
+                    check()
                 hasher.update(chunk)
             after_fp = _stat_fingerprint(os.fstat(handle.fileno()))
             if after_fp != fp:
@@ -249,8 +251,10 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 
 
 @contextmanager
-def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
-    size, fp = _verify_file_identity(path, digest)
+def _verified_snapshot(
+    path: Path, digest: str, check: Callable[[], None] | None = None
+) -> Generator[_VerifiedSource]:
+    size, fp = _verify_file_identity(path, digest, check)
     if fp is not None:
         yield _VerifiedSource(path, digest, size, fp)
         return
@@ -260,6 +264,8 @@ def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
         length = 0
         with open_read(path, "rb") as original, snapshot.open("wb") as target:
             while chunk := original.read(1024 * 1024):
+                if check is not None:
+                    check()
                 hasher.update(chunk)
                 target.write(chunk)
                 length += len(chunk)
@@ -279,6 +285,7 @@ def file_video_rendition(
 ) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
     from dinkster_values import edit_video
+    from dinkster_values.media_work import check_media_work
     from dinkster_values.registry import Rendition
     from dinkster_values.video_codec import video_from_source
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, render_frame, render_preview
@@ -292,9 +299,18 @@ def file_video_rendition(
     root.mkdir(parents=True, exist_ok=True)
     target = root / key
     timing_path = root / f"{key}.json"
-    with FileLock(root / f"{key}.lock"):
+    lock = FileLock(root / f"{key}.lock")
+    while True:
+        check_media_work()
+        try:
+            acquired = lock.acquire(timeout=0.05, poll_interval=0.05)
+            break
+        except Timeout:
+            continue
+    with acquired:
+        check_media_work()
         if target.exists() and (frame is None or timing_path.exists()):
-            _verify_file_identity(path, digest)
+            _verify_file_identity(path, digest, check_media_work)
             if frame is None:
                 with open_read(target, "rb") as stream:
                     return Rendition("preview", "video/mp4", stream.read())
@@ -303,7 +319,7 @@ def file_video_rendition(
             with open_read(target, "rb") as stream:
                 data = stream.read()
             return Rendition("frame", "image/png", data, timing["index"], timing["time"])
-        with _verified_snapshot(path, digest) as source:
+        with _verified_snapshot(path, digest, check_media_work) as source:
             value = video_from_source(source)
             for edit in edits:
                 value = edit_video(value, edit)
@@ -314,6 +330,7 @@ def file_video_rendition(
                 result = Rendition("preview", "video/mp4", render_preview(value, emit=emit))
             else:
                 result = render_frame(value, {"frame": frame})
+        check_media_work()
         files = {target: result.data}
         if frame is not None:
             files[timing_path] = json.dumps(

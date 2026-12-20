@@ -12,6 +12,7 @@ from fractions import Fraction
 from typing import Any, BinaryIO, Protocol, cast
 
 from .media_containers import MediaBuffer, bmff_boxes, ebml_elements
+from .media_work import check_media_work
 
 
 class VideoSource(Protocol):
@@ -279,7 +280,10 @@ def probe_video(
                 duration, duration_kind = Fraction(container.duration, av.time_base), "container"
             count_kind = "header" if frame_count is not None else "unknown"
             if exact_frames:
-                frame_count = sum(1 for _ in container.decode(stream))
+                frame_count = 0
+                for _ in container.decode(stream):
+                    check_media_work()
+                    frame_count += 1
                 count_kind = "decoded"
             elif frame_count is None and duration is not None and rate:
                 frame_count, count_kind = math.ceil(duration * rate), "estimated"

@@ -8,6 +8,7 @@ import struct
 from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 from typing import Any, BinaryIO, cast
 
 import av
@@ -375,6 +376,45 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) ->
     result = disassemble_video(nested)
     np.testing.assert_array_equal(image_input(result["images"]), normalized[[0, 7]])
     assert result["fps"] == float(Fraction(5, 6))
+
+
+def test_cancelled_frame_read_closes_source_and_does_not_poison_next_read() -> None:
+    from dinkster_values.media_work import media_work
+    from dinkster_values.registry import RenditionUnavailable
+    from dinkster_video_runtime.renditions import render_frame
+    from PIL import Image
+
+    data = _source()
+    stopped = Event()
+    handles: list[io.BytesIO] = []
+
+    class Source:
+        cancel_on_open = False
+
+        def to_wire(self) -> dict[str, object]:
+            return {"digest": digest_bytes(data), "size": len(data)}
+
+        def open(self) -> io.BytesIO:
+            handle = io.BytesIO(data)
+            handles.append(handle)
+            if self.cancel_on_open:
+                stopped.set()
+            return handle
+
+    source = Source()
+    value = video_from_source(source)
+    source.cancel_on_open = True
+    with media_work(stopped), pytest.raises((ConnectionAbortedError, RenditionUnavailable)):
+        render_frame(value, {"frame": "17"})
+    assert stopped.is_set()
+    assert handles and all(handle.closed for handle in handles)
+
+    source.cancel_on_open = False
+    result = render_frame(value, {"frame": "17"})
+    assert (result.frame_index, result.frame_time) == (17, 1.7)
+    with Image.open(io.BytesIO(result.data)) as image:
+        np.testing.assert_allclose(np.asarray(image), 170, atol=3)
+    assert all(handle.closed for handle in handles)
 
 
 def test_preview_and_exact_seek_agree_after_sampling_and_limiting_frames() -> None:

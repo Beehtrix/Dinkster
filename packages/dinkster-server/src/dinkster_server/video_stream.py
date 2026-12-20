@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from aiohttp import web
+from dinkster_values.media_work import media_work
 
 if TYPE_CHECKING:
     from .library import ServerLibrary
@@ -50,11 +51,16 @@ class VideoStream:
         async with library.video_rendition_slots:
             if self.stopped.is_set():
                 return
-            result = await run_owned_thread(
-                lambda: file_video_rendition(
-                    path, digest, library.vault.root / "video-renditions", edits=edits, emit=emit
+            with media_work(self.stopped):
+                result = await run_owned_thread(
+                    lambda: file_video_rendition(
+                        path,
+                        digest,
+                        library.vault.root / "video-renditions",
+                        edits=edits,
+                        emit=emit,
+                    )
                 )
-            )
             if not self.chunks:  # Atomic cache hit.
                 self.append(result.data)
 

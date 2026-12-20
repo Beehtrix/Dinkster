@@ -19,6 +19,7 @@ from dinkster_values import (
     open_media_window,
 )
 from dinkster_values.image_codec import render_image_png
+from dinkster_values.media_work import check_media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 from dinkster_values.video_edits import mapping
 
@@ -44,6 +45,7 @@ class _PreviewOutput(io.BytesIO):
         return self.emit is None
 
     def write(self, data: Buffer, /) -> int:
+        check_media_work()
         reserved = len(PREVIEW_END) if self.emit is not None else 0
         if self.tell() + memoryview(data).nbytes + reserved > PREVIEW_BYTES:
             self.limit_exceeded = True
@@ -124,6 +126,7 @@ def normalize_frame(
 def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
     from PIL import Image
 
+    check_media_work()
     selector = parameters["frame"]
     time = Fraction(selector[:-1]) if selector.endswith("s") else None
     target = int(selector) if time is None else None
@@ -155,11 +158,13 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
         raise RenditionUnavailable(f"video frame could not be decoded: {error}") from error
     if selected is None:
         raise RenditionUnavailable("video has no frames")
+    check_media_work()
     index, timestamp, pixels = selected
     with Image.open(io.BytesIO(render_image_png(pixels))) as image:
         image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, "PNG")
+    check_media_work()
     return Rendition(
         kind="frame",
         mime="image/png",

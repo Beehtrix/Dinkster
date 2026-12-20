@@ -137,6 +137,7 @@ from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
+from .media_reads import MediaRead, read_media
 from .paging import decode_cursor, encode_cursor
 from .video_stream import FRAGMENTED, VideoStream, stream_video
 
@@ -301,6 +302,9 @@ class ServerLibrary:
     )
     video_streams: dict[tuple[str, str], VideoStream] = field(
         default_factory=dict[tuple[str, str], VideoStream], init=False, repr=False, compare=False
+    )
+    video_reads: dict[str, MediaRead] = field(
+        default_factory=dict[str, MediaRead], init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -1942,7 +1946,7 @@ async def handle_asset_video(
 ) -> web.StreamResponse:
     """Browser playback and indexed pictures of a chosen video, without a run."""
     from dinkster_library.previews import ContentMismatch, file_video_rendition
-    from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
+    from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
     from dinkster_video_runtime.renditions import normalize_frame
 
     digest = params.digest
@@ -1989,15 +1993,22 @@ async def handle_asset_video(
             return _json_error(400, "frame is outside the video's source frames")
         if edits and frame is None and request.headers.get("Accept") == FRAGMENTED:
             return await stream_video(request, library, path, digest, edits)
-        # Leave executor capacity for status and other reads even across multiple players.
-        async with library.video_rendition_slots:
-            if request.transport is None or request.transport.is_closing():
-                raise ConnectionResetError("video consumer disconnected")
-            rendition = await run_owned_thread(
-                lambda: file_video_rendition(
-                    path, digest, library.vault.root / "video-renditions", frame, edits
+
+        async def render() -> Rendition:
+            # Leave capacity for status reads, even across multiple players.
+            async with library.video_rendition_slots:
+                return await run_owned_thread(
+                    lambda: file_video_rendition(
+                        path, digest, library.vault.root / "video-renditions", frame, edits
+                    )
                 )
-            )
+
+        rendition = await read_media(
+            request,
+            library.video_reads,
+            json.dumps([digest, frame, edits], sort_keys=True, allow_nan=False),
+            render,
+        )
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):

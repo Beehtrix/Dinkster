@@ -399,6 +399,7 @@ from .lookups import (
     recorded_asset_kinds,
 )
 from .machines import MachineTrustStore, add_machine_routes
+from .media_reads import MediaRead, read_media
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -1357,6 +1358,7 @@ class ServerState:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
         self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
+        self.media_reads: dict[str, MediaRead] = {}
         self._rendition_cache_bytes = 0
         self._rendition_cache_max_entries = 64
         self._rendition_cache_max_bytes = 16 * MEBIBYTE
@@ -4048,7 +4050,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         )
     cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
 
-    async def _render_value() -> Rendition:
+    async def _produce_value() -> Rendition:
         # A value still resident in a worker is read for this request only,
         # so the worker keeps it and its next consumer there takes no copy.
         readable = value
@@ -4061,9 +4063,25 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                 readable = replace(value, payload=payload)
         if spec.render_async is not None:
             return await registry.render_async(readable, spec.kind, normalized_parameters or None)
-        return await asyncio.to_thread(
-            registry.render, readable, spec.kind, normalized_parameters or None
+        return await run_owned_thread(
+            lambda: registry.render(readable, spec.kind, normalized_parameters or None)
         )
+
+    async def _render_value() -> Rendition:
+        if value.type_id != VIDEO_TYPE:
+            return await _produce_value()
+
+        async def produce() -> Rendition:
+            if library is None:
+                return await _produce_value()
+            from dinkster_assets.scratch import hold_produced_vault
+
+            # The producer, not its first HTTP reader, owns borrowed sources.
+            with contextlib.closing(hold_produced_vault(library.vault.root)):
+                async with library.video_rendition_slots:
+                    return await _produce_value()
+
+        return await read_media(request, state.media_reads, etag_value, produce)
 
     try:
         if library is None:
