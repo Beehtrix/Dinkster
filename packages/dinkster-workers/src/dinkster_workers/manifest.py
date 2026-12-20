@@ -2189,8 +2189,6 @@ class PackManifest:
     The empty declaration is a useful value default, but absence is behavior:
     packs without the additive table must not appear in ExtensionSnapshot.
     """
-    workgroup_handler_entry: str | None = None
-    """Optional zero-argument factory for a launched-child workgroup handler."""
     frontend_assets: tuple[PackFrontendAsset, ...] = ()
     """Immutable bytes from the optional ``[pack.frontend] assets`` tree."""
     settings_schema: PackSettingsSchema | None = None
@@ -2831,16 +2829,8 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         raise ManifestError(
             f"{manifest_path}: [pack.entry] arm_nodes must be a 'module:attr' string"
         )
-    workgroup_handler_entry = entry.get("workgroup_handler")
-    if workgroup_handler_entry is not None and (
-        not isinstance(workgroup_handler_entry, str)
-        or workgroup_handler_entry.count(":") != 1
-        or not all(workgroup_handler_entry.split(":"))
-        or any(char.isspace() for char in workgroup_handler_entry)
-    ):
-        raise ManifestError(
-            f"{manifest_path}: [pack.entry] workgroup_handler must be a 'module:attr' string"
-        )
+    if "workgroup_handler" in entry:
+        raise ManifestError(f"{manifest_path}: [pack.entry] workgroup_handler is unsupported")
     executes = _parse_executes(pack.get("executes"), manifest_path)
     if not namespaces and not executes:
         raise ManifestError(
@@ -2934,7 +2924,6 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
             manifest_path=manifest_path,
             executes=executes,
         ),
-        workgroup_handler_entry=workgroup_handler_entry,
         presentation=_parse_presentation(pack.get("presentation"), name, manifest_path),
         blueprints=blueprints,
         removed=removed,

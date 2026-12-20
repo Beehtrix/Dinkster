@@ -54,8 +54,6 @@ from dinkster_protocol import (
     LazyStatusResult,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
-    WorkGroupDefinition,
 )
 from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_schema import NodeSchema
@@ -72,12 +70,24 @@ from .relay import RelayPools, ReleaseGuard, WorkerFullReleaseResult
 from .saved_artifacts import SavedArtifactAuthority
 from .session import BoundarySession, RenditionDeclaration, SessionWorker
 from .transport import BoundaryListener, TransportChoice
-from .workgroup import ReplicaEndpoint
-from .workgroup import await_owned as _await_close
 
 log = logging.getLogger("dinkster.workers.isolated")
 
 _CHILD_SHUTDOWN_GRACE = 5.0
+
+
+async def _await_close(task: asyncio.Task[None]) -> None:
+    """Finish owned cleanup before delivering caller cancellation."""
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError as cancelled:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        await task
+        raise cancelled
 
 
 def _artifact_authority(env: Mapping[str, str]):
@@ -249,20 +259,6 @@ class IsolatedWorker(SessionWorker):
     def extension_contributions(self):
         """RPC-clean extension contribution descriptors from worker hello."""
         return self._session.extension_contributions
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     async def start(self) -> None:
         if self._proc is not None:
@@ -523,20 +519,6 @@ class GroupMemberWorker(SessionWorker):
     @property
     def extension_contributions(self):
         return self._session.extension_contributions
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         await self._session.prepare(node_types)

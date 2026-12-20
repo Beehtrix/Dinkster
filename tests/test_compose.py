@@ -2125,7 +2125,6 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
                 manifest,
                 require_catalog=True,
                 env={**environment, "REFUSE_REMOTE": "1"},
-                replica_cuda_indices=(0, 1) if offline else (),
             )
             await composer.add_pack(spec)
             assert "remote-catalog" in composer.composition.packs
@@ -2172,24 +2171,14 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     run_scenario(scenario())
 
 
-@pytest.mark.usefixtures("unrestricted_cuda_devices")
-@pytest.mark.parametrize("replica_cuda_indices", [(), (0, 1)], ids=["lazy", "replica-pool"])
-def test_cold_catalog_pack_renditions_relay_through_composed_registry(
-    tmp_path: Path, replica_cuda_indices: tuple[int, ...]
-) -> None:
+def test_cold_catalog_pack_renditions_relay_through_composed_registry(tmp_path: Path) -> None:
     async def scenario() -> None:
         manifest = write_iso_manifest(tmp_path)
         environment = {**os.environ, **WORKER_ENV}
         assert prepare_catalog(manifest, environment=environment).ok
         composer = ServingComposer(worker_env=WORKER_ENV)
         try:
-            await composer.add_pack(
-                PackSpec(
-                    manifest,
-                    require_catalog=True,
-                    replica_cuda_indices=replica_cuda_indices,
-                )
-            )
+            await composer.add_pack(PackSpec(manifest, require_catalog=True))
             worker = composer._records["isopack"].worker
             assert worker.cold
 

@@ -63,8 +63,6 @@ from dinkster_protocol import (
     MachineIdentity,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
-    WorkGroupDefinition,
 )
 from dinkster_protocol.pack_functions import (
     PackFunctionAnswer,
@@ -89,7 +87,6 @@ from .relay import ReleaseGuard, WorkerFullReleaseResult
 from .session import BoundarySession, RenditionDeclaration, SessionWorker, WorkerDied
 from .staging import AssetSinkTarget, StageAsset, StagingSource
 from .transport import TransportError
-from .workgroup import ReplicaEndpoint
 
 AssetSourceResolver = Callable[[str], Sequence[StagingSource]]
 AssetSinkResolver = Callable[[str, str], AssetSinkTarget | None]
@@ -510,20 +507,6 @@ class RemoteWorker(SessionWorker):
     def declared_assets(self) -> tuple[DeclaredAsset, ...]:
         """The remote pack's [[pack.assets]] declarations from the hello."""
         return self._session.declared_assets
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     def _build_client_tls(self) -> ssl.SSLContext | None:
         if self._tls_ca_file is None:

@@ -71,13 +71,10 @@ from dinkster_memory import (
 )
 from dinkster_memory.reservations import invocation_grants, plan_for_invocation
 from dinkster_protocol import (
-    WORKGROUP_CAPABILITY,
     AdmissionInvocation,
     AdmissionWorker,
     AttentionCapabilityEvidence,
     AttentionRouteToken,
-    BeginWorkGroup,
-    CommitWorkGroup,
     CompatGateDiagnostic,
     CompositionMode,
     ContributionSurfaceDescriptor,
@@ -88,12 +85,6 @@ from dinkster_protocol import (
     LazyStatusInvocation,
     LazyStatusWorker,
     NodeError,
-    PrepareReplica,
-    ReplicaRefused,
-    RunWorkUnit,
-    WorkGroupMessage,
-    WorkGroupRefused,
-    WorkUnitFailed,
     attention_capability_evidence_to_wire,
     attention_route_token_to_wire,
 )
@@ -160,6 +151,7 @@ from .boundary import (
     release_segment,
     write_frame,
 )
+from .device_memory import cuda_telemetry_snapshot
 from .error_hints import private_node_error
 from .execution import (
     ExecutionContext,
@@ -207,19 +199,10 @@ from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
 from .staging import AssetStagingService, StageAsset
 from .transport import connect_endpoint
-from .workgroup_session import (
-    WORKGROUP_FRAME_TYPE,
-    WORKGROUP_HELLO_FIELD,
-    WorkGroupCommandHandler,
-    handle_workgroup_command,
-    workgroup_command_from_frame,
-    workgroup_frame,
-)
 
 log = logging.getLogger("dinkster.workers.host")
 _ACCELERATOR_BUDGETS_ENV = "DINKSTER_ACCELERATOR_BUDGETS"
 _ACCELERATOR_HEADROOM_ENV = "DINKSTER_ACCELERATOR_HEADROOM_BYTES"
-_AIMDO_HEADROOM_TARGET_ENV = "COMFY_AIMDO_HEADROOM_TARGET"
 
 
 def _legacy_checkpoint_conversion_capable() -> bool:
@@ -250,8 +233,7 @@ def _convert_legacy_checkpoint(path: Path, logical_name: str) -> tuple[str, str 
 
 
 _accelerator_headroom_base: int | None = None
-_aimdo_bootstrap_headroom_base: int | None = None
-_aimdo_headroom_extra_bytes = 0
+_aimdo_headroom_enabled = False
 
 PackLoad: TypeAlias = tuple[
     InProcessWorker, TypeRegistry, list[type[Node]], dict[str, InProcessWorker]
@@ -292,12 +274,12 @@ def _discover_attention_runtime(
 
 def _bootstrap_aimdo(enabled: bool, *, simple_vram_headroom: int | None = None) -> bool:
     """Bootstrap Aimdo and retain the headroom state used by worker controls."""
-    global _aimdo_bootstrap_headroom_base, _aimdo_headroom_extra_bytes
-    _aimdo_headroom_extra_bytes = 0
-    succeeded, _aimdo_bootstrap_headroom_base = bootstrap_aimdo(
+    global _aimdo_headroom_enabled
+    succeeded, applied = bootstrap_aimdo(
         enabled,
         simple_vram_headroom=simple_vram_headroom,
     )
+    _aimdo_headroom_enabled = succeeded and applied is not None
     return succeeded
 
 
@@ -309,8 +291,7 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     protects the granted-but-not-yet-allocated window. ``base_bytes`` replaces
     the process-global bootstrap base.
     """
-    global _accelerator_headroom_base, _aimdo_bootstrap_headroom_base
-    global _aimdo_headroom_extra_bytes
+    global _accelerator_headroom_base
     if _accelerator_headroom_base is None:
         return
     if isinstance(extra_bytes, bool) or not isinstance(extra_bytes, int):
@@ -325,17 +306,12 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     if base_bytes < 0:
         log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
         return
-    base = base_bytes
-    _accelerator_headroom_base = base
-    _aimdo_headroom_extra_bytes = extra_bytes
-    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base)
-    if _aimdo_bootstrap_headroom_base is None:
-        return
-    _aimdo_bootstrap_headroom_base = AcceleratorMemoryPolicy(
-        physical_headroom_bytes=base
-    ).minimum_free_bytes
-    target = _aimdo_bootstrap_headroom_base + _aimdo_headroom_extra_bytes
-    os.environ[_AIMDO_HEADROOM_TARGET_ENV] = str(target)
+    _accelerator_headroom_base = base_bytes
+    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base_bytes)
+    if _aimdo_headroom_enabled:
+        policy = AcceleratorMemoryPolicy(physical_headroom_bytes=base_bytes)
+        control = importlib.import_module("comfy_aimdo.control")
+        control.set_simple_vram_headroom(policy.minimum_free_bytes + extra_bytes)
 
 
 def _parse_vram_budget(entry: str) -> tuple[int, int]:
@@ -492,6 +468,17 @@ def load_type_providers(
             registry.replace_from(staged)
 
 
+def worker_registry(manifest: PackManifest) -> TypeRegistry:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    # External packs can consume portable media but cannot claim bare type ids.
+    if manifest.publisher != "dinkster":
+        from dinkster_inference_wire.media_wire import register_media_types
+
+        register_media_types(registry, resolver=resolver_from_env())
+    return registry
+
+
 def load_pack(
     manifest: PackManifest,
     *,
@@ -571,8 +558,7 @@ def load_pack(
 
     with use_declared_asset_pack(manifest.name), context():
         if registry is None:
-            registry = TypeRegistry()
-            register_core_types(registry)
+            registry = worker_registry(manifest)
         if type_providers:
             load_type_providers(registry, type_providers, manifest)
         if registry.used_type_ids(manifest.execution_id) or any(
@@ -702,20 +688,6 @@ def load_planner(
     if not callable(planner):
         raise ManifestError(f"entry '{manifest.reservations_entry}' is not callable")
     return cast("ReservationPlanner", planner)
-
-
-def load_workgroup_handler(manifest: PackManifest) -> WorkGroupCommandHandler | None:
-    if manifest.workgroup_handler_entry is None:
-        return None
-    factory = resolve_entry(manifest.workgroup_handler_entry)
-    if not callable(factory):
-        raise ManifestError(f"entry '{manifest.workgroup_handler_entry}' is not callable")
-    handler = factory()
-    if not callable(handler):
-        raise ManifestError(
-            f"entry '{manifest.workgroup_handler_entry}' must return a callable handler"
-        )
-    return cast("WorkGroupCommandHandler", handler)
 
 
 def load_consumers(
@@ -974,12 +946,13 @@ async def serve(
         planner = load_planner(manifest)
         consumers = worker.memory_consumers
         telemetry = load_telemetry(manifest)
+        if telemetry is None and manifest.sandbox.gpu:
+            telemetry = cuda_telemetry_snapshot
         schema_reload = load_schema_reload(manifest)
         source_staging = load_source_staging(manifest)
         choices = LoadedChoices(dict(worker.combo_choices), dict(worker.lazy_choices))
         skips = load_skips(manifest)
         extension_contributions = load_extension_contributions(manifest)
-        workgroup_handler = load_workgroup_handler(manifest)
         schemas = dict(worker.schemas)
     codec = ValueCodec(registry, shm_threshold=shm_threshold, use_shm=use_shm)
     reader, writer = await connect_endpoint(endpoint)
@@ -1004,7 +977,6 @@ async def serve(
             vision_providers=manifest.vision_providers,
             generation_providers=manifest.generation_providers,
             codec=codec,
-            workgroup_handler=workgroup_handler,
         )
 
 
@@ -1052,7 +1024,6 @@ async def serve_many(
                     ),
                     load_skips(manifest),
                     load_extension_contributions(manifest),
-                    load_workgroup_handler(manifest),
                     dict(pack_load[0].schemas),
                 )
             )
@@ -1071,6 +1042,8 @@ async def serve_many(
     # the models pack's snapshot even when the loader never runs again.
     probes = [item[4] for item in loaded if item[4] is not None]
     process_probe = probes[0] if len(probes) == 1 else None
+    if not probes and any(item[0].sandbox.gpu for item in loaded):
+        process_probe = cuda_telemetry_snapshot
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1084,7 +1057,6 @@ async def serve_many(
             choices,
             skips,
             extensions,
-            workgroup_handler,
             schemas,
         ) = item
         reader, writer = await connect_endpoint(endpoint)
@@ -1117,7 +1089,6 @@ async def serve_many(
                 vision_providers=manifest.vision_providers,
                 generation_providers=manifest.generation_providers,
                 codec=ValueCodec(registry, shm_threshold=shm_threshold, use_shm=use_shm),
-                workgroup_handler=workgroup_handler,
                 process_resource_tasks=process_resource_tasks,
                 process_acknowledged_invocations=process_acknowledged_invocations,
                 process_maintenance_operations=process_maintenance_operations,
@@ -1158,7 +1129,6 @@ async def serve_connection(
     vision_providers: Sequence[VisionProvider] | None = None,
     generation_providers: Sequence[GenerationProvider] | None = None,
     hello_extra: Mapping[str, object] | None = None,
-    workgroup_handler: WorkGroupCommandHandler | None = None,
     asset_staging: AssetStagingService | None = None,
     declared_assets: Sequence[DeclaredAsset] = (),
     value_store: ValueStore | None = None,
@@ -1475,26 +1445,8 @@ async def serve_connection(
         hello["generationProviders"] = [
             generation_provider_to_wire(item) for item in generation_providers
         ]
-    if hello_extra and WORKGROUP_HELLO_FIELD in hello_extra:
-        raise ValueError(f"{WORKGROUP_HELLO_FIELD} is owned by the workgroup handler")
     if hello_extra:
         hello.update(hello_extra)
-    if workgroup_handler is not None:
-        advertised_obj: object = getattr(
-            workgroup_handler,
-            "workgroup_capabilities",
-            (WORKGROUP_CAPABILITY,),
-        )
-        if type(advertised_obj) is not tuple:
-            raise ValueError("workgroup handler capabilities must be unique strings")
-        advertised = cast("tuple[object, ...]", advertised_obj)
-        if (
-            WORKGROUP_CAPABILITY not in advertised
-            or any(type(capability) is not str for capability in advertised)
-            or len(advertised) != len(set(advertised))
-        ):
-            raise ValueError("workgroup handler capabilities must be unique strings")
-        hello[WORKGROUP_HELLO_FIELD] = list(cast("tuple[str, ...]", advertised))
     memory_consumers: dict[str, dict[str, object]] = {
         name: {
             "details": isinstance(consumer, DetailedConsumer),
@@ -1510,8 +1462,8 @@ async def serve_connection(
     if telemetry is not None:
         # Measured device memory rides the handshake so the parent sees
         # ground truth before the first invocation; refreshed by every
-        # memoryReport/memoryReleaseResult. Present (possibly empty) exactly
-        # when the pack declares a telemetry entry.
+        # memoryReport/memoryReleaseResult. GPU workers without a pack
+        # probe report physical capacity without creating a CUDA context.
         hello["measured"] = measure()
     if schema_reload is not None:
         hello["schemaReload"] = True
@@ -1759,20 +1711,14 @@ async def serve_connection(
                     "attention route token does not match worker startup evidence",
                 )
                 return
-            parent_manages_reservations = getattr(
-                workgroup_handler,
-                "parent_manages_invocation_reservations",
-                lambda: False,
-            )
-            parent_managed = parent_manages_reservations()
             requests = (
                 plan_for_invocation(planner, invocation, produced_context)
-                if planner is not None and not parent_managed
+                if planner is not None
                 else ()
             )
             grants = (
                 produced_context.enter_context(invocation_grants(pressure.hook(invocation_id)))
-                if planner is not None or parent_managed
+                if planner is not None
                 else {}
             )
 
@@ -1872,7 +1818,6 @@ async def serve_connection(
             run_contexts[invocation_id] = run_context
             invocation = replace(invocation, run_control=run_context)
             started = time.perf_counter()
-            workgroup_cancelled = getattr(workgroup_handler, "invocation_cancelled", None)
             with (
                 use_conversion_reservations(reserve_conversion),
                 use_execution_context(
@@ -1896,17 +1841,10 @@ async def serve_connection(
                             if invocation.attention_route_token is not None
                             else None
                         ),
-                        single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
                         preview_mode=invocation.preview_mode,
                         preview_animation=invocation.preview_animation,
                         image_storage_float16=invocation.image_storage_float16,
-                        cancelled=lambda: (
-                            cancellation.is_set()
-                            or (
-                                workgroup_cancelled is not None
-                                and workgroup_cancelled(invocation_id)
-                            )
-                        ),
+                        cancelled=cancellation.is_set,
                         node_id=invocation.node_id,
                         job_ref=invocation.job_ref,
                         export_snapshot=invocation.export_snapshot,
@@ -1917,33 +1855,12 @@ async def serve_connection(
                     )
                 ),
             ):
-                before_invocation = getattr(workgroup_handler, "before_invocation", None)
-                after_invocation = getattr(workgroup_handler, "after_invocation", None)
-                if (before_invocation is None) != (after_invocation is None):
-                    raise RuntimeError("workgroup invocation hooks must be paired")
-                if before_invocation is not None:
-                    await before_invocation(invocation_id)
-                try:
-                    result = await selected_worker.invoke(invocation, on_event=on_event)
-                    if private and result.error is not None:
-                        result = InvocationResult(
-                            error=private_node_error(result.error, invocation.effective_schema)
-                        )
-                    check_secret_data(result)
-                except BaseException as error:
-                    if after_invocation is not None:
-                        await after_invocation(
-                            invocation_id,
-                            "Secret execution failed"
-                            if private
-                            else f"{type(error).__name__}: {error}",
-                        )
-                    raise
-                if after_invocation is not None:
-                    await after_invocation(
-                        invocation_id,
-                        None if result.error is None else result.error.message,
+                result = await selected_worker.invoke(invocation, on_event=on_event)
+                if private and result.error is not None:
+                    result = InvocationResult(
+                        error=private_node_error(result.error, invocation.effective_schema)
                     )
+                check_secret_data(result)
             execute_ms = (time.perf_counter() - started) * 1000.0
             await flush_events()
             if result.outputs is not None:
@@ -2719,7 +2636,6 @@ async def serve_connection(
             )
         active_work = bool(
             cancellation_events
-            or workgroup_tasks
             or inflight_result_refs
             or any(not task.done() for task in resource_tasks)
         )
@@ -2767,7 +2683,6 @@ async def serve_connection(
         held = held_resource_ids()
         active_work = bool(
             cancellation_events
-            or workgroup_tasks
             or inflight_result_refs
             or any(not task.done() for task in resource_tasks)
         )
@@ -2957,7 +2872,6 @@ async def serve_connection(
 
     shed_tasks: set[asyncio.Task[None]] = set()
     full_release_tasks: set[asyncio.Task[None]] = set()
-    workgroup_tasks: set[asyncio.Task[None]] = set()
     route_tasks: dict[str, asyncio.Task[None]] = {}
     function_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
     rendition_tasks: dict[str, asyncio.Task[None]] = {}
@@ -3194,19 +3108,6 @@ async def serve_connection(
                 }
             )
 
-    async def run_workgroup(command: WorkGroupMessage) -> None:
-        assert workgroup_handler is not None
-        for reply in await handle_workgroup_command(workgroup_handler, command):
-            await send(reply)
-
-    def workgroup_done(task: asyncio.Task[None]) -> None:
-        workgroup_tasks.discard(task)
-        if not task.cancelled():
-            error = task.exception()
-            if error is not None:
-                log.error("workgroup command handler failed", exc_info=error)
-                writer.close()
-
     try:
         while True:
             frame = await (resume.read() if resume is not None else read_frame(reader))
@@ -3215,41 +3116,6 @@ async def serve_connection(
             header, blobs = frame
             kind = header.get("type")
             maintenance_active = bool(maintenance_operations)
-            if maintenance_active and kind == WORKGROUP_FRAME_TYPE:
-                command = workgroup_command_from_frame(header, blobs)
-                refusal: WorkGroupMessage | None = None
-                if type(command) is PrepareReplica:
-                    refusal = ReplicaRefused(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        reason="worker memory maintenance is active",
-                    )
-                elif type(command) in {BeginWorkGroup, CommitWorkGroup}:
-                    refusal = WorkGroupRefused(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        reason="worker memory maintenance is active",
-                    )
-                elif type(command) is RunWorkUnit:
-                    refusal = WorkUnitFailed(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        unit=command.unit,
-                        slot=command.slot,
-                        reason="worker memory maintenance is active",
-                    )
-                if refusal is not None:
-                    await send(workgroup_frame(refusal))
-                    continue
             if maintenance_active and kind == "invoke":
                 await send_error(
                     str(header.get("invocationId", "")),
@@ -3437,14 +3303,6 @@ async def serve_connection(
                 for key in cancellations:
                     finish_resumable_cancellation(key.invocation_id)
                 await resume.complete_rebind(response, requested, last_sequences)
-            elif kind == WORKGROUP_FRAME_TYPE:
-                if workgroup_handler is None:
-                    raise BoundaryError("workgroup frame received without a negotiated handler")
-                command = workgroup_command_from_frame(header, blobs)
-                workgroup_task = asyncio.create_task(run_workgroup(command))
-                track_resource_task(workgroup_task)
-                workgroup_tasks.add(workgroup_task)
-                workgroup_task.add_done_callback(workgroup_done)
             elif kind == "validateAdmission":
                 request_id = str(header.get("requestId", ""))
                 if not request_id or request_id in tasks:
@@ -3693,7 +3551,6 @@ async def serve_connection(
         pending = (
             list(tasks.values())
             + list(shed_tasks)
-            + list(workgroup_tasks)
             + list(route_tasks.values())
             + [task for task, _ in function_tasks.values()]
             + list(rendition_tasks.values())
@@ -3819,14 +3676,13 @@ def main() -> None:
     os.environ.pop(_ACCELERATOR_HEADROOM_ENV, None)
     if _accelerator_headroom_base is not None:
         os.environ[_ACCELERATOR_HEADROOM_ENV] = str(_accelerator_headroom_base)
-    os.environ.pop(_AIMDO_HEADROOM_TARGET_ENV, None)
     simple_vram_headroom = None
     if aimdo_armed:
         assert _accelerator_headroom_base is not None
         simple_vram_headroom = AcceleratorMemoryPolicy(
             physical_headroom_bytes=_accelerator_headroom_base
         ).minimum_free_bytes
-    _bootstrap_aimdo(
+    initialized = _bootstrap_aimdo(
         args.aimdo_init or aimdo_armed,
         simple_vram_headroom=simple_vram_headroom,
     )
@@ -3836,7 +3692,7 @@ def main() -> None:
             f"{index}={nbytes}" for index, nbytes in sorted(vram_budgets.items())
         )
     # Only validated argv, including its default, selects the worker policy.
-    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm
+    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm if initialized else "off"
     # Pin the pack bootstrap's argv to the explicit parent-supplied ComfyUI
     # arguments. This happens after this host parsed its own CLI and applies
     # even to the empty tuple, so no ambient worker argument can leak into

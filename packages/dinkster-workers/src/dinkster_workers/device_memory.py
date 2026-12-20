@@ -83,16 +83,32 @@ def cuda_free_bytes(device: str) -> int | None:
         return None
     ordinal = int(device[len(prefix) :])
     identities = cuda_device_uuids()
-    if ordinal >= len(identities) or (lib := _nvml_driver()) is None:
+    if ordinal >= len(identities):
+        return None
+    reading = _cuda_memory(identities[ordinal])
+    return reading.free_bytes if reading else None
+
+
+def _cuda_memory(uuid: str) -> MeasuredMemory | None:
+    if (lib := _nvml_driver()) is None:
         return None
     handle = ctypes.c_void_p()
-    if lib.nvmlDeviceGetHandleByUUID(identities[ordinal].encode(), ctypes.byref(handle)):
+    if lib.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(handle)):
         return None
     # nvmlMemory_t: total, free, used. Never cache the reading across a trim.
     memory = (ctypes.c_ulonglong * 3)()
     if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)):
         return None
-    return memory[1]
+    return MeasuredMemory(total_bytes=memory[0], free_bytes=memory[1])
+
+
+def cuda_telemetry_snapshot() -> Mapping[str, MeasuredMemory]:
+    """Physical capacity in visible CUDA order for workers without Torch."""
+    return {
+        f"vram:cuda:{ordinal}": reading
+        for ordinal, uuid in enumerate(cuda_device_uuids())
+        if (reading := _cuda_memory(uuid)) is not None
+    }
 
 
 def _optional_counter(read: Callable[[], object]) -> int | None:

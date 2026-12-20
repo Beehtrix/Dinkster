@@ -91,6 +91,54 @@ def test_shared_weights_keep_distinct_stubs_and_one_pinned_release_identity() ->
     assert pool.footprint("ram") == 40
 
 
+def test_targeted_patcher_offload_rechecks_pins_and_counts_remaining_weights() -> None:
+    class Patcher:
+        load_device = "cuda:1"
+        offload_device = "cpu"
+
+        def __init__(self) -> None:
+            self.model = object()
+            self.loaded = 80
+
+        def model_size(self) -> int:
+            return 100
+
+        def loaded_size(self) -> int:
+            return self.loaded
+
+        def partially_unload(self, device: str, size: int) -> int:
+            assert device == "cpu"
+            self.loaded = max(0, self.loaded - 50)
+            return size
+
+    async def scenario() -> None:
+        pool = ResidentPool(cost_of=comfy_resident_meta)
+        pins = ResourcePins()
+        pool.register_pins(pins)
+        model, other = Patcher(), Patcher()
+        rid = pool.rid_for(model)
+        pool.rid_for(other)
+        device = "vram:cuda:1"
+        signal = PressureSignal(device, 80, items=(rid,))
+        assert not pool.propose_release(PressureSignal("vram:cuda:0", 80, items=(rid,)))
+        proposed = pool.propose_release(signal)
+        assert len(proposed) == 1
+        pins.pin(resident_resource_id(rid))
+        assert await pool.release(device, proposed) == {}
+        pins.unpin(resident_resource_id(rid))
+        assert pool.get(rid) is model
+        assert await pool.release(device, proposed) == {}
+        assert await pool.release(device, pool.propose_release(signal)) == {rid: 50}
+        assert pool.footprint(device) == 110
+        assert pool.footprint("ram") == 90
+        assert await pool.shed(signal) == 30
+        assert pool.footprint(device) == other.loaded == 80
+        assert not pool.propose_release(signal)
+        assert pool.get(rid) is model
+
+    run_scenario(scenario())
+
+
 def test_condemn_refuses_while_pinned() -> None:
     pins = ResourcePins()
     pins.pin("r1")

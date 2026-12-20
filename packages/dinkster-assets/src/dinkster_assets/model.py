@@ -152,7 +152,8 @@ class LocalAssetRef:
         if not self.binding or type(self.size) is not int or self.size < 0:
             raise AssetError("local asset requires a binding and nonnegative size")
 
-    def _location(self) -> tuple[Path, LocalFileSignature]:
+    def local_revision(self) -> tuple[Path, LocalFileSignature]:
+        """Check the grant and return the file revision for process-local reuse."""
         location = self.resolver.resolve_local(self.binding) if self.resolver else None
         if location is None:
             raise AssetError("local asset binding is unavailable, revoked or changed")
@@ -164,10 +165,10 @@ class LocalAssetRef:
         return self.resolver.reconcile_local(self.binding) if self.resolver else None
 
     def local_path(self) -> Path:
-        return self._location()[0]
+        return self.local_revision()[0]
 
     def open(self) -> BinaryIO:
-        path, signature = self._location()
+        path, signature = self.local_revision()
         try:
             handle = open_local_file(path)
         except OSError as error:

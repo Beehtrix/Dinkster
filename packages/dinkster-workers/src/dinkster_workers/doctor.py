@@ -876,7 +876,6 @@ def _scan_sources(manifest: PackManifest, pack_names: Collection[str]) -> list[F
             manifest.types_entry,
             manifest.arm_nodes_entry,
             manifest.source_staging_entry,
-            manifest.workgroup_handler_entry,
         )
         if entry is not None
     }

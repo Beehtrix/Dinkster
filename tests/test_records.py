@@ -748,6 +748,10 @@ def test_raw_generic_records_retain_optional_fields_across_invocation_wire(empty
                 receiver = ValueCodec(registry, use_shm=False, accept_shm=False)
                 decoded = decode_invocation(receiver, header, blobs, [])
                 if invocation.input_types:
+                    with pytest.raises(BoundaryError, match="per-process sampling ranks"):
+                        decode_invocation(
+                            receiver, {**header, "singleJobMultiGpuExecution": {}}, blobs, []
+                        )
                     bad = {
                         **header,
                         "inputTypes": {"value": {"kind": "concrete", "types": ["INT"]}},

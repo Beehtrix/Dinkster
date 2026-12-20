@@ -56,10 +56,8 @@ from dinkster_protocol import (
     LazyStatusResult,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
     SavedArtifact,
     SavedArtifactCandidate,
-    WorkGroupDefinition,
     attention_capability_evidence_from_wire,
     attention_route_token_from_wire,
     canonical_attention_route_token_bytes,
@@ -138,8 +136,6 @@ from .reservations import ReservationPlanError, admit_requests, grant_for_worker
 from .resume import InvocationKey
 from .run_control import dispatch_run_control
 from .staging import StageAsset, declared_assets_from_wire
-from .workgroup import ReplicaEndpoint
-from .workgroup_session import WORKGROUP_FRAME_TYPE, WorkGroupSession
 
 ArtifactAuthority = Callable[
     [Sequence[SavedArtifactCandidate], str, int], tuple[SavedArtifact, ...]
@@ -710,7 +706,6 @@ class BoundarySession:
         self._instance_token: str | None = None
         self._attention_capabilities: AttentionCapabilityEvidence | None = None
         self._attention_route_token: AttentionRouteToken | None = None
-        self._workgroup = WorkGroupSession(self.send)
 
     @property
     def pack(self) -> str:
@@ -926,23 +921,6 @@ class BoundarySession:
             raise RuntimeError("BoundarySession.begin() has not completed")
         return self._extension_contributions
 
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        """Workgroup capabilities negotiated by the authenticated hello."""
-        return self._workgroup.capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        """Bind one parent endpoint to this authenticated worker lifetime."""
-        if not self._alive:
-            raise RuntimeError(f"{self._worker_label} is not running")
-        return self._workgroup.bind(
-            definition,
-            replica,
-            worker_instance=self._instance_token,
-        )
-
     def enable_blob_transfer(self, store: ValueStore) -> None:
         """Attach the persistentCas blob transport - called only after both
         hellos advertised it, alongside the codec's enable_persistent_cas."""
@@ -963,12 +941,6 @@ class BoundarySession:
             closed_exc=WorkerDied,
             pin_owner=self,
         )
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        """Remove only a pristine registration, including after transport loss."""
-        self._workgroup.unbind(definition, replica)
 
     async def begin(
         self,
@@ -1176,9 +1148,6 @@ class BoundarySession:
         )
         if resuming and self._instance_token != previous_instance:
             raise RuntimeError(f"{self._role} '{self._pack}' daemon identity changed during resume")
-        if resuming:
-            self._workgroup = WorkGroupSession(self.send)
-        self._workgroup.negotiate(header)
         self._wire_relay(header)
         self._apply_measured(header)
         self._alive = True
@@ -2446,7 +2415,6 @@ class BoundarySession:
         segments, and the stream itself."""
         self._closing = True
         self._alive = False
-        self._workgroup.fail()
         # The lifetime token dies with the session (its contract): a
         # resolver that forgot to pair it with `alive` must still never
         # match a dead lifetime.
@@ -3110,8 +3078,6 @@ class BoundarySession:
                         segment = self._sent_segments.pop(str(name), None)
                         if segment is not None:
                             release_segment(segment)
-                elif kind == WORKGROUP_FRAME_TYPE:
-                    self._workgroup.accept(header, blobs)
                 elif kind == "heartbeatAck":
                     pass  # receipt itself already renewed the keepalive clock
                 elif kind == "rebindResult":
@@ -3165,7 +3131,6 @@ class BoundarySession:
                 await self.close()
 
     async def _detach_for_resume(self) -> None:
-        self._workgroup.fail()
         if self._rebind_future is not None and not self._rebind_future.done():
             self._rebind_future.set_exception(WorkerDied())
         if self._telemetry is not None:

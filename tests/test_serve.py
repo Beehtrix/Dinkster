@@ -10,7 +10,6 @@ a silently degraded surface: absence always has a queryable reason.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -256,102 +255,6 @@ def test_parse_memory_budget() -> None:
             parse_memory_budget(bad)
 
 
-def test_parse_cuda_devices_requires_canonical_unique_indices() -> None:
-    from dinkster.serve import parse_cuda_devices
-
-    assert parse_cuda_devices("1,0") == (1, 0)
-    assert parse_cuda_devices("2,1,0") == (2, 1, 0)
-    for bad in ("", "0", "0,0", "0,-1", "0, 1", "00,1", "gpu0,1", "0,1,"):
-        with pytest.raises(argparse.ArgumentTypeError):
-            parse_cuda_devices(bad)
-
-
-_ADA = "0, GPU-aaaaaaaa-1111-2222-3333-444444444444, 8.9, NVIDIA GeForce RTX 4090"
-_PASCAL = "1, GPU-bbbbbbbb-5555-6666-7777-888888888888, 6.1, NVIDIA GeForce GTX 1080"
-_ALL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-
-
-def _probe_smi(monkeypatch: pytest.MonkeyPatch, rows: list[str] | None) -> None:
-    """nvidia-smi answering ``rows``, or absent entirely when None."""
-    from dinkster import serve
-
-    def run(command: list[str], **_kwargs: object) -> object:
-        assert command[0] == "nvidia-smi"
-        if rows is None:
-            raise FileNotFoundError("nvidia-smi")
-        return type("Completed", (), {"stdout": "\n".join(rows) + "\n"})()
-
-    monkeypatch.setattr(serve.subprocess, "run", run)
-    monkeypatch.setattr(serve.platform, "win32_ver", lambda: ("",))
-
-
-def test_native_compute_dtypes_single_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-
-
-def test_native_compute_dtypes_intersects_unordered_multi_gpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Without CUDA_VISIBLE_DEVICES the CUDA runtime's device order is not
-    # knowable from nvidia-smi, so every device must support the answer.
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    assert serve.detect_native_compute_dtypes((0,)) == frozenset({"float32"})
-
-
-def test_native_compute_dtypes_follows_visible_device_selection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    # Positions index into the visible pool, exactly as lane launch does.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
-    assert serve.detect_native_compute_dtypes((1,)) == _ALL_DTYPES
-    assert serve.detect_native_compute_dtypes((0, 1)) == frozenset({"float32"})
-
-
-@pytest.mark.parametrize(
-    ("rows", "visible", "indices"),
-    [
-        # No nvidia-smi: the accelerator is unidentified, stay permissive.
-        (None, None, ()),
-        # Probe ran but reported nothing.
-        ([], None, ()),
-        # A selector the probe cannot classify (MIG slice).
-        ([_ADA], "MIG-aaaaaaaa-1111-2222-3333-444444444444", ()),
-        # An executing index outside the visible pool: worker launch is
-        # the layer that refuses this, the probe must not crash serve.
-        ([_ADA], "0", (5,)),
-    ],
-)
-def test_native_compute_dtypes_falls_back_permissive(
-    monkeypatch: pytest.MonkeyPatch,
-    rows: list[str] | None,
-    visible: str | None,
-    indices: tuple[int, ...],
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, rows)
-    if visible is None:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    assert serve.detect_native_compute_dtypes(indices) == _ALL_DTYPES
-
-
 def test_settings_gate_unknown_is_startup_parser_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -483,25 +386,22 @@ def test_partial_identity_auth_configuration_refuses_startup(
     assert "requires --identity-jwks-url" in capsys.readouterr().err
 
 
-def test_serve_single_job_and_replica_multi_gpu_are_mutually_exclusive(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ([], "cannot load requested pack 'absent-wheel'"),
+        (["--execution-python", "another-python"], "requires the serving interpreter"),
+        (["--generation", str(TESTS_DIR)], "cannot be combined with other pack sources"),
+    ],
+)
+def test_explicit_wheels_never_fall_back_to_other_pack_sources(
+    extra: list[str], error: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "dinkster-serve",
-            "--multi-gpu-devices",
-            "0,1",
-            "--single-job-multi-gpu-devices",
-            "0,1",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        serve.main()
-    assert exc.value.code == 2
+    with pytest.raises(SystemExit, match="2"):
+        serve.main(["--library-root", "", "--trusted-installed-pack", "absent-wheel", *extra])
+    assert error in capsys.readouterr().err
 
 
 def test_serve_is_governed_with_declared_budgets(tmp_path: Path) -> None:
@@ -3065,7 +2965,7 @@ def test_unavailable_default_pack_is_reported_after_diagnostic_host_binds(
 
     monkeypatch.setattr(serve, "default_pack_spec", fail_one_default)
     monkeypatch.setattr(serve.web, "run_app", fake_run_app)
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--port", "0", "--library-root", ""])
 
     catalog_base = os.environ.get("DINKSTER_REMOTE_CATALOG_BASE")
     gateway_base = os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE")
@@ -4046,6 +3946,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         tmp_path,
         env={
             **os.environ,
+            "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
             "DINKSTER_REMOTE_PARTNER_MODE": "fake",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",

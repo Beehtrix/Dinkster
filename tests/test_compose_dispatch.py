@@ -17,6 +17,7 @@ from dinkster_engine import (
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
 from dinkster_protocol import (
     AttentionCapabilityEvidence,
+    AttentionPolicyConfig,
     Invocation,
 )
 from dinkster_schema import (
@@ -1327,6 +1328,41 @@ def test_owner_dependencies_and_alternative_reload_are_revalidated(
             engine = composer.composition.make_engine(lambda event: None)
             result = await engine.run(_graph("owned.echo", "still"), ["n"])
             assert result.outputs["n"]["value"].resolve() == "owner:still"
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+def test_attention_preference_reports_only_effective_fallbacks(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manifest = _write_pack(tmp_path, "owner", "owned.echo")
+        composer = ServingComposer(worker_env=_env(tmp_path))
+        try:
+            await composer.add_pack(manifest)
+            schema = composer.composition.schemas["owned.echo"]
+            (arm,) = composer._topology["owned.echo"]
+            arm = replace(arm, attention_capabilities=_attention_capabilities())
+            for config, fallback in (
+                (AttentionPolicyConfig(), False),
+                (AttentionPolicyConfig("sdpa"), False),
+                (AttentionPolicyConfig("sage3"), True),
+                (AttentionPolicyConfig("auto", (("flux", "flash"),)), True),
+            ):
+                selected = await composer._plan_execution(
+                    "owned.echo",
+                    schema,
+                    {},
+                    attention_config=config,
+                    topology={"owned.echo": (arm,)},
+                )
+                assert selected is not None
+                if fallback:
+                    assert selected.attention_diagnostic is not None
+                    assert "requested route unavailable" in selected.attention_diagnostic
+                    assert "flux=sdpa" in selected.attention_diagnostic
+                else:
+                    assert selected.attention_diagnostic is None
         finally:
             await composer.close()
 

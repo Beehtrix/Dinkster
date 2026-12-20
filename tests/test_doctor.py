@@ -173,6 +173,39 @@ def test_healthy_pack_is_healthy(tmp_path: Path) -> None:
     assert codes(report) <= {"import.slow"}, render_text(report)
 
 
+def test_external_pack_can_use_engine_latents_without_claiming_them(tmp_path: Path) -> None:
+    from dinkster_values import LATENT_TYPE
+    from dinkster_workers.host import load_pack
+
+    manifest = write_pack(
+        tmp_path,
+        '[pack]\nname = "edit"\npublisher = "example"\n[pack.entry]\nnodes = "edit_nodes:NODES"\n',
+        "edit_nodes",
+        """
+from dinkster_api.v1 import Input, LATENT_TYPE, Node, NodeSchema, Output, TypeExpr
+
+class Edit(Node):
+    @classmethod
+    def define_schema(cls):
+        latent = TypeExpr.concrete(LATENT_TYPE)
+        body = (Input("source", latent), Output("copy", latent))
+        return NodeSchema(node_type="edit.copy", body=body)
+
+    @classmethod
+    def execute(cls, *, source):
+        return cls.outputs(copy=source)
+
+NODES = [Edit]
+""",
+    )
+    report = diagnose(manifest)
+    assert report.node_types == ("edit.copy",), render_text(report)
+    assert "types.unregistered" not in codes(report), render_text(report)
+    _, registry, _, _ = load_pack(load_manifest(manifest), import_from_pack_root=True)
+    assert LATENT_TYPE in registry
+    assert registry.owner_of(LATENT_TYPE) == "core"
+
+
 def test_pack_nested_in_distribution_does_not_add_undeclared_source_root(tmp_path: Path) -> None:
     distribution = tmp_path / "distribution"
     manifest = distribution / "healthy_pack" / "dinkster-pack.toml"

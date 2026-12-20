@@ -112,7 +112,6 @@ from dinkster_memory import (
     ModelTenantHandle,
     ModelTenantRegistry,
     ReportedTelemetry,
-    ReservationRequest,
     ReservationService,
     TenantRegistration,
     use_model_tenant_registry,
@@ -120,7 +119,6 @@ from dinkster_memory import (
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
-    WORKGROUP_DATA_PLANE_CAPABILITY,
     ActiveExtension,
     AttentionCapabilityEvidence,
     AttentionPolicyConfig,
@@ -129,35 +127,18 @@ from dinkster_protocol import (
     CompatGateDiagnostic,
     CompositionMode,
     ContributionSurfaceDescriptor,
-    DeviceResourceId,
     ExtensionDeclaration,
     ExtensionScope,
     ExtensionSnapshot,
     GraphCompilerRegistrySnapshot,
-    Invocation,
-    InvocationResult,
     KeyedContribution,
-    LazyStatusInvocation,
-    LazyStatusResult,
     NodeError,
-    OnInvocationEvent,
-    ReplicaId,
-    ReplicaRecipeId,
     SamplerRegistrySnapshot,
     SavedArtifact,
-    SemanticSlot,
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuExecution,
-    SingleJobMultiGpuMode,
-    WorkerInstanceId,
-    WorkGroupAttempt,
-    WorkGroupId,
-    WorkGroupLifecycle,
-    WorkGroupState,
-    WorkUnitId,
     attention_policy_config_to_wire,
     derive_attention_route_token,
     extension_behavior_hash,
+    resolve_role_policy,
 )
 from dinkster_protocol.frontend_modules import FrontendModule
 from dinkster_protocol.lookups import LOOKUP_TIME_LIMIT, LookupCallError
@@ -217,16 +198,11 @@ from dinkster_store.primitives import read_bytes, read_text
 from dinkster_values import (
     COMPOSITOR_TYPE,
     MEBIBYTE,
-    RESOURCE_ID_META_KEY,
-    RESOURCES_META_KEY,
     VIDEO_TYPE,
-    ListPayload,
     Rendition,
     ResourcePins,
     TypeRegistry,
     Value,
-    ValueMeta,
-    list_children,
     process_instance_token,
     register_core_types,
 )
@@ -237,7 +213,6 @@ from dinkster_workers import (
     BoundaryDiagnostic,
     BubblewrapCapability,
     BubblewrapLauncher,
-    DeviceMap,
     DiagnosticListener,
     DispatchWorker,
     EdgeCost,
@@ -257,9 +232,6 @@ from dinkster_workers import (
     SeatbeltLauncher,
     ValueStore,
     VisionProvider,
-    WorkGroupCoordinator,
-    WorkGroupWorkerLane,
-    compose_workgroup_configuration,
     detect_bubblewrap,
     detect_seatbelt,
     egress_origin_from_url,
@@ -282,7 +254,6 @@ from dinkster_workers.host import load_pack as load_host_pack
 from dinkster_workers.manifest import add_pack_root_to_import_path, validate_registration_claims
 from dinkster_workers.preview_artifacts import PreviewArtifactPublisher
 from dinkster_workers.remote import MachineIssuer
-from dinkster_workers.reservations import plan_reservations
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
 from dinkster_workers.session import WorkerDied
 from dinkster_workers.windows_sandbox import WindowsProcessLauncher
@@ -371,601 +342,6 @@ def _trusted_reserved_claims_can_overlap(first: str, second: str) -> bool:
 
 class UnknownPackError(CompositionError):
     """A reload named a pack this composer never composed."""
-
-
-@dataclass(frozen=True)
-class _ReplicaLane:
-    cuda_index: int
-    worker: IsolatedWorker | LazyWorker
-
-
-class _ReplicaWorkerPool:
-    """One homogeneous pack worker process per parent-visible CUDA device."""
-
-    def __init__(self, lanes: Sequence[_ReplicaLane]) -> None:
-        self.lanes = tuple(lanes)
-        if len(self.lanes) < 2:
-            raise ValueError("a replica worker pool requires at least two lanes")
-
-    @property
-    def _first(self) -> IsolatedWorker | LazyWorker:
-        return self.lanes[0].worker
-
-    @property
-    def catalog(self) -> PackCatalog | None:
-        return self._first.catalog if isinstance(self._first, LazyWorker) else None
-
-    @property
-    def cold(self) -> bool:
-        return all(isinstance(lane.worker, LazyWorker) and lane.worker.cold for lane in self.lanes)
-
-    def validate_schema(self, node_type: str) -> None:
-        for lane in self.lanes:
-            if isinstance(lane.worker, LazyWorker):
-                lane.worker.validate_schema(node_type)
-
-    async def ensure_started(self) -> None:
-        await asyncio.gather(
-            *(
-                lane.worker.ensure_started()
-                for lane in self.lanes
-                if isinstance(lane.worker, LazyWorker)
-            )
-        )
-
-    @property
-    def secret_execution_available(self) -> bool | None:
-        capabilities = [
-            getattr(lane.worker, "secret_execution_available", None) for lane in self.lanes
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if all(capability is False for capability in capabilities):
-            return False
-        return None
-
-    @property
-    def alive(self) -> bool:
-        return all(lane.worker.alive for lane in self.lanes)
-
-    @property
-    def instance_token(self) -> str | None:
-        return self._first.instance_token
-
-    @property
-    def attention_route_token(self) -> AttentionRouteToken | None:
-        return cast("AttentionRouteToken | None", self._first.attention_route_token)
-
-    @property
-    def attention_capabilities(self) -> AttentionCapabilityEvidence | None:
-        return cast("AttentionCapabilityEvidence | None", self._first.attention_capabilities)
-
-    @property
-    def schemas(self) -> Mapping[str, NodeSchema]:
-        return self._first.schemas
-
-    @property
-    def combo_choices(self) -> Mapping[str, tuple[str, ...]]:
-        return self._first.combo_choices
-
-    @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        return self._first.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        return await self._first.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._first.call_pack_route(route, data)
-
-    async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
-    ) -> PackFunctionAnswer:
-        return await self._first.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._first.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._first.lookup_marks
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        return self._first.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        return self._first.body_arms
-
-    @property
-    def extension_contributions(self) -> object:
-        return self._first.extension_contributions
-
-    @property
-    def renditions(self) -> object:
-        return getattr(self._first, "renditions", ())
-
-    @property
-    def resident_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "resident_types", ()))
-
-    @property
-    def registered_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "registered_types", ()))
-
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._first.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._first.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._first.render_rendition(value, kind, parameters)
-
-    @property
-    def can_convert_legacy_checkpoint(self) -> bool:
-        return self._first.can_convert_legacy_checkpoint
-
-    async def start(self) -> None:
-        results = await asyncio.gather(
-            *(lane.worker.start() for lane in self.lanes), return_exceptions=True
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            await self._close_lanes()
-            raise failures[0]
-        first = self._first
-        for lane in self.lanes[1:]:
-            worker = lane.worker
-            if (
-                dict(worker.schemas) != dict(first.schemas)
-                or dict(worker.combo_choices) != dict(first.combo_choices)
-                or worker.lazy_choice_ids != first.lazy_choice_ids
-                or dict(worker.compat_skips) != dict(first.compat_skips)
-                or worker.body_arms != first.body_arms
-                or worker.extension_contributions != first.extension_contributions
-                or getattr(worker, "renditions", ()) != getattr(first, "renditions", ())
-                or worker.attention_capabilities != first.attention_capabilities
-                or worker.attention_route_token != first.attention_route_token
-            ):
-                await self._close_lanes()
-                raise RuntimeError("replica workers announced different pack surfaces")
-
-    async def _close_lanes(self) -> None:
-        await asyncio.gather(*(lane.worker.close() for lane in self.lanes), return_exceptions=True)
-
-    async def close(self) -> None:
-        await self._close_lanes()
-
-    async def convert_legacy_checkpoint(
-        self, path: Path, logical_name: str
-    ) -> tuple[str, str | None] | None:
-        return await self._first.convert_legacy_checkpoint(path, logical_name)
-
-
-class _SingleJobWorkerPool(_ReplicaWorkerPool):
-    """Fan one native invocation across fixed, process-isolated CUDA ranks."""
-
-    def __init__(
-        self,
-        lanes: Sequence[_ReplicaLane],
-        rendezvous_path: Path,
-        mode: str,
-        reservations: ReservationService | None = None,
-        lane_factory: Callable[[], Sequence[_ReplicaLane]] | None = None,
-        rendezvous_directory: Path | None = None,
-    ) -> None:
-        super().__init__(lanes)
-        self._rank_resources: dict[tuple[tuple[int, ...], str], tuple[Value, ...]] = {}
-        self._rendezvous_path = rendezvous_path
-        self._rendezvous_directory = rendezvous_directory
-        self._reservations = reservations
-        self._lane_factory = lane_factory
-        self._failed_lanes = False
-        self._permanently_closed = False
-        self._recovery_token = f"single-job-recovery-{uuid.uuid4().hex}"
-        self._invoke_lock = asyncio.Lock()
-        self.mode = mode
-
-    def resolve_config(
-        self, requested: SingleJobMultiGpuConfig | None
-    ) -> tuple[SingleJobMultiGpuConfig, tuple[_ReplicaLane, ...]]:
-        config = requested or SingleJobMultiGpuConfig(
-            tuple(lane.cuda_index for lane in self.lanes),
-            cast("SingleJobMultiGpuMode", self.mode),
-        )
-        available = {lane.cuda_index: lane for lane in self.lanes}
-        if any(index not in available for index in config.cuda_indices):
-            raise RuntimeError(
-                "single-job multi-GPU request names CUDA lanes outside the configured pool"
-            )
-        if config.mode in ("auto", "guidance") and len(config.cuda_indices) != 2:
-            raise RuntimeError(f"single-job {config.mode} mode requires exactly two CUDA lanes")
-        if config.mode == "sequence" and len(config.cuda_indices) not in (2, 4):
-            raise RuntimeError("single-job sequence mode requires two or four CUDA lanes")
-        return config, tuple(available[index] for index in config.cuda_indices)
-
-    @property
-    def alive(self) -> bool:
-        return not self._permanently_closed and (
-            super().alive or (self._failed_lanes and self._lane_factory is not None)
-        )
-
-    @property
-    def instance_token(self) -> str | None:
-        if super().alive:
-            return super().instance_token
-        if self.alive:
-            return self._recovery_token
-        return None
-
-    async def close(self) -> None:
-        self._permanently_closed = True
-        await super().close()
-        self._rendezvous_path.unlink(missing_ok=True)
-        if self._rendezvous_directory is not None:
-            shutil.rmtree(self._rendezvous_directory, ignore_errors=True)
-
-    async def _close_failed_lanes(self) -> None:
-        await self._close_lanes()
-        self._rendezvous_path.unlink(missing_ok=True)
-        self._failed_lanes = True
-
-    async def _replace_failed_lanes(self) -> None:
-        if self._lane_factory is None:
-            return
-        self.lanes = tuple(self._lane_factory())
-        self._rank_resources.clear()
-        await self.start()
-        self._failed_lanes = False
-
-    def _rank_value(self, value: Value, cuda_indices: tuple[int, ...], rank: int) -> Value:
-        children = list_children(value)
-        if children is not None:
-            replaced = tuple(self._rank_value(child, cuda_indices, rank) for child in children)
-            if replaced != children:
-                payload = value.payload
-                assert isinstance(payload, ListPayload)
-                value = replace(value, payload=replace(payload, children=replaced))
-        resource_id = value.meta.get(RESOURCE_ID_META_KEY)
-        if isinstance(resource_id, str):
-            values = self._rank_resources.get((cuda_indices, resource_id))
-            if values is not None:
-                return values[rank]
-        return value
-
-    async def prepare(self, node_types: Sequence[str]) -> None:
-        await asyncio.gather(*(lane.worker.prepare(node_types) for lane in self.lanes))
-
-    async def _invoke_ranks(
-        self,
-        lanes: tuple[_ReplicaLane, ...],
-        invocations: tuple[Invocation, ...],
-        on_event: OnInvocationEvent | None,
-        primary_failure: asyncio.Future[str] | None = None,
-    ) -> tuple[InvocationResult, ...]:
-        tasks = {
-            asyncio.create_task(
-                lane.worker.invoke(invocation, on_event=on_event if rank == 0 else None)
-            ): rank
-            for rank, (lane, invocation) in enumerate(zip(lanes, invocations, strict=True))
-        }
-        results: list[InvocationResult | None] = [None] * len(tasks)
-        try:
-            while tasks:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    rank = tasks.pop(task)
-                    result = task.result()
-                    results[rank] = result
-                    if result.error is not None:
-                        if primary_failure is not None and not primary_failure.done():
-                            primary_failure.set_result("rank")
-                        pending_tasks = tuple(tasks)
-                        for pending in pending_tasks:
-                            pending.cancel()
-                        await self._close_failed_lanes()
-                        await asyncio.gather(*pending_tasks, return_exceptions=True)
-                        return tuple(result if item is None else item for item in results)
-        except BaseException as exc:
-            if (
-                not isinstance(exc, asyncio.CancelledError)
-                and primary_failure is not None
-                and not primary_failure.done()
-            ):
-                primary_failure.set_result("rank")
-            pending_tasks = tuple(tasks)
-            for task in pending_tasks:
-                task.cancel()
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
-            await self._close_failed_lanes()
-            raise
-        return cast("tuple[InvocationResult, ...]", tuple(results))
-
-    @staticmethod
-    def _workgroup_conclusion_error(
-        lifecycle: WorkGroupLifecycle,
-        unexplained: str,
-    ) -> RuntimeError:
-        if lifecycle.failures:
-            reasons = "; ".join(f"{unit.value}: {reason}" for unit, reason in lifecycle.failures)
-            return RuntimeError(f"workgroup concluded with rank failures: {reasons}")
-        if lifecycle.refusals:
-            reasons = "; ".join(
-                f"{replica.value}: {reason}" for replica, reason in lifecycle.refusals
-            )
-            return RuntimeError(f"workgroup refused: {reasons}")
-        return RuntimeError(f"{unexplained} (state {lifecycle.state.value})")
-
-    async def _invoke_workgroup(
-        self,
-        lanes: tuple[_ReplicaLane, ...],
-        config: SingleJobMultiGpuConfig,
-        invocations: tuple[Invocation, ...],
-        on_event: OnInvocationEvent | None,
-    ) -> tuple[InvocationResult, ...]:
-        if self._reservations is None:
-            raise RuntimeError("single-job multi-GPU execution requires reservation service")
-        if any(
-            WORKGROUP_DATA_PLANE_CAPABILITY not in lane.worker.workgroup_capabilities
-            for lane in lanes
-        ):
-            raise RuntimeError("single-job rank did not negotiate the workgroup v2 capability")
-        group = WorkGroupId(f"single-{uuid.uuid4().hex}")
-        attempt = WorkGroupAttempt(1)
-        recipe = ReplicaRecipeId(
-            "sha256:"
-            + hashlib.sha256(f"single-job:{config.mode}:{len(lanes)}".encode()).hexdigest()
-        )
-        workgroup_lanes = tuple(
-            WorkGroupWorkerLane(
-                ReplicaId(f"rank-{rank}"),
-                WorkerInstanceId(cast("str", lane.worker.instance_token)),
-                DeviceResourceId(f"cuda-{lane.cuda_index}"),
-                recipe,
-                WorkUnitId(f"sample-{rank}"),
-                SemanticSlot.SINGLE,
-                lane.worker,
-            )
-            for rank, lane in enumerate(lanes)
-        )
-        definition, endpoints = compose_workgroup_configuration(
-            group,
-            attempt,
-            workgroup_lanes,
-        )
-        reservation_requests = self._reservation_requests(invocations)
-        started = asyncio.Event()
-        primary_failure: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-
-        def coordinator_failed() -> None:
-            if not primary_failure.done():
-                primary_failure.set_result("coordinator")
-
-        coordinator = asyncio.create_task(
-            WorkGroupCoordinator(self._reservations).execute(
-                definition,
-                endpoints,
-                reservation_requests,
-                started=started,
-                on_failure=coordinator_failed,
-            )
-        )
-        workgroup_start = asyncio.create_task(started.wait())
-        rank_invocations: asyncio.Task[tuple[InvocationResult, ...]] | None = None
-        try:
-            done, _ = await asyncio.wait(
-                (coordinator, workgroup_start),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if coordinator in done:
-                lifecycle = await coordinator
-                raise self._workgroup_conclusion_error(
-                    lifecycle, "workgroup ended before rank dispatch"
-                )
-            await workgroup_start
-            rank_invocations = asyncio.create_task(
-                self._invoke_ranks(
-                    lanes,
-                    invocations,
-                    on_event,
-                    primary_failure,
-                )
-            )
-            done, _ = await asyncio.wait(
-                (coordinator, rank_invocations, primary_failure),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if primary_failure in done and primary_failure.result() == "rank":
-                results = await rank_invocations
-                coordinator.cancel()
-                await asyncio.gather(coordinator, return_exceptions=True)
-                return results
-            if primary_failure in done:
-                try:
-                    lifecycle = await coordinator
-                finally:
-                    rank_invocations.cancel()
-                    await self._close_failed_lanes()
-                    await asyncio.gather(rank_invocations, return_exceptions=True)
-                raise self._workgroup_conclusion_error(
-                    lifecycle, "workgroup failed without coordinator error"
-                )
-            if rank_invocations not in done:
-                lifecycle = await coordinator
-                if lifecycle.state is not WorkGroupState.SUCCEEDED:
-                    raise self._workgroup_conclusion_error(
-                        lifecycle, "workgroup ended before rank invocations"
-                    )
-            results = await rank_invocations
-            if any(result.error is not None for result in results):
-                coordinator.cancel()
-                await asyncio.gather(coordinator, return_exceptions=True)
-                return results
-            await coordinator
-            return results
-        except BaseException:
-            coordinator.cancel()
-            if rank_invocations is not None:
-                rank_invocations.cancel()
-            await asyncio.gather(
-                coordinator,
-                *(task for task in (rank_invocations,) if task is not None),
-                return_exceptions=True,
-            )
-            if started.is_set():
-                await self._close_failed_lanes()
-            raise
-        finally:
-            primary_failure.cancel()
-            workgroup_start.cancel()
-            await asyncio.gather(workgroup_start, return_exceptions=True)
-            for lane, member in zip(lanes, definition.members, strict=True):
-                lane.worker.unbind_workgroup_endpoint(definition, member.replica)
-
-    @staticmethod
-    def _reservation_requests(
-        invocations: tuple[Invocation, ...],
-    ) -> tuple[ReservationRequest, ...]:
-        return tuple(
-            request for invocation in invocations for request in plan_reservations(invocation)
-        )
-
-    def _record_rank_values(self, cuda_indices: tuple[int, ...], values: tuple[Value, ...]) -> None:
-        children = tuple(list_children(value) for value in values)
-        if any(items is None for items in children) != all(items is None for items in children):
-            raise RuntimeError("single-job ranks returned different list value types")
-        if all(items is not None for items in children):
-            lengths = {len(cast("tuple[Value, ...]", items)) for items in children}
-            if len(lengths) != 1:
-                raise RuntimeError("single-job ranks returned different list value shapes")
-            for rank_children in zip(
-                *(cast("tuple[Value, ...]", items) for items in children), strict=True
-            ):
-                self._record_rank_values(cuda_indices, rank_children)
-        resource_id = values[0].meta.get(RESOURCE_ID_META_KEY)
-        if isinstance(resource_id, str):
-            if any(
-                not isinstance(value.meta.get(RESOURCE_ID_META_KEY), str) for value in values[1:]
-            ):
-                raise RuntimeError("single-job ranks returned different resource value types")
-            self._rank_resources[(cuda_indices, resource_id)] = values
-
-    @classmethod
-    def _parent_value(cls, values: tuple[Value, ...]) -> Value:
-        leader = values[0]
-        children = tuple(list_children(value) for value in values)
-        if all(items is not None for items in children):
-            leader_children = cast("tuple[Value, ...]", children[0])
-            merged_children = tuple(
-                cls._parent_value(
-                    tuple(cast("tuple[Value, ...]", items)[index] for items in children)
-                )
-                for index in range(len(leader_children))
-            )
-            if merged_children != leader_children:
-                payload = leader.payload
-                assert isinstance(payload, ListPayload)
-                leader = replace(leader, payload=replace(payload, children=merged_children))
-
-        resources: dict[str, list[str]] = {}
-        for value in values:
-            declared = value.meta.get(RESOURCES_META_KEY)
-            if not isinstance(declared, Mapping):
-                continue
-            for kind, instances in cast("Mapping[str, object]", declared).items():
-                if not isinstance(kind, str):
-                    continue
-                candidates = (
-                    (instances,)
-                    if isinstance(instances, str)
-                    else instances
-                    if isinstance(instances, (tuple, list))
-                    else ()
-                )
-                selected = resources.setdefault(kind, [])
-                for instance in candidates:
-                    if isinstance(instance, str) and instance not in selected:
-                        selected.append(instance)
-        resources = {kind: instances for kind, instances in resources.items() if instances}
-        if not resources:
-            return leader
-        entries = dict(leader.meta.entries)
-        entries[RESOURCES_META_KEY] = {
-            kind: instances[0] if len(instances) == 1 else tuple(instances)
-            for kind, instances in resources.items()
-        }
-        return replace(leader, meta=ValueMeta(entries))
-
-    async def invoke(
-        self,
-        invocation: Invocation,
-        on_event: OnInvocationEvent | None = None,
-    ) -> InvocationResult:
-        async with self._invoke_lock:
-            if self._failed_lanes:
-                await self._replace_failed_lanes()
-            config, lanes = self.resolve_config(invocation.single_job_multi_gpu)
-            invocations = tuple(
-                replace(
-                    invocation,
-                    single_job_multi_gpu=None,
-                    single_job_multi_gpu_execution=SingleJobMultiGpuExecution(
-                        rank, len(lanes), config.mode
-                    ),
-                    inputs={
-                        name: self._rank_value(value, config.cuda_indices, rank)
-                        for name, value in invocation.inputs.items()
-                    },
-                )
-                for rank in range(len(lanes))
-            )
-            try:
-                results = await self._invoke_workgroup(lanes, config, invocations, on_event)
-            except BaseException:
-                if self._failed_lanes:
-                    await self._replace_failed_lanes()
-                raise
-            for result in results:
-                if result.error is not None:
-                    await self._replace_failed_lanes()
-                    return result
-            outputs = results[0].outputs
-            if outputs is None:
-                return results[0]
-            if any(
-                result.outputs is None or result.outputs.keys() != outputs.keys()
-                for result in results
-            ):
-                raise RuntimeError("single-job ranks returned different output surfaces")
-            parent_outputs: dict[str, Value] = {}
-            for name in outputs:
-                values = tuple(
-                    cast("Mapping[str, Value]", result.outputs)[name] for result in results
-                )
-                self._record_rank_values(config.cuda_indices, values)
-                parent_outputs[name] = self._parent_value(values)
-            return replace(results[0], outputs=parent_outputs)
-
-    async def check_lazy_status(
-        self,
-        invocation: LazyStatusInvocation,
-        on_event: OnInvocationEvent | None = None,
-    ) -> LazyStatusResult:
-        return await self._first.check_lazy_status(invocation, on_event=on_event)
 
 
 def _format_edge_costs(label: str, costs: Sequence[EdgeCost]) -> str:
@@ -2497,7 +1873,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             return await self._plan_execution(
                 node_type,
@@ -2505,7 +1880,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
             )
 
         empty_runtime = ExecutionRuntime(
@@ -2809,11 +2183,7 @@ class ServingComposer:
             "CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES", "")
         )
         return self._sandbox_policy.gpu or bool(
-            spec.replica_cuda_indices
-            or spec.single_job_cuda_indices
-            or spec.vram_budgets
-            or spec.aimdo != "off"
-            or visible_devices not in ("", "-1")
+            spec.vram_budgets or spec.aimdo != "off" or visible_devices not in ("", "-1")
         )
 
     def _policy_group_spec(self, spec: PackSpec) -> PackSpec:
@@ -3298,104 +2668,24 @@ class ServingComposer:
             "headroom_mirror": self._headroom_mirror,
             "on_schema_reload": self._schema_reload_requested,
         }
-        selected_cuda_indices = (
-            () if offline_partner else spec.replica_cuda_indices or spec.single_job_cuda_indices
-        )
-        if not selected_cuda_indices:
-            worker_env = self._worker_environment(spec, (manifest,))
-            make_worker = partial(
-                IsolatedWorker,
-                manifest.path,
-                registry,
-                extra_env=worker_env,
-                launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
-                **worker_kwargs,
-            )
-            worker = self._catalog_worker(make_worker, manifest, catalog, spec)
-            self._track_security_worker(spec, worker)
-            return worker
-
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-        visible_devices = None if visible is None else tuple(visible.split(","))
-        rendezvous_directory: Path | None = None
-        rendezvous_path: Path | None = None
-        rank_environment: dict[str, str] = {}
-        if spec.single_job_cuda_indices:
-            rendezvous_directory = Path(tempfile.mkdtemp(prefix="dinkster-single-job-"))
-            rendezvous_path = rendezvous_directory / "rendezvous"
-            rank_environment = {
-                "DINKSTER_SINGLE_JOB_MULTI_GPU_MODE": spec.single_job_mode,
-                "DINKSTER_SINGLE_JOB_WORLD_SIZE": str(len(selected_cuda_indices)),
-                "DINKSTER_SINGLE_JOB_RENDEZVOUS": f"file://{rendezvous_path}",
-                "DINKSTER_SINGLE_JOB_TOKEN": uuid.uuid4().hex,
-            }
-
         worker_env = self._worker_environment(spec, (manifest,))
-
-        def make_lanes() -> tuple[_ReplicaLane, ...]:
-            lanes: list[_ReplicaLane] = []
-            for rank, cuda_index in enumerate(selected_cuda_indices):
-                if visible_devices is not None and cuda_index >= len(visible_devices):
-                    raise CompositionError(
-                        f"replica CUDA index {cuda_index} is outside CUDA_VISIBLE_DEVICES"
-                    )
-                child_device = (
-                    str(cuda_index) if visible_devices is None else visible_devices[cuda_index]
-                )
-                lane_env = {
-                    **worker_env,
-                    "CUDA_VISIBLE_DEVICES": child_device,
-                    **rank_environment,
-                }
-                if spec.single_job_cuda_indices:
-                    lane_env["DINKSTER_SINGLE_JOB_RANK"] = str(rank)
-                make_lane = partial(
-                    IsolatedWorker,
-                    manifest.path,
-                    registry,
-                    extra_env=lane_env,
-                    device_map=DeviceMap({"cuda:0": f"cuda:{cuda_index}"}),
-                    launcher=self._sandbox_launcher(spec, (manifest,), lane_env),
-                    **worker_kwargs,
-                )
-                lanes.append(
-                    _ReplicaLane(
-                        cuda_index, self._catalog_worker(make_lane, manifest, catalog, spec)
-                    )
-                )
-            return tuple(lanes)
-
-        try:
-            lanes = make_lanes()
-        except BaseException:
-            if rendezvous_directory is not None:
-                shutil.rmtree(rendezvous_directory, ignore_errors=True)
-            raise
-        if not spec.single_job_cuda_indices:
-            pool = _ReplicaWorkerPool(lanes)
-            self._track_security_worker(spec, pool)
-            return pool
-        pool = _SingleJobWorkerPool(
-            lanes,
-            cast("Path", rendezvous_path),
-            spec.single_job_mode,
-            self._reservations,
-            make_lanes,
-            rendezvous_directory,
+        make_worker = partial(
+            IsolatedWorker,
+            manifest.path,
+            registry,
+            extra_env=worker_env,
+            launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
+            **worker_kwargs,
         )
-        self._track_security_worker(spec, pool)
-        return pool
+        worker = self._catalog_worker(make_worker, manifest, catalog, spec)
+        self._track_security_worker(spec, worker)
+        return worker
 
     def _schema_reload_requested(self, pack: str, instance_token: str) -> None:
         record = self._records.get(pack)
         if record is None or self._on_schema_reload is None:
             return
-        worker = record.worker
-        if isinstance(worker, _ReplicaWorkerPool):
-            active = any(lane.worker.instance_token == instance_token for lane in worker.lanes)
-        else:
-            active = worker.instance_token == instance_token
-        if active:
+        if record.worker.instance_token == instance_token:
             self._on_schema_reload(pack)
 
     def validate_specs(self, entries: Sequence[PackSpec | Path | str]) -> None:
@@ -3465,9 +2755,6 @@ class ServingComposer:
         previous = self._security_workers.get(worker)
         owner = None if previous is None else previous[1]
         self._security_workers[worker] = (spec, owner if group is None else weakref.ref(group))
-        if isinstance(worker, _ReplicaWorkerPool):
-            for lane in worker.lanes:
-                self._security_workers[lane.worker] = (spec, weakref.ref(worker))
 
     async def enforce_security(self) -> bool:
         """Stop blocked sessions, including pinned ones; report a required host exit."""
@@ -4026,7 +3313,6 @@ class ServingComposer:
         inputs: Mapping[str, Value],
         run_id: str | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         *,
         topology: Topology | None = None,
         extension_hash: str | None = None,
@@ -4061,7 +3347,7 @@ class ServingComposer:
         for arm in arms:
             fallback_reason: str | None = None
             execution_worker = arm.execution_worker
-            if isinstance(execution_worker, (LazyWorker, _SingleJobWorkerPool)):
+            if isinstance(execution_worker, LazyWorker):
                 arm = replace(
                     arm,
                     attention_capabilities=execution_worker.attention_capabilities,
@@ -4082,6 +3368,14 @@ class ServingComposer:
                             arm.attention_capabilities, default_attention_config
                         )
                     fallback_reason = f"requested route unavailable ({exc})"
+                else:
+                    for route in token.routes:
+                        requested_role = resolve_role_policy(
+                            token.requested_policy, token.requested_role_policies, route.role
+                        )
+                        if requested_role not in ("auto", route.primary):
+                            fallback_reason = "requested route unavailable"
+                            break
             else:
                 token = arm.attention_route_token
                 if effective_attention_config != default_attention_config:
@@ -4280,7 +3574,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
                 topology=topology,
                 extension_hash=extension_hash,
                 preferred_worker=preferred_worker,
@@ -4292,36 +3585,23 @@ class ServingComposer:
                 generation_provider_nodes=generation_provider_nodes,
                 started=True,
             )
-        if isinstance(arm.execution_worker, (LazyWorker, _ReplicaWorkerPool)):
+        if isinstance(arm.execution_worker, LazyWorker):
             arm.execution_worker.validate_schema(node_type)
         if not live:
             raise RuntimeError(f"dispatch arm {arm.name!r} for {node_type!r} is not live")
-        resolved_single_job: SingleJobMultiGpuConfig | None = None
-        if isinstance(arm.execution_worker, _SingleJobWorkerPool):
-            resolved_single_job, _lanes = arm.execution_worker.resolve_config(single_job_multi_gpu)
-        single_job_cache_tag = (
-            ""
-            if resolved_single_job is None
-            else ":single-job:"
-            + resolved_single_job.mode
-            + ":"
-            + ",".join(str(index) for index in resolved_single_job.cuda_indices)
-        )
         if selected is not None:
             return replace(
                 selected,
-                cache_tag=selected.cache_tag + single_job_cache_tag,
                 worker=(arm.remote or "local"),
                 provider=selected_provider,
                 pack=arm.implementation_pack or arm.default_arm,
                 execution_arm=arm.execution_arm,
                 attention_diagnostic=attention_diagnostics.get(arm.name),
-                single_job_multi_gpu=resolved_single_job,
             )
         token = attention_routes[arm.name]
         return ExecutionSelection(
             target=arm.name,
-            cache_tag=arm.default_cache_tag + single_job_cache_tag,
+            cache_tag=arm.default_cache_tag,
             worker=(arm.remote or "local"),
             provider=selected_provider,
             pack=arm.implementation_pack or arm.default_arm,
@@ -4329,7 +3609,6 @@ class ServingComposer:
             attention_policy=("auto" if token is None else token.requested_policy),
             attention_route_token=token,
             attention_diagnostic=attention_diagnostics.get(arm.name),
-            single_job_multi_gpu=resolved_single_job,
         )
 
     def _publish_runtime(
@@ -4412,7 +3691,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             return await self._plan_execution(
                 node_type,
@@ -4420,7 +3698,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
                 topology=topology,
                 extension_hash=behavior_hash,
                 vision_provider_routes=vision_provider_routes,
@@ -4619,7 +3896,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             worker_name = self._hinted_worker(copied, node_id)
             if worker_name is None:
@@ -4633,7 +3909,6 @@ class ServingComposer:
                         inputs,
                         run_id,
                         attention_config,
-                        single_job_multi_gpu,
                     )
                 )
             hint_id = top_level_node_id(node_id)
@@ -4685,7 +3960,6 @@ class ServingComposer:
                     inputs,
                     run_id,
                     attention_config,
-                    single_job_multi_gpu,
                     topology=topology,
                     extension_hash=runtime.extension_behavior_hash,
                     preferred_worker=worker_name,
@@ -4867,18 +4141,6 @@ class ServingComposer:
                 else:
                     result["status"] = "complete"
                 results.append(result)
-                continue
-            if isinstance(worker, _ReplicaWorkerPool):
-                for lane in worker.lanes:
-                    lane_worker = lane.worker
-                    if isinstance(lane_worker, LazyWorker) and lane_worker.cold:
-                        continue
-                    lane_name = f"{name}@cuda:{lane.cuda_index}"
-                    token = lane_worker.instance_token
-                    if lane_worker.alive and token is not None:
-                        targets.append((lane_name, lane_worker, token))
-                    else:
-                        record_missing_worker(lane_name, lane_worker)
                 continue
             token = worker.instance_token
             if worker.alive and token is not None:
@@ -5383,13 +4645,6 @@ class ServingComposer:
         arms_by_type: dict[str, list[ArmRecord]] = {}
         records_by_owned_type: dict[str, _PackRecord] = {}
         body_records_by_pack: dict[str, list[tuple[tuple[str, ...], ArmRecord]]] = {}
-        replica_domains: dict[int, _ResidencyDomain] = {}
-
-        def worker_domain(worker: Any, label: str) -> _ResidencyDomain:
-            if not isinstance(worker, (IsolatedWorker, LazyWorker)):
-                return _ResidencyDomain(worker, label)
-            return replica_domains.setdefault(id(worker), _ResidencyDomain(worker, label))
-
         schemas = dict(self._core_schemas)
         for record in records.values():
             schemas.update(record.delta.schemas)
@@ -5447,32 +4702,9 @@ class ServingComposer:
                 return replace(arm, generation_provider=_BUILTIN_GENERATION_PROVIDER)
             return arm
 
-        def primary_worker(record: _PackRecord) -> tuple[Any, _ResidencyDomain]:
-            assert record.domain is not None
-            owner_worker = (
-                record.worker
-                if isinstance(record.worker, _SingleJobWorkerPool)
-                else record.worker.lanes[0].worker
-                if isinstance(record.worker, _ReplicaWorkerPool)
-                else record.worker
-            )
-            # A single-job pool is one owner session spanning all of its
-            # ranks: wrapping it in a fresh cuda-labeled domain here would
-            # put its pack-level and body arms in two live domains that
-            # share the pool's instance token.
-            owner_domain = (
-                worker_domain(
-                    owner_worker,
-                    f"{record.delta.pack}:cuda:{record.worker.lanes[0].cuda_index}",
-                )
-                if isinstance(record.worker, _ReplicaWorkerPool)
-                and not isinstance(record.worker, _SingleJobWorkerPool)
-                else record.domain
-            )
-            return owner_worker, owner_domain
-
         for record in records.values():
-            owner_worker, owner_domain = primary_worker(record)
+            assert record.domain is not None
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),
@@ -5521,55 +4753,35 @@ class ServingComposer:
                     ]
             body_records: list[tuple[tuple[str, ...], ArmRecord]] = []
             for local_arm, node_types in record.body_arms:
-                if isinstance(record.worker, _SingleJobWorkerPool):
-                    lanes = (_ReplicaLane(-1, cast("Any", record.worker)),)
-                elif isinstance(record.worker, _ReplicaWorkerPool):
-                    lanes = record.worker.lanes
-                else:
-                    lanes = (_ReplicaLane(-1, record.worker),)
-                for lane in lanes:
-                    lane_worker = lane.worker
-                    name = f"{record.delta.pack}@{local_arm}"
-                    if lane.cuda_index >= 0:
-                        name += f":cuda:{lane.cuda_index}"
-                    elif isinstance(record.worker, _SingleJobWorkerPool):
-                        name += f":single-job:{len(record.worker.lanes)}:{record.worker.mode}"
-                    selected = ArmRecord(
-                        name=name,
-                        worker=ArmWorker(lane_worker, local_arm, name),
-                        domain=(
-                            worker_domain(lane_worker, name)
-                            if lane.cuda_index >= 0
-                            else owner_domain
-                        ),
-                        instance_token=lambda worker=lane_worker: worker.instance_token,
-                        default_cache_tag=record.default_cache_tag,
-                        default_arm=(
-                            name if lane.cuda_index >= 0 else record.manifest.execution_id
-                        ),
-                        owner_worker=record.worker,
-                        execution_arm="native" if local_arm == "native" else "comfyui",
-                        attention_route_token=cast(
-                            "AttentionRouteToken | None", lane_worker.attention_route_token
-                        ),
-                        attention_capabilities=cast(
-                            "AttentionCapabilityEvidence | None", lane_worker.attention_capabilities
-                        ),
-                    )
-                    body_records.append((node_types, selected))
-                    for node_type in node_types:
-                        if node_type in record.delta.schemas:
-                            arms_by_type[node_type].append(
-                                annotate_local(selected, record, node_type)
-                            )
-                        elif node_type not in record.executes:
-                            raise RuntimeError(
-                                f"same-session arm {local_arm!r} lost node type {node_type!r}"
-                            )
+                name = f"{record.delta.pack}@{local_arm}"
+                selected = ArmRecord(
+                    name=name,
+                    worker=ArmWorker(owner_worker, local_arm, name),
+                    domain=owner_domain,
+                    instance_token=lambda worker=owner_worker: worker.instance_token,
+                    default_cache_tag=record.default_cache_tag,
+                    default_arm=record.manifest.execution_id,
+                    owner_worker=record.worker,
+                    execution_arm="native" if local_arm == "native" else "comfyui",
+                    attention_route_token=cast(
+                        "AttentionRouteToken | None", owner_worker.attention_route_token
+                    ),
+                    attention_capabilities=cast(
+                        "AttentionCapabilityEvidence | None", owner_worker.attention_capabilities
+                    ),
+                )
+                body_records.append((node_types, selected))
+                for node_type in node_types:
+                    if node_type in record.delta.schemas:
+                        arms_by_type[node_type].append(annotate_local(selected, record, node_type))
+                    elif node_type not in record.executes:
+                        raise RuntimeError(
+                            f"same-session arm {local_arm!r} lost node type {node_type!r}"
+                        )
             body_records_by_pack[record.manifest.execution_id] = body_records
         for record in records.values():
             assert record.domain is not None
-            owner_worker, owner_domain = primary_worker(record)
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),

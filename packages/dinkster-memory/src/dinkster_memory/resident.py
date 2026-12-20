@@ -58,14 +58,28 @@ def _declared_cost(meta: Mapping[str, object]) -> dict[str, int]:
 
 
 class _PoolEntry:
-    __slots__ = ("declared", "display_name", "last_used", "loaded", "patcher")
+    __slots__ = ("declared", "display_name", "last_used", "loaded", "patcher", "pooled", "park")
 
     def __init__(self, cost: dict[str, int]) -> None:
         self.declared = cost
         self.patcher: Any = None
         self.display_name: str | None = None
+        self.pooled: Mapping[str, int] = {}
+        self.park: Callable[[str], int] | None = None
         self.last_used = 0
         self.loaded = True
+
+    def can_offload(self, device: str) -> bool:
+        patcher = self.patcher
+        if patcher is None or device != f"vram:{patcher.load_device}":
+            return False
+        # A clone can have different patches on the same backing module.
+        current = getattr(patcher.model, "current_weight_patches_uuid", None)
+        return (
+            callable(getattr(patcher, "partially_unload", None))
+            and getattr(patcher, "offload_device", None) not in (None, patcher.load_device)
+            and (current is None or current == getattr(patcher, "patches_uuid", None))
+        )
 
     @property
     def cost(self) -> dict[str, int]:
@@ -352,12 +366,26 @@ class ResidentPool(ResidencyTable):
         self._pin_registries = retained
         return tuple(live)
 
-    def label(self, obj: object, display_name: str) -> str:
-        """Name a resident for humans (the loader knows the asset's name);
-        admits the object if it is not yet resident. Returns its rid."""
+    def label(
+        self,
+        obj: object,
+        display_name: str,
+        *,
+        pooled: Mapping[str, int] | None = None,
+        park: Callable[[str], int] | None = None,
+    ) -> str:
+        """Attribute bytes charged by a separate pool without billing them twice.
+
+        The physical pool handles general pressure. Only an explicit item request
+        can park the named model, subject to the same pins and use clock.
+        """
         with self._coordination_lock:
             rid = self.resource_rid_for(obj)
-            self._entries[rid].display_name = display_name
+            entry = self._entries[rid]
+            entry.display_name = display_name
+            if pooled is not None:
+                entry.pooled = pooled
+                entry.park = park
             return rid
 
     def _read_cost(self, obj: object) -> dict[str, int]:
@@ -447,8 +475,6 @@ class ResidentPool(ResidencyTable):
         used since it was proposed."""
         with self._coordination_lock:
             advisory = pressure.device.startswith("vram:")
-            if advisory and self._unload is None:
-                return []
             if pressure.items is not None:
                 rids = [rid for rid in pressure.items if rid in self._entries]
             else:
@@ -469,6 +495,16 @@ class ResidentPool(ResidencyTable):
                     continue
                 entry = self._entries[rid]
                 nbytes = entry.cost.get(pressure.device, 0)
+                if advisory and entry.park is not None:
+                    nbytes = entry.pooled.get(pressure.device, 0)
+                    if pressure.items is None or not nbytes:
+                        continue
+                elif (
+                    advisory
+                    and self._unload is None
+                    and (not entry.loaded or not nbytes or not entry.can_offload(pressure.device))
+                ):
+                    continue
                 candidates.append(
                     ReleaseCandidate(
                         item_id=rid,
@@ -541,12 +577,10 @@ class ResidentPool(ResidencyTable):
             return outcome
 
     def _unload_entry(self, rid: str, device: str, *, failures: list[str] | None = None) -> int:
-        """Evict one resident's device state; freed bytes are the declared
-        cost - the same number footprint() reported, so the governor's
-        ledger stays consistent. Already-unloaded entries free nothing."""
+        """Count only the device weight drop when a patcher can offload partially."""
         with self._coordination_lock:
             entry = self._entries.get(rid)
-            if entry is None or not entry.loaded or self._unload is None:
+            if entry is None or not entry.loaded:
                 return 0
             try:
                 obj = ResidencyTable.get(self, rid)  # not a use: no last_used touch
@@ -554,6 +588,16 @@ class ResidentPool(ResidencyTable):
                 return 0
             freed = entry.cost.get(device, 0)
             try:
+                if device.startswith("vram:") and entry.park is not None:
+                    return entry.park(device) if entry.pooled.get(device, 0) else 0
+                if self._unload is None:
+                    if not freed or not entry.can_offload(device):
+                        return 0
+                    patcher = entry.patcher
+                    reported = patcher.partially_unload(patcher.offload_device, freed)
+                    remaining = max(0, int(patcher.loaded_size()))
+                    entry.loaded = remaining > 0
+                    return max(0, min(int(reported), freed - remaining))
                 self._unload(obj)
             except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
                 if failures is not None:
@@ -638,6 +682,7 @@ class ResidentPool(ResidencyTable):
             for rid, entry in sorted(self._entries.items(), key=lambda kv: -kv[1].last_used):
                 if entry.loaded:
                     nbytes = dict(entry.cost)
+                    nbytes.update(entry.pooled)
                 else:
                     # Unloaded: the GPU lanes are free; only the host-side
                     # lanes ("ram", the offload copy) are still held.

@@ -14,11 +14,6 @@ from pathlib import Path
 from dinkster_memory import InvocationView, ReservationRequest
 from dinkster_protocol import (
     ExportSnapshot,
-    PrepareReplica,
-    ReleaseWorkGroup,
-    ReplicaReady,
-    WorkGroupMessage,
-    WorkGroupReleased,
 )
 from dinkster_schema import (
     Input,
@@ -445,28 +440,6 @@ def plan_reservations(invocation: InvocationView) -> tuple[ReservationRequest, .
     if invocation.node_type == "iso.boom":
         return (ReservationRequest(residency="ram", nbytes=10),)
     return ()
-
-
-def workgroup_handler_factory():
-    async def handle(message: WorkGroupMessage) -> tuple[WorkGroupMessage, ...]:
-        fields = {
-            "worker": message.worker,
-            "replica": message.replica,
-            "group": message.group,
-            "attempt": message.attempt,
-            "device": message.device,
-        }
-        if type(message) is PrepareReplica:
-            return (ReplicaReady(**fields),)
-        if type(message) is ReleaseWorkGroup:
-            return (WorkGroupReleased(**fields),)
-        raise AssertionError(type(message))
-
-    return handle
-
-
-def invalid_workgroup_handler_factory() -> object:
-    return object()
 
 
 NODES = [

@@ -133,7 +133,7 @@ def test_attention_route_partitions_cache_entries_on_the_same_arm() -> None:
         )
 
         async def plan(
-            node_id, node_type, schema, inputs, run_id, attention_config, single_job_multi_gpu
+            node_id, node_type, schema, inputs, run_id, attention_config
         ) -> ExecutionSelection:
             config = attention_config or AttentionPolicyConfig()
             token = derive_attention_route_token(evidence, config)

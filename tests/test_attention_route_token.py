@@ -18,9 +18,6 @@ from dinkster_protocol import (
     derive_attention_route_token,
 )
 from dinkster_workers import ExecutionContext
-from dinkster_workers.execution import use_execution_context
-
-from tests.async_scenarios import run_scenario
 
 
 def capability_evidence(
@@ -228,52 +225,3 @@ def test_sage_evidence_routes_and_provider_filtering() -> None:
         if role not in ("flux", "vae")
     )
     assert dict(overridden.provider_versions) == {"sageattention": "2.2.0", "torch": "2.13.0"}
-
-
-@pytest.mark.parametrize("nested", (False, True))
-def test_in_process_sampling_preserves_invocation_distributed_configuration(nested: bool) -> None:
-    from collections.abc import Mapping
-    from contextlib import nullcontext
-
-    from dinkster_protocol import Invocation, SingleJobMultiGpuExecution
-    from dinkster_schema import Node, NodeSchema, Output, TypeExpr
-    from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
-    from dinkster_workers import InProcessWorker, current_execution_context
-
-    class Probe(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(
-                node_type="test.distributed-context",
-                body=(Output("value", TypeExpr.concrete(CORE_STRING)),),
-            )
-
-        @classmethod
-        def execute(cls) -> Mapping[str, object]:
-            context = current_execution_context()
-            assert context is not None
-            return cls.outputs(value=str(context.single_job_multi_gpu_execution))
-
-    async def scenario() -> None:
-        registry = TypeRegistry()
-        register_core_types(registry)
-        schema = Probe.schema()
-        worker = InProcessWorker({schema.node_type: Probe}, registry)
-        config = SingleJobMultiGpuExecution(1, 2, "sequence")
-        outer = use_execution_context(ExecutionContext(None, None)) if nested else nullcontext()
-        with outer:
-            result = await worker.invoke(
-                Invocation(
-                    invocation_id="sampling",
-                    node_id="probe",
-                    node_type=schema.node_type,
-                    inputs={},
-                    effective_schema=schema,
-                    single_job_multi_gpu_execution=config,
-                )
-            )
-        assert result.error is None
-        assert result.outputs is not None
-        assert result.outputs["value"].resolve() == str(config)
-
-    run_scenario(scenario())

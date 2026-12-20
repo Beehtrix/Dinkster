@@ -237,10 +237,9 @@ def probe(manifest_path: str, *, part: str | None = None) -> dict[str, Any]:
         problem.message for problem in validate_replacement_references(pack_schemas)
     ]
 
-    from dinkster_values import TypeRegistry, register_core_types
+    from .host import worker_registry
 
-    registry = TypeRegistry()
-    register_core_types(registry)
+    registry = worker_registry(manifest)
     core_ids = set(registry.type_ids())
     if types_fn is not None and not callable(types_fn):
         report["types_error"] = (

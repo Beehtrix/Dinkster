@@ -21,28 +21,12 @@ from dinkster_engine import Engine, EngineEvent, ExecutionError, GraphValidation
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_nodes_dev import PACK_NODES, register_dev_types
 from dinkster_protocol import (
-    WORKGROUP_CAPABILITY,
     AttentionCapabilityEvidence,
     AttentionPolicyConfig,
     AttentionRouteToken,
-    DeviceResourceId,
     ExportSnapshot,
     Invocation,
     LazyStatusInvocation,
-    PrepareReplica,
-    ReleaseWorkGroup,
-    ReplicaBinding,
-    ReplicaId,
-    ReplicaReady,
-    ReplicaRecipeId,
-    SemanticSlot,
-    WorkerInstanceId,
-    WorkGroupAttempt,
-    WorkGroupDefinition,
-    WorkGroupId,
-    WorkGroupReleased,
-    WorkUnitDefinition,
-    WorkUnitId,
     derive_attention_route_token,
 )
 from dinkster_schema import (
@@ -127,13 +111,6 @@ def write_iso_manifest(
         'type-namespaces = ["iso"]\n\n[pack.entry]\n'
         f'nodes = "{module_name}:NODES"\ntypes = "{module_name}:register_types"\n'
     )
-    return manifest
-
-
-def write_workgroup_manifest(tmp_path: Path, *, factory: str = "workgroup_handler_factory") -> Path:
-    manifest = write_iso_manifest(tmp_path)
-    with manifest.open("a") as handle:
-        handle.write(f'workgroup_handler = "isopack_nodes:{factory}"\n')
     return manifest
 
 
@@ -318,112 +295,6 @@ def test_worker_and_doctor_reject_implicit_distribution_source_root(tmp_path: Pa
         with pytest.raises(RuntimeError, match="failed to start: exited with code 1"):
             await worker.start()
         await worker.close()
-
-    run_scenario(scenario())
-
-
-def test_launched_child_resolves_workgroup_handler_without_parent_import(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        sys.modules.pop("isopack_nodes", None)
-        worker = IsolatedWorker(
-            write_workgroup_manifest(tmp_path),
-            core_registry(),
-            extra_env={"PYTHONPATH": str(TESTS_DIR)},
-        )
-        await worker.start()
-        try:
-            assert "isopack_nodes" not in sys.modules
-            assert worker.instance_token is not None
-            replica = ReplicaId("replica-a")
-            fields = {
-                "worker": WorkerInstanceId(worker.instance_token),
-                "replica": replica,
-                "group": WorkGroupId("group-a"),
-                "attempt": WorkGroupAttempt(1),
-                "device": DeviceResourceId("device-a"),
-            }
-            definition = WorkGroupDefinition(
-                fields["group"],
-                fields["attempt"],
-                (
-                    ReplicaBinding(
-                        replica,
-                        fields["worker"],
-                        fields["device"],
-                        ReplicaRecipeId("sha256:" + "a" * 64),
-                    ),
-                ),
-                (WorkUnitDefinition(WorkUnitId("unit-a"), replica, SemanticSlot.SINGLE),),
-            )
-            endpoint = worker.bind_workgroup_endpoint(definition, replica)
-            await endpoint.send(
-                PrepareReplica(**fields, recipe=ReplicaRecipeId("sha256:" + "a" * 64))
-            )
-            assert type(await endpoint.receive()) is ReplicaReady
-            await endpoint.send(ReleaseWorkGroup(**fields))
-            assert type(await endpoint.receive()) is WorkGroupReleased
-        finally:
-            await worker.close()
-        assert "isopack_nodes" not in sys.modules
-
-    run_scenario(scenario())
-
-
-def test_group_launched_child_keeps_handler_present_and_absent_members_distinct(
-    tmp_path: Path,
-) -> None:
-    async def scenario() -> None:
-        active_dir = tmp_path / "active"
-        plain_dir = tmp_path / "plain"
-        active_dir.mkdir()
-        plain_dir.mkdir()
-        active_manifest = write_workgroup_manifest(active_dir)
-        plain_manifest = write_iso_manifest(plain_dir, name="plainpack")
-        group = GroupIsolatedWorker(
-            "workgroup-test",
-            (active_manifest, plain_manifest),
-            core_registry(),
-            extra_env={"PYTHONPATH": str(TESTS_DIR)},
-        )
-        await group.start()
-        try:
-            active = group.members["isopack"]
-            plain = group.members["plainpack"]
-            assert active.workgroup_capabilities == frozenset({WORKGROUP_CAPABILITY})
-            assert plain.workgroup_capabilities == frozenset()
-            assert active.instance_token is not None
-            replica = ReplicaId("replica-a")
-            worker_id = WorkerInstanceId(active.instance_token)
-            group_id = WorkGroupId("group-a")
-            attempt = WorkGroupAttempt(1)
-            device = DeviceResourceId("device-a")
-            definition = WorkGroupDefinition(
-                group_id,
-                attempt,
-                (
-                    ReplicaBinding(
-                        replica,
-                        worker_id,
-                        device,
-                        ReplicaRecipeId("sha256:" + "a" * 64),
-                    ),
-                ),
-                (WorkUnitDefinition(WorkUnitId("unit-a"), replica, SemanticSlot.SINGLE),),
-            )
-            endpoint = active.bind_workgroup_endpoint(definition, replica)
-            await endpoint.send(
-                PrepareReplica(
-                    worker_id,
-                    replica,
-                    group_id,
-                    attempt,
-                    device,
-                    ReplicaRecipeId("sha256:" + "a" * 64),
-                )
-            )
-            assert type(await endpoint.receive()) is ReplicaReady
-        finally:
-            await group.close()
 
     run_scenario(scenario())
 

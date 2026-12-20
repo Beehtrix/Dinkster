@@ -126,16 +126,6 @@ class LazyWorker:
     def instance_token(self) -> str | None:
         return None if self._worker is None else self._worker.instance_token
 
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return frozenset() if self._worker is None else self._worker.workgroup_capabilities
-
-    def bind_workgroup_endpoint(self, *args: Any, **kwargs: Any) -> Any:
-        return self._worker.bind_workgroup_endpoint(*args, **kwargs)
-
-    def unbind_workgroup_endpoint(self, *args: Any, **kwargs: Any) -> None:
-        self._worker.unbind_workgroup_endpoint(*args, **kwargs)
-
     async def prepare(self, node_types: Sequence[str]) -> None:
         missing = set(node_types) - self.catalog.schemas.keys()
         if missing:

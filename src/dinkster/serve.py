@@ -40,7 +40,6 @@ import os
 import platform
 import re
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -78,7 +77,6 @@ from dinkster_inference_wire import (
     OpenAICompatibility,
     OpenAIGenerationProvider,
 )
-from dinkster_inference_wire.devices import nvidia_compute_dtypes
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_memory import (
     BudgetsError,
@@ -148,7 +146,6 @@ from dinkster_workers import (
     PackManifest,
     RemoteWorker,
     SandboxPolicy,
-    SingleJobMultiGpuConfig,
     ensure_pack_venv,
     load_manifest,
     normalize_egress_origin,
@@ -205,7 +202,6 @@ from .template_model_sources import TemplateModelSources
 from .watch import PackWatcher
 from .workflow_requirements_api import add_workflow_requirement_routes
 
-_PERMISSIVE_COMPUTE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _SERVING_PYTHON_ENV = "DINKSTER_SERVING_PYTHON"
 _PACK_VENV_LOCK_TIMEOUT = 600.0
 
@@ -413,11 +409,15 @@ def _prepare_stale_catalogs(
     runtime_offline: bool = False,
 ) -> None:
     stale_by_spec: list[tuple[PackSpec, tuple[Path, ...]]] = []
+    seen: set[Path] = set()
     for entry in specs:
         if not isinstance(entry, PackSpec) or not entry.require_catalog:
             continue
         stale_paths: list[Path] = []
         for path in (resolve_manifest_path(entry.manifest), *entry.group_manifests):
+            if path in seen:
+                continue
+            seen.add(path)
             manifest = load_manifest(path)
             if read_catalog(manifest) is not None:
                 continue
@@ -462,103 +462,6 @@ def _prepare_stale_catalogs(
             )
     elapsed = time.perf_counter() - started
     print(f"Prepared {total} pack catalogs in {elapsed:.1f}s", flush=True)
-
-
-def detect_native_compute_dtypes(executing_cuda_indices: Sequence[int] = ()) -> frozenset[str]:
-    """Compute dtypes supported by every NVIDIA device that executes native jobs.
-
-    Each device's capability comes from driver-reported facts through the
-    pinned-reference gates (should_use_fp16 / should_use_bf16 @ b78cec87);
-    the answer is the intersection across the executing devices, because
-    replica lanes are interchangeable - a selected dtype must run on
-    whichever lane takes the job. ``executing_cuda_indices`` index into the
-    CUDA_VISIBLE_DEVICES pool exactly as replica lane launch does; empty
-    means the default single worker on the pool's first device. Without an
-    explicit CUDA_VISIBLE_DEVICES list the CUDA runtime's device order is
-    unknowable here (CUDA_DEVICE_ORDER defaults to fastest-first while
-    nvidia-smi reports PCI bus order), so a multi-GPU host answers with the
-    intersection across all devices. Probe failure or an unclassifiable
-    device selector keeps the permissive answer: absence of nvidia-smi does
-    not identify the accelerator, and refusing dtypes on a guess would
-    wrongly slow non-NVIDIA hosts.
-    """
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,uuid,compute_cap,name",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        windows = any(platform.win32_ver())
-        indexed: list[tuple[str, str, frozenset[str]]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            index, uuid, capability, name = (part.strip() for part in line.split(",", 3))
-            major = int(capability.split(".", 1)[0])
-            indexed.append((index, uuid, nvidia_compute_dtypes(major, name, windows=windows)))
-        if not indexed:
-            return _PERMISSIVE_COMPUTE_DTYPES
-    except (FileNotFoundError, IndexError, OSError, subprocess.SubprocessError, ValueError):
-        return _PERMISSIVE_COMPUTE_DTYPES
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if visible is None:
-        if len(indexed) > 1:
-            return frozenset.intersection(*(capabilities for _, _, capabilities in indexed))
-        pool = [index for index, _, _ in indexed]
-    else:
-        pool = [part.strip() for part in visible.split(",")]
-    by_selector: dict[str, frozenset[str]] = {}
-    for index, uuid, capabilities in indexed:
-        by_selector[index] = capabilities
-        by_selector[uuid] = capabilities
-    executing: list[frozenset[str]] = []
-    for position in executing_cuda_indices or (0,):
-        if position < 0 or position >= len(pool):
-            return _PERMISSIVE_COMPUTE_DTYPES
-        capabilities = by_selector.get(pool[position])
-        if capabilities is None:
-            return _PERMISSIVE_COMPUTE_DTYPES
-        executing.append(capabilities)
-    return frozenset.intersection(*executing)
-
-
-def detect_native_runtime_versions(interpreter: str) -> Mapping[str, str]:
-    """Read behavior-bearing package versions from the native worker interpreter."""
-
-    script = """
-import json
-from importlib.metadata import PackageNotFoundError, version
-result = {}
-for name in ("torch", "comfy-kitchen"):
-    try:
-        result[name] = version(name)
-    except PackageNotFoundError:
-        pass
-print(json.dumps(result, sort_keys=True))
-"""
-    try:
-        completed = subprocess.run(
-            [interpreter, "-I", "-c", script],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        raw = json.loads(completed.stdout)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        raise RuntimeError("could not inspect native runtime package versions") from error
-    if not isinstance(raw, dict) or any(
-        not isinstance(name, str) or not isinstance(value, str) or not value
-        for name, value in raw.items()
-    ):
-        raise RuntimeError("native runtime package versions are malformed")
-    return raw
 
 
 _OPENAI_API_KEY_ENV = "DINKSTER_OPENAI_API_KEY"
@@ -781,24 +684,6 @@ def merge_remote_budgets(budgets: dict[str, int], remotes: Sequence[RemoteSpec])
             budgets[f"{device}@{spec.name}"] = nbytes
 
 
-def parse_cuda_devices(value: str) -> tuple[int, ...]:
-    """Parse an explicit ordered CUDA device set for native jobs."""
-    parts = value.split(",")
-    try:
-        indices = tuple(int(part) for part in parts)
-    except ValueError:
-        indices = ()
-    if (
-        len(indices) < 2
-        or any(str(index) != part or index < 0 for index, part in zip(indices, parts, strict=True))
-        or len(set(indices)) != len(indices)
-    ):
-        raise argparse.ArgumentTypeError(
-            "CUDA devices must be at least two unique comma-separated non-negative indices"
-        )
-    return indices
-
-
 def parse_positive_float(value: str) -> float:
     """Parse one finite positive float for an argparse option."""
     try:
@@ -999,10 +884,18 @@ def main(argv: list[str] | None = None) -> None:
         metavar="HOST",
         help="accept this HTTP Host in addition to the bind address and loopback IPs (repeatable)",
     )
-    parser.add_argument(
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument(
         "--no-default-packs",
         action="store_true",
         help="serve only the managed install root and explicitly configured packs",
+    )
+    suite.add_argument(
+        "--trusted-installed-pack",
+        action="append",
+        metavar="NAME",
+        help="trust a locally installed first-party wheel instead of the default suite "
+        "(repeat for each pack)",
     )
     parser.add_argument(
         "--pack",
@@ -1155,26 +1048,10 @@ def main(argv: list[str] | None = None) -> None:
         "--comfy-arg=--flag when ARG begins with '--'; a bare flag clears "
         "persisted arguments",
     )
-    gpu_group = parser.add_mutually_exclusive_group()
-    gpu_group.add_argument(
-        "--multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="run native model jobs across an ordered set of at least two CUDA devices",
-    )
-    gpu_group.add_argument(
-        "--single-job-multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="fixed ordered logical CUDA ranks for single-job execution",
-    )
     parser.add_argument(
-        "--single-job-multi-gpu-mode",
-        choices=("auto", "guidance", "sequence"),
-        default="auto",
-        help="single-job rank recipe selection (default: auto)",
+        "--device-hints",
+        choices=("on", "off"),
+        help="honor or ignore workflow device preferences and CFG split hints (default: on)",
     )
     parser.add_argument(
         "--aimdo",
@@ -1724,11 +1601,13 @@ def _serve(
     if args.generation is not None:
         if not args.generation.is_absolute():
             parser.error("--generation requires an absolute path")
-        if args.install_root or args.pack or args.watch_packs:
+        if args.install_root or args.pack or args.watch_packs or args.trusted_installed_pack:
             parser.error("--generation cannot be combined with other pack sources or --watch-packs")
         args.no_default_packs = True
     if args.selected_packs and args.generation is None:
         parser.error("--selected-packs requires --generation")
+    if args.trusted_installed_pack and args.execution_python not in ("", sys.executable):
+        parser.error("--trusted-installed-pack requires the serving interpreter for execution")
     if args.no_upload_size_limit and args.generation is not None:
         parser.error("managed upload limits are configured with dinkster-env uploads")
     pack_selection: Mapping[str, object] | None = None
@@ -2068,11 +1947,6 @@ def _serve(
             parser.error(f"--comfy-arg: {exc}")
         comfy_args_source = "cli"
     effective_comfy_args = comfy_args + comfy_dtype_args(dtype_policy)
-    single_job_multi_gpu = (
-        SingleJobMultiGpuConfig(args.single_job_multi_gpu_devices, args.single_job_multi_gpu_mode)
-        if args.single_job_multi_gpu_devices
-        else None
-    )
 
     persisted_jobs = persisted_settings.get("jobs", {"maxRunningJobs": 1})
     max_running_jobs = int(dict(persisted_jobs)["maxRunningJobs"])  # type: ignore[arg-type]
@@ -2081,9 +1955,6 @@ def _serve(
         if args.max_running_jobs < 1:
             parser.error("--max-running-jobs must be >= 1")
         max_running_jobs = args.max_running_jobs
-        jobs_source = "cli"
-    elif args.multi_gpu_devices:
-        max_running_jobs = max(max_running_jobs, len(args.multi_gpu_devices))
         jobs_source = "cli"
 
     persisted_logging = persisted_settings.get("logging", {"level": "info", "overrides": {}})
@@ -2105,6 +1976,8 @@ def _serve(
     # Worker subprocesses inherit the environment; exporting the resolved
     # config here is how --log-level/--log reach pack processes.
     os.environ[LOG_LEVEL_ENV] = log_level
+    if args.device_hints is not None:
+        os.environ["DINKSTER_DEVICE_HINTS"] = args.device_hints
     if effective_overrides:
         os.environ[LOG_OVERRIDES_ENV] = ",".join(
             f"{name}={level}" for name, level in effective_overrides.items()
@@ -2351,12 +2224,27 @@ def _serve(
         assert session is not None
         await run_owned_thread(lambda: session.finish_run(job_ref))
 
+    def with_inference_settings(spec: PackSpec) -> PackSpec:
+        return replace(
+            spec,
+            aimdo=aimdo,
+            vram_budgets=cuda_vram_budgets(memory_budgets),
+            reserve_vram=reserve_vram,
+            comfy_args=effective_comfy_args,
+            runtime_settings=True,
+        )
+
     default_pack_failures: dict[str, Exception] = {}
     specs: list[PackSpec | str] = []
     live_pack_names: set[str] = set()
-    for pack_id in () if args.no_default_packs else default_pack_ids():
+    suite_ids = args.trusted_installed_pack or (() if args.no_default_packs else default_pack_ids())
+    for pack_id in dict.fromkeys(suite_ids):
         try:
             spec = replace(default_pack_spec(pack_id), require_catalog=True)
+            if args.trusted_installed_pack and (
+                not spec.packs or not spec.packs[pack_id].source.startswith(f"python:{pack_id}==")
+            ):
+                parser.error(f"expected an installed wheel named {pack_id!r}")
             if pack_id == "dinkster-nodes-remote":
                 spec = _with_remote_config(
                     spec,
@@ -2369,24 +2257,13 @@ def _serve(
                     fake_outcome=remote_fake_outcome,
                 )
             else:
-                spec = replace(
-                    spec,
-                    python=args.execution_python or sys.executable,
-                    aimdo=aimdo,
-                    vram_budgets=cuda_vram_budgets(memory_budgets),
-                    reserve_vram=reserve_vram,
-                    comfy_args=effective_comfy_args,
-                    runtime_settings=True,
-                    replica_cuda_indices=args.multi_gpu_devices,
-                    single_job_cuda_indices=(
-                        () if single_job_multi_gpu is None else single_job_multi_gpu.cuda_indices
-                    ),
-                    single_job_mode=(
-                        "auto" if single_job_multi_gpu is None else single_job_multi_gpu.mode
-                    ),
+                spec = with_inference_settings(
+                    replace(spec, python=args.execution_python or sys.executable)
                 )
             specs.append(spec)
         except Exception as exc:
+            if args.trusted_installed_pack:
+                parser.error(f"cannot load requested pack {pack_id!r}: {exc}")
             # Distribution corruption is a pack failure, not a host-kernel
             # failure. Resolve defaults independently so one broken pack
             # cannot hide another pack's nodes.
@@ -2421,6 +2298,8 @@ def _serve(
                         partner_mode=remote_partner_mode,
                         fake_outcome=remote_fake_outcome,
                     )
+                elif spec.worker_group is not None:
+                    spec = with_inference_settings(spec)
                 specs.append(spec)
         except (
             OSError,
@@ -2602,6 +2481,7 @@ def _serve(
                 if mount.mode == "readwrite":
                     sandbox_writable_mounts.append(str(mount.path))
             sandbox_policy = SandboxPolicy(
+                env_passthrough=("DINKSTER_DEVICE_HINTS",),
                 ro_binds=tuple(dict.fromkeys(sandbox_ro_binds)),
                 protected_roots=tuple(dict.fromkeys(protected_roots)),
                 protected_ro_exceptions=tuple(dict.fromkeys(protected_ro_exceptions)),
@@ -2669,12 +2549,7 @@ def _serve(
             if pack_selection is not None
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
-        if (
-            args.generation is None
-            and not args.sandbox_packs
-            and not args.multi_gpu_devices
-            and single_job_multi_gpu is None
-        ):
+        if args.generation is None and not args.sandbox_packs:
             group_candidates: list[int] = []
             for idx in range(resolved_default_pack_count):
                 candidate = specs[idx]
@@ -2684,8 +2559,6 @@ def _serve(
                     or not candidate.trust_reserved
                     or candidate.part is not None
                     or _is_standard_vision_pack(candidate)
-                    or candidate.replica_cuda_indices
-                    or candidate.single_job_cuda_indices
                 ):
                     continue
                 manifest = load_manifest(resolve_manifest_path(candidate.manifest))
@@ -2730,9 +2603,16 @@ def _serve(
                     )
         composer.validate_specs(specs)
         composer.plan_pack_entries(specs)
-        if args.prepare_stale_catalogs or (
-            args.generation is None
-            and Path(__file__).with_name("official_packs").joinpath("official-packs.lock").is_file()
+        if (
+            args.prepare_stale_catalogs
+            or args.trusted_installed_pack
+            or (
+                args.generation is None
+                and Path(__file__)
+                .with_name("official_packs")
+                .joinpath("official-packs.lock")
+                .is_file()
+            )
         ):
             _prepare_stale_catalogs(
                 specs if args.prepare_stale_catalogs else specs[:resolved_default_pack_count],

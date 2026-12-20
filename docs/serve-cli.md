@@ -144,6 +144,19 @@ Default: off. Serve only the managed install root and explicitly configured pack
 instead of adding the installed default suite. This also permits an empty
 diagnostic installation and isolates installed-pack-count boot measurements.
 
+### --trusted-installed-pack
+
+Repeat `--trusted-installed-pack NAME` for each first-party wheel to use in
+place of the default suite. Include dependencies that provide nodes. Serve
+prepares missing catalogs and groups compatible packs in one worker so
+resident models can pass between nodes. Use `--strict-packs` to stop on a
+composition failure.
+
+Use only in a dedicated environment with wheels you trust. This grants
+first-party namespaces and does not verify registry signatures. The installed
+distribution and pack must have the same name. Run the server and worker with
+the same interpreter. Managed generations cannot use this option.
+
 ### --pack
 
 Syntax: `--pack PATH` (repeatable).
@@ -216,9 +229,8 @@ collision-safe `comfy-model-<category>-<index>` ids and semantic
 Without this option, the provider uses native implementations.
 The executable catalog is served at `/api/nodes`; compiled native graphs
 are submitted through `/api/jobs`. ComfyUI workflows are imported by the
-frontend, not translated by a separate HTTP submission endpoint. The single-job
-multi-GPU options also work without a ComfyUI install. Legacy quarantine
-still requires this option.
+frontend, not translated by a separate HTTP submission endpoint. Legacy
+quarantine still requires this option.
 
 ### --execution-python
 
@@ -449,45 +461,19 @@ returned by the gateway still require explicit grants.
 
 ## Memory and aimdo
 
-### --multi-gpu-devices
+### --device-hints
 
-Syntax: `--multi-gpu-devices INDEX,INDEX[,INDEX...]`.
+Start with `--device-hints off` to ignore workflow device selectors, CFG split
+hints and the native MiniMax loader's device count without editing the graph.
+`--device-hints on` honors supported preferences. The flag overrides
+`DINKSTER_DEVICE_HINTS` (default `on`). Restart the server to change it.
+This does not select a backend or expose hidden GPUs.
 
-Default: disabled.
-
-Runs concurrent native model jobs across one isolated compat worker per
-listed CUDA device. The ordered indices are relative to the server's visible
-CUDA devices, so `CUDA_VISIBLE_DEVICES` can exclude reserved physical GPUs.
-At least two unique non-negative indices are required; three or more devices
-are supported. Unless `--max-running-jobs` is explicit, the queue concurrency
-is raised to at least the replica count. Each job remains on one replica for
-its full execution. This improves aggregate throughput for concurrent jobs;
-one job still runs at single-GPU speed. It does not split CFG/conditioning,
-pool VRAM, or shard one model across GPUs.
-
-### --single-job-multi-gpu-devices / --single-job-multi-gpu-mode
-
-`--single-job-multi-gpu-devices INDEX,INDEX[,INDEX...]` starts two or more
-ordered logical CUDA ranks as the server's allowed single-job pool. Indices are
-relative to `CUDA_VISIBLE_DEVICES`; Dinkster does not discover or add devices.
-It is mutually exclusive with `--multi-gpu-devices`.
-
-The startup mode is `auto`, `guidance`, or `sequence` (default
-`auto`). Guidance splits model-evaluated conditioning lanes, sequence selects
-H3 Ulysses. Auto and guidance
-require exactly two participating ranks. Explicit sequence supports two or four
-ranks.
-
-Every rank is a separate process with one selected GPU and its own model
-residency. Rank 0 owns progress and the final result. A rank failure or
-cancellation terminates the workgroup because a timed-out NCCL communicator
-cannot be reused.
-
-The native and Comfy-compatible job APIs may select a permitted subset and mode
-for one run with `singleJobMultiGpu`, for example
-`{"cudaIndices":[1,3],"mode":"sequence"}`. The indices must belong to the
-startup pool. Mode and ordered device selection are part of execution and cache
-identity; rank-local resources do not cross between different subsets.
+Assign GPUs in the runner, or set `CUDA_VISIBLE_DEVICES` before starting a
+standalone server. First-party sampling can use multiple visible GPUs inside
+one worker. `--max-running-jobs` controls queue concurrency independently;
+it does not pin each job to a different card. The job API rejects
+`singleJobMultiGpu` because the server does not start per-pack rank processes.
 
 ### --memory-budget
 

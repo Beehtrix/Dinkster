@@ -2416,6 +2416,12 @@ def test_job_lifecycle_over_http() -> None:
     async def scenario() -> None:
         client = await make_client()
         try:
+            request = submit_body(
+                echo_graph(), ["s"], singleJobMultiGpu={"cudaIndices": [0, 1], "mode": "sequence"}
+            )
+            rejected = await client.post("/api/jobs", json=request)
+            assert rejected.status == 400
+            assert "singleJobMultiGpu" in (await rejected.json())["message"]
             resp = await client.post("/api/jobs", json=submit_body(echo_graph(), ["s"]))
             assert resp.status == 202
             accepted = await resp.json()

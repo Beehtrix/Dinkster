@@ -14,9 +14,11 @@ from dinkster_memory import (
     BudgetExceeded,
     ConsumerItem,
     GovernorReservationService,
+    MeasuredMemory,
     MemoryGovernor,
     PressureSignal,
     RamHeadroom,
+    ReportedTelemetry,
     ReservationRequest,
     ReservationTimeout,
     SystemMemorySnapshot,
@@ -33,7 +35,24 @@ from tests.async_scenarios import run_scenario
 VRAM0 = "vram:cuda:0"
 
 
-# -- accelerator reserve policy -----------------------------------------
+def test_hardware_only_report_preserves_live_allocator_counters() -> None:
+    reports = ReportedTelemetry()
+    worker = object()
+    reports.update(
+        worker,
+        {
+            VRAM0: MeasuredMemory(
+                600, 1000, process_id=17, process_count=1, torch_allocated_bytes=230
+            )
+        },
+    )
+    hardware = MeasuredMemory(410, 1000)
+    reports.update(object(), {VRAM0: hardware})
+    assert reports.probe(VRAM0) == MeasuredMemory(
+        410, 1000, process_id=17, process_count=1, torch_allocated_bytes=230
+    )
+    reports.clear(worker)
+    assert reports.probe(VRAM0) == hardware
 
 
 # -- persisted budgets ---------------------------------------------------

@@ -85,6 +85,12 @@ def write_manifest(path: Path, handler: object = None) -> Path:
     return path
 
 
+def test_manifest_rejects_unsupported_rank_handler(tmp_path: Path) -> None:
+    path = write_manifest(tmp_path / "dinkster-pack.toml", '"test_pack:handler"')
+    with pytest.raises(ManifestError, match="workgroup_handler is unsupported"):
+        load_manifest(path)
+
+
 @pytest.mark.parametrize(
     "origin",
     [

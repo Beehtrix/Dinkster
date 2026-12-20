@@ -593,7 +593,6 @@ def test_computed_lazy_selector_runs_only_the_selected_branch_cold_and_warm() ->
         _inputs: Mapping[str, object],
         _run_id: str,
         _attention_config: object,
-        _single_job_multi_gpu: object,
     ) -> ExecutionSelection:
         return ExecutionSelection(target="owner", cache_tag="owner@1")
 

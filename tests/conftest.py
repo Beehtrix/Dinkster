@@ -206,12 +206,6 @@ def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
 
 
 @pytest.fixture
-def unrestricted_cuda_devices(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Synthetic replica indices must not inherit the runner's GPU visibility mask.
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-
-
-@pytest.fixture
 def shm_segments(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     from dinkster_workers import boundary
 

@@ -85,10 +85,6 @@ from .sandbox import (
     detect_probe_jail,
 )
 from .seatbelt import SeatbeltCapability, SeatbeltLauncher, detect_seatbelt
-from .single_job_multi_gpu import (
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuMode,
-)
 from .staging import AssetSinkTarget, StageAsset, StagingSource, push_asset
 from .transport import (
     BoundaryListener,
@@ -97,18 +93,6 @@ from .transport import (
     connect_endpoint,
     unix_endpoints_supported,
 )
-from .workgroup import (
-    ReplicaEndpoint,
-    WorkGroupCoordinator,
-    WorkGroupPreparationRefused,
-    WorkGroupRuntimeError,
-)
-from .workgroup_compose import (
-    WorkGroupBoundaryWorker,
-    WorkGroupWorkerLane,
-    compose_workgroup_configuration,
-)
-from .workgroup_config import WorkGroupLaneCandidate, build_workgroup_configuration
 
 __all__ = [
     "DEFAULT_SHM_THRESHOLD",
@@ -165,7 +149,6 @@ __all__ = [
     "PlacementWorker",
     "ProbeJail",
     "ReleaseGuard",
-    "ReplicaEndpoint",
     "RemoteWorker",
     "ReservationPlanner",
     "ResolveOwner",
@@ -175,8 +158,6 @@ __all__ = [
     "SandboxUnavailable",
     "SeatbeltCapability",
     "SeatbeltLauncher",
-    "SingleJobMultiGpuConfig",
-    "SingleJobMultiGpuMode",
     "StageAsset",
     "StagingSource",
     "StaticDoctorReport",
@@ -189,18 +170,10 @@ __all__ = [
     "VisionProvider",
     "WorkerEndpointProvider",
     "WorkerLease",
-    "WorkGroupCoordinator",
-    "WorkGroupBoundaryWorker",
-    "WorkGroupLaneCandidate",
-    "WorkGroupWorkerLane",
-    "WorkGroupPreparationRefused",
-    "WorkGroupRuntimeError",
     "bare_pin",
     "push_asset",
     "build_bwrap_command",
     "build_probe_bwrap_command",
-    "build_workgroup_configuration",
-    "compose_workgroup_configuration",
     "connect_endpoint",
     "current_execution_context",
     "use_execution_context",
