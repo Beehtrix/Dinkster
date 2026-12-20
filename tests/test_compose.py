@@ -1994,15 +1994,17 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("hosting", ["isolated", "group"])
-def test_killed_catalog_worker_starts_again_for_the_next_run(tmp_path: Path, hosting: str) -> None:
+@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group"])
+def test_killed_catalog_worker_starts_again_for_the_next_run(
+    tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pack = tmp_path / "pack"
     pack.mkdir()
     broken = tmp_path / "broken"
     module = "respawn_" + hosting
     (pack / f"{module}.py").write_text(
         "import os\n"
-        "from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr\n"
+        "from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr\n"
         "if os.path.exists(os.environ['RESPAWN_BROKEN']):\n"
         "    raise RuntimeError('respawn pack refuses to import')\n"
         "INT = TypeExpr.concrete('INT')\n"
@@ -2024,6 +2026,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(tmp_path: Path, hos
     manifest = pack / "dinkster-pack.toml"
     manifest.write_text(
         '[pack]\nname="respawn"\npublisher="example"\nnamespaces=["respawn"]\n'
+        '[pack.contracts]\nhost="dinkster-pack-host/1"\napi="dinkster-api/v1"\n'
         f'[pack.entry]\nnodes="{module}:MAIN"\n'
         f'[[pack.parts]]\nname="plain"\n[pack.parts.entry]\nnodes="{module}:PLAIN"\n',
         encoding="ascii",
@@ -2031,7 +2034,7 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(tmp_path: Path, hos
     environment = {"PYTHONPATH": str(pack), "RESPAWN_BROKEN": str(broken)}
     for part in (None, "plain"):
         assert prepare_catalog(manifest, part=part, environment=environment).ok
-    grouped = hosting == "group"
+    grouped = hosting != "isolated"
     specs = tuple(
         PackSpec(
             manifest,
@@ -2074,6 +2077,45 @@ def test_killed_catalog_worker_starts_again_for_the_next_run(tmp_path: Path, hos
                     while dead.alive:
                         await asyncio.sleep(0.01)
 
+            if hosting == "warming_group":
+                owner = composer._group_owners["respawn"]
+                start = owner.start
+                plain = composer._records["respawn~plain"].worker
+                start_plain = plain._start
+                sessions_ready = asyncio.Event()
+                finish_activation = asyncio.Event()
+                plain_requested = asyncio.Event()
+
+                async def blocked_start() -> None:
+                    await start()
+                    sessions_ready.set()
+                    await finish_activation.wait()
+
+                async def observe_plain_start() -> object:
+                    plain_requested.set()
+                    return await start_plain()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(owner, "start", blocked_start)
+                    patch.setattr(plain, "_start", observe_plain_start)
+                    warm = asyncio.create_task(composer.prewarm_worker_groups())
+                    try:
+                        async with asyncio.timeout(10):
+                            await sessions_ready.wait()
+                            first_run = asyncio.create_task(
+                                engine.run(
+                                    Graph(nodes={"plain": GraphNode("respawn.plain", {"run": 0})}),
+                                    ["plain"],
+                                )
+                            )
+                            await plain_requested.wait()
+                            assert plain.cold
+                            finish_activation.set()
+                            first_result = await first_run
+                            assert first_result.outputs["plain"]["pid"].resolve() != os.getpid()
+                    finally:
+                        finish_activation.set()
+                        await warm
             main_pid, plain_pid = await run(1)
             assert (main_pid == plain_pid) == grouped
             await kill(main_pid)

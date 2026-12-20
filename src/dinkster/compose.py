@@ -2548,10 +2548,11 @@ class ServingComposer:
         async def start_execution() -> Any:
             current = current_owner()
             worker = current.members[manifest.execution_id]
-            if not worker.alive:
+            task = self._group_activations.get(current)
+            # A live session can precede adoption of the shared execution domain.
+            if not worker.alive or (task is not None and not task.done()):
                 if current._close_task is not None:
                     raise CompositionError(f"worker group {group_name!r} is closed")
-                task = self._group_activations.get(current)
                 if task is None or task.done():
                     # A finished activation means this group already started once.
                     replace_dead = task is not None
