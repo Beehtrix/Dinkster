@@ -915,7 +915,7 @@ angle = [
 ]
 dev = [
     { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "dinkster-frontend", specifier = "==0.1.1.dev2802" },
+    { name = "dinkster-frontend", specifier = "==0.1.1.dev2804" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio", specifier = "==0.19.0" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
@@ -933,7 +933,7 @@ dev = [
     { name = "typing-extensions" },
 ]
 engine-base = [
-    { name = "dinkster-workflow", specifier = "==0.1.1.dev2802" },
+    { name = "dinkster-workflow", specifier = "==0.1.1.dev2804" },
     { name = "numpy", specifier = "==2.5.1" },
     { name = "opencv-contrib-python-headless", specifier = "==5.0.0.93" },
 ]
@@ -1047,10 +1047,10 @@ requires-dist = [{ name = "dinkster-api", editable = "packages/dinkster-api" }]
 
 [[package]]
 name = "dinkster-frontend"
-version = "0.1.1.dev2802"
+version = "0.1.1.dev2804"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a5/0d/09d03f9cd8bc2852fa1c812cf00a0608a1888c81c95a8294fc6ab4301c70/dinkster_frontend-0.1.1.dev2802-py3-none-any.whl", hash = "sha256:e40c736d1a99f81fa89f2a652721f3ff0c2c22a090ac90170d0c0648408f9668", size = 11725515, upload-time = "2026-12-19T22:30:34.248Z" },
+    { url = "https://files.pythonhosted.org/packages/48/1a/b67e39a4e45c10a02fa5d09d9461a8b21cd4122bff960a58fa33dd1bdcd7/dinkster_frontend-0.1.1.dev2804-py3-none-any.whl", hash = "sha256:e713b6749a4e1e8976898bb4d9ee7a7b87e1bf27749311d3494e13abc4a9eeff", size = 11725516, upload-time = "2026-12-19T23:58:20.445Z" },
 ]
 
 [[package]]
@@ -1425,12 +1425,12 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workflow"
-version = "0.1.1.dev2802"
+version = "0.1.1.dev2804"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/77/81/17ce074a5be49a41fdef0b13f8fb40a3d42698001176ffe8e7ec5d3069fa/dinkster_workflow-0.1.1.dev2802-py3-none-macosx_13_0_arm64.whl", hash = "sha256:0f38e2a9c0eb46ea76fb9b56f02e19a0fe96a2a1ce511b1e126cb9c4b8168156", size = 44577804, upload-time = "2026-12-19T22:29:43.899Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/c1/0f3257db11a64acca590fef5a7d820df7d50d50387c9a201db6682a33ba9/dinkster_workflow-0.1.1.dev2802-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:b4dd6a8308e47a043735c50436bc5077540da19e59553ea51ac58323f45b8853", size = 49042456, upload-time = "2026-12-19T22:29:47.43Z" },
-    { url = "https://files.pythonhosted.org/packages/15/3a/314309c46039bbb4aaa206bf4f451a1e49c795c6af805ccfb15c362be75f/dinkster_workflow-0.1.1.dev2802-py3-none-win_amd64.whl", hash = "sha256:d04b4552dad0d613767c8b213b930c910d542dfc37a9ca56a17cf75e61c4b7a3", size = 39563351, upload-time = "2026-12-19T22:29:50.856Z" },
+    { url = "https://files.pythonhosted.org/packages/83/4a/2bb706fd680f18f49099bfb243e8f118e6d84f7c643e0fe43a436d2cf976/dinkster_workflow-0.1.1.dev2804-py3-none-macosx_13_0_arm64.whl", hash = "sha256:8d580b800ed8e846f68e716690708a86ed2b31bed422ce94f3f6bad7701af0b5", size = 44577799, upload-time = "2026-12-19T23:57:45.511Z" },
+    { url = "https://files.pythonhosted.org/packages/11/fc/40ce0fe96ced8a1cb089c57327d1c92f92fc0576b2a57c1b00167ecea7ac/dinkster_workflow-0.1.1.dev2804-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:1f817d721a3e907f8158ad20bb8faee3527e3aea9ce2972fe52c4bac1d915ae7", size = 49042454, upload-time = "2026-12-19T23:57:48.911Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/5f/843a72bdea848b771b50c18cfdf6324e812593bb382b1f338069471524fa/dinkster_workflow-0.1.1.dev2804-py3-none-win_amd64.whl", hash = "sha256:ea1bc659a580b2f4a0c3cf6757ffb77df6801c1d8342fce5e075e6be532be069", size = 39563348, upload-time = "2026-12-19T23:57:52.202Z" },
 ]
 
 [[package]]
