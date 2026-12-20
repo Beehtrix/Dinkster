@@ -563,6 +563,7 @@ _PACK_CODEC_EXPORTS = {
     "register_voxel_type": "dinkster_inference_wire.voxel_wire",
 }
 _PACK_MEDIA_EXPORTS = {
+    "array_metrics": "dinkster_inference_wire.comparison",
     "IndependentImageOperation": "dinkster_inference_wire.batching",
     "parse_color": "dinkster_video_runtime.image_math",
     "MAX_COMPOSITOR_DIMENSION": "dinkster_image_document.compositor",
@@ -710,6 +711,7 @@ if TYPE_CHECKING:
         register_load3d_camera_type,
         register_load3d_model_info_type,
     )
+    from dinkster_inference_wire.comparison import array_metrics
     from dinkster_inference_wire.geometry_wire import register_mesh_type
     from dinkster_inference_wire.latents import LatentStream, MultiStreamLatent
     from dinkster_inference_wire.process import inference_nodes, initialize_inference_process
@@ -847,6 +849,7 @@ __all__ = [
     "initialize_inference_process",
     "prepare_sampling_model",
     "IndependentImageOperation",
+    "array_metrics",
     "materialize_audio",
     "materialize_clip_vision_output",
     "materialize_image",

@@ -10,13 +10,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from dinkster_inference_wire.comparison import array_metrics
 from dinkster_protocol import attention_route_token_from_wire
 from dinkster_workers.backend_env import validate_benchmark_report
 
@@ -171,32 +171,31 @@ def _attention_authentication_problems(
     execution = attention.get("execution")
     if not isinstance(execution, Mapping) or execution.get("policy") != policy:
         return [*problems, f"{label} attention execution proof is missing"]
-    counters = {
-        name: execution.get(name)
-        for name in (
-            "selected_calls",
-            "provider_attempts",
-            "provider_successes",
-            "provider_exceptions",
-            "fallback_calls",
-        )
-    }
-    if any(type(value) is not int or value < 0 for value in counters.values()):
-        problems.append(f"{label} attention execution counters are malformed")
-    elif counters["selected_calls"] <= 0 or counters["provider_successes"] <= 0:
-        problems.append(f"{label} requested attention provider did not execute")
-    elif counters["provider_attempts"] != (
-        counters["provider_successes"] + counters["provider_exceptions"]
+    counters: dict[str, int] = {}
+    for name in (
+        "selected_calls",
+        "provider_attempts",
+        "provider_successes",
+        "provider_exceptions",
+        "fallback_calls",
     ):
-        problems.append(f"{label} attention attempt counters are inconsistent")
-    elif policy == "sage" and counters["selected_calls"] != (
-        counters["provider_successes"] + counters["fallback_calls"]
-    ):
-        problems.append(f"{label} Sage fallback counters are inconsistent")
-    elif policy != "sage" and (
-        counters["fallback_calls"] or counters["selected_calls"] != counters["provider_successes"]
-    ):
-        problems.append(f"{label} attention provider counters are inconsistent")
+        value = execution.get(name)
+        if type(value) is not int or value < 0:
+            problems.append(f"{label} attention execution counters are malformed")
+            break
+        counters[name] = value
+    else:
+        selected = counters["selected_calls"]
+        successes = counters["provider_successes"]
+        fallback = counters["fallback_calls"]
+        if selected <= 0 or successes <= 0:
+            problems.append(f"{label} requested attention provider did not execute")
+        elif counters["provider_attempts"] != successes + counters["provider_exceptions"]:
+            problems.append(f"{label} attention attempt counters are inconsistent")
+        elif policy == "sage" and selected != successes + fallback:
+            problems.append(f"{label} Sage fallback counters are inconsistent")
+        elif policy != "sage" and (fallback or selected != successes):
+            problems.append(f"{label} attention provider counters are inconsistent")
     if policy == "sage":
         module = attention.get("provider_module")
         if not isinstance(module, Mapping) or module.get("authenticated") is not True:
@@ -303,87 +302,6 @@ def _verified_array(metadata: Mapping[str, Any], label: str) -> np.ndarray:
     if array.dtype != np.float32 or list(array.shape) != metadata.get("captured_shape"):
         raise ValueError(f"{label} capture NPY identity does not match its report")
     return array
-
-
-def _cosine(dot: float, left_square: float, right_square: float) -> float:
-    if left_square == 0.0 and right_square == 0.0:
-        return 1.0
-    if left_square == 0.0 or right_square == 0.0:
-        return 0.0
-    return dot / math.sqrt(left_square * right_square)
-
-
-def _ssim_windows(left: np.ndarray, right: np.ndarray) -> tuple[float, int]:
-    if left.ndim != 3 or left.shape[2] not in (1, 3, 4):
-        raise ValueError("image quality capture must contain HWC frames")
-    height, width, channels = left.shape
-    window = 8
-    if height % window or width % window:
-        raise ValueError("captured image dimensions must be divisible by the 8x8 SSIM window")
-    rows = height // window
-    columns = width // window
-    left_windows = left.reshape(rows, window, columns, window, channels)
-    right_windows = right.reshape(rows, window, columns, window, channels)
-    left_mean = left_windows.mean(axis=(1, 3))
-    right_mean = right_windows.mean(axis=(1, 3))
-    left_centered = left_windows - left_mean[:, None, :, None, :]
-    right_centered = right_windows - right_mean[:, None, :, None, :]
-    left_variance = np.mean(left_centered * left_centered, axis=(1, 3))
-    right_variance = np.mean(right_centered * right_centered, axis=(1, 3))
-    covariance = np.mean(left_centered * right_centered, axis=(1, 3))
-    c1 = 0.01**2
-    c2 = 0.03**2
-    values = ((2.0 * left_mean * right_mean + c1) * (2.0 * covariance + c2)) / (
-        (left_mean * left_mean + right_mean * right_mean + c1)
-        * (left_variance + right_variance + c2)
-    )
-    return float(values.sum(dtype=np.float64)), int(values.size)
-
-
-def array_metrics(baseline: np.ndarray, candidate: np.ndarray, *, image: bool) -> dict[str, object]:
-    if baseline.shape != candidate.shape:
-        raise ValueError("captured array shapes differ")
-    if baseline.size == 0:
-        raise ValueError("captured arrays must not be empty")
-    dot = left_square = right_square = absolute_sum = 0.0
-    maximum = 0.0
-    count = 0
-    ssim_sum = 0.0
-    ssim_count = 0
-    minimum = [math.inf, math.inf]
-    maximum_value = [-math.inf, -math.inf]
-    for index in range(baseline.shape[0]):
-        left = np.asarray(baseline[index], dtype=np.float64)
-        right = np.asarray(candidate[index], dtype=np.float64)
-        if not np.isfinite(left).all() or not np.isfinite(right).all():
-            raise ValueError("captured arrays must contain only finite values")
-        difference = np.abs(left - right)
-        dot += float(np.sum(left * right, dtype=np.float64))
-        left_square += float(np.sum(left * left, dtype=np.float64))
-        right_square += float(np.sum(right * right, dtype=np.float64))
-        absolute_sum += float(difference.sum(dtype=np.float64))
-        maximum = max(maximum, float(difference.max(initial=0.0)))
-        count += int(difference.size)
-        minimum[0] = min(minimum[0], float(left.min()))
-        minimum[1] = min(minimum[1], float(right.min()))
-        maximum_value[0] = max(maximum_value[0], float(left.max()))
-        maximum_value[1] = max(maximum_value[1], float(right.max()))
-        if image:
-            frame_ssim, frame_count = _ssim_windows(left, right)
-            ssim_sum += frame_ssim
-            ssim_count += frame_count
-    result: dict[str, object] = {
-        "elements": count,
-        "cosine_similarity": _cosine(dot, left_square, right_square),
-        "mean_absolute_error": absolute_sum / count,
-        "max_absolute_error": maximum,
-        "baseline_range": [minimum[0], maximum_value[0]],
-        "candidate_range": [minimum[1], maximum_value[1]],
-    }
-    if image:
-        result["ssim_8x8_data_range_1"] = ssim_sum / ssim_count
-        result["ssim_values"] = ssim_count
-    return result
 
 
 def build_comparison(
