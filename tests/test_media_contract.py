@@ -200,11 +200,14 @@ def test_semantic_codec_and_shared_memory_roundtrip(mask: bool, monkeypatch) -> 
     from multiprocessing.shared_memory import SharedMemory
 
     import dinkster_workers.boundary as boundary
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_values import EncodedPayload
     from dinkster_workers.boundary import ValueCodec, release_segment
 
     # Both handles belong to this process, so its creator must stay tracked.
     monkeypatch.setattr(boundary, "_attach_segment", lambda name: SharedMemory(name=name))
-    array = np.full((1, 2, 3) if mask else (1, 2, 3, 4), 0.5, dtype=np.float32)
+    array = np.arange(6 if mask else 24, dtype=np.float32) / 24
+    array = array.reshape((1, 2, 3) if mask else (1, 2, 3, 4), order="F" if mask else "C")
     annotated = (
         annotate_mask(array, polarity="transparency", semantic="alpha")
         if mask
@@ -227,16 +230,7 @@ def test_semantic_codec_and_shared_memory_roundtrip(mask: bool, monkeypatch) -> 
     assert prepared.write(memoryview(buffer)) == len(encoded)
     assert bytes(buffer) == encoded
     registry = TypeRegistry()
-    registry.register(
-        type_id,
-        encode=encode_image_array,
-        decode=decode_image_array,
-        fingerprint=fingerprint,
-        meta=metadata,
-        prepare_buffer_encoding=prepare_image_array_encoding,
-        validate_encoded=validate_image_encoded,
-        validate_encoded_buffer=validate_image_encoded,
-    )
+    register_media_types(registry)
     codec = ValueCodec(registry, shm_threshold=1)
     blobs, segments = [], []
     wire, _ = codec.encode(registry.wrap(type_id, annotated), blobs, segments)
@@ -254,10 +248,25 @@ def test_semantic_codec_and_shared_memory_roundtrip(mask: bool, monkeypatch) -> 
         ) == json.dumps(
             {key: value for key, value in expected_meta.items() if key != "cost"}, sort_keys=True
         )
-        assert media_semantics(received.resolve()) == media_semantics(annotated)
     finally:
         for segment in segments:
             release_segment(segment)
+
+    assert isinstance(received.payload, EncodedPayload)
+    with received.payload.borrow_data() as view:
+        mapping = view.obj
+    first = received.resolve()
+    assert isinstance(first, np.ndarray)
+    assert first.flags.f_contiguous == mask
+    assert media_semantics(first) == media_semantics(annotated)
+    np.testing.assert_array_equal(first, array)
+    first.fill(1)
+    second = received.resolve()
+    np.testing.assert_array_equal(second, array)
+    assert fingerprint(second) == received.fingerprint == fingerprint(annotated)
+    with received.payload.borrow_data() as view:
+        assert view.obj is mapping
+        assert view == encoded
 
 
 @pytest.mark.parametrize(

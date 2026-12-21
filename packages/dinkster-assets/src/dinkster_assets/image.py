@@ -40,6 +40,7 @@ from dinkster_values.image_edits import (
 )
 from dinkster_values.limits import MEDIA_ARRAY_ASSET_LIMIT_BYTES, MEDIA_INLINE_LIMIT
 from dinkster_values.media_edits import effective_media_facts
+from dinkster_values.model import BufferDecoder
 from dinkster_values.storage import storage_dtype
 
 from .declared import produced_output_scratch, resolver_from_env
@@ -228,7 +229,7 @@ def register_image_value_type(
     registry.register(
         type_id,
         encode=encode_image_array,
-        decode=lambda data: bind_image_value(decode_image_array(data), resolver),
+        decode=BufferDecoder(lambda data: bind_image_value(decode_image_array(data), resolver)),
         coerce=lambda obj: bind_image_value(obj, resolver),
         prepare_buffer_encoding=prepare_image_array_encoding,
         fingerprint=image_array_fingerprint(type_id),
@@ -261,7 +262,7 @@ def register_mask_value_type(
     registry.register(
         type_id,
         encode=encode_image_array,
-        decode=lambda data: bind_mask_value(decode_mask_array(data), resolver),
+        decode=BufferDecoder(lambda data: bind_mask_value(decode_mask_array(data), resolver)),
         coerce=lambda obj: bind_mask_value(obj, resolver),
         prepare_buffer_encoding=prepare_image_array_encoding,
         fingerprint=image_array_fingerprint(type_id),

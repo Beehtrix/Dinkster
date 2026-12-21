@@ -50,6 +50,7 @@ from dinkster_values.audio_codec import audio_window, effective_audio_facts
 from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
 from dinkster_values.image_codec import normalize_image_png_request, normalize_mask_png_request
 from dinkster_values.image_edits import is_edited_media, materialize_media
+from dinkster_values.model import BufferDecoder
 
 from .latents import MultiStreamLatent
 
@@ -149,7 +150,7 @@ def register_media_types(
             registry.register(
                 type_id,
                 encode=encode_image_array,
-                decode=lambda data, d=decoder_fn, b=binder_fn: b(d(data), resolver),
+                decode=BufferDecoder(lambda data, d=decoder_fn, b=binder_fn: b(d(data), resolver)),
                 coerce=lambda obj, b=binder_fn: b(obj, resolver),
                 prepare_buffer_encoding=prepare_image_array_encoding,
                 fingerprint=image_array_fingerprint(type_id),

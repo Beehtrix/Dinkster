@@ -491,6 +491,16 @@ class _EncodedDeferredStorage:
 
 
 @dataclass(frozen=True)
+class BufferDecoder:
+    """A codec that retains no reference to the borrowed buffer after decoding."""
+
+    decode: Callable[[bytes | memoryview], object]
+
+    def __call__(self, data: bytes | memoryview) -> object:
+        return self.decode(data)
+
+
+@dataclass(frozen=True)
 class EncodedPayload:
     """A payload carried as its type codec's bytes - arrived over a process
     boundary, referenced as a soft-resident worker handle, or rehydrated from a
@@ -669,6 +679,11 @@ class EncodedPayload:
                 f"value type '{self.type_id}' is not registered in this process; "
                 "the payload can only be resolved where the type is registered"
             )
+        if isinstance(self._encoded, _EncodedBufferStorage) and isinstance(
+            self.decoder, BufferDecoder
+        ):
+            with self.borrow_data() as view:
+                return self.decoder(view)
         return self.decoder(self.data)
 
 

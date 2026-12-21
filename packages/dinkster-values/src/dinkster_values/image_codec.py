@@ -842,8 +842,10 @@ def read_npy_header(data: bytes | memoryview) -> tuple[tuple[int, ...], bool, An
 _array_header = read_npy_header
 
 
-def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict[str, object]]:
-    shape, _, dtype, offset = _array_header(data)
+def _encoded_parts(
+    data: bytes | memoryview,
+) -> tuple[tuple[int, ...], bool, Any, int, dict[str, object]]:
+    shape, fortran, dtype, offset = _array_header(data)
     end = offset + math.prod(shape) * int(dtype.itemsize)
     if end > len(data):
         raise ValueError("media array dimensions exceed its payload")
@@ -851,7 +853,7 @@ def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict
         raise ValueError("media metadata exceeds its budget")
     trailer = bytes(data[end:])
     if not trailer:
-        return tuple(shape), dtype, {}
+        return shape, fortran, dtype, offset, {}
     header_size = len(_MEDIA_MAGIC) + 4
     if not trailer.startswith(_MEDIA_MAGIC) or len(trailer) < header_size:
         raise ValueError("invalid media metadata trailer")
@@ -862,29 +864,30 @@ def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict
         metadata = json.loads(trailer[header_size:], object_pairs_hook=_unique_pairs)
     except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError("invalid media metadata JSON") from exc
-    return tuple(shape), dtype, _canonical_semantics(metadata, tuple(shape))
+    return shape, fortran, dtype, offset, _canonical_semantics(metadata, shape)
 
 
-def decode_image_array(data: bytes) -> object:
+def _decode_array(data: bytes | memoryview, *, expected_kind: str | None = None) -> object:
+    raw = _unwrap_compact_image_bytes(data)
+    if _is_v2_recipe_bytes(raw):
+        return _decode_edited_media(raw, expected_kind=expected_kind)
+    shape, fortran, dtype, offset, metadata = _encoded_parts(raw)
+    array = _numpy().empty(shape, dtype=dtype, order="F" if fortran else "C")
+    # Copy in storage order, excluding the trailer. No array aliases the mapping.
+    if array.nbytes:
+        with memoryview(raw)[offset : offset + array.nbytes] as pixels:
+            memoryview(array.ravel(order="K")).cast("B")[:] = pixels
+    return _annotate(array, metadata) if metadata else array
+
+
+def decode_image_array(data: bytes | memoryview) -> object:
     """Validate header and semantics before allocating the array or recipe."""
-    unwrapped = _unwrap_compact_image_bytes(data)
-    raw = bytes(unwrapped) if isinstance(unwrapped, memoryview) else unwrapped
-    if _is_v2_recipe_bytes(raw):
-        return _decode_edited_media(raw)
-    _, _, metadata = _encoded_parts(raw)
-    array = _numpy().load(io.BytesIO(raw), allow_pickle=False)
-    return _annotate(array, metadata) if metadata else array
+    return _decode_array(data)
 
 
-def decode_mask_array(data: bytes) -> object:
+def decode_mask_array(data: bytes | memoryview) -> object:
     """Validate and decode a MASK payload, enforcing mask kind on v2 recipes."""
-    unwrapped = _unwrap_compact_image_bytes(data)
-    raw = bytes(unwrapped) if isinstance(unwrapped, memoryview) else unwrapped
-    if _is_v2_recipe_bytes(raw):
-        return _decode_edited_media(raw, expected_kind="mask")
-    _, _, metadata = _encoded_parts(raw)
-    array = _numpy().load(io.BytesIO(raw), allow_pickle=False)
-    return _annotate(array, metadata) if metadata else array
+    return _decode_array(data, expected_kind="mask")
 
 
 def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
@@ -1145,7 +1148,7 @@ def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[
         meta = _edited_media_meta(edited, mask=mask)
         meta[COST_META_KEY] = {"ram": len(data)}
         return meta
-    shape, dtype, semantics = _encoded_parts(data)
+    shape, _, dtype, _, semantics = _encoded_parts(data)
     kind = storage_dtype(_numpy().empty(0, dtype=dtype))
     return {
         **_array_meta(shape, "float32" if kind == "bf16" else str(dtype), semantics, mask=mask),
