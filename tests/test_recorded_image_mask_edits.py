@@ -548,6 +548,23 @@ def test_metadata_never_opens_asset_and_png_reads_only_requested_frame(tmp_path:
     frame_bytes = 16 * 20 * 3
     assert bytes_read < 3 * frame_bytes, f"expected ~1 frame read, got {bytes_read} bytes"
 
+    # Even the source frame exceeds this window. Read partial lines and preserve
+    # filter coordinates across tile boundaries, including the last narrow tile.
+    scaled = counted_edited.with_edit(resize_edit(9, 7, method="bicubic", antialias=True))
+    expected = F.interpolate(
+        torch.from_numpy(eager_all.copy()).movedim(-1, 1),
+        size=(7, 9),
+        mode="bicubic",
+        antialias=True,
+        align_corners=False,
+    )
+    with open_media_window(scaled, max_window_bytes=3072) as reader:
+        chunks = list(reader.iter_pixel_chunks())
+    assert sum(tile.size for tile in chunks) == expected.numel()
+    assert sum(tile.sum(dtype=np.float64) for tile in chunks) == pytest.approx(
+        expected.double().sum().item(), abs=1e-5
+    )
+
     # Also verify render_mask_png works on EditedMask.
     mask = edited_mask_from_array(_asymmetric_soft_mask(batch=4, height=12, width=16)).with_edit(
         flip_edit(vertical=True)

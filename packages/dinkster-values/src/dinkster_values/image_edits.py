@@ -37,6 +37,7 @@ from .media_edits import (
     MEDIA_MAX_WINDOW_BYTES,
     MEDIA_RECIPE_VERSION,
     FFmpegFrameResize,
+    apply_resize_array,
     apply_spatial_edits,
     effective_media_facts,
     map_output_indices,
@@ -1368,6 +1369,86 @@ def _decode_video_frames_by_index(
     return decoded
 
 
+_Region = Callable[[int, int, int, int], Any]
+
+
+def _view_region(read: _Region, edit: Mapping[str, object], h: int, w: int) -> _Region:
+    """Map a rectangle back through a lossless edit, then orient just that rectangle."""
+    if edit["op"] == "crop":
+        x, y = cast(int, edit["x"]), cast(int, edit["y"])
+        return lambda top, bottom, left, right: read(top + y, bottom + y, left + x, right + x)
+
+    def region(top: int, bottom: int, left: int, right: int) -> Any:
+        turns = edit.get("clockwise", 0)
+        if turns in (1, 3):
+            top, bottom, left, right = left, right, top, bottom
+        if turns in (1, 2) or edit.get("vertical"):
+            top, bottom = h - bottom, h - top
+        if turns in (2, 3) or edit.get("horizontal"):
+            left, right = w - right, w - left
+        return apply_spatial_edits(read(top, bottom, left, right), (edit,))
+
+    return region
+
+
+def _resize_region(
+    read: _Region, edit: Mapping[str, object], h: int, w: int, pixels: int, is_mask: bool
+) -> _Region:
+    """Run separable filters over complete lines to keep global sampling coordinates."""
+    np = _numpy()
+    width, height = cast(int, edit["width"]), cast(int, edit["height"])
+    rows = pixels // max(w, width)
+    columns = pixels // max(h, height)
+    if not rows or not columns:
+        raise ValueError("resize line exceeds pixel chunk budget")
+
+    def resize_lines(lines: Any, length: int, *, vertical: bool) -> Any:
+        if edit["method"] == "lanczos" and not is_mask and lines.shape[-1] in (2, 4):
+            # Pillow keeps alpha premultiplied between its two Lanczos passes.
+            pil = importlib.import_module("PIL.Image")
+            mode = "LA" if lines.shape[-1] == 2 else "RGBA"
+            premul = mode[:-1] + "a"
+            samples = np.clip(lines[0] * 255, 0, 255).astype(np.uint8)
+            image = pil.frombytes(
+                premul if vertical else mode, (lines.shape[2], lines.shape[1]), samples.tobytes()
+            )
+            if not vertical:
+                image = image.convert(premul)
+            image = image.resize((length, lines.shape[1]), pil.Resampling.LANCZOS)
+            if vertical:
+                image = image.convert(mode)
+            return np.asarray(image, dtype=np.float32)[None] / 255
+        return apply_resize_array(
+            lines, {**edit, "height": lines.shape[1], "width": length}, is_mask=is_mask
+        )
+
+    def region(top: int, bottom: int, left: int, right: int) -> Any:
+        result = None
+        for x in range(left, right, columns):
+            stop = min(right, x + columns)
+            band = None
+            for y in range(0, h, rows):
+                end = min(h, y + rows)
+                horizontal = resize_lines(read(y, end, 0, w).copy(), width, vertical=False)
+                if band is None:
+                    band = np.empty((1, h, stop - x, *horizontal.shape[3:]), dtype=np.float32)
+                band[:, y:end] = horizontal[:, :, x:stop]
+                del horizontal
+            assert band is not None
+            # Torch antialiasing on a one-column tensor otherwise repeats the first row.
+            vertical = resize_lines(band.swapaxes(1, 2), height, vertical=True).swapaxes(1, 2)
+            if stop - x == right - left:
+                return vertical[:, top:bottom]
+            if result is None:
+                result = np.empty(
+                    (1, bottom - top, right - left, *vertical.shape[3:]), dtype=np.float32
+                )
+            result[:, :, x - left : stop - left] = vertical[:, top:bottom]
+        return result
+
+    return region
+
+
 class MediaWindowReader:
     """Bounded-memory frame window reader for EditedImage, EditedMask, and dense arrays.
 
@@ -1721,6 +1802,123 @@ class MediaWindowReader:
         if self._semantics:
             return copy_media_semantics(self._value or self._plain_array, result)
         return result
+
+    def _array_region(self, source: ArrayPixelSource, index: int) -> _Region:
+        np = _numpy()
+        dtype = _numpy_dtype(source.storage_dtype)
+        data = source.raw_bytes if source.raw_bytes is not None else source.inline_npy
+        if data is not None:
+            view = np.ndarray(
+                source.shape,
+                dtype,
+                data,
+                source.data_offset,
+                order="F" if source.fortran_order else "C",
+            )
+            return lambda y, end, x, stop: view[index : index + 1, y:end, x:stop]
+
+        handle = self._open_npy_asset(source)
+        stride = (source.channels or 1) * dtype.itemsize
+
+        def samples(offset: int, size: int) -> Any:
+            handle.seek(source.data_offset + offset)
+            raw = handle.read(size)
+            if len(raw) != size:
+                raise ValueError(f"truncated .npy asset while reading frame {index}")
+            return np.frombuffer(raw, dtype)
+
+        def region(y: int, end: int, x: int, stop: int) -> Any:
+            result = np.empty((1, end - y, stop - x, *source.shape[3:]), dtype=dtype)
+            if source.fortran_order:
+                channels = source.channels or 1
+                planes = result.reshape(end - y, stop - x, channels)
+                step = source.batch_size
+                rows = max(1, self._max_window_bytes // (8 * step * dtype.itemsize))
+                for c in range(channels):
+                    for col in range(x, stop):
+                        base = (c * source.width + col) * source.height
+                        for row in range(y, end, rows):
+                            last = min(end, row + rows)
+                            offset = ((base + row) * step + index) * dtype.itemsize
+                            size = ((last - row - 1) * step + 1) * dtype.itemsize
+                            planes[row - y : last - y, col - x, c] = samples(offset, size)[::step]
+                return result
+            size = (stop - x) * stride
+            for row in range(y, end):
+                offset = ((index * source.height + row) * source.width + x) * stride
+                result[0, row - y] = samples(offset, size).reshape(result.shape[2:])
+            return result
+
+        return region
+
+    def iter_pixel_chunks(self) -> Iterator[Any]:
+        """Yield normalized tiles for reductions. Tiles need not be in raster order."""
+        if self._closed:
+            raise ValueError("MediaWindowReader is closed")
+        value = self._value
+        source = value.source if value is not None else None
+        # Video decoders and nonseparable kernels retain their whole-frame contract.
+        if (source is not None and not isinstance(source, ArrayPixelSource)) or any(
+            e["op"] == "resize"
+            and (e["kernel"] != "torch" or e["fit"] != "stretch" or e["method"] == "bislerp")
+            for e in self._spatial_edits
+        ):
+            yield from self.iter_chunks(chunk_frames=1)
+            return
+
+        assert self._batch is not None
+        # Reserve room for storage, normalization, both filter passes and the yielded tile.
+        # Nested filters can each retain a partial result and one column band.
+        depth = sum(e["op"] == "resize" for e in self._spatial_edits)
+        pixels = self._max_window_bytes // (
+            (6 + 2 * depth) * (self._channels or 1) * max(4, _dtype_itemsize(self._source_storage))
+        )
+        if pixels < 1:
+            raise ValueError("pixel exceeds chunk budget")
+        polarity = cast(str, self._semantics.get("polarity", "coverage"))
+        if source is None:
+            columns = min(self._width, pixels)
+            rows = pixels // columns
+            for frame in self._plain_array:
+                for y in range(0, self._height, rows):
+                    for x in range(0, self._width, columns):
+                        yield _normalize_storage_chunk(
+                            frame[None, y : y + rows, x : x + columns],
+                            is_mask=self._is_mask,
+                            polarity=polarity,
+                        )
+            return
+
+        assert value is not None
+        for index in map_output_indices(source.batch_size, value.edits, 0, self._batch):
+            raw = self._array_region(source, index)
+
+            def read(y: int, end: int, x: int, stop: int, raw: _Region = raw) -> Any:
+                return _normalize_storage_chunk(
+                    raw(y, end, x, stop), is_mask=self._is_mask, polarity=polarity
+                )
+
+            h, w = source.height, source.width
+            row_limit = pixels
+            column_limit = w
+            region: _Region = read
+            for edit in self._spatial_edits:
+                if edit["op"] == "resize":
+                    region = _resize_region(region, edit, h, w, pixels, self._is_mask)
+                    row_limit = cast(int, edit["height"])
+                    column_limit = pixels // max(h, row_limit)
+                else:
+                    region = _view_region(region, edit, h, w)
+                if edit["op"] in ("resize", "crop"):
+                    h, w = cast(int, edit["height"]), cast(int, edit["width"])
+                elif edit.get("clockwise") in (1, 3):
+                    h, w = w, h
+                    row_limit, column_limit = column_limit, row_limit
+            columns = min(w, pixels, column_limit)
+            rows = min(row_limit, pixels // columns)
+            for y in range(0, h, rows):
+                for x in range(0, w, columns):
+                    yield region(y, min(h, y + rows), x, min(w, x + columns))
 
     def iter_chunks(
         self,
