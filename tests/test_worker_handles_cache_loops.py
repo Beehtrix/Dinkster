@@ -67,10 +67,12 @@ from dinkster_values import (
     COST_META_KEY,
     IMAGE_COMPACT_MAGIC,
     IMAGE_TYPE,
+    MASK_TYPE,
     TRANSPORT_NETWORK_COMPACT,
     EncodedLatentTensor,
     EncodedPayload,
     TypeRegistry,
+    annotate_mask,
     decode_image_array,
     decode_latent,
     encode_image_array,
@@ -188,6 +190,38 @@ def test_conditioning_cost_meta_and_compact_image_profile() -> None:
     assert stat.size_bytes == len(compact_img)
     decoded_val, _ = receiver.decode(wire, blobs, [])
     assert np.allclose(cast("np.ndarray", decoded_val.resolve()), img)
+
+
+def test_compact_mask_limit_includes_header_and_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values import image_codec
+
+    registry = TypeRegistry()
+    register_inference_types(registry)
+    mask = annotate_mask(np.ones((2, 64, 64), dtype=np.float32), interpretation="categorical")
+    value = registry.wrap(MASK_TYPE, mask)
+    raw = encode_image_array(mask)
+    monkeypatch.setattr(image_codec, "_COMPACT_MAX_BYTES", len(raw))
+    compact = encode_image_array_compact(mask)
+    assert compact.startswith(IMAGE_COMPACT_MAGIC)
+    validate_image_encoded(compact, value.meta.codec_entries)
+    with pytest.raises(ValueError, match="length mismatch"):
+        validate_image_encoded(compact + b"extra", {})
+
+    monkeypatch.setattr(image_codec, "_COMPACT_MAX_BYTES", len(raw) - 1)
+    with pytest.raises(ValueError, match="decompression limit"):
+        validate_image_encoded(compact, {})
+    sender = ValueCodec(
+        registry, use_shm=False, transport_profile=TRANSPORT_NETWORK_COMPACT, cas_threshold=1
+    )
+    receiver = ValueCodec(registry, use_shm=False)
+    sender.enable_cas()
+    receiver.enable_cas()
+    for expected_blobs in ([raw], []):
+        blobs: list[bytes] = []
+        wire, _ = sender.encode(value, blobs, [])
+        assert blobs[1:] == expected_blobs
+        received, _ = receiver.decode(wire, blobs, [])
+        assert registry.wrap(MASK_TYPE, received.resolve()).fingerprint == value.fingerprint
 
 
 def test_disk_cas_stat_fastpath_and_produced_scratch_owner_lock_cleanup(

@@ -655,7 +655,8 @@ def encode_image_array_compact(obj: object) -> bytes:
     from .image_edits import EditedMedia
 
     raw = encode_image_array(obj)
-    if isinstance(obj, EditedMedia) or len(raw) < 4096:
+    # The receiver's inflate limit covers the NPY header and semantic trailer too.
+    if isinstance(obj, EditedMedia) or not 4096 <= len(raw) <= _COMPACT_MAX_BYTES:
         return raw
     compressed = zlib.compress(raw, level=1)
     framed = IMAGE_COMPACT_MAGIC + struct.pack("<Q", len(raw)) + compressed
@@ -675,9 +676,9 @@ def _unwrap_compact_image_bytes(data: bytes | memoryview) -> bytes | memoryview:
     if expected_len > _COMPACT_MAX_BYTES:
         raise ValueError("compact media payload exceeds decompression limit")
     decompressor = zlib.decompressobj()
+    # flush() would inflate any remaining input without the output bound.
     out = decompressor.decompress(data[header_len:], max_length=expected_len + 1)
-    out += decompressor.flush(1)
-    if decompressor.unconsumed_tail or not decompressor.eof or len(out) != expected_len:
+    if not decompressor.eof or decompressor.unused_data or len(out) != expected_len:
         raise ValueError("compact media payload length mismatch")
     return out
 
