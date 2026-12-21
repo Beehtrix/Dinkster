@@ -321,7 +321,10 @@ class MappingSource:
     AND copies the stored value (the workhorse); ``value`` copies only the
     stored value (optionally transformed, never moves links); ``link`` moves
     only the connection; ``constant`` writes a literal. State rows accept values,
-    never connections; a connected ``copy`` is rejected by the planner."""
+    never connections; a connected ``copy`` is rejected by the planner.
+    Explicit ``copy`` mappings may retain declared inactive non-family inputs
+    in saved documents without selecting their branch. Executable graphs omit
+    those inactive inputs and their seed policies."""
 
     kind: MappingSourceKind
     input: str = ""
@@ -2095,16 +2098,23 @@ def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
     return matches_body(schema.body, path.split("."))
 
 
-def _is_non_family_output_path(rows: Sequence[object], path: str) -> bool:
-    from .model import Output
+def _is_non_family_port_path(
+    rows: Sequence[object], path: str, kind: Literal["input", "output"] = "output"
+) -> bool:
+    from .body import TypeChoice
+    from .model import Input, Output
 
     head, _, tail = path.partition(".")
     for row in _body_scope(rows):
         if getattr(row, "id", None) != head:
             continue
-        if isinstance(row, Output):
+        if kind == "input" and isinstance(row, TypeChoice) and not tail:
+            return True
+        if isinstance(row, Input if kind == "input" else Output):
             return not tail
-        if tail and any(_is_non_family_output_path(inner, tail) for _, inner in _body_inner(row)):
+        if tail and any(
+            _is_non_family_port_path(inner, tail, kind) for _, inner in _body_inner(row)
+        ):
             return True
     return False
 
@@ -2297,7 +2307,7 @@ def validate_replacement_references(
                     for notice in case.notices:
                         output_refs.extend(_predicate_refs(notice.when, "output"))
                     for source_output in output_refs:
-                        if _is_non_family_output_path(source.body, source_output):
+                        if _is_non_family_port_path(source.body, source_output):
                             continue
                         detail = _check_static_id(
                             source_output,
@@ -2491,7 +2501,7 @@ def validate_replacement_references(
                             output_ids = frozenset(
                                 spec.id
                                 for spec in effective.outputs
-                                if _is_non_family_output_path(schema.body, spec.id)
+                                if _is_non_family_port_path(schema.body, spec.id)
                             )
                             effective_input_ids[local_id] = input_ids
                             effective_output_ids[local_id] = output_ids
@@ -2503,6 +2513,7 @@ def validate_replacement_references(
                     *,
                     allow_family_member: bool = False,
                     allow_state: bool = False,
+                    allow_dormant_copy: bool = False,
                     _helpers_enabled: bool = case.nodes is not None,
                     _helper_types: Mapping[str, str] = helper_types,
                     _effective_input_ids: Mapping[str, frozenset[str] | None] = effective_input_ids,
@@ -2539,6 +2550,10 @@ def validate_replacement_references(
                                     )
                                 return
                             if ref not in selected_inputs:
+                                if allow_dormant_copy and _is_non_family_port_path(
+                                    schema.body, ref, "input"
+                                ):
+                                    return
                                 add(
                                     ref,
                                     "input",
@@ -2571,7 +2586,12 @@ def validate_replacement_references(
                         add(ref, ref_kind, schema_type, detail)
 
                 for target_input, mapping in case.inputs:
-                    check_target_ref(target_input, "input", allow_state=mapping.kind != "link")
+                    check_target_ref(
+                        target_input,
+                        "input",
+                        allow_state=mapping.kind != "link",
+                        allow_dormant_copy=mapping.kind == "copy",
+                    )
                 target_schema = schemas.get(case.to)
                 if target_schema is not None:
                     for target_family_address, family_mapping in case.input_families:

@@ -464,6 +464,71 @@ def _policy_choice(*extra: Option) -> Choice:
     )
 
 
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize(
+    "pin",
+    [
+        Input("seed", INT, default=0),
+        TypeChoice("seed", type=INT),
+        TypeChoice("seed", variants=(Variant("number", INT),), default="number"),
+    ],
+)
+@pytest.mark.parametrize("selected", ["on", "off"])
+def test_explicit_copy_accepts_dormant_state_without_sending_it_to_the_run(
+    linked: bool, pin: Input | TypeChoice, selected: str
+) -> None:
+    from dinkster_graph import Graph, GraphNode, Link, migrate_node_replacements
+
+    body = (Choice("sampling", options=(Option("on", rows=(pin,)), Option("off"))),)
+    source = NodeSchema(node_type="old.node", body=body)
+    rule = _rule(
+        ReplacementCase.build(
+            "new.node",
+            slot_variants={"sampling": selected},
+            inputs={"sampling.seed": MappingSource.copy("sampling.seed")},
+        )
+    )
+    target = NodeSchema(node_type="new.node", body=body, replacements=(rule,))
+    schemas = {source.node_type: source, target.node_type: target}
+    assert validate_replacement_references(schemas) == ()
+    value = Link("settings", "seed") if linked else 4294967319
+    original = GraphNode(
+        source.node_type,
+        {"sampling.seed": value},
+        slot_variants={"sampling": selected},
+        fixed_seed_inputs=("sampling.seed",),
+    )
+    graph = Graph({"generate": original})
+    served = {target.node_type: target}
+    migrated = migrate_node_replacements(graph, served)
+    node = migrated.nodes["generate"]
+    assert isinstance(node, GraphNode)
+    assert node.node_type == target.node_type
+    assert node.inputs == ({"sampling.seed": value} if selected == "on" else {})
+    assert node.slot_variants["sampling"] == selected
+    assert node.fixed_seed_inputs == (("sampling.seed",) if selected == "on" else ())
+    assert graph.nodes["generate"] is original
+    assert migrate_node_replacements(migrated, served) == migrated
+    for path, mapping in (
+        ("sampling.seed", MappingSource.from_value("sampling.seed")),
+        ("sampling.seed", MappingSource.link("sampling.seed")),
+        ("sampling.seed", MappingSource.constant(13)),
+        ("sampling.missing", MappingSource.copy("sampling.seed")),
+    ):
+        rejected = NodeSchema(
+            node_type="new.node",
+            body=body,
+            replacements=(
+                _rule(
+                    ReplacementCase.build(
+                        "new.node", slot_variants={"sampling": "off"}, inputs={path: mapping}
+                    )
+                ),
+            ),
+        )
+        assert validate_replacement_references({source.node_type: source, "new.node": rejected})
+
+
 def _dynamic_target_schema(*extra: Option) -> NodeSchema:
     return NodeSchema(
         node_type="new.dynamic",
