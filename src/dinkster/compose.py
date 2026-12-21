@@ -5035,10 +5035,16 @@ class ServingComposer:
 
     def _dispatch_routes(self, topology: Topology, node_types: Sequence[str]) -> dict[str, Worker]:
         routes: dict[str, Worker] = {}
+        # Nodes with the same ordered arms share affinity decisions only within
+        # this topology. Reload can keep an arm name but replace its domain.
+        affinity: dict[tuple[tuple[str, str, _ResidencyDomain], ...], dict[str, str]] = {}
         for node_type in node_types:
             arms = topology[node_type]
             if not arms:
                 continue
+            key = tuple((arm.name, arm.default_arm, arm.domain) for arm in arms)
+            if key not in affinity:
+                affinity[key] = self._producer_targets(topology, arms)
             # prepare() reaches every arm. Arm preparation must remain
             # side-effect-free and must never allocate runtime state such
             # as models or VRAM; a future native arm depends on this.
@@ -5047,7 +5053,7 @@ class ServingComposer:
                 resolve_owner=lambda token, snapshot=topology: self._resolve_owner(snapshot, token),
                 arm_domains={arm.name: arm.domain for arm in arms},
                 default_arms={arm.name: arm.default_arm for arm in arms},
-                producer_targets=self._producer_targets(topology, arms),
+                producer_targets=affinity[key],
                 check_arm=lambda name, candidates=arms: self._check_worker_execution(
                     next(arm.execution_worker for arm in candidates if arm.name == name)
                 ),

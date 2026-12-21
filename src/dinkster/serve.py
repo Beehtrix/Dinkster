@@ -3192,7 +3192,7 @@ def _serve(
                         if assembler is not None:
                             assembler.environment["packs"] = sorted(composition.packs)
                         state.narrate_composition(done, total)
-                        log.info(
+                        log.debug(
                             "pack %s announced (%d/%d, epoch %d)",
                             delta.pack,
                             done,
@@ -3248,7 +3248,7 @@ def _serve(
                         if assembler is not None:
                             assembler.environment["packs"] = sorted(composition.packs)
                         state.narrate_composition(done, total)
-                        log.info(
+                        log.debug(
                             "remote worker %s announced (%d/%d, epoch %d)",
                             delta.pack,
                             done,
@@ -3304,7 +3304,9 @@ def _serve(
                         key for key in keys if state.composition_packs[key].get("state") == "failed"
                     ]
                     pack_note = f", {len(composition.packs)} pack(s)" if composition.packs else ""
-                    fail_note = f", {len(failed)} FAILED (see /api/composition)" if failed else ""
+                    fail_note = (
+                        f", FAILED: {', '.join(failed)} (see /api/composition)" if failed else ""
+                    )
                     print(
                         f"dinkster server: {node_count} node types{pack_note} composed{fail_note}"
                     )

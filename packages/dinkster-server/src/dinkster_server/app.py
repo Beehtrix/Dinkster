@@ -529,20 +529,14 @@ def _validate_attributed_remote_choice_authority(
     subject: str,
 ) -> None:
     """Validate remote routes against choices from the same host-attributed owner."""
-    for authority in dict.fromkeys(schema_owners.values()):
-        validate_remote_choice_authority(
-            {
-                node_type: schema
-                for node_type, schema in schemas.items()
-                if schema_owners[node_type] == authority
-            },
-            {
-                choice_id: values
-                for choice_id, values in choices.items()
-                if choice_owners[choice_id] == authority
-            },
-            owner=subject,
-        )
+    by_owner: dict[object, dict[str, NodeSchema]] = {}
+    choices_by_owner: dict[object, dict[str, Sequence[str]]] = {}
+    for node_type, schema in schemas.items():
+        by_owner.setdefault(schema_owners[node_type], {})[node_type] = schema
+    for choice_id, values in choices.items():
+        choices_by_owner.setdefault(choice_owners[choice_id], {})[choice_id] = values
+    for authority, owned in by_owner.items():
+        validate_remote_choice_authority(owned, choices_by_owner.get(authority, {}), owner=subject)
 
 
 def _validated_choices(
