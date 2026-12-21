@@ -35,6 +35,7 @@ MEDIA_DEFAULT_WINDOW_BYTES = 64 * MEBIBYTE
 MEDIA_MAX_WINDOW_BYTES = 512 * MEBIBYTE
 MEDIA_MATERIALIZE_LIMIT_BYTES = 4 * GIBIBYTE
 MEDIA_ARRAY_ASSET_LIMIT_BYTES = 4 * GIBIBYTE
+MEDIA_MAX_ARRAY_SHARDS = 256
 
 # Materialization capacity limits retained until their owners reserve measured
 # working sets through MemoryGovernor.

@@ -39,6 +39,7 @@ from dinkster_values.image_edits import (
     storage_numpy_dtype,
 )
 from dinkster_values.limits import MEDIA_ARRAY_ASSET_LIMIT_BYTES, MEDIA_INLINE_LIMIT
+from dinkster_values.media_edits import effective_media_facts
 from dinkster_values.storage import storage_dtype
 
 from .declared import produced_output_scratch, resolver_from_env
@@ -94,9 +95,32 @@ def bind_video_images(images: Any, resolver: AssetResolver | None) -> object:
     except ValueError:
         # Legacy inline clips also accept numeric dtypes without a window reader.
         return images
-    return EditedImage(
-        source=_publish_array(images, vault, resolver), semantics=media_semantics(images)
-    )
+    # Reserve header space and split only between frames. Slices are views, even
+    # for strided inputs; each file is streamed in C order by _publish_array.
+    stride = max(1, (MEDIA_ARRAY_ASSET_LIMIT_BYTES - 256) // images[0].nbytes)
+    if len(images) <= stride:
+        source = _publish_array(images, vault, resolver)
+    else:
+        batch, height, width, channels = images.shape
+        effective_media_facts(
+            batch=batch,
+            height=height,
+            width=width,
+            channels=channels,
+            storage_dtype=storage_dtype(images),
+            edits=(),
+        )
+        shards = tuple(
+            _publish_array(images[start : start + stride], vault, resolver)
+            for start in range(0, len(images), stride)
+        )
+        source = ArrayPixelSource(
+            shape=tuple(images.shape),
+            storage_dtype=shards[0].storage_dtype,
+            dtype=shards[0].dtype,
+            shards=shards,
+        )
+    return EditedImage(source=source, semantics=media_semantics(images))
 
 
 def _publish_array(
@@ -179,7 +203,7 @@ def bind_media_value(
             vault = produced_output_scratch()
             if vault is not None:
                 new_source = publish_array_source(source, resolver=active_resolver, vault=vault)
-        elif source.asset is not None:
+        elif source.is_asset_backed:
             new_source = source.bind(lambda wire: AssetRef.from_wire(wire, active_resolver))
 
     if new_source is source:

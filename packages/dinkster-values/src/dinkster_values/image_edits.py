@@ -19,11 +19,12 @@ import io
 import math
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, cast
 
+from .limits import MEDIA_MAX_ARRAY_SHARDS
 from .media_edits import (
     MASK_INTERPRETATIONS,
     MEDIA_ARRAY_ASSET_LIMIT_BYTES,
@@ -316,7 +317,7 @@ class VideoFileSource:
 
 @dataclass(frozen=True)
 class ArrayPixelSource:
-    """Immutable array pixel source (AssetRef .npy, inline .npy <= 256 KiB, or immutable bytes)."""
+    """Immutable pixels in one or more .npy assets, an inline .npy, or raw bytes."""
 
     shape: tuple[int, ...]
     storage_dtype: str
@@ -328,13 +329,14 @@ class ArrayPixelSource:
     fortran_order: bool = False
     residency_id: object = None
     content_digest: str | None = None
+    shards: tuple[ArrayPixelSource, ...] = ()
 
     def __post_init__(self) -> None:
-        present = sum(x is not None for x in (self.asset, self.inline_npy, self.raw_bytes))
+        present = sum(x is not None for x in (self.asset, self.inline_npy, self.raw_bytes)) + bool(
+            self.shards
+        )
         if present != 1:
-            raise ValueError(
-                "ArrayPixelSource requires exactly one of asset, inline_npy, or raw_bytes"
-            )
+            raise ValueError("ArrayPixelSource requires exactly one backing source")
         if len(self.shape) not in (3, 4):
             raise ValueError(
                 f"ArrayPixelSource shape must be 3D (mask) or 4D (image), got {self.shape}"
@@ -356,7 +358,30 @@ class ArrayPixelSource:
 
         itemsize = _dtype_itemsize(self.storage_dtype)
         expected_nbytes = math.prod(self.shape) * itemsize
-        if expected_nbytes > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
+        if self.shards:
+            if (
+                self.fortran_order
+                or self.data_offset
+                or not 2 <= len(self.shards) <= MEDIA_MAX_ARRAY_SHARDS
+                or len(self.shape) != 4
+            ):
+                raise ValueError("invalid array shard layout")
+            stride = self.shards[0].batch_size
+            remaining = self.batch_size
+            for shard in self.shards:
+                if (
+                    shard.asset is None
+                    or shard.fortran_order
+                    or shard.batch_size < 1
+                    or shard.shape != (min(stride, remaining), *self.shape[1:])
+                    or shard.storage_dtype != self.storage_dtype
+                    or shard.dtype != self.dtype
+                ):
+                    raise ValueError("inconsistent array shard")
+                remaining -= shard.batch_size
+            if remaining:
+                raise ValueError("incomplete array shards")
+        elif expected_nbytes > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
             raise ValueError(
                 f"array source payload ({expected_nbytes} bytes) exceeds limit "
                 f"({MEDIA_ARRAY_ASSET_LIMIT_BYTES} bytes)"
@@ -366,6 +391,8 @@ class ArrayPixelSource:
 
         if self.asset is not None:
             wire = _asset_wire(self.asset)
+            if cast(int, wire["size"]) > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
+                raise ValueError("array asset exceeds size limit")
             if type(self.data_offset) is not int or self.data_offset < 16:
                 raise ValueError("asset-backed ArrayPixelSource requires data_offset >= 16")
             if self.data_offset + expected_nbytes != cast(int, wire["size"]):
@@ -468,7 +495,7 @@ class ArrayPixelSource:
 
     @property
     def is_asset_backed(self) -> bool:
-        return self.asset is not None
+        return self.asset is not None or bool(self.shards)
 
     @property
     def is_inline(self) -> bool:
@@ -486,7 +513,18 @@ class ArrayPixelSource:
             return len(self.inline_npy)
         return 0
 
+    def locate(self, index: int) -> tuple[ArrayPixelSource, int]:
+        if not self.shards:
+            return self, index
+        part, local = divmod(index, self.shards[0].batch_size)
+        return self.shards[part], local
+
     def bind(self, factory: Callable[[Mapping[str, object]], object]) -> ArrayPixelSource:
+        if self.shards:
+            bound_shards = tuple(shard.bind(factory) for shard in self.shards)
+            if all(a is b for a, b in zip(bound_shards, self.shards, strict=True)):
+                return self
+            return replace(self, shards=bound_shards)
         if self.asset is None:
             return self
         if _is_asset_like(self.asset) and getattr(self.asset, "resolver", None) is not None:
@@ -772,6 +810,8 @@ class EditedMedia:
             return cast(
                 list[dict[str, object]], video_meta(self.source.plain_video())["asset_refs"]
             )
+        if isinstance(self.source, ArrayPixelSource) and self.source.shards:
+            return [_asset_wire(shard.asset) for shard in self.source.shards]
         wire = self.source.asset_wire()
         return [wire] if wire is not None else []
 
@@ -1470,6 +1510,7 @@ class MediaWindowReader:
         self._closed = False
         self._npy_handle_cm: Any = None
         self._npy_handle: Any = None
+        self._npy_source: ArrayPixelSource | None = None
         self._video_state: dict[str, Any] = {}
         self._video_resizers: list[FFmpegFrameResize] = []
 
@@ -1554,15 +1595,19 @@ class MediaWindowReader:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+    def _close_npy(self) -> None:
         if self._npy_handle_cm is not None:
             with contextlib.suppress(Exception):
                 self._npy_handle_cm.__exit__(None, None, None)
             self._npy_handle_cm = None
             self._npy_handle = None
+            self._npy_source = None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._close_npy()
         container = self._video_state.pop("container", None)
         handle_cm = self._video_state.pop("handle_cm", None)
         iterator = self._video_state.pop("recipe_iter", None)
@@ -1577,8 +1622,9 @@ class MediaWindowReader:
                 handle_cm.__exit__(None, None, None)
 
     def _open_npy_asset(self, source: ArrayPixelSource) -> Any:
-        if self._npy_handle is not None:
+        if self._npy_source is source:
             return self._npy_handle
+        self._close_npy()
         if not _is_asset_like(source.asset):
             wire = _asset_wire(source.asset)
             raise ValueError(f"array source {wire['digest']} has no local asset binding")
@@ -1591,6 +1637,7 @@ class MediaWindowReader:
             raise
         self._npy_handle_cm = handle_cm
         self._npy_handle = handle
+        self._npy_source = source
         return handle
 
     def _read_source_frames(self, unique_indices: list[int]) -> dict[int, Any]:
@@ -1663,11 +1710,11 @@ class MediaWindowReader:
             return {idx: arr[idx] for idx in unique_indices}
 
         # Asset-backed .npy: seek directly to each needed frame offset!
-        handle = self._open_npy_asset(source)
         dtype = _numpy_dtype(source.storage_dtype)
         frame_shape = source.shape[1:]
         frame_bytes = math.prod(frame_shape) * int(dtype.itemsize)
         if source.fortran_order:
+            handle = self._open_npy_asset(source)
             total = source.nbytes
             if total > self._max_window_bytes:
                 raise ValueError(
@@ -1680,7 +1727,9 @@ class MediaWindowReader:
 
         frames: dict[int, Any] = {}
         for idx in sorted(unique_indices):
-            handle.seek(source.data_offset + idx * frame_bytes)
+            shard, local = source.locate(idx)
+            handle = self._open_npy_asset(shard)
+            handle.seek(shard.data_offset + local * frame_bytes)
             raw = handle.read(frame_bytes)
             if len(raw) != frame_bytes:
                 raise ValueError(
@@ -1817,6 +1866,7 @@ class MediaWindowReader:
             )
             return lambda y, end, x, stop: view[index : index + 1, y:end, x:stop]
 
+        source, index = source.locate(index)
         handle = self._open_npy_asset(source)
         stride = (source.channels or 1) * dtype.itemsize
 

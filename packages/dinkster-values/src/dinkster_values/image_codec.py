@@ -33,7 +33,7 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
-from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT
+from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
 from .media_edits import (
     MASK_INTERPRETATIONS,
     MEDIA_DEFAULT_WINDOW_BYTES,
@@ -403,7 +403,16 @@ def _encode_edited_media(obj: Any) -> bytes:
             "dtype": source.dtype,
             "fortran_order": source.fortran_order,
         }
-        if source.asset is not None:
+        if source.shards:
+            src_wire["shards"] = [
+                {
+                    "asset": part.asset_wire(),
+                    "frames": part.batch_size,
+                    "data_offset": part.data_offset,
+                }
+                for part in source.shards
+            ]
+        elif source.asset is not None:
             src_wire["asset"] = source.asset_wire()
             src_wire["data_offset"] = source.data_offset
         elif source.inline_npy is not None:
@@ -565,6 +574,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         allowed = {
             "kind",
             "asset",
+            "shards",
             "inline_npy",
             "shape",
             "storage_dtype",
@@ -576,8 +586,8 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             raise ValueError("array media source contains unknown fields")
         has_asset = "asset" in src_obj
         has_inline = "inline_npy" in src_obj
-        if has_asset == has_inline:
-            raise ValueError("array media source requires exactly one of asset or inline_npy")
+        if has_asset + has_inline + ("shards" in src_obj) != 1:
+            raise ValueError("array media source requires exactly one backing source")
         raw_shape = src_obj.get("shape")
         if not isinstance(raw_shape, list):
             raise ValueError("array media source requires shape list")
@@ -587,13 +597,48 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
         shape = tuple(cast("list[int]", shape_list))
         storage_kind = src_obj.get("storage_dtype")
         dtype_name = src_obj.get("dtype")
-        data_offset = src_obj.get("data_offset")
+        data_offset = src_obj.get("data_offset", 0)
         fortran_order = src_obj.get("fortran_order")
         if not isinstance(storage_kind, str) or not isinstance(dtype_name, str):
             raise ValueError("array media source requires string storage_dtype and dtype")
         if type(fortran_order) is not bool or type(data_offset) is not int:
             raise ValueError("array media source requires bool fortran_order and int data_offset")
-        if has_inline:
+        if "shards" in src_obj:
+            raw_shards = src_obj["shards"]
+            if (
+                tail
+                or "data_offset" in src_obj
+                or not isinstance(raw_shards, list)
+                or not 2 <= len(cast(list[object], raw_shards)) <= MEDIA_MAX_ARRAY_SHARDS
+                or len(shape) != 4
+            ):
+                raise ValueError("invalid array shard descriptor")
+            shards: list[ArrayPixelSource] = []
+            for entry in cast(list[object], raw_shards):
+                if not isinstance(entry, dict) or cast(dict[str, object], entry).keys() != {
+                    "asset",
+                    "frames",
+                    "data_offset",
+                }:
+                    raise ValueError("invalid array shard fields")
+                part = cast(dict[str, Any], entry)
+                shards.append(
+                    ArrayPixelSource(
+                        shape=(part["frames"], *shape[1:]),
+                        storage_dtype=storage_kind,
+                        dtype=dtype_name,
+                        asset=part["asset"],
+                        data_offset=part["data_offset"],
+                    )
+                )
+            source = ArrayPixelSource(
+                shape=shape,
+                storage_dtype=storage_kind,
+                dtype=dtype_name,
+                fortran_order=fortran_order,
+                shards=tuple(shards),
+            )
+        elif has_inline:
             n = src_obj["inline_npy"]
             if type(n) is not int or n < 16 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
                 raise ValueError("invalid inline_npy payload size")
@@ -888,7 +933,9 @@ def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
     else:
         assert isinstance(source, ArrayPixelSource)
         parts.append(b"array")
-        if source.asset is not None:
+        if source.shards:
+            parts.append(_encode_edited_media(obj))
+        elif source.asset is not None:
             wire = source.asset_wire()
             assert wire is not None
             parts.append(cast(str, wire["digest"]).encode("utf-8"))

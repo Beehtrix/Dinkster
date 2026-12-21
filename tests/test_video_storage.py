@@ -231,13 +231,15 @@ def test_rgb_source_transcode_tags_match_yuv_conversion() -> None:
     np.testing.assert_allclose(actual[0].astype(float), pixels.astype(float), rtol=0, atol=2)
 
 
+@pytest.mark.parametrize("asset_limit", [512 * 1024, 300 * 1024])
 def test_video_batch_survives_inline_limit_and_reload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_limit: int
 ) -> None:
-    from dinkster_assets import AssetVault, register_video_value_type
+    from dinkster_assets import AssetVault, image, register_video_value_type
     from dinkster_values import VIDEO_TYPE, TypeRegistry, video_codec
 
     monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(tmp_path))
+    monkeypatch.setattr(image, "MEDIA_ARRAY_ASSET_LIMIT_BYTES", asset_limit)
     monkeypatch.setattr(video_codec, "VIDEO_BYTE_LIMIT", 64 * 1024)
     registry = TypeRegistry()
     register_video_value_type(registry, VIDEO_TYPE, AssetVault(tmp_path))
@@ -247,7 +249,9 @@ def test_video_batch_survives_inline_limit_and_reload(
         encode_video(clip)
     edited = edit_video(clip, {"crop": {"x": 2, "y": 4, "width": 32, "height": 64}})
     value = registry.wrap(VIDEO_TYPE, edited)
-    assert value.meta.get("asset_refs")
+    refs = cast(list[dict[str, Any]], value.meta.get("asset_refs"))
+    assert len(refs) == (1 if frames.nbytes < asset_limit else 2)
+    assert all(ref["size"] <= asset_limit for ref in refs)
     encoded = encode_video(value.resolve())
     restored = registry.spec(VIDEO_TYPE).decode(encoded)
     assert registry.wrap(VIDEO_TYPE, restored).fingerprint == value.fingerprint
