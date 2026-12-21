@@ -45,7 +45,7 @@ supervisor = ["dinkster-supervisor"]
 
 [dependency-groups]
 engine-base = [
-    "dinkster-workflow==0.1.1.dev2922",
+    "dinkster-workflow==0.1.1.dev2940",
     "numpy==2.5.1",
     "opencv-contrib-python-headless==5.0.0.93",
 ]
@@ -56,7 +56,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
-    "dinkster-frontend==0.1.1.dev2922",
+    "dinkster-frontend==0.1.1.dev2940",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",
