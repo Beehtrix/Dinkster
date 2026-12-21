@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -42,7 +43,9 @@ from dinkster_inference_wire.conditioning import (
     PayloadReference,
 )
 from dinkster_inference_wire.conditioning_wire import (
+    ConditioningWireError,
     PayloadBinding,
+    decode_conditioning_carrier,
     encode_conditioning_carrier,
     make_conditioning_carrier,
 )
@@ -85,6 +88,7 @@ from dinkster_values import (
     prepare_latent_encoding,
     register_core_types,
     register_resident_type,
+    stable_hash,
     validate_image_encoded,
     validate_latent_encoded_buffer,
 )
@@ -164,9 +168,18 @@ def test_conditioning_cost_meta_and_compact_image_profile() -> None:
     graph = Graph(nodes={"encode": GraphNode("test.encode_text", {})})
     wrapped_cond = asyncio.run(engine.run(graph, ["encode"])).outputs["encode"]["text"]
     assert wrapped_cond.fingerprint == registry.wrap(CONDITIONING_TYPE_ID, carrier).fingerprint
+    assert wrapped_cond.fingerprint == stable_hash([encoded_cond])
     cost = cast("Mapping[str, int]", wrapped_cond.meta.get(COST_META_KEY))
-    assert cost["ram"] >= raw_cond.nbytes
+    assert cost["ram"] == len(encoded_cond)
     assert len(encoded_cond) >= raw_cond.nbytes
+    decoded = decode_conditioning_carrier(encoded_cond)
+    assert decoded == carrier
+    binding = weakref.ref(decoded.bindings[0])
+    del decoded
+    gc.collect()
+    assert binding() is None
+    with pytest.raises(ConditioningWireError, match="content-id-mismatch"):
+        decode_conditioning_carrier(encoded_cond[:-1] + b"\x01")
 
     img = np.ones((1, 128, 128, 3), dtype=np.float32) * 0.25
     raw_img = encode_image_array(img)

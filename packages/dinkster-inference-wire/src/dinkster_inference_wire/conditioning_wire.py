@@ -6,8 +6,6 @@ import hashlib
 import json
 import math
 import struct
-import threading
-from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias, cast
@@ -205,7 +203,11 @@ class ConditioningCarrier:
 
     conditioning: ConditioningSet
     bindings: tuple[ConditioningPayloadBinding, ...]
-    canonical_bytes: bytes | None = field(default=None, repr=False, compare=False)
+    canonical_parts: tuple[bytes, ...] = field(default=(), init=False, repr=False, compare=False)
+
+    @property
+    def canonical_bytes(self) -> bytes | None:
+        return b"".join(self.canonical_parts) if self.canonical_parts else None
 
     @property
     def has_resident_payloads(self) -> bool:
@@ -632,37 +634,40 @@ def _validate_canonical_carrier(carrier: ConditioningCarrier) -> None:
             raise ConditioningWireError("descriptor-mismatch", repr(binding.reference_id))
 
 
-def _build_carrier_bytes(carrier: ConditioningCarrier) -> bytes:
-    if not isinstance(cast("object", carrier), ConditioningCarrier):
-        raise ConditioningWireError("invalid-carrier", "expected ConditioningCarrier")
-    _validate_canonical_carrier(carrier)
-    materialized_carrier = _materialized_carrier(carrier)
-    materialized = cast("tuple[PayloadBinding, ...]", materialized_carrier.bindings)
+def _canonical_parts(carrier: ConditioningCarrier) -> tuple[bytes, ...]:
+    """Frame validated materialized bindings without copying their data."""
+    materialized = cast("tuple[PayloadBinding, ...]", carrier.bindings)
     header = {
         "format": CONDITIONING_CARRIER_FORMAT,
-        "conditioning": json.loads(canonical_conditioning_set(materialized_carrier.conditioning)),
+        "conditioning": json.loads(canonical_conditioning_set(carrier.conditioning)),
         "payload_manifest": [_manifest(binding) for binding in materialized],
     }
     header_bytes = _canonical_json(header)
     if len(header_bytes) > _MAX_HEADER_BYTES:
         raise ConditioningWireError("header-too-large")
-    return b"".join(
-        (
-            _MAGIC,
-            bytes((_VERSION,)),
-            struct.pack("<Q", len(header_bytes)),
-            header_bytes,
-            *(binding.data for binding in materialized),
-        )
-    )
+    prefix = _MAGIC + bytes((_VERSION,)) + struct.pack("<Q", len(header_bytes))
+    return (prefix + header_bytes, *(binding.data for binding in materialized))
+
+
+def _prepare_carrier(carrier: ConditioningCarrier) -> tuple[bytes, ...]:
+    if not isinstance(cast("object", carrier), ConditioningCarrier):
+        raise ConditioningWireError("invalid-carrier", "expected ConditioningCarrier")
+    if carrier.canonical_parts:
+        return carrier.canonical_parts
+    _validate_canonical_carrier(carrier)
+    if any(binding.kind != "materialized" for binding in carrier.bindings):
+        materialized = _materialized_carrier(carrier)
+    else:
+        materialized = carrier
+    parts = _canonical_parts(materialized)
+    object.__setattr__(carrier, "canonical_parts", parts)
+    return parts
 
 
 def encode_conditioning_carrier(carrier: ConditioningCarrier) -> bytes:
-    """Fully encode a carrier and retain the exact bytes for codec replay."""
+    """Join the canonical segments only when a contiguous encoding is requested."""
 
-    encoded = _build_carrier_bytes(carrier)
-    object.__setattr__(carrier, "canonical_bytes", encoded)
-    return encoded
+    return b"".join(_prepare_carrier(carrier))
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -917,11 +922,6 @@ def _decode_conditioning(value: object) -> ConditioningSet:
     return result
 
 
-_VALIDATED_CARRIERS_LOCK = threading.Lock()
-_VALIDATED_CARRIERS: OrderedDict[bytes, ConditioningCarrier] = OrderedDict()
-_VALIDATED_CARRIERS_LIMIT = 64
-
-
 def decode_conditioning_carrier(
     data: bytes, envelope_metadata: Mapping[str, object] | None = None
 ) -> ConditioningCarrier:
@@ -932,15 +932,6 @@ def decode_conditioning_carrier(
         and envelope_metadata.get("format") != CONDITIONING_CARRIER_FORMAT
     ):
         raise ConditioningWireError("metadata-format-mismatch")
-    if type(cast("object", data)) is bytes:
-        cache_key: bytes | None = hashlib.blake2b(data, digest_size=20).digest()
-        with _VALIDATED_CARRIERS_LOCK:
-            cached = _VALIDATED_CARRIERS.get(cache_key)
-            if cached is not None and cached.canonical_bytes == data:
-                _VALIDATED_CARRIERS.move_to_end(cache_key)
-                return cached
-    else:
-        cache_key = None
     if len(data) < _PREFIX_SIZE:
         raise ConditioningWireError("truncated-prefix")
     if data[:4] != _MAGIC:
@@ -1041,15 +1032,12 @@ def decode_conditioning_carrier(
         binding = manifest_by_id[reference_id]
         if any((binding.shape, binding.dtype, binding.space) != item for item in requirements):
             raise ConditioningWireError("descriptor-mismatch", repr(reference_id))
-    carrier = ConditioningCarrier(conditioning, tuple(manifest), data)
-    if _build_carrier_bytes(carrier) != data:
+    carrier = ConditioningCarrier(conditioning, tuple(manifest))
+    parts = _canonical_parts(carrier)
+    # The segments are exact slices of data, already checked against their content IDs.
+    if parts[0] != data[: _PREFIX_SIZE + header_length]:
         raise ConditioningWireError("noncanonical-carrier")
-    if cache_key is not None:
-        with _VALIDATED_CARRIERS_LOCK:
-            _VALIDATED_CARRIERS[cache_key] = carrier
-            _VALIDATED_CARRIERS.move_to_end(cache_key)
-            while len(_VALIDATED_CARRIERS) > _VALIDATED_CARRIERS_LIMIT:
-                _VALIDATED_CARRIERS.popitem(last=False)
+    object.__setattr__(carrier, "canonical_parts", parts)
     return carrier
 
 
@@ -1097,8 +1085,13 @@ def register_conditioning_type(
             return resident_codec.fingerprint(carrier)
         if any(binding.kind == "live" for binding in carrier.bindings):
             return _deferred_carrier_fingerprint(carrier)
-        encoded = encode_conditioning_carrier(carrier)
-        return stable_hash([encoded])
+        # Preserve stable_hash([encoded]) framing: one length for the entire carrier.
+        parts = _prepare_carrier(carrier)
+        digest = hashlib.blake2b(digest_size=20)
+        digest.update(sum(map(len, parts)).to_bytes(8, "big"))
+        for part in parts:
+            digest.update(part)
+        return digest.hexdigest()
 
     def encode(obj: object) -> bytes:
         if type(obj) is list:
@@ -1108,9 +1101,7 @@ def register_conditioning_type(
         carrier = cast("ConditioningCarrier", obj)
         if carrier.has_resident_payloads:
             return _RESIDENT_MAGIC + resident_codec.encode(carrier)
-        if carrier.canonical_bytes is None:
-            return encode_conditioning_carrier(carrier)
-        return carrier.canonical_bytes
+        return encode_conditioning_carrier(carrier)
 
     def decode(data: bytes) -> object:
         if data.startswith(_RESIDENT_MAGIC):
@@ -1146,8 +1137,8 @@ def register_conditioning_type(
             }
         carrier = cast("ConditioningCarrier", obj)
         size = (
-            len(carrier.canonical_bytes)
-            if carrier.canonical_bytes is not None
+            sum({id(part): len(part) for part in carrier.canonical_parts}.values())
+            if carrier.canonical_parts
             else sum(
                 math.prod(binding.shape) * _DTYPE_WIDTHS.get(binding.dtype, 4)
                 for binding in carrier.bindings
