@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import struct
@@ -350,6 +351,68 @@ def test_structural_latent_codec_is_deterministic_and_round_trips_streams() -> N
     assert samples.streams[0][1] == video
     assert decoded["batch_index"] == (0,)
     assert decoded["metadata"] == {"enabled": True, "name": "value"}
+
+
+def test_repeated_latent_reads_keep_the_mapping_and_return_private_samples() -> None:
+    from dinkster_api.v1 import TypeRegistry, register_media_types
+    from dinkster_values import EncodedPayload
+
+    registry = TypeRegistry()
+    register_media_types(registry)
+    frame = encode_latent({"samples": EncodedLatentTensor("uint8", (2,), b"\x01\x02")})
+    payload = EncodedPayload.from_buffer(
+        LATENT_TYPE, memoryview(frame), registry.spec(LATENT_TYPE).decode, "shm", lambda: None
+    )
+    materialize_latent(payload.load())["samples"].zero_()
+    assert materialize_latent(payload.load())["samples"].tolist() == [1, 2]
+    with payload.borrow_data() as view:
+        assert view.obj is frame
+
+
+def test_latent_legacy_bytes_and_binary_length_checks() -> None:
+    legacy = (
+        LATENT_CODEC_MAGIC + b'\x01{"$":"map","items":{"samples":{"$":"tensor",'
+        b'"data":"AQI=","dtype":"uint8","shape":[2]}}}'
+    )
+    value = {"samples": EncodedLatentTensor("uint8", (2,), b"\x01\x02")}
+    validate_latent_encoded(legacy, {})
+    assert decode_latent(legacy) == value
+    frame = encode_latent(value)
+    for invalid in (
+        frame[:-1],
+        frame + b"x",
+        frame.replace(b'"blob":0', b'"blob":1'),
+        frame.replace(b'"byte_length":2', b'"byte_length":1')[:-1],
+    ):
+        with pytest.raises(ValueError):
+            validate_latent_encoded(memoryview(invalid), {})
+        with pytest.raises(ValueError):
+            decode_latent(invalid)
+
+
+def test_sparse_latent_authenticates_coordinates_during_buffer_validation() -> None:
+    from dinkster_values.latent_codec import EncodedSparseLatent, EncodedSparseSupport
+
+    rows = (0, 1, 2, 3, 1, 3, 2, 1)
+    digest = hashlib.sha256(b"dinkster.sparse-support.v1\0" + struct.pack("<Q8q", 2, *rows))
+    support = EncodedSparseSupport(
+        EncodedLatentTensor("int32", (2, 4), struct.pack("=8i", *rows)),
+        (1, 1),
+        4,
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        "sha256:" + digest.hexdigest(),
+    )
+    value = {"samples": EncodedSparseLatent(support, _tensor(fill=1, shape=(2, 3)))}
+    frame = bytearray(encode_latent(value))
+    validate_latent_encoded(memoryview(frame), {})
+    assert decode_latent(memoryview(frame)) == value
+    frame[-4:] = struct.pack("=i", 2)
+    with memoryview(frame) as view, pytest.raises(ValueError, match="digest") as error:
+        validate_latent_encoded(view, {})
+    # A retained exception must not pin a failed SHM borrow.
+    assert error.value
+    frame.clear()
 
 
 def test_latent_descriptions_cross_the_value_boundary_without_shape_inference() -> None:

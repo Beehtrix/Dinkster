@@ -10,6 +10,7 @@ import math
 import re
 import struct
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, cast
@@ -85,28 +86,42 @@ _INTEGER_FORMATS = {
 }
 
 
-def _copy_address(address: int, size: int) -> bytes:
-    return bytes((ctypes.c_ubyte * size).from_address(address))
+@dataclass(frozen=True)
+class _TensorView:
+    dtype: str
+    shape: tuple[int, ...]
+    data: memoryview
 
 
-def tensor_record(value: object) -> EncodedLatentTensor | None:
-    if isinstance(value, EncodedLatentTensor):
+def _tensor_view(value: object) -> EncodedLatentTensor | _TensorView | None:
+    if isinstance(value, (EncodedLatentTensor, _TensorView)):
         return value
     if not hasattr(value, "shape") or not hasattr(value, "dtype"):
         return None
     if hasattr(value, "detach"):
         tensor = cast("Any", value).detach().cpu().contiguous()
         dtype = str(tensor.dtype).removeprefix("torch.")
-        data = _copy_address(tensor.data_ptr(), tensor.numel() * tensor.element_size())
-        return EncodedLatentTensor(dtype, tuple(int(n) for n in tensor.shape), data)
+        # A writable pointer would split Torch copy-on-write storage. Keep any
+        # contiguous temporary alive through the view's exporter, not just its address.
+        pointer = getattr(tensor, "const_data_ptr", tensor.data_ptr)
+        buffer = (ctypes.c_ubyte * (tensor.numel() * tensor.element_size())).from_address(pointer())
+        buffer._owner = tensor
+        data = memoryview(buffer).cast("B").toreadonly()
+        return _TensorView(dtype, tuple(int(n) for n in tensor.shape), data)
     try:
         numpy = __import__("numpy")
         array = numpy.ascontiguousarray(value)
     except (ImportError, TypeError, ValueError):
         return None
-    return EncodedLatentTensor(
-        str(array.dtype), tuple(int(n) for n in array.shape), array.tobytes()
-    )
+    data = memoryview(array.reshape(-1)).cast("B")
+    return _TensorView(str(array.dtype), tuple(int(n) for n in array.shape), data)
+
+
+def tensor_record(value: object) -> EncodedLatentTensor | None:
+    tensor = _tensor_view(value)
+    if isinstance(tensor, _TensorView):
+        return EncodedLatentTensor(tensor.dtype, tensor.shape, bytes(tensor.data))
+    return tensor
 
 
 def _multi_stream_pairs(value: object) -> tuple[tuple[str, object], ...] | None:
@@ -144,28 +159,24 @@ def _validate_encoded_sparse_support(value: EncodedSparseSupport) -> None:
     ):
         raise ValueError("latent frame contains invalid sparse support metadata")
     coordinates = value.coordinates
-    if not isinstance(coordinates, EncodedLatentTensor):
+    if not isinstance(coordinates, (EncodedLatentTensor, _TensorView)):
         return
     if coordinates.dtype not in _INTEGER_FORMATS or coordinates.shape != (
         sum(value.batch_counts),
         4,
     ):
         raise ValueError("sparse support coordinates must be an integer (points, 4) tensor")
-    rows = tuple(
-        item[0]
-        for item in struct.iter_unpack("=" + _INTEGER_FORMATS[coordinates.dtype], coordinates.data)
-    )
+    row_format = struct.Struct("=4" + _INTEGER_FORMATS[coordinates.dtype])
+    if len(coordinates.data) != row_format.size * coordinates.shape[0]:
+        raise ValueError("invalid sparse support coordinate length")
     digest = hashlib.sha256()
     digest.update(_SPARSE_DIGEST_DOMAIN)
     digest.update(struct.pack("<Q", coordinates.shape[0]))
-    for coordinate in rows:
-        digest.update(struct.pack("<q", coordinate))
-    if value.support_id != "sha256:" + digest.hexdigest():
-        raise ValueError("sparse support coordinate digest does not match its authenticated id")
     offset = 0
     for batch, count in enumerate(value.batch_counts):
         for index in range(offset, offset + count):
-            row = rows[index * 4 : index * 4 + 4]
+            row = row_format.unpack_from(coordinates.data, index * row_format.size)
+            digest.update(struct.pack("<4q", *row))
             if row[0] != batch:
                 raise ValueError("sparse coordinate rows must be contiguous and match batch counts")
             if any(item < 0 or item >= value.resolution for item in row[1:]):
@@ -173,14 +184,15 @@ def _validate_encoded_sparse_support(value: EncodedSparseSupport) -> None:
                     "sparse spatial coordinates must be inside the declared resolution"
                 )
         offset += count
+    if value.support_id != "sha256:" + digest.hexdigest():
+        raise ValueError("sparse support coordinate digest does not match its authenticated id")
 
 
 def _validate_encoded_sparse_latent(value: EncodedSparseLatent) -> None:
     if not isinstance(value.support, EncodedSparseSupport):
         return
-    _validate_encoded_sparse_support(value.support)
     features = value.features
-    if not isinstance(features, EncodedLatentTensor):
+    if not isinstance(features, (EncodedLatentTensor, _TensorView)):
         return
     if (
         features.dtype not in {"float16", "bfloat16", "float32", "float64"}
@@ -217,7 +229,7 @@ def _sparse_latent_record(value: object) -> EncodedSparseLatent | None:
     return EncodedSparseLatent(latent.support, latent.features)
 
 
-def _encode_tree(value: object, blobs: list[bytes] | None = None) -> object:
+def _encode_tree(value: object, blobs: list[bytes | memoryview]) -> object:
     sparse_latent = _sparse_latent_record(value)
     if sparse_latent is not None:
         return {
@@ -227,7 +239,7 @@ def _encode_tree(value: object, blobs: list[bytes] | None = None) -> object:
         }
     sparse_support = _sparse_support_record(value)
     if sparse_support is not None:
-        coordinates = tensor_record(sparse_support.coordinates)
+        coordinates = _tensor_view(sparse_support.coordinates)
         if coordinates is None:
             raise TypeError("sparse support coordinates must be tensor-like")
         authenticated = EncodedSparseSupport(
@@ -248,21 +260,14 @@ def _encode_tree(value: object, blobs: list[bytes] | None = None) -> object:
             "support_id": authenticated.support_id,
             "voxel_size": _encode_tree(authenticated.voxel_size, blobs),
         }
-    tensor = tensor_record(value)
+    tensor = _tensor_view(value)
     if tensor is not None:
-        if blobs is not None:
-            blob_index = len(blobs)
-            blobs.append(tensor.data)
-            return {
-                "$": "tensor",
-                "blob": blob_index,
-                "byte_length": len(tensor.data),
-                "dtype": tensor.dtype,
-                "shape": list(tensor.shape),
-            }
+        blob_index = len(blobs)
+        blobs.append(tensor.data)
         return {
             "$": "tensor",
-            "data": base64.b64encode(tensor.data).decode("ascii"),
+            "blob": blob_index,
+            "byte_length": len(tensor.data),
             "dtype": tensor.dtype,
             "shape": list(tensor.shape),
         }
@@ -298,8 +303,8 @@ def _encode_tree(value: object, blobs: list[bytes] | None = None) -> object:
     raise TypeError(f"unsupported latent metadata value: {type(value).__name__}")
 
 
-def _prepare_latent_parts(value: object) -> tuple[bytes, list[bytes]]:
-    blobs: list[bytes] = []
+def _prepare_latent_parts(value: object) -> tuple[bytes, list[bytes | memoryview]]:
+    blobs: list[bytes | memoryview] = []
     header = json.dumps(
         _encode_tree(value, blobs),
         sort_keys=True,
@@ -313,7 +318,9 @@ def _prepare_latent_parts(value: object) -> tuple[bytes, list[bytes]]:
 
 
 def prepare_latent_encoding(value: object) -> BufferEncoding:
-    head, blobs = _prepare_latent_parts(value)
+    head, views = _prepare_latent_parts(value)
+    # The deferred writer can outlive the caller's stable read of live tensors.
+    blobs = [bytes(view) for view in views]
     total = len(head) + sum(len(blob) for blob in blobs)
 
     def write(target: memoryview) -> int:
@@ -335,13 +342,21 @@ def encode_latent(value: object) -> bytes:
     return b"".join((head, *blobs))
 
 
+@dataclass
+class _BinaryStream:
+    view: memoryview
+    offset: int
+    validation: ExitStack | None
+    index: int = 0
+
+
 def _decode_tree(
     value: object,
     tensor_decoder: TensorDecoder | None,
     multi_stream_factory: MultiStreamFactory | None,
     sparse_support_factory: SparseSupportFactory | None,
     sparse_latent_factory: SparseLatentFactory | None,
-    binary_stream: tuple[memoryview, list[int]] | None = None,
+    binary_stream: _BinaryStream | None = None,
 ) -> object:
     def decode(item: object) -> object:
         return _decode_tree(
@@ -370,25 +385,32 @@ def _decode_tree(
         if any(type(n) is not int or n < 0 for n in shape_items):
             raise ValueError("latent frame contains an invalid tensor shape")
         shape_values = cast("list[int]", shape_items)
+        item_size = _DTYPE_SIZES.get(dtype)
+        if item_size is None:
+            raise ValueError("latent frame tensor byte length does not match dtype and shape")
+        expected_size = math.prod(shape_values) * item_size
         if binary_stream is not None:
             if set(mapping) != {"$", "blob", "byte_length", "dtype", "shape"}:
                 raise ValueError("latent frame contains an invalid tensor record")
             blob_idx = mapping.get("blob")
             byte_len = mapping.get("byte_length")
-            stream_view, state = binary_stream
             if (
                 type(blob_idx) is not int
-                or blob_idx != state[1]
+                or blob_idx != binary_stream.index
                 or type(byte_len) is not int
                 or byte_len < 0
             ):
                 raise ValueError("latent frame contains an invalid tensor record")
-            end = state[0] + byte_len
-            if end > len(stream_view):
+            start = binary_stream.offset
+            end = start + byte_len
+            if end > len(binary_stream.view) or byte_len != expected_size:
                 raise ValueError("latent frame tensor byte length does not match dtype and shape")
-            raw = bytes(stream_view[state[0] : end])
-            state[0] = end
-            state[1] += 1
+            binary_stream.offset = end
+            binary_stream.index += 1
+            if binary_stream.validation is not None:
+                body = binary_stream.validation.enter_context(binary_stream.view[start:end])
+                return _TensorView(dtype, tuple(shape_values), body)
+            raw = bytes(binary_stream.view[start:end])
         else:
             if set(mapping) != {"$", "data", "dtype", "shape"}:
                 raise ValueError("latent frame contains an invalid tensor record")
@@ -399,12 +421,8 @@ def _decode_tree(
                 raw = base64.b64decode(data, validate=True)
             except ValueError as exc:
                 raise ValueError("latent frame contains invalid tensor bytes") from exc
-        item_size = _DTYPE_SIZES.get(dtype)
-        expected_size = 1
-        for dimension in shape_values:
-            expected_size *= dimension
-        if item_size is None or len(raw) != expected_size * item_size:
-            raise ValueError("latent frame tensor byte length does not match dtype and shape")
+            if len(raw) != expected_size:
+                raise ValueError("latent frame tensor byte length does not match dtype and shape")
         record = EncodedLatentTensor(dtype, tuple(shape_values), raw)
         return record if tensor_decoder is None else tensor_decoder(record)
     if tag == "sparse-support":
@@ -455,10 +473,18 @@ def _decode_tree(
     if tag == "sparse-latent":
         if set(mapping) != {"$", "features", "support"}:
             raise ValueError("latent frame contains an invalid sparse latent")
-        record = EncodedSparseLatent(
-            decode(mapping["support"]),
-            decode(mapping["features"]),
-        )
+        # The binary encoder emits features first. Also accept support-first frames
+        # read by older decoders, still checking each index in sequence.
+        features = mapping["features"]
+        if (
+            binary_stream is not None
+            and isinstance(features, Mapping)
+            and cast("Mapping[str, object]", features).get("blob") == binary_stream.index
+        ):
+            decoded_features = decode(mapping["features"])
+            record = EncodedSparseLatent(decode(mapping["support"]), decoded_features)
+        else:
+            record = EncodedSparseLatent(decode(mapping["support"]), decode(mapping["features"]))
         _validate_encoded_sparse_latent(record)
         return record if sparse_latent_factory is None else sparse_latent_factory(record)
     if tag == "multi":
@@ -521,12 +547,33 @@ def decode_latent(
     sparse_latent_factory: SparseLatentFactory | None = None,
     require_samples: bool = True,
 ) -> object:
-    view = memoryview(data)
+    with memoryview(data) as view:
+        return _read_latent(
+            view,
+            require_samples,
+            tensor_decoder,
+            multi_stream_factory,
+            sparse_support_factory,
+            sparse_latent_factory,
+        )
+
+
+def _read_latent(
+    view: memoryview,
+    require_samples: bool,
+    tensor_decoder: TensorDecoder | None = None,
+    multi_stream_factory: MultiStreamFactory | None = None,
+    sparse_support_factory: SparseSupportFactory | None = None,
+    sparse_latent_factory: SparseLatentFactory | None = None,
+    validation: ExitStack | None = None,
+) -> object:
+    if not view.c_contiguous or view.ndim != 1 or view.itemsize != 1:
+        raise ValueError("latent frame requires a contiguous byte buffer")
     prefix_length = len(LATENT_CODEC_MAGIC)
     if len(view) <= prefix_length or bytes(view[:prefix_length]) != LATENT_CODEC_MAGIC:
         raise ValueError("invalid latent codec framing")
     version = view[prefix_length]
-    binary_stream: tuple[memoryview, list[int]] | None = None
+    binary_stream: _BinaryStream | None = None
     if version == LATENT_CODEC_VERSION:
         try:
             tree = json.loads(bytes(view[prefix_length + 1 :]))
@@ -543,7 +590,7 @@ def decode_latent(
             tree = json.loads(bytes(view[prefix_length + 5 : header_end]))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("invalid latent codec payload") from exc
-        binary_stream = (view, [header_end, 0])
+        binary_stream = _BinaryStream(view, header_end, validation)
     else:
         raise ValueError("unsupported latent codec version")
     value = _decode_tree(
@@ -554,7 +601,7 @@ def decode_latent(
         sparse_latent_factory,
         binary_stream,
     )
-    if binary_stream is not None and binary_stream[1][0] != len(view):
+    if binary_stream is not None and binary_stream.offset != len(view):
         raise ValueError("invalid latent codec payload")
     if not isinstance(value, Mapping) or (require_samples and value and "samples" not in value):
         raise ValueError("latent frame must contain a samples mapping entry")
@@ -568,10 +615,8 @@ def validate_latent_encoded(
     require_samples: bool = True,
 ) -> None:
     del meta
-    decode_latent(
-        data,
-        require_samples=require_samples,
-    )
+    with memoryview(data) as view, ExitStack() as validation:
+        _read_latent(view, require_samples, validation=validation)
 
 
 def validate_latent_encoded_buffer(

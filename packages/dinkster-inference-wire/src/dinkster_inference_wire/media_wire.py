@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 from collections.abc import Mapping
 from typing import Any, cast
@@ -78,8 +79,11 @@ def materialize_latent(value: object) -> Any:
         dtype = getattr(torch, value.dtype)
         if not value.data:
             return torch.empty(value.shape, dtype=dtype)
-        storage = torch.frombuffer(bytearray(value.data), dtype=torch.uint8)
-        return storage.view(dtype).reshape(value.shape).clone()
+        # Keep storage Torch-owned so future readers can fork it copy-on-write.
+        storage = torch.empty(len(value.data), dtype=torch.uint8, device="cpu")
+        destination = (ctypes.c_ubyte * len(value.data)).from_address(storage.data_ptr())
+        memoryview(destination).cast("B")[:] = value.data
+        return storage.view(dtype).reshape(value.shape)
     if isinstance(value, EncodedMultiStreamLatent):
         return MultiStreamLatent[Any].from_pairs(
             tuple((role, materialize_latent(payload)) for role, payload in value.streams)
@@ -192,7 +196,7 @@ def register_media_types(
         registry.register(
             LATENT_TYPE,
             encode=encode_latent,
-            decode=decode_latent,
+            decode=BufferDecoder(decode_latent),
             prepare_buffer_encoding=prepare_latent_encoding,
             fingerprint=latent_fingerprint(LATENT_TYPE),
             meta=latent_storage_meta,
