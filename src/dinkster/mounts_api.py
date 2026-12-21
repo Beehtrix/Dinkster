@@ -953,36 +953,44 @@ async def _resolve_digest_locations(
 
     server_library = cast(ServerLibrary | None, library)
     context = service.project_context(project)
-    mount_entries: dict[str, tuple[MountDef, dict[str, str]]] = {}
-    resolved: dict[str, list[dict[str, object]]] = {}
     unique_digests = tuple(dict.fromkeys(digests))
+    resolved: dict[str, list[dict[str, object]]] = {digest: [] for digest in unique_digests}
+    if server_library is None or not unique_digests:
+        return resolved
+
+    def mount_candidates() -> dict[str, dict[str, MountDef]]:
+        # Refresh writer entries once per project mount for the entire batch.
+        candidates: dict[str, dict[str, MountDef]] = {}
+        for mount_id in context.mounts:
+            mount = service.table.get(mount_id)
+            if mount is None or not service.table.ready(mount_id):
+                continue
+            try:
+                for entry in service.table.entries(mount_id):
+                    if entry.digest in resolved:
+                        candidates.setdefault(entry.digest, {})[entry.virtual_path] = mount
+            except (AssetError, MountsError, OSError):
+                continue
+        return candidates
+
     grouped_by_digest = {}
-    if server_library is not None and unique_digests:
-        for offset in range(0, len(unique_digests), 200):
-            chunk = unique_digests[offset : offset + 200]
-            if len(chunk) == 1:
-                groups = await asyncio.to_thread(
-                    server_library.store.query_assets,
-                    scope,
-                    project=project,
-                    digest=chunk[0],
-                    limit=1,
-                )
-            else:
-                groups = await asyncio.to_thread(
-                    server_library.store.query_assets,
-                    scope,
-                    project=project,
-                    digests=chunk,
-                    limit=len(chunk),
-                )
-            for group in groups:
-                if group:
-                    grouped_by_digest[group[0].asset.digest] = group
+    for offset in range(0, len(unique_digests), 200):
+        chunk = unique_digests[offset : offset + 200]
+        groups = await asyncio.to_thread(
+            server_library.store.query_assets,
+            scope,
+            project=project,
+            digests=chunk,
+            limit=len(chunk),
+        )
+        for group in groups:
+            if group:
+                grouped_by_digest[group[0].asset.digest] = group
+    candidates = await asyncio.to_thread(mount_candidates)
     for digest in unique_digests:
-        matched_group = grouped_by_digest.get(digest)
-        locations: list[dict[str, object]] = []
-        if matched_group and server_library is not None:
+        matched_group = grouped_by_digest.get(digest, ())
+        locations = resolved[digest]
+        if matched_group:
             asset = matched_group[-1].asset
             try:
                 root = server_library.vault.root.resolve()
@@ -998,50 +1006,43 @@ async def _resolve_digest_locations(
                         locations.append({"storage": "vault", "path": str(path)})
             except (AssetError, OSError):
                 pass
-            for virtual_path in dict.fromkeys(item.asset.virtual_path for item in matched_group):
-                parts = virtual_path.split("/", 2)
-                if len(parts) != 3 or parts[0] != "mounts" or parts[1] not in context.mounts:
+        # Native drops and same-folder reuse grant bytes without recording an observation.
+        mounts = candidates.get(digest, {})
+        paths = dict.fromkeys(item.asset.virtual_path for item in matched_group)
+        if mounts.keys() - paths.keys() and await asyncio.to_thread(
+            server_library.store.has_asset_grant, scope, digest
+        ):
+            paths.update(dict.fromkeys(mounts))
+        for virtual_path in paths:
+            mount = mounts.get(virtual_path)
+            parts = virtual_path.split("/", 2)
+            if mount is None or len(parts) != 3 or parts[:2] != ["mounts", mount.id]:
+                continue
+            try:
+                if service.table.get(mount.id) is not mount:
                     continue
-                try:
-                    if parts[1] not in mount_entries:
-                        mount = service.table.get(parts[1])
-                        if mount is None:
-                            continue
-                        # Refresh writer entries once per request, sharing across batched digests.
-                        mount_entries[parts[1]] = (mount, {})
-                        entries = await asyncio.to_thread(service.table.entries, parts[1])
-                        mount_entries[parts[1]] = (
-                            mount,
-                            {entry.virtual_path: entry.digest for entry in entries},
-                        )
-                    mount, entry_digests = mount_entries[parts[1]]
-                    if (
-                        entry_digests.get(virtual_path) != asset.digest
-                        or service.table.get(parts[1]) is not mount
-                    ):
-                        continue
-                    root = mount.path.resolve()
-                    path = (root / parts[2]).resolve()
-                    if not path.is_relative_to(root):
-                        continue
-                    path = await asyncio.to_thread(verified_local_path, path, asset.digest)
-                    if (
-                        service.table.get(parts[1]) is not mount
-                        or parts[1] not in service.project_context(project).mounts
-                        or not path.resolve().is_relative_to(root)
-                    ):
-                        continue
-                except (AssetError, MountsError, OSError):
+                root = mount.path.resolve()
+                path = (root / parts[2]).resolve()
+                if not path.is_relative_to(root):
                     continue
-                locations.append(
-                    {
-                        "storage": "mount",
-                        "mount": parts[1],
-                        "virtualPath": virtual_path,
-                        "path": str(path),
-                    }
-                )
-        resolved[digest] = locations
+                path = await asyncio.to_thread(verified_local_path, path, digest)
+                if (
+                    service.table.get(mount.id) is not mount
+                    or not service.table.ready(mount.id)
+                    or mount.id not in service.project_context(project).mounts
+                    or not path.resolve().is_relative_to(root)
+                ):
+                    continue
+            except (AssetError, MountsError, OSError):
+                continue
+            locations.append(
+                {
+                    "storage": "mount",
+                    "mount": mount.id,
+                    "virtualPath": virtual_path,
+                    "path": str(path),
+                }
+            )
     return resolved
 
 

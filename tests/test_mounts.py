@@ -3839,6 +3839,80 @@ def test_native_import_disconnect_before_publication_leaves_no_asset(
     run_scenario(scenario())
 
 
+def test_granted_mount_locations_without_observations(tmp_path: Path) -> None:
+    root = tmp_path / "imports"
+    seed(root, {"drop.txt": b"drop", "existing.bin": b"existing", "private.bin": b"private"})
+    table = MountTable()
+    table.add(MountDef("imports", root, "readwrite"))
+    table.scan("imports")
+    service = MountService(table, allow_changes=True)
+    store = LibraryStore(tmp_path / "catalog.sqlite")
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=store,
+            local_resolver=table,
+            project_folders_for=service.project_context,
+            upload_writer=AssetWriter(table),
+        )
+        app = create_app(make_engine, SCHEMAS, library=library)
+        add_mount_routes(app, service)
+        async with TestClient(TestServer(app)) as client:
+            drop = await client.post(
+                "/api/mounts/resolve-path",
+                json={"path": str(root / "drop.txt"), "project": "default", "scope": "local"},
+            )
+            assert drop.status == 200
+            upload = await client.post(
+                "/api/assets", params={"scope": "local", "name": "copy.bin"}, data=b"existing"
+            )
+            assert upload.status == 200
+            assert not (root / "copy.bin").exists()
+            expected = {
+                digest_bytes(data): [
+                    {
+                        "storage": "mount",
+                        "mount": "imports",
+                        "virtualPath": f"mounts/imports/{name}",
+                        "path": str(root / name),
+                    }
+                ]
+                for name, data in (("drop.txt", b"drop"), ("existing.bin", b"existing"))
+            }
+            response = await client.post(
+                "/api/mounts/locations", json={"digests": [*expected, digest_bytes(b"private")]}
+            )
+            assert (await response.json())["locationsByDigest"] == {
+                **expected,
+                digest_bytes(b"private"): [],
+            }
+
+            async def locations(scope: str = "local") -> list[object]:
+                response = await client.get(
+                    "/api/mounts/locations",
+                    params={"scope": scope, "digest": digest_bytes(b"drop")},
+                )
+                assert response.status == 200
+                return (await response.json())["locations"]
+
+            assert await locations() == expected[digest_bytes(b"drop")]
+            assert store.query_assets("local") == []
+            assert await locations("elsewhere") == []
+            service.projects.update("default", [], available=("imports",), output=None)
+            assert await locations() == []
+            service.projects.update("default", ["imports"], available=("imports",), output=None)
+            table.remove("imports")
+            assert await locations() == []
+            table.add(MountDef("imports", root, "readwrite"))
+            assert await locations() == []
+
+    try:
+        run_scenario(scenario())
+    finally:
+        store.close()
+
+
 def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) -> None:
     table = MountTable()
     seed(tmp_path / "imports", {"first.bin": b"first", "other.bin": b"other"})
