@@ -131,6 +131,7 @@ from dinkster_values.model import PyObjPayload
 from .boundary import ValueCodec, decode_result, encode_result
 from .error_hints import hints_for, private_node_error
 from .execution import ExecutionContext, current_execution_context, use_execution_context
+from .latent_inputs import isolate_latents
 from .media import (
     apply_alpha_policy,
     coercion_drops_alpha,
@@ -1420,6 +1421,10 @@ class InProcessWorker:
                     and not spec.accepts_storage
                 ):
                     await reserve_media_input(value, owners)
+        invocation = replace(
+            invocation,
+            inputs={name: isolate_latents(value) for name, value in invocation.inputs.items()},
+        )
         return self._build_body_kwargs(base_schema, invocation, unwrap, wants)
 
     @staticmethod

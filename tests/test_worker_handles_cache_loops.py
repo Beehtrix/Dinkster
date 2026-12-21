@@ -8,7 +8,7 @@ import gc
 import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -49,6 +49,7 @@ from dinkster_inference_wire.conditioning_wire import (
     encode_conditioning_carrier,
     make_conditioning_carrier,
 )
+from dinkster_inference_wire.media_wire import register_media_types
 from dinkster_library.produced_scratch import (
     ProducedScratchLease,
     claim_inactive_produced_scratch,
@@ -70,6 +71,7 @@ from dinkster_values import (
     COST_META_KEY,
     IMAGE_COMPACT_MAGIC,
     IMAGE_TYPE,
+    LATENT_TYPE,
     MASK_TYPE,
     TRANSPORT_NETWORK_COMPACT,
     EncodedLatentTensor,
@@ -659,6 +661,57 @@ def iso_registry() -> TypeRegistry:
         validate_encoded=validate_image_encoded,
     )
     return registry
+
+
+def test_latent_edit_leaves_cached_input_and_sibling_resident() -> None:
+    torch = cast("Any", pytest.importorskip("torch"))
+    latent_type = TypeExpr.concrete(LATENT_TYPE)
+    seen: list[tuple[float, int]] = []
+
+    class Consumer(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.consume_latent",
+                body=(Input("latent", latent_type), Output("latent", latent_type)),
+            )
+
+        @classmethod
+        def execute(cls, latent: dict[str, Any]) -> Mapping[str, object]:
+            samples = latent["samples"]
+            seen.append((samples.item(), samples.const_data_ptr()))
+            if len(seen) == 1:
+                samples.fill_(7)
+            return cls.outputs(latent=latent)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_media_types(registry)
+        worker = InProcessWorker(build_node_types([Consumer]), registry)
+        cache = MemoryLRUCache()
+        samples = torch.ones(1)
+        original = registry.wrap(LATENT_TYPE, {"samples": samples})
+        await cache.put("source", {"latent": original})
+        schema = worker.schemas["test.consume_latent"]
+        results = []
+        for name in ("edit", "sibling"):
+            result = await worker.invoke(
+                Invocation(name, name, schema.node_type, {"latent": original}, schema)
+            )
+            assert result.outputs is not None, result.error
+            results.append(result.outputs["latent"])
+        edited, forwarded = results
+        assert seen == [(1, samples.const_data_ptr())] * 2
+        hit = await cache.get("source")
+        assert hit is not None
+        assert cast(Any, hit["latent"].resolve())["samples"].item() == 1
+        assert cast(Any, edited.resolve())["samples"].item() == 7
+        assert edited.fingerprint != original.fingerprint
+        assert edited.fingerprint == registry.wrap(LATENT_TYPE, edited.resolve()).fingerprint
+        assert forwarded.resolve() is original.resolve()
+        assert forwarded.fingerprint == original.fingerprint
+
+    run_scenario(scenario())
 
 
 def test_an_output_returned_unchanged_keeps_its_identity_without_hashing_again() -> None:
