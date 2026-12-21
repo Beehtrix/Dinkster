@@ -281,13 +281,16 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
                 "t.edits",
                 body=(
                     Input("img", TypeExpr.concrete(IMAGE_TYPE), accepts_edits=True),
+                    Input("plain", TypeExpr.concrete(IMAGE_TYPE), accepts_edits=True),
                     Output("s", TypeExpr.concrete("STRING")),
                 ),
             )
 
         @classmethod
-        def execute(cls, img: Any) -> dict[str, object]:
+        def execute(cls, img: Any, plain: np.ndarray) -> dict[str, object]:
             assert isinstance(img, EditedImage)
+            assert plain.dtype == np.float32 and plain.flags.writeable
+            np.testing.assert_allclose(plain, pixels.astype(np.float32) / 255)
             observed["edits_sum"] = float(materialize_media(img).sum())
             return {"s": "edits"}
 
@@ -299,21 +302,34 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
         registry,
     )
     wrapped = registry.wrap(IMAGE_TYPE, edited)
+    decodes = 0
+
+    def decode(data: bytes) -> object:
+        nonlocal decodes
+        decodes += 1
+        return decode_image_array(data)
+
+    plain = registry.wrap(IMAGE_TYPE, pixels)
+    encoded = EncodedPayload(IMAGE_TYPE, encode_image_array(pixels), decode)
 
     async def scenario() -> None:
         for node_type in ("t.mutate", "t.storage", "t.edits"):
+            inputs = {"img": wrapped}
+            if node_type == "t.edits":
+                inputs["plain"] = Value(IMAGE_TYPE, plain.fingerprint, plain.meta, encoded)
             res = await worker.invoke(
                 Invocation(
                     invocation_id=node_type,
                     node_id=node_type,
                     node_type=node_type,
-                    inputs={"img": wrapped},
+                    inputs=inputs,
                     effective_schema=worker.schemas[node_type],
                 )
             )
             assert res.error is None, res.error
 
     run_scenario(scenario())
+    assert decodes == 1
     expected_f32 = float(materialize_media(edited).sum())
     expected_u8 = int(np.flip(pixels, axis=2).sum())
     assert observed["legacy_sum"] == pytest.approx(expected_f32)

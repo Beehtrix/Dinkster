@@ -1265,13 +1265,23 @@ class InProcessWorker:
         accepts_storage: bool,
         accepts_edits: bool,
     ) -> object:
-        from dinkster_values import parse_list_type_id
+        from dinkster_values import parse_list_type_id, replace_value_leaves
         from dinkster_values.image_edits import is_edited_media
         from dinkster_values.storage import image_storage_input
 
         if accepts_edits:
             if accepts_storage:
                 return obj.resolve() if isinstance(obj, Value) else obj
+
+            # Share decoded leaves between edit inspection and conversion. Keep
+            # each envelope so the registry still checks types and producers.
+            def decode_leaf(leaf: Value) -> Value:
+                if isinstance(leaf.payload, PyObjPayload):
+                    return leaf
+                return replace(leaf, payload=PyObjPayload(leaf.resolve()))
+
+            if isinstance(obj, Value):
+                obj = replace_value_leaves(obj, decode_leaf)
             resolved = obj.resolve() if isinstance(obj, Value) else obj
             if is_edited_media(resolved):
                 return resolved
