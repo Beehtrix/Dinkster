@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiohttp import ClientSession
@@ -59,7 +60,7 @@ from dinkster_schema import (
 )
 from dinkster_server import ServerLibrary, create_app
 from dinkster_server.auth import Principal, StaticBearerAuthenticator
-from dinkster_server.library import LIBRARY_KEY
+from dinkster_server.library import LIBRARY_KEY, recover_asset_observations
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 from PIL import Image
@@ -1489,6 +1490,60 @@ def test_upload_and_fetch_roundtrip(tmp_path: Path) -> None:
             assert (await client.get(f"/api/assets/{DIGEST_B}")).status == 404
             assert (await client.get("/api/assets/sha256:abc")).status == 400
         finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_media_upload_succeeds_when_another_instance_finishes_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    async def scenario() -> None:
+        folder = tmp_path / "imports"
+        folder.mkdir()
+        mounts = MountTable()
+        mounts.add(MountDef("imports", folder, "readwrite"))
+        mounts.scan("imports")
+        client = await make_client(
+            tmp_path,
+            resolver=mounts,
+            upload_writer=AssetWriter(mounts) if named else None,
+            project_folders_for=(lambda _project: AssetFolderContext(("imports",)))
+            if named
+            else None,
+        )
+        library = client.app[LIBRARY_KEY]
+        peer = replace(library, store=LibraryStore(tmp_path / "library.sqlite"))
+        record = library.store.record_asset
+
+        def record_then_recover(*args: Any, **kwargs: Any) -> object:
+            observation = record(*args, **kwargs)
+            journal = peer.vault.root / ".upload-observations" / f"{observation.id}.json"
+            assert journal.exists()
+            recover_asset_observations(peer)
+            assert not journal.exists()
+            return observation
+
+        try:
+            monkeypatch.setattr(library.store, "record_asset", record_then_recover)
+            image = BytesIO()
+            Image.new("RGB", (3, 2), (21, 50, 100)).save(image, format="PNG")
+            data = image.getvalue()
+            response = await client.post(
+                "/api/assets/media?scope=local&name=portrait.png&kind=media/image",
+                data=data,
+                headers={"Content-Type": "image/png"},
+            )
+            assert response.status == 201, await response.text()
+            digest = digest_bytes(data)
+            assert (await response.json())["asset"]["digest"] == digest
+            (observation,) = peer.store.query_assets("local", digest=digest)[0]
+            assert observation.asset.name == "portrait.png"
+            path = folder / "portrait.png" if named else peer.vault.resolve(digest)
+            assert path is not None and path.read_bytes() == data
+        finally:
+            peer.store.close()
             await client.close()
 
     run_scenario(scenario())

@@ -1361,7 +1361,7 @@ async def _ingest_file_upload(
                         observation_id=observation_id,
                         created=created_at,
                     )
-                    journal.unlink()
+                    journal.unlink(missing_ok=True)
                     return ref, True
                 ref = AssetRef(digest, name, received, media_type, "")
                 prepare(ref)
@@ -1387,7 +1387,7 @@ async def _ingest_file_upload(
                     observation_id=observation_id,
                     created=created_at,
                 )
-                journal.unlink()
+                journal.unlink(missing_ok=True)
                 return ref, bytes_created or grant_created
             finally:
                 temporary_path.unlink(missing_ok=True)
