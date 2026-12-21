@@ -2821,7 +2821,7 @@ def validate_replacement_references(
                 for target_output, _ in case.outputs:
                     check_target_ref(target_output, "output", allow_family_member=True)
                 for link in case.links:
-                    check_target_ref(link.from_address, "output")
+                    check_target_ref(link.from_address, "output", allow_family_member=True)
                     check_target_ref(link.to, "input", allow_family_member=True)
                 for local_id, node in case.nodes or ():
                     for ref, _ in node.values:

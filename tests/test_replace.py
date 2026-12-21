@@ -226,6 +226,20 @@ def test_output_mapping_requires_an_explicit_record_and_declared_output() -> Non
         problems = validate_replacement_references({"old.node": source, "new.node": target})
         assert [problem.ref for problem in problems] == ([] if valid else [path])
 
+        linked = ReplacementCase.build(
+            "sink",
+            nodes={"helper": ReplacementNode("new.node")},
+            input_families={"helper:branches": mapping} if explicit else {},
+            links=(ReplacementLink(f"helper:{path}", "value"),),
+            outputs={"result": "out"},
+        )
+        sink = NodeSchema("sink", body=(Input("value", INT), Output("result", INT)))
+        target = dataclasses.replace(target, replacements=(_rule(linked),))
+        problems = validate_replacement_references(
+            {"old.node": source, "new.node": target, "sink": sink}
+        )
+        assert bool(problems) is not valid
+
 
 def test_internally_wired_family_member_needs_no_source_mapping() -> None:
     source = NodeSchema("old.number", body=(Input("number", INT),))
