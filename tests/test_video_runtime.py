@@ -440,6 +440,41 @@ def test_preview_and_exact_seek_agree_after_sampling_and_limiting_frames() -> No
             np.testing.assert_allclose(frame.to_ndarray(format="rgb24"), expected, atol=3)
 
 
+def test_gif_holds_disposal_and_alpha_survive_scrubbing_and_sampling() -> None:
+    from dinkster_video_runtime.renditions import render_frame, render_preview
+    from PIL import Image
+
+    frames = [Image.new("RGBA", (64, 32)) for _ in range(4)]
+    for i, picture in enumerate(frames):
+        picture.paste("red", (i * 16, 0, i * 16 + 16, 32))
+    data = io.BytesIO()
+    frames[0].save(
+        data,
+        "GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[100, 400, 150, 350],
+        disposal=[1, 3, 2, 1],
+        loop=0,
+    )
+    value = video_from_source(data.getvalue())
+    alpha = np.array([[1, 0, 0, 0], [1, 1, 0, 0], [1, 0, 1, 0], [1, 0, 0, 1]])
+    times = [0, 0.1, 0.5, 0.65]
+    for time, index in [(0.9, 3), (0.499, 1), (0.5, 2), (0.099, 0)]:
+        still = render_frame(value, {"frame": f"{time}s"})
+        assert (still.frame_index, still.frame_time) == (index, times[index])
+        with Image.open(io.BytesIO(still.data)) as image:
+            np.testing.assert_array_equal(np.asarray(image)[0, 8::16, 3], alpha[index] * 255)
+    clip = edit_video(value, {"trim": {"start_time": 0.3}})
+    samples = edit_video(clip, {"frames": {"fps": 10}})
+    np.testing.assert_array_equal(
+        [p[0, 8::16, 3] for _, p in iter_video_pixels(samples)], alpha[[1, 1, 2, 2, 3, 3, 3]]
+    )
+    with av.open(io.BytesIO(render_preview(value)), mode="r") as preview:
+        assert [frame.time for frame in preview.decode(video=0)] == times
+        assert preview.duration == av.time_base
+
+
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
     from PIL import Image
 

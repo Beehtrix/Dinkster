@@ -247,6 +247,8 @@ def _base_timed_frames(
                         if frame.duration and frame.time_base
                         else None
                     )
+                    if probe["container"] == "gif" and pkt_dur is not None:
+                        pkt_dur -= t - Fraction(frame.pts) * frame.time_base
                     if end is not None and pkt_dur is not None:
                         pkt_dur = min(pkt_dur, end - t)
                     pixels = frame if raw else transform.apply(frame)

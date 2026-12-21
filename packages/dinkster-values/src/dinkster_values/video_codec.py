@@ -593,6 +593,12 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             ],
         )
         return TimelineVideo(timeline, cast(TimelineVideo, value).factory)
+    if set(edit) == {"frames"} and mapping(value["probe"], "probe")["container"] == "gif":
+        frames = dict(mapping(edit["frames"], "frames"))
+        if seconds(frames.get("fps", 0), "fps") > 0:
+            # A GIF's average rate cannot map requested times to source indices.
+            value = edit_video(value, {"resample_fps": {"fps": frames.pop("fps")}})
+            edit = {"frames": frames}
     value["edits"] = [*cast("list[object]", value["edits"]), dict(edit)]
     return coerce_video(value)
 

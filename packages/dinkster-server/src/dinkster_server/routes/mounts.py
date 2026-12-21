@@ -56,6 +56,7 @@ class EntriesQuery:
     mount: list[str] = field(default_factory=list[str])
     q: str = ""
     kind: str = ""
+    accept: list[str] = field(default_factory=list[str])
     exclude_models: bool = False
     sort: str = "path"
     path: str = ""

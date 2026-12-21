@@ -716,7 +716,8 @@ def decoded_segment_frames(
     origin = cast(Fraction, probe["start_time"])
     start_pts = int((origin + start) / stream.time_base)
     end_pts = int((origin + end) / stream.time_base) if end is not None else None
-    if start:
+    gif = probe["container"] == "gif"
+    if start and not gif:
         container.seek(start_pts, stream=stream)
     for frame in _decoded_video(container, stream):
         # VP8 cannot signal a matrix; the container outranks its decoder default.
@@ -728,6 +729,15 @@ def decoded_segment_frames(
             frame.color_range = probe["range"]
         if frame.pts is None:
             raise ValueError("video frame has no timestamp")
+        if gif:
+            # Disposal depends on earlier pictures. Keep the portion of a hold
+            # crossing the cut, even when no new picture starts in the window.
+            time = Fraction(frame.pts) * frame.time_base - origin
+            if end is not None and time >= end:
+                break
+            if time + frame.duration * frame.time_base > start:
+                yield max(start, time), frame
+            continue
         # Selection uses truncated stream ticks, not rounded timeline bounds.
         if frame.pts < start_pts:
             continue
@@ -1858,6 +1868,9 @@ def save_video_stream(
         probe = {**timeline_stream[0], "container": None, "video_codec": None, "pix_fmt": None}
     else:
         probe = mapping(value["probe"], "probe")
+    gif_preview = browser_preview and probe["container"] == "gif"
+    # Carry packet durations through the encoder, including the final hold.
+    temporal_mode = temporal_mode or gif_preview
     kind = str(probe["container"] or "mp4") if container == "auto" else container
     name = (
         str(
@@ -1902,6 +1915,7 @@ def save_video_stream(
         name = "ffv1"
     if (
         alpha
+        and not gif_preview
         and kind != "gif"
         and (
             name in ("h264", "hevc", "av1", "vp8", "mjpeg")
@@ -1918,7 +1932,10 @@ def save_video_stream(
                 pixels.shape[-1] == 4 and not np.all(pixels[..., 3] == 1) for _, pixels in frames
             )
     flatten_alpha = alpha and (
-        name in ("hevc", "av1") or name == "prores" and profile in ("lt", "standard", "hq")
+        gif_preview
+        or name in ("hevc", "av1")
+        or name == "prores"
+        and profile in ("lt", "standard", "hq")
     )
     if flatten_alpha:
         alpha = False

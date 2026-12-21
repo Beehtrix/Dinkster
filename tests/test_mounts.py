@@ -2193,6 +2193,27 @@ def test_mount_entries_query_composes_with_folder_scope(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_mixed_media_search_filters_before_paging(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    seed(root, {"a.png": b"photo", "b.gif": b"picture", "c.mp4": b"video"})
+    table = MountTable(tmp_path / "snap.json")
+    table.add(MountDef(id="library", path=root))
+    table.scan("library")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        path = "/api/mounts/library/entries?kind=media/*&accept=video/*&accept=image/gif&limit=1"
+        first = await (await client.get(path)).json()
+        assert first["total"] == 2
+        assert first["entries"][0]["name"] == "b.gif"
+        assert first["entries"][0]["kind"] == "media/image"
+        second = await (await client.get(path, params={"cursor": first["cursor"]})).json()
+        assert second["entries"][0]["name"] == "c.mp4"
+        await client.close()
+
+    run_scenario(scenario())
+
+
 def test_mount_entries_cursor_binds_every_filter(tmp_path: Path) -> None:
     table = _folder_paging_table(tmp_path)
 
@@ -2210,6 +2231,7 @@ def test_mount_entries_cursor_binds_every_filter(tmp_path: Path) -> None:
             {**base, "path": "models/deep", "cursor": cursor},
             {**base, "recursive": "false", "cursor": cursor},
             {**base, "q": "dog", "cursor": cursor},
+            {**base, "accept": "video/*", "cursor": cursor},
             {**base, "sort": "newest", "cursor": cursor},
             {**base, "sort": "name", "cursor": cursor},
         )

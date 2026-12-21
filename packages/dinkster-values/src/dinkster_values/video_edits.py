@@ -447,7 +447,8 @@ def effective_video_facts(
             count = math.ceil(length * rate) if length is not None and rate else None
             count_kind = "estimated" if count is not None else "unknown"
             constant_rate = constant_rate and rate is not None and (start * rate).denominator == 1
-            exact_duration = exact_duration and constant_rate
+            # GIF trims keep the visible part of a hold across either edge.
+            exact_duration = exact_duration and (constant_rate or probe.get("container") == "gif")
         elif op == "crop":
             _, _, width, height = crop_rectangle(width, height, mapping(edit[op], "crop"))
         elif op == "scale":

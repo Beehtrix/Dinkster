@@ -1462,6 +1462,7 @@ async def handle_mount_entries(
         "project": project,
         "q": query.lower(),
         "kind": kind,
+        "accept": hashlib.sha256(json.dumps(filters.accept).encode()).hexdigest(),
         "excludeModels": str(filters.exclude_models).lower(),
         "path": path,
         "recursive": str(recursive).lower(),
@@ -1491,6 +1492,8 @@ async def handle_mount_entries(
         else {}
     )
     has_hidden = bool(context.hidden_models)
+    exact = set(filters.accept)
+    families = tuple(mime[:-1] for mime in exact if mime.endswith("/*"))
     with use_asset_folders(context):
         kinds = service.table.entry_kinds(context.mounts, _plain_entry_kind)
         mount_kinds = (
@@ -1517,6 +1520,11 @@ async def handle_mount_entries(
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
+                    or (
+                        exact
+                        and entry.media_type not in exact
+                        and not entry.media_type.startswith(families)
+                    )
                     or (filters.exclude_models and entry_kind.startswith("model/"))
                     or (
                         kind

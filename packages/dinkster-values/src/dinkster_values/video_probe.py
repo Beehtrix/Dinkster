@@ -287,6 +287,9 @@ def probe_video(
                 count_kind = "decoded"
             elif frame_count is None and duration is not None and rate:
                 frame_count, count_kind = math.ceil(duration * rate), "estimated"
+            if kind == "gif" and frame_count and duration:
+                # The demuxer rounds average delay to a whole centisecond.
+                rate = Fraction(frame_count) / duration
             fmt = codec.format
             alpha = bool(fmt and any(c.is_alpha for c in fmt.components))
             alpha = alpha or stream.metadata.get("alpha_mode") == "1"
