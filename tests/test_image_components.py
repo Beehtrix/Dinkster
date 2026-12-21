@@ -203,7 +203,7 @@ def test_open_image_components_preserves_animation_order_and_alpha(
     colors = ((19, 73, 211), (241, 5, 91), (37, 183, 13))
     arrays = [
         np.full(
-            (2, 32 if suffix == "gif" else 3, 4),
+            (2, 3, 4),
             (*color, 255 if suffix == "gif" else 71 + i * 61),
             np.uint8,
         )
@@ -213,12 +213,6 @@ def test_open_image_components_preserves_animation_order_and_alpha(
     images = [Image.fromarray(array) for array in arrays]
     images[0].save(path, save_all=True, append_images=images[1:], duration=80, loop=0)
     expected_frames = [array.astype(np.float32) / 255 for array in arrays]
-    if suffix == "gif":
-        # GIF decodes as BGRA, whose float conversion is not byte normalization.
-        with av.open(path) as container:
-            expected_frames = [
-                frame.to_ndarray(format="gbrapf32le") for frame in container.decode(video=0)
-            ]
 
     with open_image_components(_asset(path)) as frames:
         decoded = list(frames)

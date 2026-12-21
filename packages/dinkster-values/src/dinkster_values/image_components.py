@@ -240,6 +240,7 @@ def _iter_components(
             "yuvj444p",
             "rgb24",
             "rgba",
+            "bgra",
             "pal8",
         }
         image_format = (

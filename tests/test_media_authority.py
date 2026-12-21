@@ -371,6 +371,7 @@ MEDIA_CASES = (
         ("PNG", MediaClassification("media/image", "image/png", "png")),
         ("JPEG", MediaClassification("media/image", "image/jpeg", "jpg")),
         ("WEBP", MediaClassification("media/image", "image/webp", "webp")),
+        ("GIF", MediaClassification("media/image", "image/gif", "gif")),
     ],
 )
 def test_classify_media_accepts_real_image_encoder_output(
@@ -379,6 +380,28 @@ def test_classify_media_accepts_real_image_encoder_output(
     output = BytesIO()
     Image.new("RGB", (2, 2), (10, 20, 30)).save(output, format=image_format)
     assert classify_media(output.getvalue()) == expected
+
+
+def test_gif_requires_complete_bounded_frames() -> None:
+    output = BytesIO()
+    Image.new("RGB", (2, 2), "red").save(
+        output,
+        format="GIF",
+        save_all=True,
+        append_images=[Image.new("RGB", (2, 2), "blue")],
+        duration=[100, 350],
+        loop=0,
+    )
+    data = output.getvalue()
+    assert classify_media(data) == MediaClassification("media/image", "image/gif", "gif")
+    for broken in (
+        data[:-1],
+        data[:-5],
+        data[:6] + b"\x01\x00" + data[8:],
+        data[:6] + b"\x00\x0c" * 2 + data[10:],
+    ):
+        with pytest.raises(AssetError, match="GIF"):
+            classify_media(broken)
 
 
 def test_classify_media_accepts_real_wave_writer_output() -> None:
@@ -2583,6 +2606,12 @@ def test_media_ingest_validation_refuses_without_publication(tmp_path: Path) -> 
     async def scenario() -> None:
         client, library = await _media_client(tmp_path)
         good_path = _media_path("local", "media/image", "safe name.png")
+        gif = BytesIO()
+        Image.new("RGB", (32, 32), "red").save(gif, format="GIF")
+        # Keep framing intact but replace the first LZW codes with invalid references.
+        damaged = bytearray(gif.getvalue())
+        start = damaged.index(b"\x2c") + 12
+        damaged[start : start + 4] = b"\xff" * 4
         cases = (
             ("/api/assets/media?kind=media/image&name=x.png", _png(), "image/png", 400),
             (
@@ -2597,6 +2626,7 @@ def test_media_ingest_validation_refuses_without_publication(tmp_path: Path) -> 
             (_media_path("local", "media/image", "x" * 256), _png(), "image/png", 400),
             (good_path, b"", "image/png", 400),
             (good_path, b"not media", "image/png", 415),
+            (good_path, bytes(damaged), "image/gif", 415),
             (good_path, _png(), "application/octet-stream", 415),
             (good_path, _png(), "video/mp4", 409),
             (_media_path("local", "media/video", "x.png"), _png(), "image/png", 409),

@@ -146,6 +146,7 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/image", "image/png", "png"),
         ("media/image", "image/jpeg", "jpg"),
         ("media/image", "image/webp", "webp"),
+        ("media/image", "image/gif", "gif"),
         ("media/audio", "audio/wav", "wav"),
         ("media/audio", "audio/flac", "flac"),
         ("media/audio", "audio/mpeg", "mp3"),

@@ -187,6 +187,7 @@ _MEDIA_TYPES = frozenset(
         "image/png",
         "image/jpeg",
         "image/webp",
+        "image/gif",
         "audio/wav",
         "audio/flac",
         "audio/mpeg",
@@ -596,6 +597,18 @@ def _safe_asset_name(name: str) -> bool:
 
 def _base_media_type(value: str) -> str:
     return value.split(";", 1)[0].strip().lower()
+
+
+def _check_gif_frames(path: Path) -> None:
+    # The container check bounds the work. FFmpeg can conceal damaged LZW
+    # data, so also require the file facts reader to decode every frame.
+    from dinkster_values.file_facts import decoded_file_facts
+
+    with open_read(path, "rb") as source:
+        try:
+            decoded_file_facts(source, "image/gif")
+        except (EOFError, OSError, ValueError, SyntaxError, IndexError) as exc:
+            raise AssetError("invalid GIF frame data") from exc
 
 
 def _spool_media_upload_chunk(temporary: Any, hasher: Any, chunk: bytes) -> None:
@@ -1256,6 +1269,8 @@ async def _ingest_file_upload(
         if claimed_kind is not None:
             try:
                 classification = await asyncio.to_thread(classify_media_file, temporary_path)
+                if classification.media_type == "image/gif":
+                    await asyncio.to_thread(_check_gif_frames, temporary_path)
             except AssetError:
                 return error(
                     415, "unsupported-media", "uploaded bytes are malformed or unsupported"

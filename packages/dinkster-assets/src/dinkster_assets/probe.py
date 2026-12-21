@@ -83,14 +83,10 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
         }
         return safetensors
     handle.seek(0)
-    prefix = handle.read(6)
-    if prefix in (b"GIF87a", b"GIF89a"):
-        media_type = "image/gif"
-    else:
-        try:
-            media_type = classify_media_handle(handle).media_type
-        except AssetError:
-            return {"format": "unknown"}
+    try:
+        media_type = classify_media_handle(handle).media_type
+    except AssetError:
+        return {"format": "unknown"}
     from dinkster_values.file_facts import decoded_file_facts
 
     result: dict[str, object] = {"format": "media", "mediaType": media_type}

@@ -142,7 +142,7 @@
   preserving complete camera fields and model order. Non-JSON extension data
   remains portable but makes the JSON rendition unavailable rather than dropping
   fields or substituting values
-- Typed PNG, JPEG, and WebP image loading with EXIF orientation, ICC-to-sRGB
+- Typed PNG, JPEG, GIF, and WebP image loading with EXIF orientation, ICC-to-sRGB
   conversion, alpha masks, bounded metadata inspection, and input- or
   output-category asset selection. Media outputs retain compact pixel or PCM
   storage with actual host-RAM byte accounting; ordinary typed consumers
