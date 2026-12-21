@@ -158,6 +158,7 @@ from .node import (
 )
 from .output_descriptors import output_descriptor_entries
 from .pack import PackCompatibility
+from .profiles import ModelProfile
 from .replace import (
     DiscardInputRange,
     IndexedInputChain,
@@ -349,6 +350,7 @@ __all__ = [
     "SaveTargetWidget",
     "SearchVisibility",
     "HostRoleSpec",
+    "ModelProfile",
     "SelectorSpec",
     "SlotValue",
     "SourceFilenameSpec",

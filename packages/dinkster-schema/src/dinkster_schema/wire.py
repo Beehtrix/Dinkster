@@ -63,6 +63,7 @@ from .model import (
     WidgetRepresentation,
     WidgetRepresentations,
 )
+from .profiles import ModelProfile
 from .replace import rule_from_wire, rule_to_wire
 from .replace_join import join_rule_from_wire
 from .replace_repeat import repeat_rule_from_wire
@@ -1191,6 +1192,17 @@ def schema_to_wire(
         wire["searchVisibility"] = schema.search_visibility
     if schema.search_terms:
         wire["searchTerms"] = list(schema.search_terms)
+    if schema.model_profiles:
+        wire["modelProfiles"] = [
+            {
+                "family": profile.family,
+                "input": profile.input,
+                "defaults": dict(profile.defaults),
+                "sourceTypes": list(profile.source_types),
+                "filenames": list(profile.filenames),
+            }
+            for profile in schema.model_profiles
+        ]
     presets = [
         {
             "from": rule.from_type,
@@ -1330,6 +1342,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("deprecation", None)
     wire.pop("searchVisibility", None)
     wire.pop("searchTerms", None)
+    wire.pop("modelProfiles", None)
     wire.pop("presets", None)
     wire.pop("dispatchAffinity", None)
     wire.pop("replacements", None)
@@ -2095,6 +2108,17 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
             _expect_str(wire.get("searchVisibility", "normal"), "searchVisibility"),
         ),
         search_terms=_expect_strings(wire.get("searchTerms", []), "searchTerms"),
+        model_profiles=tuple(
+            ModelProfile(
+                family=_expect_str(profile.get("family"), "family"),
+                input=_expect_str(profile.get("input"), "input"),
+                defaults=tuple(_expect_object(profile.get("defaults"), "defaults").items()),
+                source_types=_expect_strings(profile.get("sourceTypes", []), "sourceTypes"),
+                filenames=_expect_strings(profile.get("filenames", []), "filenames"),
+            )
+            for item in _expect_list(wire.get("modelProfiles", []), "modelProfiles")
+            for profile in [_expect_object(item, "modelProfile")]
+        ),
         replacements=replacements,
         import_rules=import_rules,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),

@@ -20,6 +20,7 @@ from dinkster_schema import (
     InputFamilyMember,
     JoinReplacementRule,
     MappingSource,
+    ModelProfile,
     Named,
     NodeSchema,
     Numbered,
@@ -340,6 +341,13 @@ SUCCESSOR = NodeSchema(
         ),
     ),
 )
+
+
+def test_model_profiles_survive_catalog_roundtrip_without_invalidating_execution() -> None:
+    profile = ModelProfile("Example", "image", (("mode", 2),), filenames=("example.sft",))
+    configured = dataclasses.replace(SUCCESSOR, model_profiles=(profile,))
+    assert schema_from_wire(schema_to_wire(configured)).model_profiles == (profile,)
+    assert schema_signature(configured) == schema_signature(SUCCESSOR)
 
 
 def test_replacements_never_join_the_signature() -> None:

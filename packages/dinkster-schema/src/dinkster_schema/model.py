@@ -59,6 +59,7 @@ from dinkster_values.streams import parse_stream_type_id, stream_type_id
 from dinkster_values.tuples import parse_tuple_type_id, tuple_type_id
 
 from .names import validate_name
+from .profiles import ModelProfile
 from .replace import ReplacementRule
 from .replace_join import JoinReplacementRule
 from .replace_repeat import RepeatReplacementRule
@@ -2740,6 +2741,8 @@ class NodeSchema:
     """Import-only graph rewrites, published alongside ordinary replacements.
     They consume foreign nodes, not saved native nodes, and never
     participate in graph-admission or document-load migration."""
+    model_profiles: tuple[ModelProfile, ...] = ()
+    """Editor defaults only. Never part of the execution signature."""
     search_terms: tuple[str, ...] = ()
     """Extra names node search also matches when offering this type
     (ComfyUI's search-alias concept): legacy class names, synonyms,
