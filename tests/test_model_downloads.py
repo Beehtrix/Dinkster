@@ -4174,8 +4174,9 @@ def test_model_downloads_publish_change_events(
     import asyncio
 
     from aiohttp.test_utils import TestClient, TestServer
-    from dinkster_assets import MountTable, huggingface
-    from dinkster_server import STATE_KEY, create_app
+    from dinkster_assets import AssetVault, LibraryStore, MountTable, huggingface
+    from dinkster_server import STATE_KEY, ServerLibrary, create_app
+    from dinkster_server.preflight import asset_preflight
 
     from dinkster.model_downloads import ModelDownloads, shared_model_mounts
     from dinkster.model_downloads_api import add_model_download_routes
@@ -4221,7 +4222,13 @@ def test_model_downloads_publish_change_events(
     monkeypatch.setattr(huggingface, "open_model_response", respond)
 
     async def scenario() -> None:
-        app = create_app(make_engine, SCHEMAS)
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"),
+            LibraryStore(tmp_path / "records.sqlite"),
+            resolver=table,
+            local_resolver=table,
+        )
+        app = create_app(make_engine, SCHEMAS, library=library)
         add_model_download_routes(app, downloads)
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -4251,6 +4258,8 @@ def test_model_downloads_publish_change_events(
                 while job["status"] not in ("completed", "failed", "canceled"):
                     await asyncio.sleep(0.02)
                     job = await (await client.get(f"/api/models/downloads/{job['jobId']}")).json()
+            assert job["status"] == "completed", job
+            assert asset_preflight(library, {digest_bytes(payload): name}, set(), {}) == []
             # Give the background completion callback one event-loop turn to publish.
             await asyncio.sleep(0.05)
             app[STATE_KEY].hub.unsubscribe(sub)

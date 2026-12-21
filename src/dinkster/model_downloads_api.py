@@ -23,6 +23,7 @@ from dinkster_assets.model import hidden_model_identities, hidden_model_ref_iden
 from dinkster_assets.mounts import MountsError
 from dinkster_server import STATE_KEY
 from dinkster_server.auth import principal_for, resolve_scope
+from dinkster_server.library import ASSET_GRANTS_KEY
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.routes.models import (
     MODEL_DOWNLOAD_KEY,
@@ -553,6 +554,9 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     actual_path = downloads.mounts.table.ref(ref.virtual_path).local_path()
             else:
                 actual_path = job.plan.root / ref.virtual_path.split("/", 2)[2]
+            store = app.get(ASSET_GRANTS_KEY)
+            if store is not None:
+                await asyncio.to_thread(store.grant_asset, job.plan.scope, ref.digest, actual_path)
             with job.lock:
                 job.result = {
                     "asset": ref.to_wire(),
