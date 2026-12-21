@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib
-import tempfile
+import io
+from collections.abc import Iterator
 from typing import Any
 
 from dinkster_values import (
@@ -44,8 +45,9 @@ from dinkster_values.model import BufferDecoder
 from dinkster_values.storage import storage_dtype
 
 from .declared import produced_output_scratch, resolver_from_env
-from .identity import AssetError, new_hasher
+from .identity import AssetError
 from .model import AssetRef, AssetResolver
+from .vault import AssetVault
 
 __all__ = [
     "bind_image_value",
@@ -125,33 +127,34 @@ def bind_video_images(images: Any, resolver: AssetResolver | None) -> object:
 
 
 def _publish_array(
-    arr: Any, target_vault: Any, resolver: AssetResolver | None, residency_id: object = None
+    arr: Any, target_vault: AssetVault, resolver: AssetResolver | None, residency_id: object = None
 ) -> ArrayPixelSource:
     np = importlib.import_module("numpy")
-    with tempfile.TemporaryFile() as handle:
-        # Frames must be seekable individually, even for a Fortran-order input.
-        header = np.lib.format.header_data_from_array_1_0(arr)
-        header["fortran_order"] = False
-        np.lib.format.write_array_header_1_0(handle, header)
-        data_offset = handle.tell()
-        size = data_offset + arr.nbytes
-        if size > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
-            raise ValueError(
-                f"published array source ({size} bytes) exceeds limit "
-                f"({MEDIA_ARRAY_ASSET_LIMIT_BYTES} bytes)"
-            )
-        arr.tofile(handle)
-        handle.seek(0)
-        hasher = new_hasher()
-        while chunk := handle.read(MEBIBYTE):
-            hasher.update(chunk)
-        digest = "blake3:" + hasher.hexdigest()
-        if not target_vault.has(digest):
-            handle.seek(0)
-            with target_vault.writer(digest) as writer:
-                while chunk := handle.read(MEBIBYTE):
-                    writer.write(chunk)
-                writer.commit()
+    # Frames must be seekable individually, even for a Fortran-order input.
+    header = np.lib.format.header_data_from_array_1_0(arr)
+    header["fortran_order"] = False
+    prefix = io.BytesIO()
+    np.lib.format.write_array_header_1_0(prefix, header)
+    data_offset = prefix.tell()
+    size = data_offset + arr.nbytes
+    if size > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
+        raise ValueError(
+            f"published array source ({size} bytes) exceeds limit "
+            f"({MEDIA_ARRAY_ASSET_LIMIT_BYTES} bytes)"
+        )
+
+    def chunks() -> Iterator[bytes]:
+        yield prefix.getvalue()
+        for block in np.nditer(
+            arr,
+            flags=["external_loop", "buffered", "zerosize_ok"],
+            order="C",
+            buffersize=MEBIBYTE // arr.itemsize,
+        ):
+            # Hash and write the same immutable snapshot of mutable pixels.
+            yield block.tobytes()
+
+    digest = target_vault.publish_generated(chunks())
     active_resolver = resolver_from_env() if resolver is None else resolver
     ref = AssetRef(
         digest,
