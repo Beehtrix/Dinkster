@@ -364,15 +364,19 @@ def test_replacements_never_join_the_signature() -> None:
     )
     assert rule_from_wire(rule_to_wire(preset)) == preset
     configured = dataclasses.replace(SUCCESSOR, replacements=(preset,))
-    assert schema_to_wire(configured)["presets"] == [
-        {
-            "from": "old.node",
-            "name": "Image preset",
-            "category": "image",
-            "searchTerms": ["old image"],
-        }
-    ]
+    entry = {
+        "from": "old.node",
+        "name": "Image preset",
+        "category": "image",
+        "searchTerms": ["old image"],
+    }
+    assert schema_to_wire(configured)["presets"] == [entry]
     assert schema_signature(configured) == schema_signature(bare)
+    menu_only = dataclasses.replace(preset, preset_searchable=False)
+    assert rule_from_wire(rule_to_wire(menu_only)) == menu_only
+    hidden = dataclasses.replace(SUCCESSOR, replacements=(menu_only,))
+    assert schema_to_wire(hidden)["presets"] == [{**entry, "searchable": False}]
+    assert schema_signature(hidden) == schema_signature(configured)
     with pytest.raises(ValueError, match="one unconditional operation"):
         dataclasses.replace(preset, cases=(FALLBACK, FALLBACK))
 

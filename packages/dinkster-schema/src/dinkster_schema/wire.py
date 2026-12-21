@@ -1209,6 +1209,7 @@ def schema_to_wire(
             "name": rule.preset_name,
             "category": rule.preset_category,
             "searchTerms": list(rule.preset_search_terms),
+            **({} if rule.preset_searchable else {"searchable": False}),
         }
         for rule in schema.replacements
         if rule.preset_name
