@@ -106,13 +106,14 @@ def _convert(frame: Any, image_format: str, time_base: object) -> np.ndarray:
 
 
 def _check_dimensions(
-    width: int, height: int, max_dimension: int, max_working_set_bytes: int
+    width: int, height: int, max_dimension: int, max_working_set_bytes: int, pixel_format: str
 ) -> None:
     if min(width, height) < 1 or max(width, height) > max_dimension:
         raise ValueError(f"image dimensions must be between 1 and {max_dimension}")
-    # Decoded planes, conversion/rotation scratch, RGB/mask lists and stacked
-    # outputs may coexist. The fixed allowance covers a missing-alpha 64x64 mask.
-    if width * height * 96 + 32_768 > max_working_set_bytes:
+    # Packed bytes need one float output (16 bytes/pixel) plus the decoded
+    # plane, byte array and decoder scratch. Other formats may need padded planes.
+    bytes_per_pixel = 32 if pixel_format in {"rgb24", "rgba"} else 96
+    if width * height * bytes_per_pixel + 32_768 > max_working_set_bytes:
         raise ValueError("decoded image exceeds the image working-set limit")
 
 
@@ -210,6 +211,7 @@ def open_image_components(
                 stream.codec_context.height,
                 max_dimension,
                 max_working_set_bytes,
+                stream.codec_context.pix_fmt,
             )
             with closing(
                 _iter_components(container, stream, max_dimension, max_working_set_bytes, color)
@@ -229,7 +231,9 @@ def _iter_components(
     found_frame = False
     for frame in container.decode(stream):
         found_frame = True
-        _check_dimensions(frame.width, frame.height, max_dimension, max_working_set_bytes)
+        _check_dimensions(
+            frame.width, frame.height, max_dimension, max_working_set_bytes, frame.format.name
+        )
         alpha = (
             any(component.is_alpha for component in frame.format.components)
             or frame.format.name == "pal8"
@@ -256,14 +260,20 @@ def _iter_components(
             aligned_width = ((frame.width + 31) // 32) * 32
             aligned_height = ((frame.height + 31) // 32) * 32
             _check_dimensions(
-                aligned_width, aligned_height, max_dimension + 31, max_working_set_bytes
+                aligned_width,
+                aligned_height,
+                max_dimension + 31,
+                max_working_set_bytes,
+                frame.format.name,
             )
         image = _convert(frame, image_format, stream.time_base)
-        if byte_format:
-            image = image.astype(np.float32) / 255.0
         quadrant = _rotation_quadrant(frame)
         if quadrant:
-            image = np.rot90(image, k=quadrant, axes=(0, 1)).copy()
+            image = np.rot90(image, k=quadrant, axes=(0, 1))
+            if not byte_format:
+                image = image.copy()
+        if byte_format:
+            image = np.divide(image, 255, dtype=np.float32, order="C")
         color = source_color
         if color is None and (frame.color_primaries != 2 or frame.color_trc != 2):
             color = {
@@ -279,5 +289,6 @@ def _iter_components(
             preserve_precision=not byte_format or semantics.get("preserve_precision") is True,
             color=color,
         )
+        del image, frame
     if not found_frame:
         raise ValueError("image source contains no decodable frame")
