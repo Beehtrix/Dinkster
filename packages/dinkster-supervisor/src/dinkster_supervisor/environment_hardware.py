@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import platform
 import re
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from dinkster_store.primitives import read_text
+
+logger = logging.getLogger(__name__)
 
 
 class GraphicsCard(TypedDict):
@@ -41,7 +44,19 @@ def hardware_command(arguments: list[str]) -> str:
             str(Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
             *arguments[1:],
         ]
-    return subprocess.run(arguments, capture_output=True, text=True, check=True, timeout=5).stdout
+    try:
+        return subprocess.run(
+            arguments, capture_output=True, text=True, check=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Graphics detection command failed: %s; stdout=%r; stderr=%r",
+            arguments,
+            getattr(exc, "stdout", None),
+            getattr(exc, "stderr", None),
+            exc_info=True,
+        )
+        raise
 
 
 def pci_address(value: object) -> str:
@@ -77,6 +92,7 @@ def card_inventory() -> list[GraphicsCard] | None:
         if sys.platform == "linux":
             devices = Path("/sys/bus/pci/devices")
             if not devices.is_dir():
+                logger.warning("Graphics-card inventory unavailable: %s is missing", devices)
                 return None
             for device in sorted(devices.iterdir()):
                 vendor = vendors.get(read_text(device / "vendor").strip().removeprefix("0x"))
@@ -189,6 +205,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                 )
         return cards
     except (OSError, ValueError, subprocess.SubprocessError):
+        logger.warning("Graphics-card inventory failed", exc_info=True)
         return None
 
 
@@ -379,6 +396,9 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         except FileNotFoundError:
             reported, error = [], "detection-tool-missing"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            logger.warning(
+                "Graphics-card detection failed for %s using %s", vendor, tool, exc_info=True
+            )
             reported = []
         cards.extend(reported)
         remaining = list(reported)
@@ -663,7 +683,12 @@ def hardware_selection(
     assigned: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Shared read-only hardware response for setup planning and CLI consumers."""
-    if cards is None:
+    detected_cards = cards
+    if cards is None and not (
+        requested is not None
+        and requested in native_bases(manifests)
+        and graphics_vendor(manifests[requested]) is None
+    ):
         return {
             "detectedCards": None,
             "choices": None,
@@ -678,6 +703,7 @@ def hardware_selection(
                 "Check the graphics driver and try again.",
             },
         }
+    cards = cards or []
     builds = supported_builds(manifests, cards)
     if assigned:
         gpu_default = bool(builds and graphics_vendor(manifests[builds[0]]) is not None)
@@ -721,7 +747,7 @@ def hardware_selection(
         for name in builds
     }
     return {
-        "detectedCards": cards,
+        "detectedCards": detected_cards,
         "unusableCards": unusable,
         "system": {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform),
         "choices": [

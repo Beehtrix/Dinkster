@@ -2440,6 +2440,85 @@ def test_repairable_card_requires_a_build_choice_before_setup(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("detection", ["failed", "empty"])
+def test_explicit_cpu_setup_does_not_require_graphics_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    detection: str,
+) -> None:
+    from dinkster_supervisor import environment_hardware
+
+    monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "AMD64")
+    cpu = {"platform": {"os": "windows", "arch": "x86_64"}, "nvidia": None}
+    gpu = {
+        **cpu,
+        "nvidia": {
+            "minimumDriver": "580",
+            "minimumComputeCapability": "7.5",
+            "maximumExclusiveComputeCapability": None,
+        },
+    }
+    monkeypatch.setattr(
+        home_setup,
+        "discover",
+        lambda *args: SimpleNamespace(
+            bases={"win-cpu": cpu, "win-nvidia": gpu},
+            channel=SimpleNamespace(engine_release="release", base_for=lambda _: "base"),
+        ),
+    )
+    monkeypatch.setattr(home_setup, "library_engine", lambda _: None)
+
+    def detect(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if detection == "failed":
+            raise subprocess.CalledProcessError(
+                1, arguments, output="inventory output", stderr="graphics query denied"
+            )
+        return subprocess.CompletedProcess(arguments, 0, stdout="[]")
+
+    monkeypatch.setattr(environment_hardware.subprocess, "run", detect)
+
+    async def command(root: Path, *arguments: str) -> dict[str, object]:
+        assert "--plan" in arguments
+        assert arguments[arguments.index("--variant") + 1] == "win-cpu"
+        return {"runtimeDownloadBytes": 123}
+
+    monkeypatch.setattr(home_setup, "environment_command", command)
+    root = tmp_path / "prospective"
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            response = await client.get(
+                "/supervisor/setup", params={"root": str(root), "variant": "win-cpu"}
+            )
+            assert response.status == 200
+            plan = (await response.json())["plan"]
+            assert plan["refusal"] is None
+            assert plan["variant"] == "win-cpu" and plan["gpus"] == []
+            assert plan["engineRelease"] == "release" and plan["baseId"] == "base"
+            assert plan["runtimeDownloadBytes"] == 123
+            assert plan["detectedCards"] == (None if detection == "failed" else [])
+            assert [choice["variant"] for choice in plan["choices"]] == ["win-cpu"]
+            if detection == "failed":
+                assert "graphics query denied" in caplog.text
+                assert "inventory output" in caplog.text
+                assert "CalledProcessError" in caplog.text
+                for variant in (None, "win-nvidia", "unknown"):
+                    response = await client.get(
+                        "/supervisor/setup",
+                        params={"root": str(root), **({"variant": variant} if variant else {})},
+                    )
+                    refused = (await response.json())["plan"]
+                    assert refused["refusal"]["code"] == "hardware-unavailable"
+                    assert refused["variant"] is None
+                    assert refused["runtimeDownloadBytes"] is None
+        assert not root.exists()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("refusal", ["invalid-root", "build-unavailable", "hardware-unavailable"])
 def test_unavailable_build_and_invalid_folder_have_distinct_refusals_not_empty_hardware(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str

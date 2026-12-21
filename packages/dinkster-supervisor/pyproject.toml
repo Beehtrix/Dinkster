@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-supervisor"
-version = "0.0.17"
+version = "0.0.18"
 description = "Dinkster supervisor: layer-0 process that owns the public port, spawns engine hosts, and proxies to them"
 readme = "README.md"
 requires-python = ">=3.12"
