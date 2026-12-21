@@ -1062,7 +1062,7 @@ def test_cors_exact_origin() -> None:
             assert resp.headers["Access-Control-Allow-Origin"] == "https://ui.example"
             assert resp.headers["Access-Control-Expose-Headers"] == (
                 "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
-                "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time"
+                "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time, Accept-Ranges, Content-Range"
             )
             assert "Origin" in resp.headers.getall("Vary", [])
 

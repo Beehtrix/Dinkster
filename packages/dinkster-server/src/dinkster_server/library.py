@@ -139,7 +139,7 @@ from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
 from .media_reads import MediaRead, read_media
 from .paging import decode_cursor, encode_cursor
-from .video_stream import FRAGMENTED, VideoStream, stream_video
+from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
 
 if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
@@ -2045,6 +2045,8 @@ async def handle_asset_video(
         headers["Vary"] = "Authorization, Accept"
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
+    if frame is None:
+        return await completed_video(request, rendition.data, rendition.mime, headers)
     return web.Response(body=rendition.data, content_type=rendition.mime, headers=headers)
 
 

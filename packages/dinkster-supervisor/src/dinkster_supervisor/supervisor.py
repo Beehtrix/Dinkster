@@ -295,7 +295,7 @@ def install_cors(app: web.Application, allowed: frozenset[str]) -> None:
     routing (they never reach the engine proxy); actual responses - local
     and proxied alike - are stamped in on_response_prepare, which fires
     for streamed proxy responses too."""
-    install_http_cors(app, allowed, expose_headers="ETag")
+    install_http_cors(app, allowed, expose_headers="ETag, Accept-Ranges, Content-Range")
 
 
 @dataclass

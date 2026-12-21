@@ -590,7 +590,10 @@ def test_supervisor_cors() -> None:
             # Upstream CORS stripped, supervisor stamp is the only writer.
             resp = await client.get("/api/cors-confused", headers={"Origin": ui})
             assert resp.headers.getall("Access-Control-Allow-Origin") == [ui]
-            assert resp.headers["Access-Control-Expose-Headers"] == "ETag"
+            assert (
+                resp.headers["Access-Control-Expose-Headers"]
+                == "ETag, Accept-Ranges, Content-Range"
+            )
 
             # Unconfigured origin: normal response, no CORS headers.
             resp = await client.get("/api/nodes", headers={"Origin": "https://other.example"})

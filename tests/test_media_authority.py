@@ -2474,6 +2474,57 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
     run_scenario(scenario())
 
 
+def test_completed_video_ranges_require_live_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import previews
+    from dinkster_values.registry import Rendition
+
+    cached = Rendition("preview", "video/mp4", b"cached video")
+    monkeypatch.setattr(previews, "file_video_rendition", lambda *args, **kwargs: cached)
+
+    async def scenario() -> None:
+        owner = Principal("alice", {"a": frozenset({"assets:read", "assets:write"})})
+        auth = _Tokens({"owner": owner})
+        client, _ = await _media_client(tmp_path, authenticator=auth)
+        try:
+            uploaded = await client.post(
+                _media_path("a", "media/video", "movie.mp4"),
+                data=_mp4(),
+                headers=_media_headers("video/mp4", "owner"),
+            )
+            digest = (await uploaded.json())["asset"]["digest"]
+            path = f"/api/assets/{digest}/video"
+            params = {"scope": "a", "edits": json.dumps([{"trim": {"duration": 1}}])}
+            for mime in ("video/mp4", "video/mp4;profile=fragmented"):
+                auth.principals["owner"] = owner
+                headers = {"Authorization": "Bearer owner", "Accept": mime}
+                full = await client.get(path, params=params, headers=headers)
+                data = await full.read()
+                assert full.status == 200 and data.startswith(cached.data)
+                assert full.headers["Accept-Ranges"] == "bytes"
+                headers["Range"] = "bytes=-9"
+                partial = await client.get(path, params=params, headers=headers)
+                assert partial.status == 206 and await partial.read() == data[-9:]
+                assert partial.headers["Content-Type"] == mime
+                assert partial.headers["Cache-Control"] == "no-store"
+                assert (
+                    partial.headers["Content-Range"]
+                    == f"bytes {len(data) - 9}-{len(data) - 1}/{len(data)}"
+                )
+                headers["Range"] = f"bytes={len(data)}-"
+                invalid = await client.get(path, params=params, headers=headers)
+                assert invalid.status == 416
+                assert invalid.headers["Content-Range"] == f"bytes */{len(data)}"
+                del auth.principals["owner"]
+                denied = await client.get(path, params=params, headers=headers)
+                assert denied.status == 401 and "Content-Range" not in denied.headers
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_edited_video_readers_share_progress_before_encoding_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2507,7 +2558,7 @@ def test_edited_video_readers_share_progress_before_encoding_finishes(
                     await client.get(
                         f"/api/assets/{digest}/video",
                         params={"edits": json.dumps([{"frames": {"frame_count": 2}}])},
-                        headers={"Accept": "video/mp4;profile=fragmented"},
+                        headers={"Accept": "video/mp4;profile=fragmented", "Range": "bytes=0-"},
                     )
                     for _ in range(2)
                 ]

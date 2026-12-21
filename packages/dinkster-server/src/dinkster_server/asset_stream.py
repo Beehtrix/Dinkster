@@ -79,6 +79,7 @@ async def stream_verified(
     size: int,
     *,
     headers: dict[str, str] | None = None,
+    content_type: str = "application/octet-stream",
 ) -> web.StreamResponse:
     """Stream a verified handle as the response body. Owns closing the
     handle on every path: success, write failure after prepare (client
@@ -121,7 +122,7 @@ async def stream_verified(
             status = 206
             response_headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
         response = web.StreamResponse(status=status, headers=response_headers)
-        response.content_type = "application/octet-stream"
+        response.headers["Content-Type"] = content_type
         response.content_length = stop - start
         handle.seek(start)
         await response.prepare(request)

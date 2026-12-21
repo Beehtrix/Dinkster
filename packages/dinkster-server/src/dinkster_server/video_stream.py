@@ -5,16 +5,31 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from aiohttp import web
 from dinkster_values.media_work import media_work
 
+from .asset_stream import stream_verified
+
 if TYPE_CHECKING:
     from .library import ServerLibrary
 
 FRAGMENTED = "video/mp4;profile=fragmented"
+
+
+async def completed_video(
+    request: web.Request, data: bytes, content_type: str, headers: dict[str, str]
+) -> web.StreamResponse:
+    return await stream_verified(
+        request,
+        BytesIO(data),
+        len(data),
+        content_type=content_type,
+        headers={**headers, "Cache-Control": "no-store"},
+    )
 
 
 class VideoStream:
@@ -24,6 +39,7 @@ class VideoStream:
         self.stopped = threading.Event()
         self.changed = asyncio.Event()
         self.chunks: list[bytes] = []
+        self.cached: bytes | None = None
         self.job: asyncio.Task[None] | None = None
 
     def append(self, chunk: bytes) -> None:
@@ -34,6 +50,7 @@ class VideoStream:
         self, library: ServerLibrary, path: Path, digest: str, edits: list[dict[str, object]]
     ) -> None:
         from dinkster_library.previews import file_video_rendition
+        from dinkster_video_runtime.renditions import PREVIEW_END
 
         from .library import run_owned_thread
 
@@ -62,7 +79,7 @@ class VideoStream:
                     )
                 )
             if not self.chunks:  # Atomic cache hit.
-                self.append(result.data)
+                self.cached = result.data + PREVIEW_END
 
 
 async def stream_video(
@@ -100,6 +117,10 @@ async def stream_video(
                 index += 1
             elif job.done():
                 job.result()
+                if stream.cached is not None:
+                    return await completed_video(
+                        request, stream.cached, FRAGMENTED, {"Vary": "Authorization, Accept"}
+                    )
                 await response.write_eof(PREVIEW_END)
                 return response
             else:
