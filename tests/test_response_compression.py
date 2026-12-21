@@ -120,6 +120,27 @@ def test_http_compression_negotiates_without_changing_streams_or_media(
             head = await client.head("/", headers={"Accept-Encoding": "gzip"})
             assert await head.read() == b""
             assert (head.headers.get("Content-Encoding") == "gzip") == bool(enabled)
+            # A 304 ends at its headers. Any compressor output corrupts the next status line.
+            assert client.port is not None
+            reader, writer = await asyncio.open_connection(client.host, client.port)
+            try:
+                host = f"Host: {client.host}:{client.port}\r\n"
+                writer.write(
+                    (
+                        f"GET / HTTP/1.1\r\n{host}Accept-Encoding: gzip\r\n"
+                        f"If-None-Match: {head.headers['ETag']}\r\n\r\n"
+                        f"GET /font.woff2 HTTP/1.1\r\n{host}Connection: close\r\n\r\n"
+                    ).encode()
+                )
+                headers, font_headers, font = (await asyncio.wait_for(reader.read(), 5)).split(
+                    b"\r\n\r\n", 2
+                )
+                assert headers.startswith(b"HTTP/1.1 304 ")
+                assert font_headers.startswith(b"HTTP/1.1 200 ")
+                assert font == b"w" * 1024
+            finally:
+                writer.close()
+                await writer.wait_closed()
             for path, original, compressible in (
                 ("/small.css", b"a" * 1023, False),
                 ("/large.svg", b"s" * 1024, True),

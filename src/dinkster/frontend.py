@@ -12,8 +12,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import WSMsgType, web
-from aiohttp.abc import AbstractStreamWriter
 from dinkster_store.http_endpoints import install_fallback
+from dinkster_store.http_policy import FrontendFileResponse
 from yarl import URL
 
 _HOP_BY_HOP = frozenset(
@@ -113,14 +113,6 @@ async def _proxy_websocket(
     return browser
 
 
-class _FrontendFileResponse(web.FileResponse):
-    async def prepare(self, request: web.BaseRequest) -> AbstractStreamWriter | None:
-        # FileResponse's sibling selection ignores encoding weights and the managed policy.
-        headers = request.headers.copy()
-        headers.popall("Accept-Encoding", None)
-        return await super().prepare(request.clone(headers=headers))
-
-
 def install_frontend(
     app: web.Application,
     *,
@@ -208,7 +200,7 @@ def install_frontend(
             if asset.suffix.lower() in {".js", ".mjs"}
             else mimetypes.guess_type(asset.name)[0]
         )
-        return _FrontendFileResponse(
+        return FrontendFileResponse(
             asset, headers={"Content-Type": content_type or "application/octet-stream"}
         )
 

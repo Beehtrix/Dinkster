@@ -7,7 +7,24 @@ import ipaddress
 from collections.abc import Awaitable, Callable
 
 from aiohttp import web
+from aiohttp.abc import AbstractStreamWriter
 from aiohttp.web_response import ContentCoding
+
+
+class FrontendFileResponse(web.FileResponse):
+    async def prepare(self, request: web.BaseRequest) -> AbstractStreamWriter | None:
+        # FileResponse's sibling selection ignores encoding weights and the managed policy.
+        headers = request.headers.copy()
+        headers.popall("Accept-Encoding", None)
+        return await super().prepare(request.clone(headers=headers))
+
+    async def _do_start_compression(self, coding: ContentCoding) -> None:
+        # FileResponse resolves validators after middleware negotiates gzip. On a 304
+        # even an empty gzip stream would precede the next keep-alive response.
+        if self.status == 304:
+            self.headers["Content-Encoding"] = coding.value
+        elif self.status == 200:
+            await super()._do_start_compression(coding)
 
 
 async def while_connected[T](request: web.Request, operation: Awaitable[T]) -> T:

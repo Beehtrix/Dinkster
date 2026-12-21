@@ -34,7 +34,7 @@ from typing import Literal, cast
 
 import aiohttp
 from aiohttp import WSMsgType, web
-from aiohttp.abc import AbstractStreamWriter
+from dinkster_store.http_policy import FrontendFileResponse
 from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 FrontendKind = Literal["installed", "folder", "dev"]
@@ -166,14 +166,6 @@ def installation_frontend(root: Path, engine: str = "main") -> InstallationFront
     bundle = probe["bundle"]
     source = FrontendSource("installed", bundle) if isinstance(bundle, str) else None
     return InstallationFrontend(wire, selected, source)
-
-
-class _FileResponse(web.FileResponse):
-    async def prepare(self, request: web.BaseRequest) -> AbstractStreamWriter | None:
-        # Serve the file as built; FileResponse would otherwise pick compressed siblings.
-        headers = request.headers.copy()
-        headers.popall("Accept-Encoding", None)
-        return await super().prepare(request.clone(headers=headers))
 
 
 FRONTEND_ARCHIVE_MAX_AGE_SECONDS = 24 * 60 * 60
@@ -345,7 +337,7 @@ def frontend_file(root: Path, path: str, *, archive: Path | None = None) -> web.
     headers = {"Content-Type": content_type or "application/octet-stream"}
     if asset.name == "index.html":
         headers["Cache-Control"] = "no-cache"
-    return _FileResponse(asset, headers=headers)
+    return FrontendFileResponse(asset, headers=headers)
 
 
 def is_engine_path(path: str) -> bool:
