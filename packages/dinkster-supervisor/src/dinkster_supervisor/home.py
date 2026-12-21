@@ -889,29 +889,34 @@ class Home:
         With nothing open, open the default installation: the one ``dinkster``
         opens when the registry lists it, else the only one listed.
         """
-        self.selection_epoch += 1
-        if self.target is None:
+        target = self.target
+        if target is None:
             known = await asyncio.to_thread(self._installations)
             await self._replace(OpenTarget(self._default_installation(known), "main"))
             return
-        if installation_context(self.target.root) is not None or await asyncio.to_thread(
-            (self.target.root / "pack-sandbox.json").exists
+        if installation_context(target.root) is not None or await asyncio.to_thread(
+            (target.root / "pack-sandbox.json").exists
         ):
-            target = self.target
             await self.stop_open()
             await self._replace(target)
             return
-        if self._task is not None and not self._task.done() and self.link.state != "starting":
-            timeout = aiohttp.ClientTimeout(total=10)
-            with contextlib.suppress(aiohttp.ClientError, TimeoutError):
-                async with (
-                    aiohttp.ClientSession(timeout=timeout) as session,
-                    session.post(self.link.base_url + "/supervisor/engine/restart") as response,
-                ):
-                    if response.status == 200:
-                        self._set(state="starting")
-                        return
-        await self._replace(self.target)
+        async with self._changing:
+            if self.target != target:
+                raise LookupError("The open installation changed during restart.")
+            if self._task is not None and not self._task.done() and self.link.state != "starting":
+                self.selection_epoch += 1
+                self._set(state="starting")
+                # Allow graceful exit and termination (10 s each), descendant
+                # cleanup (up to 20 s), and spawning the replacement.
+                timeout = aiohttp.ClientTimeout(total=60, connect=10)
+                with contextlib.suppress(aiohttp.ClientError, TimeoutError):
+                    async with (
+                        aiohttp.ClientSession(timeout=timeout) as session,
+                        session.post(self.link.base_url + "/supervisor/engine/restart") as response,
+                    ):
+                        if response.status == 200:
+                            return
+            await self._replace_locked(target)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
         if self.default_root in known:
@@ -1142,7 +1147,16 @@ class Home:
             self.link.base_url = url.rstrip("/")
             self._set(state="ready")
             log.info("engine %s of %s is open at %s", target.engine, target.root, url)
-            while (status := await engine_status()) is not None:
+            while True:
+                # Wait out a forwarded restart and discard any probe that
+                # began before it. Never hold the selection lock over a GET.
+                async with self._changing:
+                    epoch = self.selection_epoch
+                status = await engine_status()
+                if epoch != self.selection_epoch:
+                    continue
+                if status is None:
+                    break
                 self.link.state = cast(str, status["state"])
                 self.link.detail = str(status.get("detail", ""))
                 self.link.reason = (

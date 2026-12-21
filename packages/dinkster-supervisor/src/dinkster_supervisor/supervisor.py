@@ -577,9 +577,20 @@ class EngineProcess:
 
     async def restart(self) -> None:
         async with self._lifecycle_lock:
-            await self._close()
-            self._closing = False
-            await self._start()
+            # Retire the proxy target before the first shutdown wait. Only the
+            # replacement's health probe may restore readiness.
+            self.link.state = "starting"
+            self.link.progress = None
+            self.link.detail = ""
+            try:
+                await self._close()
+                self._closing = False
+                await self._start()
+            except Exception as error:
+                self.link.state = "failed"
+                self.link.detail = str(error)
+                self.link.reason = {"code": "startup-failed"}
+                raise
 
     async def close(self) -> None:
         async with self._lifecycle_lock:

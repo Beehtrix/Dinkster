@@ -15,6 +15,7 @@ import socket
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +32,7 @@ from dinkster_supervisor import (
     create_ingress_app,
     create_supervisor_app,
 )
+from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 from multidict import CIMultiDict
 
 from tests.async_scenarios import run_scenario
@@ -796,6 +798,9 @@ STUB_ENGINE = textwrap.dedent(
             await asyncio.gather(task, return_exceptions=True)
             with (Path(__file__).parent / 'closed').open('a') as output:
                 output.write('closed\\n')
+            async with asyncio.timeout(30):
+                while (Path(__file__).parent / 'hold').exists():
+                    await asyncio.sleep(0.01)
 
     app = web.Application()
     app.router.add_get("/api/health", health)
@@ -845,6 +850,52 @@ def test_engine_process_lifecycle(tmp_path: Path, bound_endpoint: bool) -> None:
         assert link.state == "stopped" and link.pid is None
         if bound_endpoint:
             assert (tmp_path / "closed").read_text().splitlines() == ["closed", "closed"]
+
+    run_scenario(scenario())
+
+
+def test_restart_refuses_requests_while_old_listener_is_closed(tmp_path: Path) -> None:
+    script = tmp_path / "stub_engine.py"
+    script.write_text(STUB_ENGINE)
+
+    async def scenario() -> None:
+        link = EngineLink()
+        engine = EngineProcess([sys.executable, str(script)], link, bound_endpoint=True)
+        supervisor = TestServer(create_supervisor_app(link, restart=engine.restart))
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(supervisor.make_url("/"))
+
+        home = Home(installations=lambda: frozenset([tmp_path]), start=start)
+        try:
+            await engine.start()
+            await wait_for(lambda: link.state == "ready")
+            previous = link.instance
+            async with (
+                TestClient(supervisor) as direct,
+                TestClient(TestServer(create_home_app(home, frontend=None))) as client,
+            ):
+                await home.open(tmp_path, "main")
+                await wait_for(lambda: home.link.state == "ready")
+                hold = tmp_path / "hold"
+                hold.touch()
+                restart = asyncio.create_task(client.post("/supervisor/engine/restart"))
+                try:
+                    await wait_for((tmp_path / "closed").exists)
+                    for listener in (direct, client):
+                        status = await (await listener.get(STATUS_PATH)).json()
+                        assert status["state"] == "starting"
+                        refused = await listener.get("/api/projects/film")
+                        assert refused.status == 503
+                        assert (await refused.json())["error"] == "engine-not-ready"
+                finally:
+                    hold.unlink()
+                    assert (await restart).status == 200
+                await wait_for(lambda: home.link.state == "ready")
+                assert link.instance != previous
+                assert (await client.get("/api/health")).status == 200
+        finally:
+            await engine.close()
 
     run_scenario(scenario())
 
