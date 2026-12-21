@@ -231,6 +231,31 @@ def test_rgb_source_transcode_tags_match_yuv_conversion() -> None:
     np.testing.assert_allclose(actual[0].astype(float), pixels.astype(float), rtol=0, atol=2)
 
 
+def test_video_batch_survives_inline_limit_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import AssetVault, register_video_value_type
+    from dinkster_values import VIDEO_TYPE, TypeRegistry, video_codec
+
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(tmp_path))
+    monkeypatch.setattr(video_codec, "VIDEO_BYTE_LIMIT", 64 * 1024)
+    registry = TypeRegistry()
+    register_video_value_type(registry, VIDEO_TYPE, AssetVault(tmp_path))
+    frames = np.asfortranarray(np.arange(4 * 128 * 64 * 3, dtype=np.float32).reshape(4, 128, 64, 3))
+    clip = assemble_video(frames, fps=Fraction(24000, 1001))
+    with pytest.raises(ValueError, match=r"VIDEO media .*65536 bytes"):
+        encode_video(clip)
+    edited = edit_video(clip, {"crop": {"x": 2, "y": 4, "width": 32, "height": 64}})
+    value = registry.wrap(VIDEO_TYPE, edited)
+    assert value.meta.get("asset_refs")
+    encoded = encode_video(value.resolve())
+    restored = registry.spec(VIDEO_TYPE).decode(encoded)
+    assert registry.wrap(VIDEO_TYPE, restored).fingerprint == value.fingerprint
+    result = disassemble_video(restored)
+    assert result["fps"] == 24000 / 1001
+    np.testing.assert_array_equal(cast(np.ndarray, result["images"]), frames[:, 4:68, 2:34])
+
+
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float16])
 def test_component_wire_and_crop_keep_storage(dtype: Any) -> None:
     images = np.arange(2 * 8 * 16 * 3).reshape(2, 8, 16, 3).astype(dtype)

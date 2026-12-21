@@ -25,9 +25,9 @@ from dinkster_values import (
     validate_image_encoded,
 )
 from dinkster_values.image_codec import (
+    media_semantics,
     normalize_image_png_request,
     normalize_mask_png_request,
-    read_npy_header,
 )
 from dinkster_values.image_edits import (
     ArrayPixelSource,
@@ -36,8 +36,10 @@ from dinkster_values.image_edits import (
     EditedMedia,
     VideoFileSource,
     VideoRecipeSource,
+    storage_numpy_dtype,
 )
 from dinkster_values.limits import MEDIA_ARRAY_ASSET_LIMIT_BYTES, MEDIA_INLINE_LIMIT
+from dinkster_values.storage import storage_dtype
 
 from .declared import produced_output_scratch, resolver_from_env
 from .identity import AssetError, new_hasher
@@ -74,22 +76,46 @@ def publish_array_source(
             "DINKSTER_PACK_SCRATCH or DINKSTER_ASSET_VAULT"
         )
     np = importlib.import_module("numpy")
-    from dinkster_values.image_edits import storage_numpy_dtype
-
     arr = np.frombuffer(source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)).reshape(
         source.shape
     )
+    return _publish_array(arr, target_vault, resolver, source.residency_id)
+
+
+def bind_video_images(images: Any, resolver: AssetResolver | None) -> object:
+    """Publish plain VIDEO frames before either fingerprinting or packing the clip."""
+    if isinstance(images, EditedMedia) or images.nbytes <= _INLINE_ARRAY_NBYTES_THRESHOLD:
+        return bind_image_value(images, resolver)
+    vault = produced_output_scratch()
+    if vault is None:
+        return images
+    try:
+        storage_numpy_dtype(storage_dtype(images))
+    except ValueError:
+        # Legacy inline clips also accept numeric dtypes without a window reader.
+        return images
+    return EditedImage(
+        source=_publish_array(images, vault, resolver), semantics=media_semantics(images)
+    )
+
+
+def _publish_array(
+    arr: Any, target_vault: Any, resolver: AssetResolver | None, residency_id: object = None
+) -> ArrayPixelSource:
+    np = importlib.import_module("numpy")
     with tempfile.TemporaryFile() as handle:
-        # Stream contiguous array directly to disk rather than duplicating in BytesIO.
-        np.save(handle, arr, allow_pickle=False)
-        size = handle.tell()
+        # Frames must be seekable individually, even for a Fortran-order input.
+        header = np.lib.format.header_data_from_array_1_0(arr)
+        header["fortran_order"] = False
+        np.lib.format.write_array_header_1_0(handle, header)
+        data_offset = handle.tell()
+        size = data_offset + arr.nbytes
         if size > MEDIA_ARRAY_ASSET_LIMIT_BYTES:
             raise ValueError(
-                f"published array source ({size} bytes) exceeds MEDIA_ARRAY_ASSET_LIMIT_BYTES"
+                f"published array source ({size} bytes) exceeds limit "
+                f"({MEDIA_ARRAY_ASSET_LIMIT_BYTES} bytes)"
             )
-        handle.seek(0)
-        head = handle.read(10_032)
-        _, fortran, _, data_offset = read_npy_header(head)
+        arr.tofile(handle)
         handle.seek(0)
         hasher = new_hasher()
         while chunk := handle.read(MEBIBYTE):
@@ -109,14 +135,15 @@ def publish_array_source(
         media_type="application/x-dinkster-ndarray",
         resolver=active_resolver,
     )
+    kind = storage_dtype(arr)
     return ArrayPixelSource(
-        shape=source.shape,
-        storage_dtype=source.storage_dtype,
-        dtype=source.dtype,
+        shape=tuple(arr.shape),
+        storage_dtype=kind,
+        dtype="float32" if kind == "bf16" else str(arr.dtype),
         asset=ref,
         data_offset=data_offset,
-        fortran_order=fortran,
-        residency_id=source.residency_id,
+        fortran_order=False,
+        residency_id=residency_id,
         content_digest=digest,
     )
 

@@ -50,7 +50,7 @@ from dinkster_values.video_probe import probe_video
 from .audio import bind_audio_value
 from .declared import MOUNTS_ENV, produced_output_scratch, resolver_from_env
 from .identity import AssetError, digest_bytes, digest_file
-from .image import bind_image_value
+from .image import bind_image_value, bind_video_images
 from .model import AssetRef, AssetResolver, LocalAssetRef, LocalAssetResolver
 from .mounts import MountSnapshotResolver
 
@@ -264,6 +264,18 @@ def bind_video_value(
     for_audio_extraction: bool = False,
 ) -> dict[str, object]:
     """Bind clips and publish large sources, or only audio-bearing sources for extraction."""
+    return _bind_video(obj, resolver, for_audio_extraction=for_audio_extraction)
+
+
+def _bind_video(
+    obj: object,
+    resolver: AssetResolver | None,
+    *,
+    for_audio_extraction: bool = False,
+    publish_frames: bool = False,
+) -> dict[str, object]:
+    # Only a new envelope can declare new references. Keep old inline cache entries inline.
+    bind_images = bind_video_images if publish_frames else bind_image_value
     value = coerce_video(obj)
     if "timeline" in value:
         return bind_video_sources(value, lambda wire: AssetRef.from_wire(wire, resolver))
@@ -280,7 +292,7 @@ def bind_video_value(
             clip["source"] = AssetRef.from_wire(source.to_wire(), resolver)
         if "components" in clip:
             components = dict(cast("Mapping[str, object]", clip["components"]))
-            components["images"] = bind_image_value(components["images"], resolver)
+            components["images"] = bind_images(components["images"], resolver)
             if components["audio"] is not None:
                 components["audio"] = bind_audio_value(components["audio"], resolver)
             clip["components"] = components
@@ -313,7 +325,7 @@ def register_video_value_type(
         type_id,
         encode=encode_video,
         decode=lambda data: bind_video_value(decode_video(data), resolver),
-        coerce=lambda obj: bind_video_value(obj, resolver),
+        coerce=lambda obj: _bind_video(obj, resolver, publish_frames=True),
         fingerprint=video_fingerprint(type_id),
         meta=video_meta,
         validate_encoded_buffer=validate_video_encoded,

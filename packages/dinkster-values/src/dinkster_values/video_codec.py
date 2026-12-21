@@ -341,13 +341,12 @@ def _components(obj: object) -> dict[str, object]:
             or (images.dtype.kind not in "fiu" and storage_dtype(images) != "bf16")
         ):
             raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
-        finite = (
-            (images[BFLOAT16_FIELD] & 0x7F80) != 0x7F80
-            if storage_dtype(images) == "bf16"
-            else np.isfinite(images)
-        )
-        if not bool(finite.all()):
-            raise ValueError("VIDEO images contain non-finite pixels")
+        if images.dtype.kind not in "iu":
+            bf16 = storage_dtype(images) == "bf16"
+            for frame in images:
+                finite = (frame[BFLOAT16_FIELD] & 0x7F80) != 0x7F80 if bf16 else np.isfinite(frame)
+                if not bool(finite.all()):
+                    raise ValueError("VIDEO images contain non-finite pixels")
     if components["audio"] is not None:
         audio = coerce_audio(components["audio"])
         if effective_audio_facts(audio)["batch"] != 1:
@@ -688,6 +687,15 @@ def _pack_video(
     return wire
 
 
+def _check_video_sizes(header: int, media: int) -> None:
+    if header > VIDEO_HEADER_LIMIT:
+        raise ValueError(
+            f"VIDEO header ({header} bytes) exceeds limit ({VIDEO_HEADER_LIMIT} bytes)"
+        )
+    if media > VIDEO_BYTE_LIMIT:
+        raise ValueError(f"VIDEO media ({media} bytes) exceeds limit ({VIDEO_BYTE_LIMIT} bytes)")
+
+
 def encode_video(obj: object) -> bytes:
     if "timeline" in mapping(obj, "VIDEO"):
         from .timeline_video import TIMELINE_MAGIC, coerce_timeline_video
@@ -697,8 +705,7 @@ def encode_video(obj: object) -> bytes:
     chunks: list[bytes] = []
     video = _pack_video(obj, chunks)
     header = _json({"video": video, "chunks": [len(chunk) for chunk in chunks]})
-    if len(header) > VIDEO_HEADER_LIMIT or sum(map(len, chunks)) > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload exceeds its header or media size limit")
+    _check_video_sizes(len(header), sum(map(len, chunks)))
     return _MAGIC + struct.pack("<Q", len(header)) + header + b"".join(chunks)
 
 
@@ -901,24 +908,22 @@ def decode_video(data: bytes) -> dict[str, object]:
     if data.startswith(TIMELINE_MAGIC):
         return TimelineVideo(decode_document(data[len(TIMELINE_MAGIC) :]))
     if not data.startswith(b"DINKSTER-VIDEO"):
-        if len(data) > VIDEO_BYTE_LIMIT:
-            raise ValueError("legacy VIDEO exceeds its byte limit")
+        _check_video_sizes(0, len(data))
         return video_from_source(data)
     if not data.startswith(_MAGIC) or len(data) < len(_MAGIC) + 8:
         raise ValueError("unsupported or truncated VIDEO version")
     length = struct.unpack_from("<Q", data, len(_MAGIC))[0]
     start = len(_MAGIC) + 8
     end = start + length
-    if length > VIDEO_HEADER_LIMIT or end > len(data):
-        raise ValueError("VIDEO header exceeds its bound or payload")
+    _check_video_sizes(length, len(data) - end)
+    if end > len(data):
+        raise ValueError("truncated VIDEO header")
     header = mapping(
         json.loads(data[start:end], object_pairs_hook=_pairs, parse_constant=_reject_constant),
         "VIDEO header",
     )
     if set(header) != {"video", "chunks"} or not isinstance(header["chunks"], list):
         raise ValueError("invalid VIDEO header fields")
-    if len(data) - end > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload exceeds its limit")
     chunks: list[memoryview] = []
     for size in cast("list[object]", header["chunks"]):
         count = integer(size, "VIDEO chunk size", 0)
@@ -926,8 +931,8 @@ def decode_video(data: bytes) -> dict[str, object]:
             raise ValueError("VIDEO chunk exceeds its payload")
         chunks.append(memoryview(data)[end : end + count])
         end += count
-    if end != len(data) or len(data) - start - length > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload has trailing bytes or exceeds its limit")
+    if end != len(data):
+        raise ValueError("VIDEO payload has trailing bytes")
     used: set[int] = set()
     video = _unpack_video(header["video"], chunks, used, [0, 0])
     if len(used) != len(chunks):
