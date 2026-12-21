@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from threading import Event
 
 _stopped: ContextVar[Event | None] = ContextVar("media_work_stopped", default=None)
 
 
+@dataclass(frozen=True)
+class MediaFeedback:
+    cancelled: Callable[[], bool]
+    progress: Callable[[int, int, str], None]
+    preview: Callable[[bytes, int, int], None] | None
+
+
+media_feedback: ContextVar[MediaFeedback | None] = ContextVar("media_feedback", default=None)
+
+
 def check_media_work() -> None:
+    feedback = media_feedback.get()
+    if feedback is not None and feedback.cancelled():
+        raise InterruptedError("media work cancelled")
     stopped = _stopped.get()
     if stopped is not None and stopped.is_set():
         raise ConnectionAbortedError("no media consumers remain")

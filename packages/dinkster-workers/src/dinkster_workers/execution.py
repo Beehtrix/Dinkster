@@ -28,7 +28,9 @@ from dinkster_protocol import (
     validate_preview_animation,
     validate_preview_mode,
 )
+from dinkster_schema import report_preview, report_progress
 from dinkster_values.asset_folders import use_asset_folders
+from dinkster_values.media_work import MediaFeedback, media_feedback
 
 
 def _not_cancelled() -> bool:
@@ -148,7 +150,17 @@ def use_execution_context(context: ExecutionContext) -> Generator[None]:
             raise RuntimeError("worker attention runtime cannot prepare a sampling model")
         return prepare(model, context.attention_route_token)
 
+    def preview(data: bytes, width: int, height: int) -> None:
+        report_preview(data, width=width, height=height)
+
     token = _execution_context.set(context)
+    feedback = media_feedback.set(
+        MediaFeedback(
+            context.cancelled,
+            lambda step, total, text: report_progress(step, total, text=text),
+            preview if context.preview_mode != "off" else None,
+        )
+    )
     try:
         with (
             use_export_snapshot(context.export_snapshot),
@@ -159,4 +171,5 @@ def use_execution_context(context: ExecutionContext) -> Generator[None]:
         ):
             yield
     finally:
+        media_feedback.reset(feedback)
         _execution_context.reset(token)

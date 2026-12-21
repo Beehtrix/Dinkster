@@ -44,6 +44,7 @@ from typing import BinaryIO, Protocol, cast
 from dinkster_store.primitives import lock_open_file, open_read
 from dinkster_values import MEBIBYTE
 from dinkster_values.asset_folders import current_asset_folders
+from dinkster_values.media_work import check_media_work
 
 from .file3d import validate_resource_name
 from .identity import DIGEST_PREFIX, AssetError, new_hasher, require_digest
@@ -703,6 +704,7 @@ class AssetWriter:
                 guard = SecretOutputStream()
                 hasher = new_hasher()
                 while chunk := raw_handle.read(8 * MEBIBYTE):
+                    check_media_work()
                     guard.write(chunk)
                     hasher.update(chunk)
                 guard.finish()
@@ -720,6 +722,7 @@ class AssetWriter:
                 ):
                     raise AssetError("save source changed while it was verified")
                 digest = DIGEST_PREFIX + hasher.hexdigest()
+            check_media_work()
             final, _ = self._claim_and_land(
                 folder,
                 parsed.stem,

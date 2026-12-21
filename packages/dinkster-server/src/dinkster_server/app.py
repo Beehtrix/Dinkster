@@ -1220,6 +1220,9 @@ class _SurfaceValidation:
     replacement_problems: tuple[ReplacementProblem, ...]
 
 
+ResidentPng = Callable[[str, Value, str | None, Mapping[str, str]], Awaitable[Rendition | None]]
+
+
 class ServerState:
     """Wires engine events -> job correlation -> hub, and tracks per-job
     node state maps. Owned by the app; handlers reach it via app[STATE_KEY]."""
@@ -1246,6 +1249,7 @@ class ServerState:
         settings: RuntimeSettings | None = None,
         memory_headroom_changed: Callable[[int], None] | None = None,
         residency_memory_budgets: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
+        resident_png: ResidentPng | None = None,
         applied_aimdo_policies: Callable[[], Mapping[str, str]] | None = None,
         workers: Callable[[], Sequence[WorkerInfo]] | None = None,
         place_execution: PlaceExecution | None = None,
@@ -1283,6 +1287,7 @@ class ServerState:
         self._workers = workers
         self._place_execution = place_execution
         self.residency_memory_budgets = residency_memory_budgets
+        self.resident_png = resident_png
         self.applied_aimdo_policies = applied_aimdo_policies
         # Combo choice lists (choice-list id -> values) behind
         # /api/choices/{id}: UI vocabulary for remote ComboWidget routes,
@@ -4051,6 +4056,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         readable = value
         if isinstance(value.payload, EncodedPayload):
             try:
+                handle = value.payload.handle_ref
+                if handle and spec.kind == "png" and state.resident_png is not None:
+                    png = await state.resident_png(
+                        handle[0], value, spec.version, normalized_parameters or {}
+                    )
+                    if png is not None:
+                        return png
                 payload = await value.payload.readable_here_async()
             except UnresolvablePayload as error:
                 raise _ResidentValueGone(str(error)) from error
@@ -4545,6 +4557,7 @@ def create_app(
     secret_workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
     memory_headroom_changed: Callable[[int], None] | None = None,
     residency_memory_budgets: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
+    resident_png: ResidentPng | None = None,
     applied_aimdo_policies: Callable[[], Mapping[str, str]] | None = None,
     workers: Callable[[], Sequence[WorkerInfo]] | None = None,
     place_execution: PlaceExecution | None = None,
@@ -5008,6 +5021,7 @@ def create_app(
         settings=settings,
         memory_headroom_changed=memory_headroom_changed,
         residency_memory_budgets=residency_memory_budgets,
+        resident_png=resident_png,
         applied_aimdo_policies=applied_aimdo_policies,
         workers=workers,
         place_execution=place_execution,

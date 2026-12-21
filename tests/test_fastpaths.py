@@ -89,6 +89,51 @@ def test_direct_save_reports_encoded_format_for_small_av1(tmp_path: Path) -> Non
         }
 
 
+def test_video_save_reports_frames_and_cancels_before_publication(tmp_path: Path) -> None:
+    from threading import Event
+
+    from dinkster_schema.reporting import use_reporter
+    from dinkster_workers.execution import ExecutionContext, use_execution_context
+
+    writer = AssetWriter(_SimpleWriteAuthority(tmp_path))
+    video = video_from_source(_make_sample_mp4())
+    stop = Event()
+    reports: list[Mapping[str, object]] = []
+    previews: list[bytes] = []
+
+    def observe(name: str, data: Mapping[str, object], blob: bytes | None) -> None:
+        if name == "progress":
+            reports.append(data)
+            if data.get("text") == "Finalizing video":
+                stop.set()
+        elif name == "preview" and blob is not None:
+            previews.append(blob)
+
+    context = ExecutionContext(None, None, preview_mode="auto", cancelled=stop.is_set)
+    with use_execution_context(context), use_reporter(observe):
+        with pytest.raises(InterruptedError):
+            writer.save_direct(
+                {"mount": "outputs", "prefix": "Clip"},
+                lambda stream: save_video_stream(video, stream, crf=18),
+                limit=1024 * 1024,
+            )
+        assert not list(tmp_path.iterdir())
+        assert any(row["step"] == 1 and row["total"] == 4 for row in reports)
+        assert all(
+            not row["total"] or cast(int, row["step"]) < cast(int, row["total"]) for row in reports
+        )
+        with Image.open(io.BytesIO(previews[0])) as preview:
+            assert preview.size == (64, 48)
+            assert np.asarray(preview)[8, 8, 0] > 180
+
+        stop.clear()
+        previews.clear()
+        target = io.BytesIO()
+        save_video_stream(video, target)
+        assert not previews
+        assert target.getvalue() == video["source"]
+
+
 def test_save_direct_and_recover_named_asset_preserve_verification_without_rehash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
