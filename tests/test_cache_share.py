@@ -12,18 +12,22 @@ conservative: a miss, never a corrupt Value.
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import Engine
+from dinkster_inference_wire.media_wire import register_media_types
 from dinkster_schema import build_schemas
 from dinkster_server import PeerCacheStore, create_app
-from dinkster_values import TypeRegistry, register_core_types
+from dinkster_values import IMAGE_TYPE, TypeRegistry, register_core_types
 from scaffold_nodes import SCAFFOLD_NODES, register_scaffold_types
 from test_cas import PoisonWorker
 from test_engine import InProcessWorkerFactory, image_graph
@@ -132,6 +136,124 @@ def test_peer_down_is_a_miss() -> None:
             "http://127.0.0.1:9", make_registry(), request_timeout=2.0
         ) as peer:
             assert await peer.get("any-key") is None  # conservative, no raise
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("chunked", [False, True], ids=["content-length", "chunked"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "hit",
+        "manifest_limit",
+        "manifest_truncated",
+        "manifest_extra",
+        "manifest_timeout",
+        "blob_limit",
+        "blob_truncated",
+        "blob_extra",
+        "blob_digest",
+        "blob_timeout",
+    ],
+)
+def test_peer_cache_streamed_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunked: bool, case: str
+) -> None:
+    import numpy as np
+    from dinkster_server import cache_client
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_media_types(registry)
+        pixels = np.arange(128 * 256 * 3, dtype=np.float32).reshape(1, 128, 256, 3)
+        value = registry.wrap(IMAGE_TYPE, pixels)
+        store = DiskCacheStore(tmp_path, registry)
+        await store.put("key", {"image": value})
+        manifest = await store.entry_wire("key")
+        assert manifest is not None
+        blob_size = manifest["outputs"]["image"]["size"]
+        manifest_limit = 8192
+        monkeypatch.setattr(cache_client, "_MAX_MANIFEST_BYTES", manifest_limit)
+        first_read = asyncio.Event()
+        finished = asyncio.Event()
+        original_read = aiohttp.StreamReader.read
+
+        async def read(content: aiohttp.StreamReader, n: int = -1) -> bytes:
+            data = await original_read(content, n)
+            if data:
+                first_read.set()
+            return data
+
+        monkeypatch.setattr(aiohttp.StreamReader, "read", read)
+
+        @web.middleware
+        async def fragment(request: web.Request, handler: Any) -> web.StreamResponse:
+            response = await handler(request)
+            is_manifest = "/entry/" in request.path
+            body = (
+                json.dumps(manifest).encode().ljust(manifest_limit, b" ")
+                if is_manifest
+                else bytes(response.body)
+            )
+            target = case.startswith("manifest_" if is_manifest else "blob_")
+            declared_size = len(body)
+            if target:
+                if case == "manifest_extra":
+                    body = json.dumps(manifest).encode() + b"!"
+                elif case.endswith("limit") or case.endswith("extra"):
+                    body += b"!"
+                elif case.endswith("truncated"):
+                    body = body.rstrip()[:-1] if is_manifest else body[:-1]
+                elif case.endswith("digest"):
+                    body = body[:-1] + bytes([body[-1] ^ 1])
+            stream = web.StreamResponse()
+            if not chunked:
+                stream.content_length = declared_size if target else len(body)
+                if target and case.endswith(("limit", "extra")):
+                    stream.content_length = len(body)
+            await stream.prepare(request)
+            first_read.clear()
+            await stream.write(body[:1])
+            # The second write cannot coalesce with the client's first read.
+            await first_read.wait()
+            if target and case.endswith("timeout"):
+                await finished.wait()
+                return stream
+            await stream.write(body[1:])
+            if target and case.endswith("limit"):
+                # A limit breach must return without waiting for EOF or timeout.
+                await finished.wait()
+            elif target and case.endswith("truncated") and not chunked:
+                assert request.transport is not None
+                request.transport.close()
+            else:
+                await stream.write_eof()
+            return stream
+
+        app = create_app(make_engine, SCHEMAS, cache_export=store)
+        app.middlewares.append(fragment)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            async with PeerCacheStore(
+                str(server.make_url("")),
+                registry,
+                max_blob_bytes=blob_size,
+                request_timeout=0.1 if case.endswith("timeout") else 30,
+            ) as peer:
+                result = await asyncio.wait_for(peer.get("key"), timeout=5)
+                if case == "hit":
+                    assert result is not None
+                    assert result["image"].fingerprint == value.fingerprint
+                    np.testing.assert_array_equal(result["image"].resolve(), pixels)
+                    assert (peer.hits, peer.misses) == (1, 0)
+                else:
+                    assert result is None
+                    assert (peer.hits, peer.misses) == (0, 1)
+        finally:
+            finished.set()
+            first_read.set()
+            await server.close()
 
     run_scenario(scenario())
 

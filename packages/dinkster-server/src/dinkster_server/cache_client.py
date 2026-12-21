@@ -38,6 +38,15 @@ _MAX_MANIFEST_BYTES = 4 * MEBIBYTE
 DEFAULT_MAX_BLOB_BYTES = PEER_CACHE_BLOB_LIMIT_BYTES
 
 
+async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> bytes | None:
+    data = bytearray()
+    while chunk := await content.read(min(64 * 1024, limit + 1 - len(data))):
+        data.extend(chunk)
+        if len(data) > limit:
+            return None
+    return bytes(data)
+
+
 class PeerCacheStore:
     """One instance's read-only view of one peer's shared cache."""
 
@@ -99,8 +108,8 @@ class PeerCacheStore:
                     return None
                 # Enforce the cap on actual bytes too: a chunked response
                 # declares no content length.
-                raw = await resp.content.read(_MAX_MANIFEST_BYTES + 1)
-                if len(raw) > _MAX_MANIFEST_BYTES:
+                raw = await _read_bounded(resp.content, _MAX_MANIFEST_BYTES)
+                if raw is None:
                     self.misses += 1
                     return None
                 manifest = cast(object, json.loads(raw))
@@ -136,11 +145,11 @@ class PeerCacheStore:
                     return None
                 if resp.content_length is not None and resp.content_length != size:
                     return None
-                data = await resp.content.read(size + 1)
+                data = await _read_bounded(resp.content, size)
         except (aiohttp.ClientError, TimeoutError):
             return None
         # Verify against the digest the manifest named: bytes from the wire
         # are only trusted to be what they claim to be, never assumed.
-        if len(data) != size or digest_bytes(data) != digest:
+        if data is None or len(data) != size or digest_bytes(data) != digest:
             return None
         return data
