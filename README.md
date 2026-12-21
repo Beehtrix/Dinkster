@@ -67,8 +67,11 @@ CPU is the default on Linux/Windows; `--variant linux-nvidia`, `--variant
 win-nvidia`, or another host-compatible variant explicitly selects another
 torch build. Apple Silicon uses `mac-arm64`; Intel macOS is unsupported.
 The snapshot owns its Python, dependencies and tools. Ordinary `uv run` or
-`uv sync` in the checkout does not target that runtime. Rerun setup after
-dependency changes; source-only engine edits need only a stop/start.
+`uv sync` in the checkout does not target that runtime. Contributor setup uses
+the development release version for the checked-out commit. It needs full Git
+history (`git fetch --unshallow` for a shallow clone). Rerun setup after
+dependency changes or to pick up a new commit's version; source-only engine
+edits need only a stop/start.
 
 Maintainers running the full root suite must first run
 `uv run --no-project python scripts/prepare_validation_inputs.py`. This prepares

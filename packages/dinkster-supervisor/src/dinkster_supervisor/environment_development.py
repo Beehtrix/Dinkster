@@ -20,8 +20,10 @@ from urllib.parse import urlsplit
 from dinkster_store.library_paths import resolved_library_root
 from dinkster_store.primitives import read_text
 
+from .development_version import development_version
 from .environment_state import EnvironmentError, content_digest
 
+ENGINE_PROJECTS = (".", "packages/dinkster-api", "packages/dinkster-engine")
 DEVELOPMENT_DESCRIPTION = (
     "development: built from explicitly selected sources, not reviewed by the registry; "
     "dependency ranges resolved at build time, not reproducible from ranges; "
@@ -273,12 +275,7 @@ def development_selection(
                             ],
                         ]
                         if contributor
-                        else [
-                            ".",
-                            "packages/dinkster-api",
-                            "packages/dinkster-engine",
-                            "packages/dinkster-supervisor",
-                        ]
+                        else [*ENGINE_PROJECTS, "packages/dinkster-supervisor"]
                     )
                     if kind == "engine"
                     else ["."],
@@ -322,11 +319,38 @@ def development_selection(
             if artifact is not None
             else None
         )
-    return {
+    selection: dict[str, Any] = {
         "format": "dinkster.development-sources/1",
         "sources": rows,
         "contributor": contributor,
     }
+    # Only the engine's own history counts, never a containing repository.
+    engine = rows[0]
+    if "git" not in engine and (source / ".git").exists() and engine["commit"]:
+        from .environment_local import run_local_command
+
+        if run_local_command(["git", "rev-parse", "--is-shallow-repository"], cwd=source) == "true":
+            raise EnvironmentError(
+                "development versions require full history; git fetch --unshallow"
+            )
+        project = tomllib.loads(read_text(source / "pyproject.toml"))["project"]
+        selection["engineVersion"] = development_version(
+            source, project["version"], engine["commit"]
+        )
+    return selection
+
+
+def stamp_engine_projects(capture: Path, version: str, live: Path | None) -> None:
+    """Stamp the private copy after locked export, including exact companion requirements."""
+    for relative in ENGINE_PROJECTS:
+        project = capture / relative / "pyproject.toml"
+        text = read_text(project)
+        text = re.sub(r'(?m)^version = "[^"]+"$', f'version = "{version}"', text, count=1)
+        text = re.sub(r'"(dinkster-api|dinkster-engine)==[^"]+"', rf'"\1=={version}"', text)
+        if live is not None:
+            hook = "[tool.hatch.build.targets.wheel.hooks.custom]"
+            text = text.replace(hook, f"{hook}\nlive-root = {json.dumps(str(live / relative))}")
+        project.write_text(text, encoding="utf-8")
 
 
 def verify_development_sources(selection: dict[str, Any]) -> None:
@@ -426,17 +450,22 @@ def live_source_status(selection: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def install_live_sources(generation: Path, selection: dict[str, Any]) -> None:
+def install_live_sources(
+    generation: Path, selection: dict[str, Any], captured_engine: Path | None = None
+) -> None:
     """Replace only explicitly marked distributions; never re-resolve dependencies."""
     from .environment_local import run_local_command
     from .environment_state import interpreter
 
-    paths = [
-        Path(row["path"]) / relative
-        for row in selection["sources"]
-        if row.get("live") and row["kind"] != "pack"
-        for relative in row["packageRoots"]
-    ]
+    paths: list[Path] = []
+    for row in selection["sources"]:
+        if not row.get("live") or row["kind"] == "pack":
+            continue
+        for relative in row["packageRoots"]:
+            root = Path(row["path"])
+            if captured_engine and row["kind"] == "engine" and relative in ENGINE_PROJECTS:
+                root = captured_engine
+            paths.append(root / relative)
     if paths:
         suffix = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         interpreters = [interpreter(generation)]
@@ -471,6 +500,7 @@ def prepare_development_packs(
     store: Path,
     release: str,
     selection: dict[str, Any],
+    captured_engine: Path | None = None,
     in_process: tuple[str, ...] = (),
 ) -> None:
     """Use the ordinary pack provisioner with captured, generation-built inputs."""
@@ -545,5 +575,9 @@ def prepare_development_packs(
         generation / "development-sources.json",
         {**selection["development"], "builtWheels": result["builtWheels"]},
     )
-    install_live_sources(generation, selection["development"])
+    install_live_sources(
+        generation,
+        selection["development"],
+        captured_engine if "engineVersion" in selection["development"] else None,
+    )
     prepare_pack_catalogs(generation, in_process)

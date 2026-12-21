@@ -451,6 +451,12 @@ def prepare_local(
                 + "\n"
             )
         effective.write_text(engine_constraints)
+        if "engineVersion" in selection.get("development", {}):
+            from .environment_development import stamp_engine_projects
+
+            engine_source = selection["development"]["sources"][0]
+            live = Path(engine_source["path"]) if engine_source["live"] else None
+            stamp_engine_projects(source, selection["version"], live)
         built = work / "built"
         for package in ("dinkster", "dinkster-api", "dinkster-engine", "dinkster-supervisor"):
             run_local_command(

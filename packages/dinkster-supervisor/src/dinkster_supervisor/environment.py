@@ -732,6 +732,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 contributor=args.contributor,
                 frontend=args.frontend_source,
             )
+            if "engineVersion" in development:
+                local["version"] = development["engineVersion"]
             if args.frontend_root is not None:
                 frontend = args.frontend_root.resolve()
                 if not (frontend / "index.html").is_file():
@@ -1385,6 +1387,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
 
                         prepare_packs = partial(
                             prepare_development_packs,
+                            captured_engine=local_source,
                             packs=local_packs,
                             libraries=local_libraries,
                             store=store,

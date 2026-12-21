@@ -187,6 +187,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/prepare-validation-inputs
         with:
@@ -209,6 +210,9 @@ jobs:
           import sysconfig
           import dinkster_acceptance
           import torch
+          from dinkster import __version__
+          from scripts.build_release import development_version
+          assert __version__ == development_version(pathlib.Path.cwd())
           assert sys.version_info[:2] == (3, 12)
           assert pathlib.Path(dinkster_acceptance.__file__).is_relative_to(sys.prefix)
           assert pathlib.Path(dinkster_acceptance.manifest_path()).is_file()
@@ -238,6 +242,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:

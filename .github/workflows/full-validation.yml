@@ -234,6 +234,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           clean: true
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/prepare-validation-inputs
         with:
@@ -409,6 +410,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Configure and verify the Linux probe jail
         run: bash scripts/setup_probe_jail.sh

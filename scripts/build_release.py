@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -127,12 +128,10 @@ def release_version(root: Path, tag: str) -> str:
 def development_version(root: Path, project: str | None = None) -> str:
     path = root / "pyproject.toml" if project is None else workspace_projects(root)[project]
     _, version = project_metadata(path)
-    major, minor, patch = (int(part) for part in version.split("."))
-    # Main only advances by descendants; tags must not reset its version counter.
-    count = subprocess.check_output(
-        ["git", "-C", str(root), "rev-list", "--count", "HEAD"], text=True
-    ).strip()
-    return f"{major}.{minor}.{patch + 1}.dev{count}"
+    # The release builder runs without the supervisor's runtime dependencies.
+    supervisor = Path(__file__).resolve().parents[1] / "packages/dinkster-supervisor/src"
+    stamp = runpy.run_path(str(supervisor / "dinkster_supervisor/development_version.py"))
+    return stamp["development_version"](root, version)
 
 
 @contextmanager
@@ -177,17 +176,6 @@ def versioned_sources(
                 if match is not None and match[1] in projects:
                     pinned = f"{match[1]}{match[2] or ''}=={versions[match[1]]}{match[3] or ''}"
                     text = text.replace(json.dumps(dependency), json.dumps(pinned))
-            if path == staged / "pyproject.toml":
-                module = staged / "src/dinkster/__init__.py"
-                module.write_text(
-                    re.sub(
-                        r'(?m)^__version__ = "[^"]+"$',
-                        f'__version__ = "{version}"',
-                        module.read_text(encoding="utf-8"),
-                        count=1,
-                    ),
-                    encoding="utf-8",
-                )
             path.write_text(text, encoding="utf-8")
         yield staged
 
