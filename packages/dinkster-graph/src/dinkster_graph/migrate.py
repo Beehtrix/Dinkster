@@ -477,11 +477,41 @@ def _apply_case(
     return Graph(nodes, graph.seed_fields), outputs
 
 
+def _migrate_toggle_values(node: GraphNode, schema: NodeSchema) -> GraphNode:
+    """An in-place enum migration changes literals only, never a live connection."""
+    for rule in schema.replacements:
+        if (
+            rule.from_type != node.node_type
+            or rule.migration is None
+            or rule.from_version
+            or rule.from_signature
+            or len(rule.cases) != 1
+        ):
+            continue
+        case = rule.cases[0]
+        if case.to != node.node_type or not case.unconditional:
+            continue
+        for port, mapping in case.inputs:
+            transform = mapping.transform
+            if (
+                port != mapping.input
+                or port not in rule.migration.historical_inputs
+                or transform is None
+                or transform.kind != "enumRename"
+                or not all(isinstance(target, bool) for _, target in transform.map)
+            ):
+                continue
+            if isinstance(literal_value(node.inputs.get(port)), str):
+                _, converted = _mapped_value(mapping, node)
+                node = replace(node, inputs={**node.inputs, port: converted})
+    return node
+
+
 def migrate_node_replacements(graph: Graph, schemas: Mapping[str, NodeSchema]) -> Graph:
-    """Replace absent ids and explicitly versioned saved record Make nodes.
+    """Replace absent ids, retired enum literals and versioned saved record Make nodes.
 
     A served Make migrates only from an exact old signature, with the pack's
-    explanation and a same-type rule. Other served ids are never reinterpreted.
+    explanation and a same-type rule. Other served ids retain their identity.
 
     The same pack rules drive frontend document opening and backend admission.
     Graph literals, links, predicates, transforms, families and helper nodes
@@ -554,6 +584,11 @@ def _migrate(
         seen: set[str] = set()
         while True:
             served = schemas.get(node.node_type)
+            if served is not None and served.replacements:
+                updated = _migrate_toggle_values(node, served)
+                if updated is not node:
+                    node = updated
+                    current = Graph({**current.nodes, node_id: node}, current.seed_fields)
             if served is not None and (
                 not node.schema_signature
                 or node.schema_signature == schema_signature(served)

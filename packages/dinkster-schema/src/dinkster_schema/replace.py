@@ -239,7 +239,7 @@ class ValueTransform:
     stored string; a non-string source is an ERROR."""
 
     kind: TransformKind
-    map: tuple[tuple[str, str], ...] = ()
+    map: tuple[tuple[str, str | bool], ...] = ()
     factor: float = 1.0
     offset: float = 0.0
     path: tuple[str, ...] = ()
@@ -270,9 +270,9 @@ class ValueTransform:
             for source, target in self.map:
                 # Author data may arrive untyped despite the annotations.
                 if not isinstance(source, str) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
-                    target, str
+                    target, str | bool
                 ):
-                    raise ValueError("enumRename map entries must be strings")
+                    raise ValueError("enumRename maps strings to strings or booleans")
         elif self.kind == "scale":
             if self.map:
                 raise ValueError("scale carries no map")
@@ -291,7 +291,7 @@ class ValueTransform:
             raise ValueError(f"unknown transform kind: {self.kind!r}")
 
     @classmethod
-    def enum_rename(cls, mapping: Mapping[str, str]) -> ValueTransform:
+    def enum_rename(cls, mapping: Mapping[str, str | bool]) -> ValueTransform:
         return cls(kind="enumRename", map=tuple(mapping.items()))
 
     @classmethod
@@ -1450,7 +1450,7 @@ def transform_from_wire(wire: Any) -> ValueTransform:
     if kind == "prefix":
         return ValueTransform.prefix(wire.get("text"))
     if kind == "enumRename":
-        return ValueTransform.enum_rename({str(k): str(v) for k, v in wire["map"].items()})
+        return ValueTransform.enum_rename(wire["map"])
     if kind == "scale":
         return ValueTransform(kind="scale", factor=wire["factor"], offset=wire.get("offset", 0.0))
     if kind == "field":

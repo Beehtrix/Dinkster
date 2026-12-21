@@ -848,7 +848,12 @@ from signatures:
   workflows.
 - `NodeSchema(replacements=(ReplacementRule(...),))` on the *successor*
   schema ships declarative migration rules (guarded cases, copy/value/link/
-  constant mappings, enumRename/scale/field/prefix transforms). `prefix` prepends
+  constant mappings, enumRename/scale/field/prefix transforms). `enumRename`
+  maps saved strings to strings or booleans. For a combo becoming a toggle,
+  declare the old input in `ReplacementMigration` and give the same type one
+  unconditional case mapping that input to itself by value with boolean targets.
+  This updates only saved strings, including promoted overrides in the editor.
+  Links stay wired and must supply a boolean. `prefix` prepends
   its fixed `text` string to a copied string and refuses non-text values. Rules are closed data,
   never code; the frontend auto-applies unambiguous ordinary replacements and
   offers ambiguous ones for review. `slot_variants` maps materialized combo or

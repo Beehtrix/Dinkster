@@ -40,6 +40,7 @@ from dinkster_schema import (
     NodeSchema,
     Output,
     ReplacementCase,
+    ReplacementMigration,
     ReplacementPredicate,
     ReplacementRule,
     SelectorSpec,
@@ -198,6 +199,44 @@ def test_replacement_container_literals_execute_on_json_union(value: object, exp
         assert result.outputs["sink"]["text"].resolve() == json.dumps(expected)
 
     run_scenario(scenario())
+
+
+def test_saved_enum_migration_changes_only_old_literals() -> None:
+    from dinkster_schema.replace import rule_from_wire, rule_to_wire
+
+    toggle = ValueTransform.enum_rename({"off": False, "on": True})
+    rule = ReplacementRule(
+        "test.toggle",
+        migration=ReplacementMigration(("flag",)),
+        cases=(
+            ReplacementCase.build(
+                "test.toggle", inputs={"flag": MappingSource.from_value("flag", toggle)}
+            ),
+        ),
+    )
+    schema = NodeSchema(
+        "test.toggle",
+        body=(Input("flag", TypeExpr.concrete(CORE_BOOLEAN), default=False),),
+        replacements=(rule_from_wire(json.loads(json.dumps(rule_to_wire(rule)))),),
+    )
+    schemas = {schema.node_type: schema}
+    graph = Graph(
+        {
+            key: GraphNode(schema.node_type, {"flag": value})
+            for key, value in (
+                ("a", "on"),
+                ("b", "off"),
+                ("c", Link("a", "out")),
+                ("d", True),
+            )
+        }
+    )
+    migrated = migrate_node_replacements(graph, schemas)
+    assert migrated.nodes["a"].inputs["flag"] is True
+    assert migrated.nodes["b"].inputs["flag"] is False
+    assert migrated.nodes["c"] is graph.nodes["c"]
+    assert migrated.nodes["d"] is graph.nodes["d"]
+    assert migrate_node_replacements(migrated, schemas) is migrated
 
 
 def test_saved_retired_node_executes_with_mapped_values_outputs_and_added_defaults() -> None:
