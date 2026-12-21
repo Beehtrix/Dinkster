@@ -336,10 +336,25 @@ def prepare_latent_encoding(value: object) -> BufferEncoding:
 
 
 def encode_latent(value: object) -> bytes:
+    return encode_latent_for_cas(value, {})[0]
+
+
+def encode_latent_for_cas(value: object, retained: Mapping[str, bytes]) -> tuple[bytes, str | None]:
     head, blobs = _prepare_latent_parts(value)
     if not blobs:
-        return head
-    return b"".join((head, *blobs))
+        return head, None
+    if retained:
+        # Match stable_hash([body]) without joining mutable tensor views. Only
+        # the verified immutable snapshot can escape this synchronous read.
+        digest = hashlib.blake2b(digest_size=20)
+        digest.update((len(head) + sum(map(len, blobs))).to_bytes(8, "big"))
+        digest.update(head)
+        for blob in blobs:
+            digest.update(blob)
+        key = digest.hexdigest()
+        if (body := retained.get(key)) is not None:
+            return body, key
+    return b"".join((head, *blobs)), None
 
 
 @dataclass

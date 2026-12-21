@@ -10,8 +10,10 @@ import contextlib
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -39,7 +41,14 @@ from dinkster_schema import (
     schema_signature,
     schema_to_wire,
 )
-from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
+from dinkster_values import (
+    CORE_STRING,
+    TRANSPORT_LOCAL_SHM,
+    EncodedPayload,
+    TypeRegistry,
+    default_encode,
+    register_core_types,
+)
 from dinkster_workers import (
     BoundaryDiagnostic,
     GroupIsolatedWorker,
@@ -54,7 +63,9 @@ from dinkster_workers import host as host_module
 from dinkster_workers.boundary import (
     PROTOCOL_VERSION,
     ValueCodec,
+    create_segment,
     read_frame,
+    release_segment,
     write_frame,
 )
 from dinkster_workers.doctor import diagnose
@@ -535,6 +546,107 @@ def test_secret_channel_only_serves_declared_inputs_of_live_trusted_invocations(
             await session.close()
             server.close()
             await server.wait_closed()
+
+    run_scenario(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_relay_ack_and_last_reader_survive_cancellation_and_disconnect(disconnect: bool) -> None:
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_values import LATENT_TYPE, EncodedLatentTensor, UnresolvablePayload, encode_latent
+
+    async def scenario() -> None:
+        registry = core_registry()
+        register_media_types(registry)
+        codec = ValueCodec(registry)
+        session = BoundarySession(registry, role="test", pack="test", codec=codec)
+        local, remote = socket.socketpair()
+        reader, writer = await asyncio.open_connection(sock=local)
+        peer, sender = await asyncio.open_connection(sock=remote)
+        body = encode_latent({"samples": EncodedLatentTensor("float32", (1, 1, 1, 2), b"abcdefgh")})
+        segment = create_segment(body)
+        try:
+            await write_frame(
+                sender,
+                {
+                    "type": "hello",
+                    "protocol": PROTOCOL_VERSION,
+                    "pack": "test",
+                    "schemas": {},
+                    "workerInstance": "owner",
+                    "softHandles": True,
+                },
+                [],
+            )
+            await session.begin(reader, writer, timeout=2)
+            descriptor = {
+                "typeId": LATENT_TYPE,
+                "fingerprint": "fp",
+                "metaBlob": 0,
+                "payload": {
+                    "transport": "handle",
+                    "owner": "owner",
+                    "handleId": "source",
+                    "size": len(body),
+                },
+            }
+            value, _ = codec.decode(descriptor, [default_encode({})], [])
+            payload = value.payload
+            assert isinstance(payload, EncodedPayload)
+            cache = MemoryLRUCache()
+            await cache.put("key", {"out": value})
+            for cancel in (True, False):
+                task = asyncio.create_task(payload.prepare_relay(TRANSPORT_LOCAL_SHM))
+                request = await read_frame(peer)
+                assert request is not None and request[0]["type"] == "materializeHandle"
+                if cancel:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                await write_frame(
+                    sender,
+                    {
+                        "type": "handleMaterialized",
+                        "requestId": request[0]["requestId"],
+                        "transport": "shm",
+                        "segment": segment.name,
+                        "size": len(body),
+                    },
+                    [],
+                )
+                ack = await read_frame(peer)
+                assert ack is not None and ack[0]["type"] == "shmAck"
+                assert ack[0]["segments"] == [segment.name]
+                if not cancel:
+                    await task
+            released = await read_frame(peer)
+            assert released is not None and released[0]["handleIds"] == ["source"]
+            assert segment.buf is not None
+            segment.buf[: len(body)] = b"!" * len(body)
+            with payload.borrow_data() as first:
+                mapping = weakref.ref(first.obj)
+                with payload.borrow_data() as second:
+                    cache.clear()
+                    del value, payload
+                    if disconnect:
+                        other, _ = codec.decode(descriptor, [default_encode({})], [])
+                        assert isinstance(other.payload, EncodedPayload)
+                        pending = asyncio.create_task(
+                            other.payload.prepare_relay(TRANSPORT_LOCAL_SHM)
+                        )
+                        request = await read_frame(peer)
+                        assert request is not None and request[0]["type"] == "materializeHandle"
+                        sender.close()
+                        await sender.wait_closed()
+                        with pytest.raises(UnresolvablePayload):
+                            await pending
+                    assert second == body
+                assert mapping() is not None and first == body and first.readonly
+            assert mapping() is None
+        finally:
+            release_segment(segment)
+            sender.close()
+            await session.close()
 
     run_scenario(asyncio.wait_for(scenario(), 10))
 

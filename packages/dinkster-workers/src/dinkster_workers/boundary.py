@@ -94,8 +94,9 @@ from dinkster_values import (
     stable_hash,
     value_children,
 )
+from dinkster_values.latent_codec import encode_latent, encode_latent_for_cas
 from dinkster_values.lists import list_child_matches_type
-from dinkster_values.model import PyObjPayload
+from dinkster_values.model import DeferredBody, PyObjPayload
 from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
 
@@ -570,6 +571,8 @@ class ValueCodec:
         self._cas = False
         self._conversation: dict[str, bytes] = {}
         self._conversation_bytes = 0
+        self._persistent_latents: dict[str, bytes] = {}
+        self._persistent_bytes = 0
         self._value_store = value_store
         self._persistent = False
         self._pending_store: list[tuple[str, bytes]] = []
@@ -580,7 +583,7 @@ class ValueCodec:
         self._peer_supports_handles = False
         self._transport_profile: TransportProfile = transport_profile
         self._deferred_materializer: (
-            Callable[[str, str, TransportProfile], Awaitable[bytes]] | None
+            Callable[[str, str, TransportProfile], Awaitable[DeferredBody]] | None
         ) = None
         self._deferred_releaser: Callable[[str, str], None] | None = None
 
@@ -611,7 +614,7 @@ class ValueCodec:
         instance_token: str | None,
         *,
         supported: bool,
-        materializer: Callable[[str, str, TransportProfile], Awaitable[bytes]] | None = None,
+        materializer: Callable[[str, str, TransportProfile], Awaitable[DeferredBody]] | None = None,
         releaser: Callable[[str, str], None] | None = None,
     ) -> None:
         self._peer_instance_token = instance_token
@@ -646,8 +649,19 @@ class ValueCodec:
 
     def _retain(self, digest: str, data: bytes) -> None:
         if digest not in self._conversation:
-            self._conversation[digest] = data
+            if not data or self._conversation_bytes + len(data) > self._cas_budget:
+                raise BoundaryError("cas retention exceeds conversation budget or is empty")
+            # Negotiated references cannot be evicted. Local fallback bodies can.
+            while self._persistent_bytes + self._conversation_bytes + len(data) > self._cas_budget:
+                self._persistent_bytes -= len(self._persistent_latents.popitem()[1])
+            self._conversation[digest] = bytes(data)
             self._conversation_bytes += len(data)
+
+    def clear_cas(self) -> None:
+        self._conversation.clear()
+        self._persistent_latents.clear()
+        self._pending_store.clear()
+        self._conversation_bytes = self._persistent_bytes = 0
 
     @property
     def peer_supports_handles(self) -> bool:
@@ -748,6 +762,8 @@ class ValueCodec:
             )
         started = time.perf_counter()
         payload = value.payload
+        latent_cas = False
+        retained_digest = None
         reused = isinstance(payload, EncodedPayload) and payload.type_id == value.type_id
         if reused:
             encoded = cast(EncodedPayload, payload)
@@ -878,6 +894,11 @@ class ValueCodec:
                 and spec.declared_codec
             ):
                 data = encode_image_array_compact(obj)
+            elif spec.encode is encode_latent and (self._cas or self._persistent):
+                latent_cas = True
+                data, retained_digest = encode_latent_for_cas(
+                    obj, self._persistent_latents if self._persistent else self._conversation
+                )
             else:
                 data = spec.encode(obj)
         check_secret_data(data)
@@ -908,6 +929,16 @@ class ValueCodec:
             # frame sender's obligation (take_pending_store_blobs) to land
             # in the peer's store before this frame crosses.
             digest = digest_bytes(data)
+            # A persistent hit still has to satisfy a peer cache miss. Keep
+            # its fallback bytes separate from negotiated conversation IDs.
+            if (
+                latent_cas
+                and retained_digest is None
+                and self._persistent_bytes + self._conversation_bytes + len(data)
+                <= self._cas_budget
+            ):
+                self._persistent_latents[stable_hash([data])] = data
+                self._persistent_bytes += len(data)
             self._pending_store.append((digest, data))
             wire["payload"] = {
                 "transport": "persistentCas",
@@ -916,7 +947,7 @@ class ValueCodec:
             }
             transport = "persistentCas"
         elif self._cas and self._cas_threshold <= len(data):
-            digest = stable_hash([data])
+            digest = retained_digest or stable_hash([data])
             payload_wire: dict[str, object] = {
                 "transport": "cas",
                 "digest": digest,
@@ -939,7 +970,9 @@ class ValueCodec:
             wire["payload"] = {"transport": "inline", "blob": len(blobs)}
             blobs.append(data)
             transport = "inline"
-        return wire, TransferStat(transport, len(data), codec_ms, declared, reused)
+        return wire, TransferStat(
+            transport, len(data), codec_ms, declared, reused or retained_digest is not None
+        )
 
     def decode(
         self,
@@ -1067,13 +1100,14 @@ class ValueCodec:
                 prof: TransportProfile,
                 _owner: str = owner,
                 _hid: str = handle_id,
-            ) -> bytes:
+            ) -> DeferredBody:
                 raw_bytes = await materializer(_owner, _hid, prof)
                 if spec_for_handle is not None:
                     if spec_for_handle.validate_encoded_buffer is not None:
                         with memoryview(raw_bytes) as view:
                             spec_for_handle.validate_encoded_buffer(view, meta.codec_entries)
                     elif spec_for_handle.validate_encoded is not None:
+                        raw_bytes = bytes(raw_bytes)
                         spec_for_handle.validate_encoded(raw_bytes, meta.codec_entries)
                 return raw_bytes
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from io import BytesIO
 from typing import Any, cast
 from urllib.parse import quote
 
@@ -39,12 +40,12 @@ DEFAULT_MAX_BLOB_BYTES = PEER_CACHE_BLOB_LIMIT_BYTES
 
 
 async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> bytes | None:
-    data = bytearray()
-    while chunk := await content.read(min(64 * 1024, limit + 1 - len(data))):
-        data.extend(chunk)
-        if len(data) > limit:
+    data = BytesIO()
+    while chunk := await content.read(min(64 * 1024, limit + 1 - data.tell())):
+        if data.tell() + len(chunk) > limit:
             return None
-    return bytes(data)
+        data.write(chunk)
+    return data.getvalue()
 
 
 class PeerCacheStore:
@@ -98,6 +99,8 @@ class PeerCacheStore:
         try:
             async with self._http().get(
                 f"{self._endpoint}/cache/entry/{quote(key, safe='')}",
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=self._timeout,
             ) as resp:
                 if resp.status != 200:
@@ -113,13 +116,32 @@ class PeerCacheStore:
                     self.misses += 1
                     return None
                 manifest = cast(object, json.loads(raw))
-            if not isinstance(manifest, Mapping):
+            if (
+                not isinstance(manifest, Mapping)
+                or cast("Mapping[str, Any]", manifest).get("key") != key
+            ):
                 self.misses += 1
                 return None
+            remaining = self._max_blob_bytes
+
+            async def fetch(digest: str, size: int) -> bytes | None:
+                nonlocal remaining
+                if not 0 <= size <= remaining:
+                    return None
+                remaining -= size
+                return await self._fetch_blob(digest, size)
+
             entry = await entry_from_wire(
-                cast("Mapping[str, Any]", manifest), self._fetch_blob, self._registry
+                cast("Mapping[str, Any]", manifest), fetch, self._registry
             )
-        except (aiohttp.ClientError, TimeoutError, ValueError):
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+        ):
             self.misses += 1
             return None
         if entry is None:
@@ -134,11 +156,11 @@ class PeerCacheStore:
     # -- internals --------------------------------------------------------
 
     async def _fetch_blob(self, digest: str, size: int) -> bytes | None:
-        if size < 0 or size > self._max_blob_bytes:
-            return None
         try:
             async with self._http().get(
                 f"{self._endpoint}/cache/cas/{quote(digest, safe='')}",
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=self._timeout,
             ) as resp:
                 if resp.status != 200:

@@ -20,7 +20,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import mmap
 import os
+import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -97,6 +99,7 @@ from dinkster_values import (
     iter_value_tree,
     value_resource_ids,
 )
+from dinkster_values.model import DeferredBody
 
 from .blobs import BlobTransfer, attribute_moved, await_file_operation
 from .boundary import (
@@ -612,7 +615,7 @@ class BoundarySession:
         self._proof_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._proof_request_index = 0
         self._soft_handles = False
-        self._handle_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
+        self._handle_pending: dict[str, asyncio.Future[DeferredBody]] = {}
         self._handle_request_index = 0
         # One entry per released descriptor: descriptors can share a handle.
         self._pending_handle_releases: list[str] = []
@@ -1566,16 +1569,14 @@ class BoundarySession:
         owner: str,
         handle_id: str,
         profile: TransportProfile,
-    ) -> bytes:
+    ) -> DeferredBody:
         if not self._alive or self._instance_token != owner:
             raise UnresolvablePayload(
                 f"worker owning soft-resident handle {handle_id!r} is no longer running"
             )
         request_id = f"handle-{self._handle_request_index}"
         self._handle_request_index += 1
-        future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        future: asyncio.Future[DeferredBody] = asyncio.get_running_loop().create_future()
         self._handle_pending[request_id] = future
         effective_profile: TransportProfile = (
             TRANSPORT_NETWORK_COMPACT
@@ -1592,15 +1593,34 @@ class BoundarySession:
                 },
                 [],
             )
-            reply, blobs = await future
+            return await future
         except WorkerDied as exc:
             raise UnresolvablePayload(
                 f"worker died while materializing handle {handle_id!r}"
             ) from exc
         finally:
             self._handle_pending.pop(request_id, None)
+
+    async def _deliver_handle(self, header: Mapping[str, Any], blobs: list[bytes]) -> None:
+        # Keep the completed future out of the long-lived reader frame: its
+        # result pins the snapshot until the future itself goes away.
+        pending = self._handle_pending.get(str(header.get("requestId")))
+        if pending is not None and not pending.done():
+            try:
+                if header.get("transport") == "shm":
+                    body = await asyncio.to_thread(self._handle_body, header, blobs)
+                else:
+                    body = self._handle_body(header, blobs)
+            except Exception as exc:
+                if not pending.done():
+                    pending.set_exception(exc)
+            else:
+                if not pending.done():
+                    pending.set_result(body)
+
+    def _handle_body(self, reply: Mapping[str, Any], blobs: list[bytes]) -> DeferredBody:
         if (err := reply.get("error")) is not None:
-            raise UnresolvablePayload(f"failed to materialize handle {handle_id!r}: {err}")
+            raise UnresolvablePayload(f"failed to materialize handle: {err}")
         transport = reply.get("transport")
         if transport == "shm":
             if not self._codec.uses_shm:
@@ -1611,13 +1631,15 @@ class BoundarySession:
                 raise BoundaryError("malformed shm handleMaterialized reply")
             segment, view = open_segment(seg_name, raw_size)
             try:
-                materialized = bytes(view[:raw_size])
+                # The producer can still write its mapping after ACK. Freeze
+                # a private snapshot and close its only writer before validation.
+                with tempfile.TemporaryFile() as snapshot:
+                    snapshot.write(view[:raw_size])
+                    snapshot.flush()
+                    return mmap.mmap(snapshot.fileno(), raw_size, access=mmap.ACCESS_READ)
             finally:
                 view.release()
                 segment.close()
-                with contextlib.suppress(WorkerDied):
-                    await self.send({"type": "shmAck", "segments": [seg_name]}, [])
-            return materialized
         if transport == "inline":
             blob_idx = reply.get("blob")
             if type(blob_idx) is not int or not 0 <= blob_idx < len(blobs):
@@ -1637,7 +1659,7 @@ class BoundarySession:
                 ):
                     href = child.payload.handle_ref
                     if href is None or not self._soft_handles or href[0] != self._instance_token:
-                        await child.payload.materialize_async(profile)
+                        await child.payload.prepare_relay(profile)
 
     async def render_rendition(
         self, value: Value, kind: str, parameters: Mapping[str, str]
@@ -2503,6 +2525,7 @@ class BoundarySession:
         self._handle_pending.clear()
         self._pending_handle_releases.clear()
         self._codec.configure_peer_handles(None, supported=False)
+        self._codec.clear_cas()
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
@@ -3017,9 +3040,13 @@ class BoundarySession:
                     if future is not None and not future.done():
                         future.set_result(header)
                 elif kind == "handleMaterialized":
-                    handle_fut = self._handle_pending.pop(str(header.get("requestId")), None)
-                    if handle_fut is not None and not handle_fut.done():
-                        handle_fut.set_result((header, blobs))
+                    await self._deliver_handle(header, blobs)
+                    # Cancellation can win either side of future delivery. The
+                    # read loop owns the ACK even when no reader remains.
+                    if self._codec.uses_shm and header.get("transport") == "shm":
+                        name = header.get("segment")
+                        if isinstance(name, str) and name:
+                            await self.send({"type": "shmAck", "segments": [name]}, [])
                 elif kind == "stageEvent":
                     stage_sink = self._stage_event_sinks.get(str(header.get("requestId")))
                     if stage_sink is not None:

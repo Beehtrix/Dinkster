@@ -145,6 +145,8 @@ def test_peer_down_is_a_miss() -> None:
     "case",
     [
         "hit",
+        "aggregate_limit",
+        "wrong_key",
         "manifest_limit",
         "manifest_truncated",
         "manifest_extra",
@@ -172,6 +174,10 @@ def test_peer_cache_streamed_responses(
         manifest = await store.entry_wire("key")
         assert manifest is not None
         blob_size = manifest["outputs"]["image"]["size"]
+        if case == "aggregate_limit":
+            manifest["outputs"]["another"] = manifest["outputs"]["image"]
+        if case == "wrong_key":
+            manifest = {**manifest, "key": "other"}
         manifest_limit = 8192
         monkeypatch.setattr(cache_client, "_MAX_MANIFEST_BYTES", manifest_limit)
         first_read = asyncio.Event()

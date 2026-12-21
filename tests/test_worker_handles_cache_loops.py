@@ -125,6 +125,37 @@ def test_latent_v2_binary_codec_and_storage_cost_meta() -> None:
     assert meta[COST_META_KEY] == {"ram": expected_bytes}
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_retained_latent_send_checks_the_current_body(tmp_path: Path, persistent: bool) -> None:
+    registry = TypeRegistry()
+    register_media_types(registry)
+    samples = np.ones((1, 4, 8, 8), dtype=np.float32)
+    latent = {"samples": samples}
+    value = registry.wrap(LATENT_TYPE, latent)
+    codec = ValueCodec(registry, use_shm=False, cas_threshold=1, value_store=DiskCAS(tmp_path))
+    codec.enable_cas()
+    if persistent:
+        codec.enable_persistent_cas()
+    blobs: list[bytes] = []
+    first, _ = codec.encode(value, blobs, [])
+    original = codec.take_pending_store_blobs()[0][1] if persistent else blobs[-1]
+    blobs.clear()
+    repeat, stat = codec.encode(value, blobs, [])
+    assert stat.reused and len(blobs) == 1
+    digest = cast(dict[str, object], first["payload"])["digest"]
+    assert cast(dict[str, object], repeat["payload"])["digest"] == digest
+    if persistent:
+        assert codec.take_pending_store_blobs()[0][1] is original
+
+    # Same object and fingerprint, different live storage contents.
+    samples.flat[-1] = 7
+    changed, stat = codec.encode(value, blobs, [])
+    assert not stat.reused
+    assert cast(dict[str, object], changed["payload"])["digest"] != digest
+    current = codec.take_pending_store_blobs()[0][1] if persistent else blobs[-1]
+    assert current == encode_latent(latent) and current != original
+
+
 def test_conditioning_cost_meta_and_compact_image_profile() -> None:
     registry = TypeRegistry()
     register_core_types(registry)

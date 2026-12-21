@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import mmap
 import threading
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, suppress
@@ -359,6 +360,9 @@ class _EncodedBufferStorage:
             self.close()
 
 
+type DeferredBody = bytes | mmap.mmap
+
+
 class _EncodedDeferredStorage:
     """Deferred worker-resident handle materialized lazily on demand."""
 
@@ -367,7 +371,7 @@ class _EncodedDeferredStorage:
         handle_id: str,
         owner: str,
         size: int,
-        materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
+        materialize_async: Callable[[TransportProfile], Awaitable[DeferredBody]],
         release: Callable[[], None],
         available: Callable[[], bool] | None,
     ) -> None:
@@ -377,10 +381,10 @@ class _EncodedDeferredStorage:
         self._size = size
         self._materialize_async = materialize_async
         self._release = release
-        self._materialized: bytes | None = None
+        self._materialized: DeferredBody | None = None
         self._released = False
         self._lock = threading.Lock()
-        self._inflight: dict[int, asyncio.Future[bytes]] = {}
+        self._inflight: dict[int, asyncio.Future[DeferredBody]] = {}
 
     def __len__(self) -> int:
         with self._lock:
@@ -400,7 +404,9 @@ class _EncodedDeferredStorage:
         with self._lock:
             return self._materialized is not None
 
-    async def ensure_materialized(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+    async def ensure_materialized(
+        self, profile: TransportProfile = TRANSPORT_LOCAL_SHM
+    ) -> DeferredBody:
         with self._lock:
             if self._materialized is not None:
                 return self._materialized
@@ -411,7 +417,7 @@ class _EncodedDeferredStorage:
                 return self._materialized
             existing = self._inflight.get(loop_key)
             if existing is None:
-                fut: asyncio.Future[bytes] = loop.create_future()
+                fut: asyncio.Future[DeferredBody] = loop.create_future()
                 self._inflight[loop_key] = fut
                 is_owner = True
             else:
@@ -455,12 +461,13 @@ class _EncodedDeferredStorage:
         the handle."""
         with self._lock:
             if self._materialized is not None:
-                return self._materialized
-        return await self._materialize_async(profile)
+                return bytes(self._materialized)
+        return bytes(await self._materialize_async(profile))
 
     def materialize(self) -> bytes:
         with self._lock:
             if self._materialized is not None:
+                self._materialized = bytes(self._materialized)
                 return self._materialized
         raise UnresolvablePayload(
             f"deferred worker handle {self._handle_id!r} requires async "
@@ -469,8 +476,11 @@ class _EncodedDeferredStorage:
 
     @contextmanager
     def borrow(self) -> Generator[memoryview]:
-        data = self.materialize()
-        view = memoryview(data)
+        # Each view pins the exporter even if another reader requests bytes
+        # and replaces the mapping, or the last cache entry is evicted.
+        with self._lock:
+            data = self._materialized
+        view = memoryview(data if data is not None else self.materialize()).toreadonly()
         try:
             yield view
         finally:
@@ -567,7 +577,7 @@ class EncodedPayload:
         owner: str,
         size: int,
         decoder: Callable[[bytes], object] | None,
-        materialize_async: Callable[[TransportProfile], Awaitable[bytes]],
+        materialize_async: Callable[[TransportProfile], Awaitable[DeferredBody]],
         release: Callable[[], None],
         storing: str | None = None,
         available: Callable[[], bool] | None = None,
@@ -606,10 +616,13 @@ class EncodedPayload:
         encoded = object.__getattribute__(self, "_encoded")
         return isinstance(encoded, _EncodedDeferredStorage) and not encoded.is_materialized
 
-    async def materialize_async(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+    async def prepare_relay(self, profile: TransportProfile) -> None:
         encoded = object.__getattribute__(self, "_encoded")
         if isinstance(encoded, _EncodedDeferredStorage):
-            return await encoded.ensure_materialized(profile)
+            await encoded.ensure_materialized(profile)
+
+    async def materialize_async(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
+        await self.prepare_relay(profile)
         return self.data
 
     async def read_resident_async(self, profile: TransportProfile = TRANSPORT_LOCAL_SHM) -> bytes:
