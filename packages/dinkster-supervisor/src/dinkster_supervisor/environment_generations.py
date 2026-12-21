@@ -18,7 +18,7 @@ from typing import cast
 
 from blake3 import blake3
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
-from dinkster_store.primitives import open_read, read_bytes, read_text
+from dinkster_store.primitives import filesystem_path, open_read, read_bytes, read_text
 
 from .environment_constraints import (
     installed_wheel_origins,
@@ -1124,6 +1124,8 @@ def build_generation(
                         "inference process preparation failed: "
                         + (result.stderr.strip() or result.stdout.strip())
                     )
+        # Extend before traversal: even is_file() can silently omit a deep wheel member.
+        destination = filesystem_path(destination)
         files = tuple(
             (path.relative_to(destination).as_posix(), content_digest(path))
             for path in sorted(destination.rglob("*"))
@@ -1161,5 +1163,5 @@ def build_generation(
         return generation
     except BaseException:
         if destination.exists():
-            shutil.rmtree(destination)
+            shutil.rmtree(filesystem_path(destination))
         raise

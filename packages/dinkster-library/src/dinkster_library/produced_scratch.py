@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from dinkster_store.primitives import filesystem_path
 from filelock import FileLock, Timeout
 
 from ._journal import connect_journal
@@ -239,6 +240,7 @@ def produced_job_scratch_root(scratch: Path, job: str, attempt: int) -> Path:
 
 
 def _lease_directory(root: Path, *, create: bool = True) -> Path:
+    root = filesystem_path(root)
     if is_link_or_junction(root):
         raise AssetError("produced scratch root must not be a symlink")
     # The gate must survive removal of the claimed data directory.

@@ -13,7 +13,42 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from dinkster_store.primitives import atomic_write, lock_file, open_read, open_sqlite, replace_file
+from dinkster_library.produced_scratch import (
+    ProducedScratchState,
+    claim_inactive_produced_job,
+    hold_produced_job,
+    produced_job_scratch_root,
+)
+from dinkster_store.primitives import (
+    atomic_write,
+    filesystem_path,
+    lock_file,
+    open_read,
+    open_sqlite,
+    replace_file,
+)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")
+def test_deep_install_reads_and_job_ownership(tmp_path: Path) -> None:
+    root = tmp_path / ("installation" * 8)
+    member = root / "builds" / "1" / "python" / ("vendor" * 24) / "LICENSE.rst"
+    native = filesystem_path(member)
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"license")
+    with open_read(member, "rb") as stream:
+        assert stream.read() == b"license"
+
+    scratch = root / "engine-state" / "main" / ("working-" + "a" * 32) / "scratch"
+    with closing(hold_produced_job(scratch, "job")):
+        with claim_inactive_produced_job(filesystem_path(scratch), "job") as idle:
+            assert not idle
+        pack = filesystem_path(scratch) / "packs" / "example"
+        state = ProducedScratchState(produced_job_scratch_root(pack, "job", 1))
+        state.bind_managed("job", 1)
+        assert state.owner() == ("job", 1)
+    with claim_inactive_produced_job(scratch, "job") as idle:
+        assert idle
 
 
 @pytest.fixture

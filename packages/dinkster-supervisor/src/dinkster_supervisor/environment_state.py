@@ -19,6 +19,7 @@ from dinkster_store import StorePathError, relative_path
 from dinkster_store.library_paths import default_library_root
 from dinkster_store.primitives import atomic_write as atomic_write
 from dinkster_store.primitives import (
+    filesystem_path,
     lock_file,
     open_read,
     read_bytes,
@@ -520,6 +521,7 @@ class Generation:
 
     def drift(self, root: Path) -> tuple[str, ...]:
         """Compare the complete owned tree, not just installed package versions."""
+        root = filesystem_path(root)
         expected = dict(self.files)
         changes: list[str] = []
         metadata, legacy = root / "build.json", root / "generation.json"

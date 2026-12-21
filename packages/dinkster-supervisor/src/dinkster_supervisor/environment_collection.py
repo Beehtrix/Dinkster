@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_store import object_entries
-from dinkster_store.primitives import read_text
+from dinkster_store.primitives import filesystem_path, read_text
 
 from .environment_constraints import requirement_hashes
 from .environment_development import development_description
@@ -540,10 +540,10 @@ def cleanup_collection(root: Path, path: Path) -> None:
         if tree.is_symlink() or tree.is_junction():
             raise EnvironmentError("collection refuses linked quarantine trees")
         if tree.exists():
-            shutil.rmtree(tree)
+            shutil.rmtree(filesystem_path(tree))
     for _, tree in _store_trees(path, journal):
         if tree.exists():
-            shutil.rmtree(tree)
+            shutil.rmtree(filesystem_path(tree))
     _release_store(path, journal)
 
 

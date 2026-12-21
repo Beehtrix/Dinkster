@@ -29,6 +29,18 @@ class LockIdentityError(OSError):
         )
 
 
+def filesystem_path(path: Path) -> Path:
+    """Use the Windows extended namespace for I/O, not persisted path identities."""
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(name)
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 def _windows_file_api() -> Any:
     import ctypes
     from ctypes import wintypes
@@ -89,7 +101,8 @@ def open_read(
     import msvcrt
 
     kernel = _windows_file_api()
-    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    name = str(filesystem_path(Path(path)))
+    handle = kernel.CreateFileW(name, 0x80000000, 7, None, 3, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
         error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
         raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
@@ -236,7 +249,12 @@ def open_sqlite(
         uri = ":memory:"
     else:
         filename = str(Path(path).absolute())
-        if os.name == "nt":
+        # SQLite needs both a larger VFS path buffer and a verbatim Win32 name.
+        # Leave room for journal siblings and encode the backslashes and '?' as data.
+        long_path = os.name == "nt" and len(filename.encode("utf-16-le")) // 2 >= 248
+        if long_path:
+            filename = "/" + str(filesystem_path(Path(path)))
+        elif os.name == "nt":
             if filename.startswith("\\\\?\\UNC\\"):
                 filename = "\\\\" + filename[8:]
             elif filename.startswith("\\\\?\\"):
@@ -246,6 +264,8 @@ def open_sqlite(
                 filename = "/" + filename
         # Keep UNC hosts in the path, not SQLite's restricted URI authority.
         uri = "file://" + quote(filename, safe="/:") + f"?mode={mode}"
+        if long_path:
+            uri += "&vfs=win32-longpath"
     if immutable:
         uri += "&immutable=1"
     connection = sqlite3.connect(
@@ -322,6 +342,7 @@ def lock_file(
 
         kernel = _windows_file_api()
         # OPEN_REPARSE_POINT avoids following links; full sharing retains identity.
+        path = filesystem_path(path)
         native = kernel.CreateFileW(
             str(path), 0xC0000000, 7, None, 3 if existing else 4, 0x00200000, None
         )
