@@ -199,6 +199,34 @@ def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
             assert validate_replacement_references(schemas)
 
 
+def test_output_mapping_requires_an_explicit_record_and_declared_output() -> None:
+    source = NodeSchema("old.node", body=(Input("a", INT), Output("out", INT)))
+    branches = Group(
+        "branches",
+        member=(Input("value", INT), Output("result", INT)),
+        keys=Numbered(""),
+        min_members=1,
+    )
+    mapping = InputFamilyMapping.from_members(
+        InputFamilyMember.build("7", inputs={"value": MappingSource.copy("a")})
+    )
+    for path, explicit, valid in (
+        ("branches.7.result", True, True),
+        ("branches.7.value", True, False),
+        ("branches.7.missing", True, False),
+        ("branches.1.result", True, False),
+        ("branches.1.result", False, False),
+    ):
+        case = ReplacementCase.build(
+            "new.node",
+            input_families={"branches": mapping} if explicit else {},
+            outputs={path: "out"},
+        )
+        target = NodeSchema("new.node", body=(branches,), replacements=(_rule(case),))
+        problems = validate_replacement_references({"old.node": source, "new.node": target})
+        assert [problem.ref for problem in problems] == ([] if valid else [path])
+
+
 def test_internally_wired_family_member_needs_no_source_mapping() -> None:
     source = NodeSchema("old.number", body=(Input("number", INT),))
     number = NodeSchema("number", body=(Input("value", INT), Output("value", INT)))

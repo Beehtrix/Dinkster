@@ -2139,7 +2139,8 @@ def validate_replacement_references(
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
     source outputs, and target member bounds. A case with ``slotVariants`` is
-    elaborated before its target input and non-family output paths are checked.
+    elaborated before checking target paths. Output mappings may also name
+    fields of records explicitly created by the case's input families.
     Returns structured problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
     means clean. Doctor surfaces these as errors (code
     ``schema.replacement-invalid``)."""
@@ -2370,6 +2371,7 @@ def validate_replacement_references(
                     split_target_address(address)[0] for address, _ in case.input_families
                 )
                 family_owned_inputs: dict[str, set[str]] = {}
+                explicit_records: set[tuple[str, str]] = set()
                 for address, choice in case.slot_variants:
                     local_id, ref = split_target_address(address)
                     dynamic_locals.add(local_id)
@@ -2425,6 +2427,10 @@ def validate_replacement_references(
                             suffixes = tuple(
                                 member.suffix for member in family_mapping.expand_members()
                             )
+                            if family.records and family.template_ids:
+                                explicit_records.update(
+                                    (local_id, f"{target_family}.{suffix}") for suffix in suffixes
+                                )
                         else:
                             source_family = source_families.get(family_mapping.source_family)
                             member_count = (
@@ -2503,11 +2509,7 @@ def validate_replacement_references(
                             add(problem_ref, "input", schema_type, detail)
                         else:
                             input_ids = frozenset(spec.id for spec in effective.inputs)
-                            output_ids = frozenset(
-                                spec.id
-                                for spec in effective.outputs
-                                if _is_non_family_port_path(schema.body, spec.id)
-                            )
+                            output_ids = frozenset(spec.id for spec in effective.outputs)
                             effective_input_ids[local_id] = input_ids
                             effective_output_ids[local_id] = output_ids
                             interfaces[key] = (input_ids, output_ids)
@@ -2524,6 +2526,7 @@ def validate_replacement_references(
                     _effective_input_ids: Mapping[str, frozenset[str] | None] = effective_input_ids,
                     _effective_output_ids: Mapping[str, frozenset[str]] = effective_output_ids,
                     _family_owned_inputs: Mapping[str, set[str]] = family_owned_inputs,
+                    _records: set[tuple[str, str]] = explicit_records,
                     _primary_type: str = case.to,
                 ) -> None:
                     if _helpers_enabled and ":" in address:
@@ -2584,6 +2587,10 @@ def validate_replacement_references(
                         static_ids = _effective_output_ids.get(
                             local_id, frozenset(spec.id for spec in schema.outputs)
                         )
+                        if not _is_non_family_port_path(schema.body, ref) and not (
+                            allow_family_member and (local_id, ref.rpartition(".")[0]) in _records
+                        ):
+                            static_ids = frozenset[str]()
                         family_ids = frozenset(_output_families(schema))
                         role = "output"
                     detail = _check_static_id(ref, static_ids, family_ids, schema_type, role)
@@ -2812,7 +2819,7 @@ def validate_replacement_references(
                                     f"{member_count} explicit members",
                                 )
                 for target_output, _ in case.outputs:
-                    check_target_ref(target_output, "output")
+                    check_target_ref(target_output, "output", allow_family_member=True)
                 for link in case.links:
                     check_target_ref(link.from_address, "output")
                     check_target_ref(link.to, "input", allow_family_member=True)
