@@ -36,6 +36,7 @@ from dinkster_schema import (
     OutputFamilyMapping,
     ReplacementCase,
     ReplacementLink,
+    ReplacementMigration,
     ReplacementNode,
     ReplacementPredicate,
     ReplacementRule,
@@ -690,6 +691,56 @@ def test_a_copied_counted_output_group_keeps_each_wire_on_its_member_or_reports_
         "'results' of old.node, so a copied wire would reach another member; give the two "
         "groups the same naming"
     )
+
+
+def test_served_node_migrates_retired_fixed_sockets_once_without_resetting_member_order() -> None:
+    integer = TypeExpr.concrete("INT")
+    case = ReplacementCase.build(
+        "combine",
+        input_families={
+            "items": InputFamilyMapping.from_members(
+                *(
+                    InputFamilyMember.build(key, inputs={"item": MappingSource.copy(old)})
+                    for key, old in (("1", "left"), ("2", "right"))
+                )
+            )
+        },
+        outputs={"total": "total"},
+    )
+    schema = NodeSchema(
+        "combine",
+        body=(
+            Group(
+                "items",
+                value=Input("item", integer),
+                keys=Numbered("", start=1),
+                grows="button",
+                min_members=2,
+                reorderable=True,
+            ),
+            Output("total", integer),
+        ),
+        replacements=(
+            ReplacementRule("combine", (case,), migration=ReplacementMigration(("left", "right"))),
+        ),
+    )
+    schemas = {"combine": schema}
+    source = Link("source", "value")
+    sink = GraphNode("sink", {"value": Link("sum", "total")})
+    graph = Graph({"sum": GraphNode("combine", {"right": source, "left": 3}), "sink": sink})
+    migrated = migrate_node_replacements(graph, schemas)
+    node = migrated.nodes["sum"]
+    assert isinstance(node, GraphNode)
+    assert node.inputs == {"items.1": 3, "items.2": source}
+    assert node.output_members == {"items": ("1", "2")}
+    assert migrated.nodes["sink"] == sink
+    assert migrate_node_replacements(migrated, schemas) is migrated
+    for current in (
+        GraphNode("combine", node.inputs, {"items": ("2", "1")}),
+        GraphNode("combine", {"left": 3, "items.2": source}),
+    ):
+        saved = Graph({"sum": current})
+        assert migrate_node_replacements(saved, schemas) is saved
 
 
 def test_retired_family_node_keeps_order_links_helpers_and_region_exports_on_reopen() -> None:

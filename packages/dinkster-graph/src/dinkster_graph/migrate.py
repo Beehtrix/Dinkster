@@ -477,8 +477,10 @@ def _apply_case(
     return Graph(nodes, graph.seed_fields), outputs
 
 
-def _migrate_toggle_values(node: GraphNode, schema: NodeSchema) -> GraphNode:
-    """An in-place enum migration changes literals only, never a live connection."""
+def _migrate_served_inputs(
+    node: GraphNode, schema: NodeSchema
+) -> tuple[GraphNode, ReplacementCase | None]:
+    """Recognize retired inputs without treating the served type as a replacement cycle."""
     for rule in schema.replacements:
         if (
             rule.from_type != node.node_type
@@ -491,6 +493,22 @@ def _migrate_toggle_values(node: GraphNode, schema: NodeSchema) -> GraphNode:
         case = rule.cases[0]
         if case.to != node.node_type or not case.unconditional:
             continue
+        # Only old fixed sockets identify this layout. Never rebuild a saved order
+        # or discard a mixture of old and current inputs.
+        if (
+            case.input_families
+            and not case.nodes
+            and not case.inputs
+            and not case.output_families
+            and all(new == old for new, old in case.outputs)
+            and all(mapping.kind in ("members", "indexed") for _, mapping in case.input_families)
+            and not schema.inputs
+            and not node.output_members
+            and not node.slot_variants
+            and node.inputs
+            and node.inputs.keys() <= set(rule.migration.historical_inputs)
+        ):
+            return node, case
         for port, mapping in case.inputs:
             transform = mapping.transform
             if (
@@ -504,11 +522,11 @@ def _migrate_toggle_values(node: GraphNode, schema: NodeSchema) -> GraphNode:
             if isinstance(literal_value(node.inputs.get(port)), str):
                 _, converted = _mapped_value(mapping, node)
                 node = replace(node, inputs={**node.inputs, port: converted})
-    return node
+    return node, None
 
 
 def migrate_node_replacements(graph: Graph, schemas: Mapping[str, NodeSchema]) -> Graph:
-    """Replace absent ids, retired enum literals and versioned saved record Make nodes.
+    """Replace absent ids, retired fixed inputs and enum literals, and saved record Make nodes.
 
     A served Make migrates only from an exact old signature, with the pack's
     explanation and a same-type rule. Other served ids retain their identity.
@@ -585,10 +603,15 @@ def _migrate(
         while True:
             served = schemas.get(node.node_type)
             if served is not None and served.replacements:
-                updated = _migrate_toggle_values(node, served)
+                updated, ordered = _migrate_served_inputs(node, served)
                 if updated is not node:
                     node = updated
                     current = Graph({**current.nodes, node_id: node}, current.seed_fields)
+                if ordered is not None:
+                    current, output_moves[node_id] = _apply_case(
+                        current, node_id, node, ordered, schemas, connected_outputs
+                    )
+                    break
             if served is not None and (
                 not node.schema_signature
                 or node.schema_signature == schema_signature(served)
