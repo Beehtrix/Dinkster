@@ -1609,6 +1609,20 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
     return safe
 
 
+def remux_streams(incoming: Any, outgoing: Any) -> None:
+    streams = {
+        s.index: outgoing.add_stream_from_template(s)
+        for s in incoming.streams
+        if s.type in ("video", "audio")
+    }
+    _set_movie_timescale(outgoing)
+    for packet in incoming.demux():
+        check_media_work()
+        if packet.dts is not None and packet.stream.index in streams:
+            packet.stream = streams[packet.stream.index]
+            outgoing.mux(packet)
+
+
 def _set_movie_timescale(output: Any) -> None:
     if output.format.name not in ("mp4", "mov") or not output.streams.audio:
         return
@@ -2074,17 +2088,7 @@ def save_video_stream(
                 incoming, outgoing = cast(Any, source), cast(Any, target)
                 outgoing.metadata.update(incoming.metadata)
                 outgoing.metadata.update(tags)
-                streams = {
-                    s.index: outgoing.add_stream_from_template(s)
-                    for s in incoming.streams
-                    if s.type in ("video", "audio")
-                }
-                _set_movie_timescale(outgoing)
-                for packet in incoming.demux():
-                    check_media_work()
-                    if packet.dts is not None and packet.stream.index in streams:
-                        packet.stream = streams[packet.stream.index]
-                        outgoing.mux(packet)
+                remux_streams(incoming, outgoing)
                 progress.stage("Finalizing video")
                 return "." + kind, mime
     copy_video = (

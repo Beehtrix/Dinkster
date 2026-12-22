@@ -1960,9 +1960,9 @@ async def handle_asset_video(
     request: web.Request, params: DigestParams, query: VideoQuery
 ) -> web.StreamResponse:
     """Browser playback and indexed pictures of a chosen video, without a run."""
-    from dinkster_library.previews import ContentMismatch, file_video_rendition
+    from dinkster_library.previews import ContentMismatch, completed_playback, file_video_rendition
     from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
-    from dinkster_video_runtime.renditions import normalize_frame
+    from dinkster_video_runtime.renditions import PREVIEW_SECONDS, normalize_frame
 
     digest = params.digest
     if not is_digest(digest):
@@ -1996,17 +1996,60 @@ async def handle_asset_video(
     if path is None:
         return _json_error(404, "asset not held here")
     try:
-        metadata = await asyncio.to_thread(library.metadata, digest)
-        facts = metadata.get("facts") if metadata is not None else None
-        count = cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
-        if (
-            frame is not None
-            and not frame.endswith("s")
-            and not edits
-            and (not isinstance(count, int) or int(frame) >= count)
+        if frame is not None and not frame.endswith("s") and not edits:
+            metadata = await asyncio.to_thread(library.metadata, digest)
+            facts = metadata.get("facts") if metadata is not None else None
+            count = (
+                cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
+            )
+            if not isinstance(count, int) or int(frame) >= count:
+                return _json_error(400, "frame is outside the video's source frames")
+        streaming = edits and frame is None and request.headers.get("Accept") == FRAGMENTED
+        if query.playback is not None or (
+            streaming and request.headers.get("Prefer") == "indexed-video"
         ):
-            return _json_error(400, "frame is outside the video's source frames")
-        if edits and frame is None and request.headers.get("Accept") == FRAGMENTED:
+            if frame is not None or (edits and query.playback == "smaller"):
+                return _json_error(400, "invalid video playback selector")
+            probe = query.playback in (None, "smaller")
+            # Bound slow range readers independently of work producing fresh pictures.
+            async with library.video_rendition_slots if probe else library.video_delivery_slots:
+                ready = await run_owned_thread(
+                    lambda: completed_playback(
+                        path, digest, library.vault.root / "video-renditions", edits, query.playback
+                    )
+                )
+                if ready is not None and not edits:
+                    # A saved-file fallback can be trimmed. Never substitute a partial timeline.
+                    metadata = await asyncio.to_thread(library.metadata, digest)
+                    facts = metadata.get("facts") if metadata is not None else None
+                    duration = (
+                        cast(dict[str, object], facts).get("duration")
+                        if isinstance(facts, dict)
+                        else None
+                    )
+                    if (
+                        not isinstance(duration, (float, int))
+                        or not 0 < duration <= PREVIEW_SECONDS
+                    ):
+                        ready = None
+                if probe and (ready is not None or query.playback == "smaller"):
+                    offer = {"Cache-Control": "no-store"}
+                    if ready is not None:
+                        offer["X-Dinkster-Playback"] = ready[0]
+                    return web.Response(status=204, headers=offer)
+                if ready is not None:
+                    identity, data = ready
+                    return await completed_video(
+                        request,
+                        data,
+                        "video/mp4",
+                        {"ETag": f'"{identity}"', "Vary": "Authorization"},
+                    )
+            if query.playback is not None:
+                return _json_error(
+                    410, "video preview expired", headers={"Cache-Control": "no-store"}
+                )
+        if streaming:
             return await stream_video(request, library, path, digest, edits)
 
         async def render() -> Rendition:

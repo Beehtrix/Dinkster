@@ -217,6 +217,29 @@ def test_preview_and_thumbnail_cache_hits_skip_rehash_and_detect_tamper(
         file_video_rendition(vid_path, vid_digest, rendition_cache, frame="0")
 
 
+def test_scrub_cache_shares_resolved_pictures_and_evicts_only_disposable_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import video_cache
+
+    source = tmp_path / "original.mp4"
+    data = _make_sample_mp4()
+    source.write_bytes(data)
+    digest = digest_bytes(data)
+    cache = tmp_path / "renditions"
+    monkeypatch.setattr(video_cache, "MAX_FILES", 4)
+    first = file_video_rendition(source, digest, cache, frame="0.001s")
+    assert file_video_rendition(source, digest, cache, frame="0.002s") == first
+    assert file_video_rendition(source, digest, cache, frame="0") == first
+    assert sum(f.stat().st_size == len(first.data) for f in cache.rglob("frame-*")) == 1
+    monkeypatch.setattr(video_cache, "MAX_BYTES", len(first.data) + 512)
+    second = file_video_rendition(source, digest, cache, frame="1")
+    assert second.frame_index == 1
+    assert sum(f.stat().st_size for f in cache.rglob("frame-*")) <= video_cache.MAX_BYTES
+    assert file_video_rendition(source, digest, cache, frame="0.001s") == first
+    assert source.read_bytes() == data
+
+
 @pytest.mark.parametrize("size", [128, 256, 512])
 @pytest.mark.parametrize(
     "kind",

@@ -93,6 +93,7 @@ class ThumbnailQuery(ScopeQuery):
 class VideoQuery(ScopeQuery):
     frame: str | None = None
     edits: str | None = None
+    playback: str | None = None
 
 
 @dataclass(frozen=True)

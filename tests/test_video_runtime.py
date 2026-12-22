@@ -2090,6 +2090,34 @@ def _vfr_audio_clip(
     return buf.getvalue(), stacked
 
 
+def test_indexed_preview_keeps_variable_frame_times_and_aac_priming(tmp_path: Path) -> None:
+    from dinkster_video_runtime.renditions import index_preview, render_preview
+
+    source, _ = _vfr_audio_clip()
+    fragments = render_preview(video_from_source(source), emit=lambda _: None)
+    target = tmp_path / "indexed.mp4"
+    index_preview(fragments, target)
+    indexed = target.read_bytes()
+    assert indexed.index(b"moov") < indexed.index(b"mdat")
+
+    def samples(data: bytes) -> tuple[list[Fraction], list[tuple[int | None, bytes]]]:
+        with av.open(io.BytesIO(data), "r") as video:
+            times = [
+                Fraction(frame.pts) * frame.time_base
+                for frame in video.decode(video=0)
+                if frame.pts is not None and frame.time_base is not None
+            ]
+        with av.open(io.BytesIO(data), "r") as audio:
+            return times, [
+                (frame.pts, frame.to_ndarray().tobytes()) for frame in audio.decode(audio=0)
+            ]
+
+    times, audio = samples(fragments)
+    assert times == [Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350)]
+    assert audio[0][0] == 0
+    assert samples(indexed) == (times, audio)
+
+
 @pytest.mark.parametrize(
     ("edit", "indices", "times", "duration", "audio_indices"),
     [

@@ -7,6 +7,7 @@ import math
 from collections.abc import Buffer, Callable, Mapping
 from contextlib import closing
 from fractions import Fraction
+from pathlib import Path
 from typing import cast
 
 from dinkster_values import (
@@ -24,7 +25,7 @@ from dinkster_values.registry import InvalidRenditionRequest, Rendition, Renditi
 from dinkster_values.video_edits import mapping
 
 from ._temporal import has_temporal_edits, temporal_timed_frames
-from .runtime import save_video_stream, select_video_pixels
+from .runtime import remux_streams, save_video_stream, select_video_pixels
 
 FRAME_EDGE = 1024
 PREVIEW_SECONDS = 120
@@ -99,6 +100,21 @@ def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) 
         if isinstance(error, (ImportError, OSError, ValueError)):
             raise RenditionUnavailable(f"video preview could not be encoded: {error}") from error
         raise
+
+
+def index_preview(data: bytes, target: Path) -> None:
+    """Give completed fragments a front sample table without re-encoding."""
+    import av
+
+    # The MP4 muxer reopens its output to relocate moov. Preserve negative
+    # AAC priming timestamps and skip_samples; shifting to zero delays audio.
+    with (
+        av.open(io.BytesIO(data), "r", format="mp4") as source,
+        av.open(str(target), "w", options={"movflags": "+faststart"}) as destination,
+    ):
+        remux_streams(source, destination)
+    if target.stat().st_size > PREVIEW_BYTES:
+        raise RenditionUnavailable("indexed preview exceeds 32 MiB")
 
 
 def normalize_frame(

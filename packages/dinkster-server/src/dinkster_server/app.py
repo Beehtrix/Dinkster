@@ -2518,7 +2518,8 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
         frozenset(allow_origins),
         expose_headers=(
             "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
-            "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time, Accept-Ranges, Content-Range"
+            "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time, X-Dinkster-Playback, "
+            "Accept-Ranges, Content-Range"
         ),
     )
 

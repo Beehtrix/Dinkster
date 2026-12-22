@@ -2474,6 +2474,80 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
     run_scenario(scenario())
 
 
+def test_edited_stream_offers_only_finished_authorized_playback(tmp_path: Path) -> None:
+    from tests.test_video_runtime import _source
+
+    async def scenario() -> None:
+        auth = _Tokens(
+            {"owner": Principal("alice", {"a": frozenset({"assets:read", "assets:write"})})}
+        )
+        client, _ = await _media_client(tmp_path, authenticator=auth)
+        try:
+            uploaded = await client.post(
+                _media_path("a", "media/video", "movie.mp4"),
+                data=_source(),
+                headers=_media_headers("video/mp4", "owner"),
+            )
+            digest = (await uploaded.json())["asset"]["digest"]
+            path = f"/api/assets/{digest}/video"
+            params = {"scope": "a", "edits": json.dumps([{"trim": {"duration": 1}}])}
+            headers = {
+                "Authorization": "Bearer owner",
+                "Accept": "video/mp4;profile=fragmented",
+                "Prefer": "indexed-video",
+                "Range": "bytes=0-",
+            }
+            cold = await client.get(path, params=params, headers=headers)
+            assert cold.status == 200 and b"moof" in await cold.read()
+            warm = await client.get(path, params=params, headers=headers)
+            assert warm.status == 204
+            params["playback"] = warm.headers["X-Dinkster-Playback"]
+            native = {"Authorization": "Bearer owner", "Range": "bytes=0-63"}
+            partial = await client.get(path, params=params, headers=native)
+            assert partial.status == 206 and b"moov" in await partial.read()
+            stale = await client.get(
+                path, params={**params, "edits": '[{"trim":{"duration":2}}]'}, headers=native
+            )
+            assert stale.status == 410
+            auth.principals.clear()
+            denied = await client.get(path, params=params, headers=native)
+            assert denied.status == 401 and "Content-Range" not in denied.headers
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_small_player_reuses_only_a_complete_smaller_saved_file(tmp_path: Path) -> None:
+    from tests.test_video_runtime import _source
+
+    async def scenario() -> None:
+        client, library = await _media_client(tmp_path)
+        try:
+            data = _source() + _box(b"free", bytes(8192))
+            uploaded = await client.post(
+                _media_path("local", "media/video", "movie.mp4"),
+                data=data,
+                headers=_media_headers("video/mp4"),
+            )
+            digest = (await uploaded.json())["asset"]["digest"]
+            original = f"/api/assets/{digest}"
+            path = original + "/video"
+            probe = path + "?playback=smaller"
+            miss = await client.get(probe)
+            assert miss.status == 204 and "X-Dinkster-Playback" not in miss.headers
+            assert not list((library.vault.root / "video-renditions").rglob("preview"))
+            cached = await (await client.get(path)).read()
+            offer = await client.get(probe)
+            playback = offer.headers["X-Dinkster-Playback"]
+            assert await (await client.get(path, params={"playback": playback})).read() == cached
+            assert len(cached) < len(data) and await (await client.get(original)).read() == data
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_completed_video_ranges_require_live_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

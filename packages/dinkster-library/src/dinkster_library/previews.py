@@ -18,10 +18,10 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
-from dinkster_store.primitives import open_read, replace_file
-from filelock import FileLock, Timeout
+from dinkster_store.primitives import open_read, read_bytes
 
 from .asset_identity import digest_bytes, new_hasher
+from .video_cache import VideoCache
 
 if TYPE_CHECKING:
     from dinkster_values.registry import Rendition
@@ -293,32 +293,12 @@ def file_video_rendition(
     key = "preview" if frame is None else f"frame-{frame}"
     if emit is not None:
         key = "fragmented"
-    if edits:
-        key += "-" + digest_bytes(json.dumps(edits, sort_keys=True, allow_nan=False).encode())[7:]
-    root = cache_root / "v2" / digest[7:9] / digest[7:]
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / key
-    timing_path = root / f"{key}.json"
-    lock = FileLock(root / f"{key}.lock")
-    while True:
-        check_media_work()
-        try:
-            acquired = lock.acquire(timeout=0.05, poll_interval=0.05)
-            break
-        except Timeout:
-            continue
-    with acquired:
-        check_media_work()
-        if target.exists() and (frame is None or timing_path.exists()):
+    cache = VideoCache(cache_root, digest, edits)
+    with cache.producer(key):
+        cached = cache.read(key)
+        if cached is not None:
             _verify_file_identity(path, digest, check_media_work)
-            if frame is None:
-                with open_read(target, "rb") as stream:
-                    return Rendition("preview", "video/mp4", stream.read())
-            with open_read(timing_path, "rb") as stream:
-                timing = json.load(stream)
-            with open_read(target, "rb") as stream:
-                data = stream.read()
-            return Rendition("frame", "image/png", data, timing["index"], timing["time"])
+            return cached
         with _verified_snapshot(path, digest, check_media_work) as source:
             value = video_from_source(source)
             for edit in edits:
@@ -331,21 +311,55 @@ def file_video_rendition(
             else:
                 result = render_frame(value, {"frame": frame})
         check_media_work()
-        files = {target: result.data}
-        if frame is not None:
-            files[timing_path] = json.dumps(
-                {"index": result.frame_index, "time": result.frame_time}, allow_nan=False
-            ).encode()
-        for destination, data in files.items():
-            with tempfile.NamedTemporaryFile(dir=root, delete=False) as pending:
-                temporary = Path(pending.name)
-                try:
-                    pending.write(data)
-                    pending.close()
-                    replace_file(temporary, destination, durable=False)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        cache.store(key, result)
         return result
+
+
+def completed_playback(
+    path: Path,
+    digest: str,
+    cache_root: Path,
+    edits: Sequence[Mapping[str, object]],
+    playback: str | None,
+) -> tuple[str, bytes] | None:
+    """Resolve only completed video. Never start an encode for a range probe."""
+    from dinkster_values.registry import Rendition, RenditionUnavailable
+    from dinkster_video_runtime.renditions import index_preview
+
+    cache = VideoCache(cache_root, digest, edits)
+    if not edits:
+        cached = cache.read("preview")
+        if cached is None or len(cached.data) >= path.stat().st_size:
+            return None
+        _verify_file_identity(path, digest)
+        identity = "preview-" + digest_bytes(cached.data)[7:]
+        return (identity, cached.data) if playback in ("smaller", identity) else None
+    with cache.producer("indexed"):
+        for key in ("indexed", "preview"):
+            if playback is not None and not playback.startswith(key + "-"):
+                continue
+            cached = cache.read(key)
+            if cached is not None:
+                _verify_file_identity(path, digest)
+                identity = key + "-" + digest_bytes(cached.data)[7:]
+                if playback is None or playback == identity:
+                    return identity, cached.data
+        if playback is not None:
+            return None
+        fragments = cache.read("fragmented")
+        if fragments is None:
+            return None
+        _verify_file_identity(path, digest)
+        try:
+            with tempfile.TemporaryDirectory(prefix="dinkster-video-") as directory:
+                target = Path(directory) / "preview.mp4"
+                index_preview(fragments.data, target)
+                data = read_bytes(target)
+        except (OSError, ValueError, RenditionUnavailable):
+            return None
+        if not cache.store("indexed", Rendition("preview", "video/mp4", data)):
+            return None
+        return "indexed-" + digest_bytes(data)[7:], data
 
 
 def file_thumbnail(path: Path, digest: str, size: int = 256) -> Thumbnail:
