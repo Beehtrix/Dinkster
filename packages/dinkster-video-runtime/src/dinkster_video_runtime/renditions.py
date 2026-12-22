@@ -140,6 +140,14 @@ def normalize_frame(
 
 
 def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
+    return _picture(obj, parameters, source=False)
+
+
+def render_source_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
+    return _picture(obj, parameters, source=True)
+
+
+def _picture(obj: object, parameters: Mapping[str, str], *, source: bool) -> Rendition:
     from PIL import Image
 
     check_media_work()
@@ -176,15 +184,18 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
         raise RenditionUnavailable("video has no frames")
     check_media_work()
     index, timestamp, pixels = selected
-    with Image.open(io.BytesIO(render_image_png(pixels))) as image:
-        image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        image.save(output, "PNG")
+    data = render_image_png(pixels)
+    if not source:
+        with Image.open(io.BytesIO(data)) as image:
+            image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, "PNG")
+            data = output.getvalue()
     check_media_work()
     return Rendition(
-        kind="frame",
+        kind="source-frame" if source else "frame",
         mime="image/png",
-        data=output.getvalue(),
+        data=data,
         frame_index=index,
         frame_time=float(timestamp),
     )

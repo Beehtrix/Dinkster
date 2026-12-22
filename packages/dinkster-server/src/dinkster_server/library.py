@@ -2008,6 +2008,8 @@ async def handle_asset_video(
         return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
     await require_asset_read(request, digest, scope=query.scope)
     selector = query.frame
+    if query.quality is not None and (selector is None or query.quality != "source"):
+        return _json_error(400, "source quality requires a video frame")
     try:
         frame = None if selector is None else normalize_frame({"frame": selector}, {})["frame"]
     except InvalidRenditionRequest as error:
@@ -2099,25 +2101,31 @@ async def handle_asset_video(
             async with library.video_rendition_slots:
                 return await run_owned_thread(
                     lambda: file_video_rendition(
-                        path, digest, library.vault.root / "video-renditions", frame, edits
+                        path,
+                        digest,
+                        library.vault.root / "video-renditions",
+                        frame,
+                        edits,
+                        source_frame=query.quality == "source",
                     )
                 )
 
         rendition = await read_media(
             request,
             library.video_reads,
-            json.dumps([digest, frame, edits], sort_keys=True, allow_nan=False),
+            json.dumps([digest, frame, edits, query.quality], sort_keys=True, allow_nan=False),
             render,
         )
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
-    etag = f'"{digest}-video-v2-{frame or "preview"}"'
+    variant = f"source-{frame}" if query.quality else frame or "preview"
+    etag = f'"{digest}-video-v2-{variant}"'
     if edits:
         hasher = new_hasher()
         hasher.update(json.dumps(edits, sort_keys=True, allow_nan=False).encode())
-        etag = f'"{digest}-video-v2-{frame or "preview"}-edited-{hasher.hexdigest()}"'
+        etag = f'"{digest}-video-v2-{variant}-edited-{hasher.hexdigest()}"'
     headers = {
         "ETag": etag,
         "Cache-Control": "private, max-age=31536000, immutable",

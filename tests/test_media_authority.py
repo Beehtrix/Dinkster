@@ -2662,10 +2662,10 @@ def test_chosen_video_frame_timing_survives_edits_and_cached_reads(tmp_path: Pat
     colors = ((230, 20, 40), (20, 210, 60), (30, 50, 240), (220, 190, 10), (160, 30, 180))
     with av.open(source, mode="w", format="matroska") as output:
         stream = cast(av.VideoStream, output.add_stream("ffv1", rate=25))
-        stream.width, stream.height, stream.pix_fmt = 96, 64, "bgr0"
+        stream.width, stream.height, stream.pix_fmt = 1152, 64, "bgr0"
         stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
         for tick, color in zip(ticks, colors, strict=True):
-            frame = av.VideoFrame.from_ndarray(np.full((64, 96, 3), color, np.uint8), "rgb24")
+            frame = av.VideoFrame.from_ndarray(np.full((64, 1152, 3), color, np.uint8), "rgb24")
             frame.pts, frame.time_base = tick, Fraction(1, 1000)
             for packet in stream.encode(frame):
                 output.mux(packet)
@@ -2701,7 +2701,20 @@ def test_chosen_video_frame_timing_survives_edits_and_cached_reads(tmp_path: Pat
                     assert response.headers["X-Dinkster-Frame-Index"] == str(index)
                     assert float(response.headers["X-Dinkster-Frame-Time"]) == timestamp
                     with Image.open(BytesIO(await response.read())) as image:
+                        assert image.width == 1024
                         assert image.getpixel((48, 32)) == color
+                    inspected = await client.get(
+                        url,
+                        params={**params, "quality": "source"},
+                        headers={"If-None-Match": response.headers["ETag"]},
+                    )
+                    assert inspected.status == 200
+                    assert inspected.headers["ETag"] != response.headers["ETag"]
+                    assert inspected.headers["X-Dinkster-Frame-Index"] == str(index)
+                    assert float(inspected.headers["X-Dinkster-Frame-Time"]) == timestamp
+                    with Image.open(BytesIO(await inspected.read())) as image:
+                        assert image.size == (1152, 64)
+                        assert image.getpixel((1151, 63)) == color
                     cached = await client.get(
                         url, params=params, headers={"If-None-Match": response.headers["ETag"]}
                     )

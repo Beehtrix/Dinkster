@@ -343,6 +343,7 @@ def register_video_value_type(
         render_frame,
         render_poster,
         render_preview,
+        render_source_frame,
     )
 
     registry.register_rendition(
@@ -366,6 +367,17 @@ def register_video_value_type(
         parameters=("frame",),
         defaults={"frame": "0"},
         limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
+        normalize=normalize_frame,
+    )
+    registry.register_rendition(
+        type_id,
+        "source-frame",
+        mime="image/png",
+        render=render_source_frame,
+        version="pts-v1",
+        parameters=("frame",),
+        defaults={"frame": "0"},
+        limits={"maxOutputFrames": 1},
         normalize=normalize_frame,
     )
     registry.register_rendition(

@@ -530,6 +530,11 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     assert (selected.frame_index, selected.frame_time) == (1, 0.23)
     with Image.open(io.BytesIO(selected.data)) as image:
         assert image.getpixel((512, 15)) == colors[2]
+    inspected = registry.render(edited, "source-frame", {"frame": "1"})
+    assert (inspected.frame_index, inspected.frame_time) == (1, 0.23)
+    with Image.open(io.BytesIO(inspected.data)) as image:
+        assert image.size == (1056, 32)
+        assert image.getpixel((1055, 31)) == colors[2]
 
     between_frames = registry.wrap(
         VIDEO_TYPE,
