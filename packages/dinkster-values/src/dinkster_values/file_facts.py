@@ -74,7 +74,7 @@ def decoded_file_facts(
             facts["tickRate"] = float(1 / time_base)
             facts["startTime"] = float(cast(Fraction, source.get("start_time") or 0))
             if "fps" in facts:
-                facts["unevenFrames"] = _uneven_frames(handle, facts)
+                add_video_clock(handle, facts)
         return facts, reason
     if media_type.startswith("audio/"):
         duration = probe_audio_handle(handle).get("duration")
@@ -91,10 +91,8 @@ def picture_rate(fps: float) -> Fraction:
     return Fraction(str(fps)).limit_denominator(1001)
 
 
-def _uneven_frames(handle: BinaryIO, facts: dict[str, int | float]) -> int:
-    """How many frames' timestamps differ from frame i at round((start + i / rate)
-    ticks), counted from the stream's packets without decoding pictures and from
-    the same numbers and rate rule a picture before a run uses, so they agree."""
+def add_video_clock(handle: BinaryIO, facts: dict[str, int | float]) -> None:
+    """Check native timing, reusing the packet count for previously probed files."""
     import av
 
     rate = picture_rate(cast(float, facts["fps"]))
@@ -104,14 +102,32 @@ def _uneven_frames(handle: BinaryIO, facts: dict[str, int | float]) -> int:
     with av.open(handle, mode="r") as opened:
         container = cast("Any", opened)
         stream = container.streams.video[0]
-        stamps = sorted(
-            packet.pts
-            for packet in container.demux(stream)
-            if packet.size and packet.pts is not None
+        audio = container.streams.audio
+        # Native playback selects tracks itself. Only use its clock when the
+        # whole file shares one unambiguous, zero-based presentation interval.
+        aligned = (
+            len(container.streams.video) == 1
+            and stream.start_time == 0
+            and stream.duration is not None
+            and stream.duration * stream.time_base == facts["frames"] / rate
+            and (
+                not audio
+                or (
+                    len(audio) == 1
+                    and audio[0].start_time == 0
+                    and audio[0].duration is not None
+                    and audio[0].duration * audio[0].time_base == stream.duration * stream.time_base
+                )
+            )
         )
-    expected = [
-        origin + math.floor(index / rate * ticks + Fraction(1, 2)) for index in range(len(stamps))
-    ]
-    return abs(int(facts["frames"]) - len(stamps)) + sum(
-        stamp != tick for stamp, tick in zip(stamps, expected, strict=True)
-    )
+        if "unevenFrames" not in facts:
+            stamps = sorted(
+                packet.pts
+                for packet in container.demux(stream)
+                if packet.size and packet.pts is not None
+            )
+            facts["unevenFrames"] = abs(int(facts["frames"]) - len(stamps)) + sum(
+                stamp != origin + math.floor(index / rate * ticks + Fraction(1, 2))
+                for index, stamp in enumerate(stamps)
+            )
+    facts["nativeClock"] = int(aligned and not facts["unevenFrames"] and ticks % rate == 0)

@@ -119,6 +119,7 @@ def probe_cached(
     with FileLock(root / f"{hex_digest}.lock"):
         effective_record = record if record is not None and record.matches(path) else None
         with open_verified(path, digest, effective_record) as handle:
+            metadata = None
             try:
                 with open_read(target, encoding="utf-8") as cached:
                     stored: object = json.load(cached)
@@ -127,16 +128,23 @@ def probe_cached(
             else:
                 if isinstance(stored, dict):
                     stored = cast(dict[str, object], stored)
-                    # Only unsupported rotation retains partial facts with an
-                    # error. Refresh old diagnostics without decoding successes
-                    # or ordinary codec failures, whose facts are empty.
-                    if not (
-                        stored.get("factsError")
-                        and stored.get("facts")
-                        and "factsErrorCode" not in stored
-                    ):
-                        return stored
-            metadata = probe_handle(handle)
+                    facts = stored.get("facts")
+                    if not (stored.get("factsError") and facts and "factsErrorCode" not in stored):
+                        if (
+                            not isinstance(facts, dict)
+                            or "unevenFrames" not in facts
+                            or "nativeClock" in facts
+                        ):
+                            return stored
+                        from dinkster_values.file_facts import add_video_clock
+
+                        try:
+                            add_video_clock(handle, cast(dict[str, int | float], facts))
+                        except (ValueError, OSError, ArithmeticError, KeyError, TypeError):
+                            return stored
+                        metadata = stored
+            if metadata is None:
+                metadata = probe_handle(handle)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as pending:
             temporary = Path(pending.name)
             try:

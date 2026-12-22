@@ -2437,6 +2437,7 @@ def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path, kind
                     "tickRate": 12800.0,
                     "startTime": 0.0,
                     "unevenFrames": 0,
+                    "nativeClock": 1,
                 }
             elif kind == "audio":
                 with wave.open(source, "wb") as audio:

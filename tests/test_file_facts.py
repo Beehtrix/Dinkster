@@ -69,6 +69,7 @@ def test_video_exact_frames_and_audio_duration(
     facts, _ = decoded_file_facts(io.BytesIO(uneven.getvalue()), "video/x-matroska")
     assert facts["frames"] == 5 and facts["tickRate"] == 1000.0
     assert cast(int, facts["unevenFrames"]) > 0
+    assert facts["nativeClock"] == 0
     # Evenly timed at 24000/1001 fps on millisecond ticks counts as even: the
     # rate is recovered from its decimal before frames are placed.
     even = io.BytesIO()
@@ -137,6 +138,7 @@ def test_video_exact_frames_and_audio_duration(
         "tickRate": 12800.0,
         "startTime": 0.0,
         "unevenFrames": 0,
+        "nativeClock": 1,
     }
     assert matrix_start is not None
     for a, b, c, d in ((0, 65536, -65536, 0), (-65536, 0, 0, -65536)):
@@ -154,6 +156,7 @@ def test_video_exact_frames_and_audio_duration(
             "tickRate": 12800.0,
             "startTime": 0.0,
             "unevenFrames": 0,
+            "nativeClock": 1,
         }
     struct.pack_into(">9i", data, matrix_start, 46341, -46341, 0, 46341, 46341, 0, 0, 0, 1 << 30)
     path.write_bytes(data)
@@ -183,6 +186,7 @@ def test_video_exact_frames_and_audio_duration(
         "tickRate": 12800.0,
         "startTime": 0.0,
         "unevenFrames": 0,
+        "nativeClock": 1,
     }
     assert metadata["factsErrorCode"] == "unsupported_rotation"
     assert metadata["factsErrorParams"] == {"degrees": 45.0}
@@ -206,6 +210,26 @@ def test_video_exact_frames_and_audio_duration(
     assert probe_file(path)["facts"] == {"duration": pytest.approx(0.3)}
     path.write_text("not media", encoding="ascii")
     assert probe_file(path) == {"format": "unknown"}
+
+
+@pytest.mark.parametrize(("samples", "eligible"), [(4800, 1), (9600, 0)])
+def test_native_clock_requires_matching_audio_span(samples: int, eligible: int) -> None:
+    buffer = io.BytesIO()
+    with av.open(buffer, "w", format="mp4") as opened:
+        output = cast(Any, opened)
+        video = output.add_stream("libx264", rate=10)
+        video.width, video.height = 32, 16
+        audio = output.add_stream("aac", rate=48000)
+        audio.layout = "mono"
+        image = av.VideoFrame.from_ndarray(np.zeros((16, 32, 3), np.uint8), format="rgb24")
+        sound = av.AudioFrame.from_ndarray(np.zeros((1, samples), np.int16), "s16", "mono")
+        sound.sample_rate = 48000
+        sound.pts = image.pts = 0
+        for stream, frame in ((video, image), (audio, sound)):
+            for packet in (*stream.encode(frame), *stream.encode()):
+                output.mux(packet)
+    facts, _ = decoded_file_facts(io.BytesIO(buffer.getvalue()), "video/mp4")
+    assert facts["nativeClock"] == eligible
 
 
 def test_concurrent_and_later_reads_share_decoded_answer(
