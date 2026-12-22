@@ -623,6 +623,9 @@ def test_relay_ack_and_last_reader_survive_cancellation_and_disconnect(disconnec
             assert released is not None and released[0]["handleIds"] == ["source"]
             assert segment.buf is not None
             segment.buf[: len(body)] = b"!" * len(body)
+            # The executor can still hold the snapshot while notifying the loop
+            # of completion. Join it before isolating the two reader lifetimes.
+            await asyncio.get_running_loop().shutdown_default_executor()
             with payload.borrow_data() as first:
                 mapping = weakref.ref(first.obj)
                 with payload.borrow_data() as second:
