@@ -22,6 +22,7 @@ from dinkster_graph import (
     Graph,
     GraphNode,
     Link,
+    TypedLiteral,
     graph_from_wire,
     graph_to_wire,
     migrate_node_replacements,
@@ -135,6 +136,56 @@ def InProcessWorkerFactory(registry: TypeRegistry):
     from dinkster_workers import InProcessWorker
 
     return InProcessWorker(build_node_types([*SCAFFOLD_NODES, ListLength, IntegerPair]), registry)
+
+
+def test_numeric_taps_convert_in_order_without_a_worker() -> None:
+    async def scenario() -> None:
+        engine = make_engine()
+        for raw, expected in (
+            (23.976, 23),
+            (-23.976, -23),
+            (-0.99, 0),
+            (24.0, 24),
+            (float(2**53 - 1), 2**53 - 1),
+        ):
+            graph = Graph(
+                {
+                    "whole": GraphNode("$toInt", {"value": TypedLiteral(CORE_FLOAT, raw)}),
+                    "rate": GraphNode("$toFloat", {"value": Link("whole", "result")}),
+                }
+            )
+            result = await engine.run(graph_from_wire(graph_to_wire(graph)), ["whole", "rate"])
+            whole = result.outputs["whole"]["result"]
+            rate = result.outputs["rate"]["result"]
+            assert (whole.type_id, whole.resolve()) == (CORE_INT, expected)
+            assert (rate.type_id, rate.resolve()) == (CORE_FLOAT, expected)
+            assert type(rate.resolve()) is float
+        for raw, reason in ((24.1, "input limits"), (float(2**53), "safe integer range")):
+            bounded = Graph(
+                {
+                    "whole": GraphNode(
+                        "$toInt", {"value": TypedLiteral(CORE_FLOAT, raw), "limits": {"max": 23}}
+                    )
+                }
+            )
+            with pytest.raises(ExecutionError, match=reason):
+                await engine.run(graph_from_wire(graph_to_wire(bounded)), ["whole"])
+        huge = Graph(
+            {
+                "a": GraphNode("$toInt", {"value": 2**64 - 1}),
+                "b": GraphNode("$toFloat", {"value": Link("a", "result")}),
+            }
+        )
+        assert (await engine.run(huge, ["a"])).outputs["a"]["result"].resolve() == 2**64 - 1
+        with pytest.raises(ExecutionError, match="safe integer range"):
+            await engine.run(huge, ["b"])
+        with pytest.raises(GraphValidationError):
+            await engine.run(
+                Graph({"a": GraphNode("$toInt", {"value": TypedLiteral(CORE_BOOLEAN, True)})}),
+                ["a"],
+            )
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize(

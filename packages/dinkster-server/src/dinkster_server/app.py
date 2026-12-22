@@ -266,6 +266,7 @@ from dinkster_graph import (
     resolve_hierarchical_placement,
 )
 from dinkster_graph.model import placement_nodes
+from dinkster_graph.numeric import NUMERIC_OPERATIONS
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
 from dinkster_library import LibraryClient
 from dinkster_memory import (
@@ -1515,7 +1516,7 @@ class ServerState:
                     "which is not connected"
                 )
         for node_id, node in nodes.items():
-            if isinstance(node, RegionNode):
+            if isinstance(node, RegionNode) or node.node_type in NUMERIC_OPERATIONS:
                 continue
             worker_name = resolve_hierarchical_placement(hints, node_id)
             if worker_name is None:

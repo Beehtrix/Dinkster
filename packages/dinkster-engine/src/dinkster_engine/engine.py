@@ -58,6 +58,12 @@ from dinkster_graph import (
     validate,
     validate_loops,
 )
+from dinkster_graph.numeric import (
+    NUMERIC_OPERATIONS,
+    bool_numeric_mismatch,
+    convert_number,
+    numeric_conversion,
+)
 from dinkster_graph.plan import dependency_map, output_node_targets, reachable_from
 from dinkster_graph.residency import ResidentTopology
 from dinkster_protocol import (
@@ -808,7 +814,7 @@ class Engine:
     async def _prepare_node_types(self, run_id: str, node_types: Sequence[str]) -> None:
         async with self._run_prepare_locks[run_id]:
             prepared = self._run_prepared_types[run_id]
-            missing = sorted(set(node_types) - prepared)
+            missing = sorted(set(node_types) - prepared - NUMERIC_OPERATIONS.keys())
             if missing:
                 await self._runtime().worker.prepare(missing)
                 prepared.update(missing)
@@ -1476,7 +1482,9 @@ class Engine:
             parts.append(uuid.uuid4().bytes)
         return stable_hash(parts)
 
-    def _admit_input_value(self, node_id: str, node_type: str, spec: Input, value: Value) -> Value:
+    def _admit_input_value(
+        self, node_id: str, node_type: str, spec: Input, value: Value, limits: object = None
+    ) -> Value:
         """Apply an input's registered type bridge or asset coercion identity.
 
         Equivalent atoms are restamped before both cache identity and worker
@@ -1493,6 +1501,19 @@ class Engine:
             raise ExecutionError(NodeError(node_id, node_type, f"input '{spec.id}': {problem}"))
         if is_absent(value) or spec.type.accepts_concrete(value.type_id):
             return value
+        if numeric_conversion(value.type_id, spec.type):
+            try:
+                return self._registry.wrap(
+                    spec.type.types[0], convert_number(value.resolve(), spec, limits)
+                )
+            except ValueError as exc:
+                raise ExecutionError(
+                    NodeError(node_id, node_type, f"input '{spec.id}': {exc}")
+                ) from exc
+        if bool_numeric_mismatch(value.type_id, spec.type) or node_type in NUMERIC_OPERATIONS:
+            raise ExecutionError(
+                NodeError(node_id, node_type, f"input '{spec.id}' rejects {value.type_id}")
+            )
         if (
             isinstance(spec.accepts_list, str)
             and TypeExpr.runtime_cardinality(value.type_id) == "list"
@@ -1554,6 +1575,7 @@ class Engine:
     ) -> dict[str, Value]:
         node = graph.nodes[node_id]
         assert isinstance(node, GraphNode), f"region {node_id!r} in _resolve_inputs"
+        limits = node.inputs.get("limits") if node.node_type in NUMERIC_OPERATIONS else None
         resolved: dict[str, Value] = {}
         for spec in schema.inputs:
             if spec.id in node.inputs:
@@ -1570,6 +1592,7 @@ class Engine:
                     node.node_type,
                     spec,
                     produced[raw.node_id][raw.output_id],
+                    limits,
                 )
             elif isinstance(raw, TypedLiteral):
                 # A typed literal carries its own runtime type id (validated:
@@ -1581,6 +1604,7 @@ class Engine:
                     node.node_type,
                     spec,
                     self._registry.wrap(raw.type_id, raw.value),
+                    limits,
                 )
             elif isinstance(raw, AbsentInput):
                 # The input's own absent policy applies to it before the node
@@ -2177,6 +2201,9 @@ class Engine:
                     {"input": input_id, "origin": origin, "reason": reason},
                 )
             )
+            return
+        if node.node_type in NUMERIC_OPERATIONS:
+            produced[node_id] = {"result": inputs["value"]}
             return
         if round_numbers:
             for spec in schema.inputs:

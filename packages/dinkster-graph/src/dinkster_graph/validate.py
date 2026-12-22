@@ -58,6 +58,7 @@ from .model import (
     is_link,
     literal_value,
 )
+from .numeric import NUMERIC_OPERATIONS, bool_numeric_mismatch, numeric_conversion
 from .plan import find_cycle, output_node_targets
 
 
@@ -222,7 +223,7 @@ def elaborate_graph(
     for node_id, node in graph.nodes.items():
         if isinstance(node, RegionNode):
             continue  # regions have no schema; their interface is declared
-        base_schema = schemas.get(node.node_type)
+        base_schema = NUMERIC_OPERATIONS.get(node.node_type) or schemas.get(node.node_type)
         if base_schema is None:
             diags.append(
                 Diagnostic(
@@ -699,6 +700,8 @@ def _check_input_value(
         # when a registry is at hand (mirrors typed-literal unknown-type).
         out_runtime = out_type.runtime_type_id()
         if out_runtime is not None and not expected.accepts_concrete(out_runtime):
+            if numeric_conversion(out_runtime, expected):
+                return
             equivalence = (
                 plan_type_equivalence(out_runtime, expected, level.known_types)
                 if isinstance(level.known_types, TypeEquivalenceProvider)
@@ -747,7 +750,12 @@ def _check_input_value(
         if out_runtime is not None and not expected.accepts_concrete(out_runtime):
             diags.append(
                 Diagnostic(
-                    ("error" if combo_type_mismatch_is_error(out_runtime, expected) else "warning"),
+                    (
+                        "error"
+                        if combo_type_mismatch_is_error(out_runtime, expected)
+                        or bool_numeric_mismatch(out_runtime, expected)
+                        else "warning"
+                    ),
                     "type-mismatch",
                     f"input '{input_id}' expects {expected.kind}"
                     f"{list(expected.types)} but is driven by {out_runtime}",
@@ -952,6 +960,8 @@ def _check_typed_literal(
     # redundancy warning, the cardinality error, and the advisory type
     # check below all judge the coerced result.
     accepted_as_is = expected.accepts_concrete(typed.type_id)
+    if known and numeric_conversion(typed.type_id, expected):
+        return
     equivalence = (
         plan_type_equivalence(typed.type_id, expected, level.known_types)
         if known and isinstance(level.known_types, TypeEquivalenceProvider)
@@ -1486,7 +1496,7 @@ def _validate_graph_node(
     level: _Level, node_id: str, node: GraphNode, diags: list[Diagnostic]
 ) -> None:
     where = level.prefix + node_id
-    base_schema = level.schemas.get(node.node_type)
+    base_schema = NUMERIC_OPERATIONS.get(node.node_type) or level.schemas.get(node.node_type)
     if base_schema is None:
         return  # elaborate_graph reported unknown-node-type
 
