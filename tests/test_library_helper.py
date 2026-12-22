@@ -2153,6 +2153,38 @@ def test_media_grants_keep_exact_scope_immutable_facts_and_reference_barriers(
                 first.call("grants.put", scope="local", grant=dict(grant, **changes))
             assert invalid.value.code == "invalid"
         assert second.call("grants.put", scope="private", grant=latent_grant)["created"] is True
+        opaque = {
+            "digest": later,
+            "kind": "asset/file",
+            "mediaType": "application/octet-stream",
+            "extension": "bin",
+            "byteSize": 23,
+        }
+        start = first.call("changes.head")["cursor"]
+        assert (
+            first.call(
+                "grants.put", scope="local", grant=opaque, source=json.dumps(("first", "/first"))
+            )["created"]
+            is True
+        )
+        granted = first.call("changes", cursor=start)
+        assert [item["kind"] for item in cast(list[dict[str, object]], granted["items"])] == [
+            "grant"
+        ]
+        assert (
+            second.call(
+                "grants.put", scope="local", grant=opaque, source=json.dumps(("alias", "/alias"))
+            )["created"]
+            is False
+        )
+        assert first.call("changes", cursor=start) == granted
+        assert first.call("grants.put", scope="local", grant=opaque)["created"] is False
+        adopted = first.call("changes", cursor=granted["cursor"])
+        assert [item["kind"] for item in cast(list[dict[str, object]], adopted["items"])] == [
+            "grant"
+        ]
+        assert second.call("grants.put", scope="local", grant=opaque)["created"] is False
+        assert first.call("changes", cursor=granted["cursor"]) == adopted
         assert first.call("assets.list", scope="local")["assets"] == []
         first.call("dependencies.put", digest=latent, dependencies=[{"digest": later}])
         held = first.call("references.acquire")

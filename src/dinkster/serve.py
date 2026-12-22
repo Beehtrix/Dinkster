@@ -2674,6 +2674,7 @@ def _serve(
                 # file previews without ever being copied into the vault.
                 resolver=(mount_service.table if mount_service is not None else None),
                 local_resolver=(mount_service.table if mount_service is not None else None),
+                mount_access=(mount_service.table.asset_access if mount_service else None),
                 project_folders_for=(mount_service.project_context if mount_service else None),
                 upload_writer=AssetWriter(mount_service.table) if mount_service else None,
                 import_mount=(

@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
     from .queue import Job
     from .routes.assets import (
+        AccessBody,
         BindingParams,
         CatalogQuery,
         CreateRecordBody,
@@ -234,6 +235,8 @@ class ServerLibrary:
     #: Local-only presence checks must never call a fetching resolver.
     #: Embedding hosts explicitly provide their granted local resolver here.
     local_resolver: AssetResolver | None = None
+    #: Host-owned live mount authority, separate from immutable byte grants.
+    mount_access: Callable[[str, Sequence[str]], str] | None = field(default=None, kw_only=True)
     project_folders_for: Callable[[str], AssetFolderContext] | None = None
     #: Hosts with mount grants publish named files through the same writer as saves.
     #: Vault-only embedding hosts retain digest-only media storage.
@@ -409,6 +412,18 @@ class ServerLibrary:
             except (AssetError, OSError):
                 continue
         return False
+
+    def asset_access(self, scope: str, digest: str) -> str:
+        """Return positive authority independently of byte availability."""
+        if not self.store.has_asset_grant(scope, digest):
+            return "denied"
+        if self.mount_access is None:
+            return "unavailable"
+        sources = self.store.asset_grant_sources(scope, digest)
+        if "" in sources:
+            return "unavailable"
+        # Engine folder grants belong to local, never a caller-selected scope.
+        return self.mount_access(digest, sources) if scope == "local" else "denied"
 
     def preserve_asset(self, digest: str) -> None:
         """Copy saved content out of engine temporary storage before publishing it."""
@@ -1669,10 +1684,28 @@ async def available_assets(
         return {
             digest
             for digest in digests
-            if library.store.has_asset_grant(scope, digest) and library.asset_available(digest)
+            if library.asset_access(scope, digest) != "denied" and library.asset_available(digest)
         }
 
     return await asyncio.to_thread(check)
+
+
+async def handle_asset_access(request: web.Request, body: AccessBody) -> web.Response:
+    scope = resolve_scope(principal_for(request), "assets:read", body.scope)
+    library = request.app[LIBRARY_KEY]
+
+    def check() -> list[dict[str, str]]:
+        assets: list[dict[str, str]] = []
+        for digest in body.digests:
+            status = library.asset_access(scope, digest)
+            if status != "denied" and library.asset_available(digest):
+                status = "available"
+            assets.append({"digest": digest, "status": status})
+        return assets
+
+    return web.json_response(
+        {"assets": await asyncio.to_thread(check)}, headers={"Cache-Control": "no-store"}
+    )
 
 
 async def handle_asset_catalog(request: web.Request, query: CatalogQuery) -> web.Response:
@@ -1805,8 +1838,14 @@ async def handle_local_asset_get(
 async def require_asset_read(request: web.Request, digest: str, *, scope: str | None = None) -> str:
     """Require assets:read and a byte grant in the selected resource scope."""
     scope = resolve_scope(principal_for(request), "assets:read", scope)
+    library = request.app.get(LIBRARY_KEY)
     store = request.app.get(ASSET_GRANTS_KEY)
-    if store is None or not await asyncio.to_thread(store.has_asset_grant, scope, digest):
+    authorized = (
+        await asyncio.to_thread(library.asset_access, scope, digest) != "denied"
+        if library is not None
+        else store is not None and await asyncio.to_thread(store.has_asset_grant, scope, digest)
+    )
+    if not authorized:
         raise web.HTTPNotFound(
             text='{"error": "asset not held here"}',
             content_type="application/json",

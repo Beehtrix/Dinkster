@@ -17,10 +17,11 @@ import os
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from aiohttp import web
@@ -973,6 +974,184 @@ async def make_client(service: MountService) -> TestClient:
     return client
 
 
+@pytest.mark.parametrize("helper_backed", (False, True))
+def test_scoped_asset_access_retains_authority_until_last_folder_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper_backed: bool
+) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    data = b"original granted content"
+    digest = digest_bytes(data)
+    unknown = digest_bytes(b"unknown")
+    foreign = digest_bytes(b"foreign scoped content")
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        root.mkdir()
+        (root / "file.bin").write_bytes(data)
+
+    class FetchingResolver:
+        calls = 0
+
+        def __init__(self, table: MountTable) -> None:
+            self.table = table
+
+        def resolve(self, digest: str) -> Path | None:
+            self.calls += 1
+            return self.table.resolve(digest)
+
+    async def scenario() -> None:
+        helper_context = LibraryClient(tmp_path / "helper") if helper_backed else nullcontext()
+        with helper_context as helper:
+            if helper is not None:
+                helper.call("references.engine.attach", engine="12" * 16)
+            store = LibraryStore(helper if helper is not None else tmp_path / "catalog.sqlite")
+            store.grant_asset("other", foreign, b"foreign scoped content")
+            vault = AssetVault(tmp_path / "vault")
+            vault.publish_generated([b"foreign scoped content"])
+            table = MountTable()
+            table.add(MountDef("first", first))
+            table.add(MountDef("second", second))
+            service = MountService(table)
+            fetching = FetchingResolver(table)
+            library = ServerLibrary(
+                vault,
+                store,
+                resolver=fetching,
+                local_resolver=table,
+                mount_access=table.asset_access,
+            )
+            auth = StaticBearerAuthenticator(
+                {"reader": Principal("reader", {"local": frozenset({"assets:read", "jobs:read"})})}
+            )
+            app = create_app(make_engine, SCHEMAS, library=library, authenticator=auth)
+            add_mount_routes(app, service)
+            async with TestClient(
+                TestServer(app), headers={"Authorization": "Bearer reader"}
+            ) as client:
+
+                async def access(expected: str) -> None:
+                    before = fetching.calls
+                    response = await client.post(
+                        "/api/assets/access",
+                        json={"scope": "local", "digests": [digest, foreign, unknown]},
+                    )
+                    assert response.status == 200, await response.text()
+                    assert response.headers["Cache-Control"] == "no-store"
+                    assert fetching.calls == before
+                    assert await response.json() == {
+                        "assets": [
+                            {"digest": digest, "status": expected},
+                            {"digest": foreign, "status": "denied"},
+                            {"digest": unknown, "status": "denied"},
+                        ]
+                    }
+
+                await access("denied")
+                await service.scan(app, "first")
+                await service.scan(app, "second")
+                await access("available")
+                sources = store.asset_grant_sources("local", digest)
+                assert len(sources) == 2 and "" not in sources
+                reopened = LibraryStore(
+                    helper if helper is not None else tmp_path / "catalog.sqlite"
+                )
+                assert reopened.asset_grant_sources("local", digest) == sources
+                reopened.close()
+
+                # A retained grant has authority before an index can be restored.
+                table.remove("second")
+                table.remove("first")
+                table.add(MountDef("first", first))
+                await access("pending")
+                (first / "file.bin").write_bytes(b"replacement bytes must not be substituted")
+                await access("pending")
+
+                started, release = Event(), Event()
+                original_scan = LocalAssetLibrary.scan
+
+                def blocked_scan(self: LocalAssetLibrary, **kwargs: Any) -> int:
+                    started.set()
+                    assert release.wait(10)
+                    return original_scan(self, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(LocalAssetLibrary, "scan", blocked_scan)
+                    task = asyncio.create_task(service.scan(app, "first"))
+                    try:
+                        assert await asyncio.to_thread(started.wait, 10)
+                        await access("scanning")
+                    finally:
+                        release.set()
+                        await task
+                await access("unavailable")
+                # Delivery remains digest-exact, even though access is retained.
+                response = await client.get(f"/api/assets/{digest}")
+                assert response.status in {404, 409}
+                (first / "file.bin").unlink()
+                first.rmdir()
+                async with client.ws_connect("/api/events?clientId=access") as ws:
+                    await service.scan(app, "first")
+                    async with asyncio.timeout(5):
+                        while True:
+                            event = await ws.receive_json()
+                            if event.get("type") == "mounts_changed":
+                                break
+                    assert event == {"type": "mounts_changed", "catalogOnly": True}
+                await access("unavailable")
+
+                # Another independent alias survives the first grant's removal.
+                table.add(MountDef("second", second))
+                await service.scan(app, "second")
+                table.remove("first")
+                await access("available")
+                table.remove("second")
+                table.add(MountDef("alias", second))
+                await access("pending")
+                await service.scan(app, "alias")
+                await access("available")
+                # Globally held bytes cannot rescue a revoked mount-only grant.
+                vault.publish_generated([data])
+                table.remove("alias")
+                await access("denied")
+                response = await client.get(f"/api/assets/{digest}")
+                assert response.status == 404
+                # Reusing a mount id for another root must not revive its grant.
+                table.add(MountDef("first", tmp_path / "different-root"))
+                await access("denied")
+                # An explicit independent grant remains valid without any folder.
+                store.grant_asset("local", digest, data)
+                await access("available")
+
+                response = await client.post(
+                    "/api/assets/access", json={"scope": "other", "digests": [foreign]}
+                )
+                assert response.status == 403
+                for body in (
+                    {"digests": []},
+                    {"scope": None, "digests": []},
+                    {"scope": " local", "digests": []},
+                    {"scope": "local", "digests": [digest, digest]},
+                    {"scope": "local", "digests": [digest + "\n"]},
+                    {"scope": "local", "digests": [digest.upper()]},
+                    {"scope": "local", "digests": [None]},
+                    {"scope": "local", "digests": [], "extra": True},
+                    {
+                        "scope": "local",
+                        "digests": [digest_bytes(str(i).encode()) for i in range(257)],
+                    },
+                ):
+                    response = await client.post("/api/assets/access", json=body)
+                    assert response.status == 400, (body, await response.text())
+                response = await client.post(
+                    "/api/assets/access", json={"scope": "local", "digests": []}
+                )
+                assert response.status == 200 and await response.json() == {"assets": []}
+            await service.close()
+            store.close()
+
+    run_scenario(scenario())
+
+
 def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
     tmp_path: Path,
 ) -> None:
@@ -1472,7 +1651,7 @@ def test_restart_scan_preserves_previews_until_live_files_change(
                                 return event
 
                 await service.scan_all(client.app)
-                assert await next_change() == {"type": "mounts_changed"}
+                assert await next_change() == {"type": "mounts_changed", "catalogOnly": True}
                 assert await next_change() == {"type": "library_changed", "kinds": ["observation"]}
                 assert len(table.entries("folder3")) == 2
                 assert table.entries("folder5")[0].digest == digest_bytes(b"edited offline")
@@ -1481,7 +1660,7 @@ def test_restart_scan_preserves_previews_until_live_files_change(
                 # A replacement revokes the old digest even when count and size match.
                 seed(tmp_path / "folder1", {"image.png": b"replaced"})
                 await service.scan(client.app, "folder1")
-                assert await next_change() == {"type": "mounts_changed"}
+                assert await next_change() == {"type": "mounts_changed", "catalogOnly": True}
                 assert table.entries("folder1")[0].digest == digest_bytes(b"replaced")
 
     run_scenario(scenario())

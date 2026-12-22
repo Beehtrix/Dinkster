@@ -71,6 +71,22 @@
     {
       "listener": "engine",
       "area": "assets",
+      "name": "access",
+      "method": "POST",
+      "path": "/api/assets/access",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
       "name": "availability",
       "method": "GET",
       "path": "/api/assets/availability",

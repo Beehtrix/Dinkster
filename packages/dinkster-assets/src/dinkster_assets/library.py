@@ -207,6 +207,17 @@ class LocalAssetLibrary:
             for relative, row in self._load_index().items()
             if isinstance(row, Mapping)
         }
+        self._known_digests: set[str] = set()
+
+    def knows_digest(self, digest: str) -> bool:
+        """Recognize indexed identities without requiring live or matching bytes."""
+        with self._lock:
+            return digest in self._known_digests
+
+    def known_digests(self) -> frozenset[str]:
+        """Retain authority evidence when a host must discard byte resolution."""
+        with self._lock:
+            return frozenset(self._known_digests)
 
     @property
     def catalog(self) -> AssetCatalog:
@@ -372,6 +383,7 @@ class LocalAssetLibrary:
                 continue
         with self._lock:
             self._current_index = index
+            self._known_digests.update(paths)
             self._catalog = catalog
             self._paths_by_digest = paths
             self._resolutions_by_digest = resolutions
@@ -533,6 +545,7 @@ class LocalAssetLibrary:
             self._paths_by_digest = fresh_paths_by_digest
             self._resolutions_by_digest = fresh_resolutions_by_digest
             self._current_index = fresh_index
+            self._known_digests.update(fresh_paths_by_digest)
         report(force=True)
         for path, relative, stat in pending:
             wait_for_workflows(waiting_progress)
@@ -572,6 +585,7 @@ class LocalAssetLibrary:
         modified_at: float,
     ) -> None:
         with self._lock:
+            self._known_digests.add(digest)
             self._catalog.add(
                 AssetEntry(
                     virtual_path=f"{self._namespace}/{relative}",

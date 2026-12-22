@@ -21,7 +21,7 @@ from ._references import References
 from .client import LibraryError
 
 FORMAT = 2
-CODE_VERSION = 3
+CODE_VERSION = 4
 UNSUPPORTED_FORMAT = "The library format is not supported by these tools."
 
 
@@ -349,6 +349,11 @@ class Records:
                         "CREATE TABLE IF NOT EXISTS media_grants ("
                         "scope TEXT NOT NULL,digest TEXT NOT NULL,kind TEXT NOT NULL,"
                         "document TEXT NOT NULL,PRIMARY KEY(scope,digest,kind))"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS asset_grant_sources ("
+                        "scope TEXT NOT NULL,digest TEXT NOT NULL,source TEXT NOT NULL,"
+                        "PRIMARY KEY(scope,digest,source))"
                     )
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS asset_observations ("
@@ -785,7 +790,7 @@ class Records:
                 with self._references.writing():
                     return history(self, operation, arguments)
             return history(self, operation, arguments)
-        if operation in ("grants.get", "grants.has", "grants.put"):
+        if operation in ("grants.get", "grants.has", "grants.put", "grants.sources"):
             from .media import grants
 
             if operation != "grants.put":

@@ -706,7 +706,12 @@ class MountService:
                     pass  # the hashing thread may outlive server shutdown
 
             def admit_progress(progress: AssetScanProgress) -> None:
-                if progress.files_done and store is not None and self.table.get(mount_id) is mount:
+                if (
+                    progress.files_done
+                    and store is not None
+                    and mount is not None
+                    and self.table.get(mount_id) is mount
+                ):
                     for entry in self.table.entries(mount_id):
                         if entry.digest not in granted:
                             # The relay may see the commit before grant_asset returns.
@@ -715,7 +720,10 @@ class MountService:
                             if startup_grants is not None and not tracked:
                                 startup_grants.add(change)
                             created = store.grant_asset(
-                                "local", entry.digest, entry.ref(resolver=self.table)
+                                "local",
+                                entry.digest,
+                                entry.ref(resolver=self.table),
+                                mount=(mount_id, str(mount.path.absolute())),
                             )
                             if startup_grants is not None and not tracked and not created:
                                 startup_grants.discard(change)
@@ -776,7 +784,7 @@ class MountService:
             except Exception as exc:  # noqa: BLE001 - recorded on the row
                 _log.warning("mount %s scan failed: %s", mount_id, exc)
                 self.refresh_resolution_store()
-                self.publish(app, mount_ids=(mount_id,))
+                self.publish(app, mount_ids=(mount_id,), catalog_only=True)
                 return
             _log.info(
                 "mount %s: %d entr%s cataloged",
@@ -786,7 +794,7 @@ class MountService:
             )
             self.refresh_resolution_store()
             if invalidate:
-                self.publish(app, mount_ids=(mount_id,))
+                self.publish(app, mount_ids=(mount_id,), catalog_only=True)
             else:
                 self.publish(app, progress_only=True)
 
@@ -864,6 +872,7 @@ class MountService:
         mount_ids: Iterable[str] = (),
         kinds: Iterable[str] = (),
         progress_only: bool = False,
+        catalog_only: bool = False,
     ) -> None:
         """Announce that GET /api/mounts changed - a ping, never a diff.
 
@@ -872,6 +881,8 @@ class MountService:
         Progress does not revoke authority or retire pending file reads."""
         self.invalidate_mounts_cache()
         event = {"type": "mounts_changed", **({"progressOnly": True} if progress_only else {})}
+        if catalog_only:
+            event["catalogOnly"] = True
         app[STATE_KEY].hub.publish(event, client_id=None, droppable=False)
         changed = set(kinds)
         for mount_id in mount_ids:
@@ -1260,7 +1271,13 @@ async def handle_mount_resolve_path(request: web.Request, body: ResolvePathBody)
                 return respond(refused)
             store = request.app.get(ASSET_GRANTS_KEY)
             if store is not None and body.scope == "local":
-                await run_owned_thread(lambda: store.grant_asset("local", ref.digest, ref))
+                mount = grants[mount_id]
+                assert mount is not None
+                await run_owned_thread(
+                    lambda: store.grant_asset(
+                        "local", ref.digest, ref, mount=(mount_id, str(mount.path.absolute()))
+                    )
+                )
             service.refresh_resolution_store()
             service.publish(request.app, mount_ids=(mount_id,))
             return respond({"status": "resolved", "asset": ref.to_wire()})

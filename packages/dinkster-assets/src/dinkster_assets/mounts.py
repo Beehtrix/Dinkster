@@ -675,6 +675,7 @@ class _MountRow:
         self.save_error: str | None = None
         self.save_error_code: str | None = None
         self.library: LocalAssetLibrary | None = None
+        self.known_digests: frozenset[str] = frozenset()
         self.entry_count: int | None = None
         self.missing_entry_count: int | None = None
         self.progress: AssetScanProgress | None = None
@@ -1385,6 +1386,8 @@ class MountTable:
                     row.state = "failed"
                     row.error = str(exc)
                     row.error_code = folder_failure_code(exc)
+                    if row.library is not None:
+                        row.known_digests |= row.library.known_digests()
                     row.library = None
                     row.entry_count = None
                     row.progress = None
@@ -1470,6 +1473,39 @@ class MountTable:
         with self._lock:
             row = self._rows.get(mount_id)
         return row is not None and row.state == "ready"
+
+    def asset_access(self, digest: str, sources: Sequence[str]) -> str:
+        """Authorize retained identities only through still-granted mount roots.
+
+        Catalog failure or replacement changes availability, not the operator's
+        folder grant. Sources bind roots, so another alias can preserve access
+        but reusing an id for a different folder cannot resurrect authority.
+        """
+        states: set[str] = set()
+        roots = {json.loads(source)[1] for source in sources if source}
+        with self._lock:
+            for row in self._rows.values():
+                known = str(row.mount.path.absolute()) in roots
+                if not sources:
+                    known = digest in row.known_digests or (
+                        row.library is not None and row.library.knows_digest(digest)
+                    )
+                if known:
+                    states.add(row.state)
+            selections = self._model_files
+            for selected in selections:
+                row = self._rows.get(selected.mount_id)
+                if (
+                    selected.ref.digest == digest
+                    and row is not None
+                    and row.mount.path.resolve() == selected.mount_root
+                ):
+                    states.add(row.state)
+        if "scanning" in states:
+            return "scanning"
+        if "pending" in states:
+            return "pending"
+        return "unavailable" if states else "denied"
 
     def missing_entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
         """Previously indexed identities retained after disappearance or replacement."""

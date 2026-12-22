@@ -40,18 +40,28 @@ def grants(records: Records, operation: str, arguments: dict[str, object]) -> di
     from ._workflows import text
     from .client import LibraryError
 
-    if operation == "grants.has":
+    if operation in {"grants.has", "grants.sources"}:
         if set(arguments) != {"scope", "digest"}:
             raise LibraryError("invalid", "invalid byte grant fields")
         scope = text(arguments["scope"], "grant scope")
         digest = asset_digest(arguments["digest"])
+        if operation == "grants.sources":
+            rows = records.db.execute(
+                "SELECT source FROM asset_grant_sources WHERE scope=? AND digest=? "
+                "UNION SELECT '' FROM media_grants "
+                "WHERE scope=? AND digest=? AND kind!='asset/file' "
+                "UNION SELECT '' FROM asset_observations WHERE scope=? AND digest=? "
+                "AND json_extract(origin, '$.kind') IN ('upload','transfer','produced','download')",
+                (scope, digest, scope, digest, scope, digest),
+            ).fetchall()
+            return {"sources": [row[0] for row in rows]}
         row = records.db.execute(
             "SELECT 1 FROM media_grants WHERE scope=? AND digest=? LIMIT 1", (scope, digest)
         ).fetchone()
         return {"granted": row is not None}
     writing = operation == "grants.put"
     allowed = {"scope", "grant"} if writing else {"scope", "digest", "kind"}
-    if set(arguments) != allowed:
+    if set(arguments) - ({"source"} if writing else set()) != allowed:
         raise LibraryError("invalid", "invalid media grant fields")
     scope = text(arguments["scope"], "grant scope")
     document = dict(object_value(arguments["grant"], "media grant")) if writing else arguments
@@ -81,6 +91,9 @@ def grants(records: Records, operation: str, arguments: dict[str, object]) -> di
             "invalid", f"media grant byte size must be a SQLite integer >= {minimum}"
         )
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    source = arguments.get("source", "")
+    if not isinstance(source, str):
+        raise LibraryError("invalid", "grant source must be a string")
     row = records.db.execute(
         "SELECT document FROM media_grants WHERE scope=? AND digest=? AND kind=?", key
     ).fetchone()
@@ -89,9 +102,15 @@ def grants(records: Records, operation: str, arguments: dict[str, object]) -> di
             raise LibraryError(
                 "conflict", "media authority is immutable for this scope, digest and kind"
             )
-        return {"grant": json.loads(row[0]), "created": False}
-    records.db.execute("INSERT INTO media_grants VALUES (?,?,?,?)", (*key, encoded))
-    records.db.execute(
-        "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (grant_change_id(*key),)
+    else:
+        records.db.execute("INSERT INTO media_grants VALUES (?,?,?,?)", (*key, encoded))
+    added_source = records.db.execute(
+        "INSERT OR IGNORE INTO asset_grant_sources VALUES (?,?,?)", (scope, digest, source)
     )
-    return {"grant": document, "created": True}
+    # A scan can attach another folder to existing authority. Only independently
+    # adopting the digest changes its scoped grant; catalog aliases stay quiet.
+    if row is None or (added_source.rowcount and not source):
+        records.db.execute(
+            "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (grant_change_id(*key),)
+        )
+    return {"grant": document, "created": row is None}

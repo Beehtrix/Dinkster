@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from aiohttp import web
+from dinkster_assets import is_digest
 from dinkster_image_document import RENDER_PROFILE
 from dinkster_store.http_endpoints import Routes, StreamBody
 
@@ -119,6 +120,18 @@ class ImageScopeQuery:
 class RenderBody:
     selector: str = field(default="composite", metadata={"reject_null": True})
     profile: str = field(default=RENDER_PROFILE, metadata={"reject_null": True})
+
+
+@dataclass(frozen=True)
+class AccessBody:
+    scope: str
+    digests: list[str]
+
+    def __post_init__(self) -> None:
+        if len(self.digests) > 256 or len(set(self.digests)) != len(self.digests):
+            raise ValueError("digests must contain at most 256 unique digests")
+        if any(len(digest) != 71 or not is_digest(digest) for digest in self.digests):
+            raise ValueError("digests must be canonical blake3 digests")
 
 
 @dataclass(frozen=True)
@@ -304,6 +317,19 @@ async def catalog(request: web.Request, *, query: CatalogQuery) -> web.Response:
     from ..library import handle_asset_catalog
 
     return await handle_asset_catalog(request, query)
+
+
+@routes.post(
+    "/api/assets/access",
+    audience={"frontend"},
+    capability="assets:read",
+    body=AccessBody,
+    strict=True,
+)
+async def access(request: web.Request, *, body: AccessBody) -> web.Response:
+    from ..library import handle_asset_access
+
+    return await handle_asset_access(request, body)
 
 
 @routes.get(

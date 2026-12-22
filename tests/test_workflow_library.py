@@ -176,6 +176,75 @@ async def make_client(tmp_path: Path, **library_overrides: object) -> TestClient
     return client
 
 
+def test_legacy_asset_access_requires_live_folder_or_independent_ingest(tmp_path: Path) -> None:
+    data, uploaded, ambiguous = b"mounted", b"recorded upload", b"unattributed bytes"
+    digest, upload_digest, ambiguous_digest = map(digest_bytes, (data, uploaded, ambiguous))
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    path = folder / "file.bin"
+    path.write_bytes(data)
+    table = MountTable(index_root=tmp_path / "indexes")
+    table.add(MountDef("folder", folder))
+    table.scan("folder")
+    store_path = tmp_path / "catalog.sqlite"
+    store = LibraryStore(store_path)
+    vault = AssetVault(tmp_path / "vault")
+    for content in (data, uploaded, ambiguous):
+        store.grant_asset("local", digest_bytes(content), content)
+        vault.publish_generated([content])
+    store.record_asset(
+        "local",
+        AssetRef(upload_digest, "uploaded.bin", len(uploaded)),
+        original_name="uploaded.bin",
+        kind="asset/file",
+        origin={"kind": "upload"},
+    )
+    # Reproduce pre-provenance grants, including an upload with retained ingest facts.
+    with sqlite3.connect(store_path) as database:
+        database.execute("DELETE FROM asset_grant_sources")
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault, store, resolver=table, local_resolver=table, mount_access=table.asset_access
+        )
+        async with TestClient(
+            TestServer(create_app(make_engine, SCHEMAS, library=library))
+        ) as client:
+
+            async def check(expected: str) -> None:
+                response = await client.post(
+                    "/api/assets/access",
+                    json={"scope": "local", "digests": [digest, upload_digest, ambiguous_digest]},
+                )
+                assert response.status == 200
+                assert [item["status"] for item in (await response.json())["assets"]] == [
+                    expected,
+                    "available",
+                    "denied",
+                ]
+
+            await check("available")
+            # Retained authority survives a failed scan, even when the index is discarded.
+            path.unlink()
+            folder.rmdir()
+            with pytest.raises(AssetError):
+                await asyncio.to_thread(table.scan, "folder")
+            # The independently held vault bytes remain usable while authority survives.
+            await check("available")
+            table.remove("folder")
+            await check("denied")
+            # An old index under a recycled id is not authority for another root.
+            other = tmp_path / "other"
+            other.mkdir()
+            table.add(MountDef("folder", other))
+            table.restore_indexes()
+            await check("denied")
+        table.close()
+        store.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("saved_cap", (None, 64, 16 * 1024**2, 32 * 1024**2))
 def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
     tmp_path: Path, saved_cap: int | None

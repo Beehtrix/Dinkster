@@ -370,15 +370,9 @@ def library_plan(
         prospective, _ = engine_readers(source, python=python)
         revisions = tuple(sorted(set(revisions) | set(prospective)))
     release = minimum_release(revisions, hidden)
-    if release is None:
-        return [
-            "library compatibility: earliest release is unknown for schema "
-            + ", ".join(sorted(revisions))
-            + "; retained snapshot compatibility cannot be established"
-        ]
-    minimum = Version(release)
+    minimum = Version(release) if release is not None else None
     unknown_target = False
-    if target_version is not None and source is None and python is None:
+    if minimum is not None and target_version is not None and source is None and python is None:
         try:
             target = Version(target_version)
         except InvalidVersion:
@@ -395,7 +389,13 @@ def library_plan(
             elif target >= Version("0.0.2"):
                 minimum = max(minimum, Version("0.0.2"))
                 revisions = (*revisions, "0002_asset_observations")
-    plan = [f"library after apply requires Dinkster {minimum} or newer"]
+    plan = (
+        [f"library after apply requires Dinkster {minimum} or newer"]
+        if minimum is not None
+        else [
+            "library compatibility: earliest release is unknown for schema " + ", ".join(revisions)
+        ]
+    )
     if unknown_target:
         plan = [
             f"current library requires Dinkster {minimum} or newer; "
@@ -438,7 +438,15 @@ def library_plan(
             ):
                 uncertain.append(f"history entry {entry['id']} (Dinkster {version})")
                 continue
-            older = parsed < minimum
+            if minimum is None:
+                # Released readers through 0.0.23 predate grant provenance. Inspect
+                # actual readers above whenever the snapshot is still installed.
+                if "0014_asset_grant_sources" not in revisions or parsed > Version("0.0.23"):
+                    uncertain.append(f"history entry {entry['id']} (Dinkster {version})")
+                    continue
+                older = True
+            else:
+                older = parsed < minimum
         if older:
             excluded.append(f"history entry {entry['id']} (Dinkster {version})")
     plan.append(

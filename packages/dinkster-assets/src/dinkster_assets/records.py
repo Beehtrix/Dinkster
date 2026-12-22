@@ -1366,7 +1366,14 @@ class LibraryStore:
             raise AssetError("media grant facts do not match supplied bytes")
         return self._persist_grant_result(grant)
 
-    def grant_asset(self, scope: str, digest: str, data: bytes | Path | AssetRef) -> bool:
+    def grant_asset(
+        self,
+        scope: str,
+        digest: str,
+        data: bytes | Path | AssetRef,
+        *,
+        mount: tuple[str, str] | None = None,
+    ) -> bool:
         """Grant verified opaque bytes without claiming a media kind or adoption."""
         digest = require_digest(digest)
         if isinstance(data, AssetRef):
@@ -1382,11 +1389,13 @@ class LibraryStore:
                 raise AssetError("asset grant digest does not match supplied bytes")
             size = len(data)
         grant = MediaGrant(scope, digest, "asset/file", "application/octet-stream", "bin", size)
-        return self._persist_grant_result(grant)[1]
+        return self._persist_grant_result(grant, source=json.dumps(mount) if mount else "")[1]
 
-    def _persist_grant_result(self, grant: MediaGrant) -> tuple[MediaGrant, bool]:
+    def _persist_grant_result(
+        self, grant: MediaGrant, *, source: str = ""
+    ) -> tuple[MediaGrant, bool]:
         if self._helper is not None:
-            return self._put_grant(grant)
+            return self._put_grant(grant, source=source)
         with self._lock, self._conn:
             inserted = self._conn.execute(
                 "INSERT OR IGNORE INTO media_grants VALUES (?, ?, ?, ?, ?, ?)",
@@ -1403,12 +1412,16 @@ class LibraryStore:
                 "SELECT * FROM media_grants WHERE scope = ? AND digest = ? AND kind = ?",
                 (grant.scope, grant.digest, grant.kind),
             ).fetchone()
-        assert row is not None
-        stored = _media_grant_from_row(row)
-        if stored != grant:
-            raise AssetError(
-                "media grant conflict: immutable authority already exists "
-                "for this scope, digest, and kind"
+            assert row is not None
+            stored = _media_grant_from_row(row)
+            if stored != grant:
+                raise AssetError(
+                    "media grant conflict: immutable authority already exists "
+                    "for this scope, digest, and kind"
+                )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO asset_grant_sources VALUES (?, ?, ?)",
+                (grant.scope, grant.digest, source),
             )
         return stored, inserted.rowcount == 1
 
@@ -1424,10 +1437,11 @@ class LibraryStore:
         require_digest(grant.digest)
         return self._persist_grant_result(grant)
 
-    def _put_grant(self, grant: MediaGrant) -> tuple[MediaGrant, bool]:
+    def _put_grant(self, grant: MediaGrant, *, source: str = "") -> tuple[MediaGrant, bool]:
         reply = self._call(
             "grants.put",
             scope=grant.scope,
+            source=source,
             grant={
                 "digest": grant.digest,
                 "kind": grant.kind,
@@ -1466,6 +1480,29 @@ class LibraryStore:
                 ).fetchone()
                 is not None
             )
+
+    def asset_grant_sources(self, scope: str, digest: str) -> tuple[str, ...]:
+        """Independent authority is empty; other sources bind a mount id and root.
+
+        Legacy opaque grants alone have no recoverable provenance. Typed grants
+        and recorded ingest origins retain independent authority after migration.
+        """
+        scope = _clean_scope(scope)
+        digest = require_digest(digest)
+        if self._helper is not None:
+            return tuple(
+                cast(list[str], self._call("grants.sources", scope=scope, digest=digest)["sources"])
+            )
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source FROM asset_grant_sources WHERE scope=? AND digest=? "
+                "UNION SELECT '' FROM media_grants "
+                "WHERE scope=? AND digest=? AND kind!='asset/file' "
+                "UNION SELECT '' FROM asset_observations WHERE scope=? AND digest=? "
+                "AND json_extract(origin, '$.kind') IN ('upload','transfer','produced','download')",
+                (scope, digest, scope, digest, scope, digest),
+            ).fetchall()
+        return tuple(row[0] for row in rows)
 
     def update(
         self,
