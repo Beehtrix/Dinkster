@@ -19,6 +19,7 @@ from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import EndpointError, install_routes
 
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
+STARTUP_GRANTS_KEY: web.AppKey[set[str]] = web.AppKey("startup_grants")
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
 INSTALLATION_ENVIRONMENTS_KEY: web.AppKey[frozenset[str]] = web.AppKey("installation_environments")
 _DELETING_PROJECTS_KEY: web.AppKey[set[str]] = web.AppKey("deleting_projects")
@@ -333,6 +334,7 @@ async def call_project(
 def add_project_routes(app: web.Application, helper: LibraryClient, *, engine_version: str) -> None:
     environment: dict[str, str] | None = None
     app[_DELETING_PROJECTS_KEY] = set()
+    startup_grants = app[STARTUP_GRANTS_KEY] = set[str]()
 
     async def relay_changes(client: AsyncLibraryClient, cursor: int) -> None:
         from dinkster_schema import core_logger
@@ -371,10 +373,20 @@ def add_project_routes(app: web.Application, helper: LibraryClient, *, engine_ve
             # Working-reference publications do not change a library view. No
             # record identities or scope details cross the broadcast; subscribers
             # refetch through their authorized HTTP routes.
-            kinds = sorted({cast(str, item["kind"]) for item in items} - {"engine-references"})
+            # Startup publishes its own discoveries together. Other grants and
+            # authority changes in the same page still need their normal relay.
+            kinds: set[str] = set()
+            for item in items:
+                kind = cast(str, item["kind"])
+                if kind == "grant" and item["id"] in startup_grants:
+                    startup_grants.discard(cast(str, item["id"]))
+                elif kind != "engine-references":
+                    kinds.add(kind)
             if kinds:
                 app[STATE_KEY].hub.publish(
-                    {"type": "library_changed", "kinds": kinds}, client_id=None, droppable=False
+                    {"type": "library_changed", "kinds": sorted(kinds)},
+                    client_id=None,
+                    droppable=False,
                 )
             if len(items) < 1000:
                 await asyncio.sleep(0.5)

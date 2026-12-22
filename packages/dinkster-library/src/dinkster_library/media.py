@@ -29,6 +29,10 @@ MEDIA_FORMATS = (
 )
 
 
+def grant_change_id(scope: str, digest: str, kind: str) -> str:
+    return json.dumps((scope, digest, kind))
+
+
 def grants(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
     """Persist verified byte authority; the caller owns the write transaction."""
     from ._manifests import asset_digest
@@ -88,6 +92,6 @@ def grants(records: Records, operation: str, arguments: dict[str, object]) -> di
         return {"grant": json.loads(row[0]), "created": False}
     records.db.execute("INSERT INTO media_grants VALUES (?,?,?,?)", (*key, encoded))
     records.db.execute(
-        "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (json.dumps(key),)
+        "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (grant_change_id(*key),)
     )
     return {"grant": document, "created": True}

@@ -1429,7 +1429,9 @@ def test_restart_keeps_verified_media_before_its_queued_scan(
     run_scenario(scenario())
 
 
-def test_restart_scan_preserves_previews_until_catalog_changes(tmp_path: Path) -> None:
+def test_restart_scan_preserves_previews_until_live_files_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     indexes = tmp_path / "indexes"
     previous = MountTable(index_root=indexes)
     table = MountTable(index_root=indexes)
@@ -1438,10 +1440,21 @@ def test_restart_scan_preserves_previews_until_catalog_changes(tmp_path: Path) -
         mount.path.mkdir()
         if i % 2:
             seed(mount.path, {"image.png": b"original"})
-        previous.add(mount)
-        previous.scan(mount.id)
+        if i < 10:
+            previous.add(mount)
+            previous.scan(mount.id)
         table.add(mount)
     previous.close()
+    seed(tmp_path / "folder3", {"more.png": b"new"})
+    seed(tmp_path / "folder5", {"image.png": b"edited offline"})
+    restore = table.restore_indexes
+
+    def restore_then_remove() -> None:
+        restore()
+        # A reader could have seen this file before the scan reaches it.
+        (tmp_path / "folder9" / "image.png").unlink()
+
+    monkeypatch.setattr(table, "restore_indexes", restore_then_remove)
     service = MountService(table)
 
     async def scenario() -> None:
@@ -1459,7 +1472,12 @@ def test_restart_scan_preserves_previews_until_catalog_changes(tmp_path: Path) -
                                 return event
 
                 await service.scan_all(client.app)
+                assert await next_change() == {"type": "mounts_changed"}
                 assert await next_change() == {"type": "library_changed", "kinds": ["observation"]}
+                assert len(table.entries("folder3")) == 2
+                assert table.entries("folder5")[0].digest == digest_bytes(b"edited offline")
+                assert not table.entries("folder9")
+                assert table.entries("folder11")[0].digest == digest_bytes(b"original")
                 # A replacement revokes the old digest even when count and size match.
                 seed(tmp_path / "folder1", {"image.png": b"replaced"})
                 await service.scan(client.app, "folder1")
