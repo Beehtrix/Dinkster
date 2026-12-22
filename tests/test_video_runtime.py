@@ -93,6 +93,43 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+@pytest.mark.parametrize("fit", ["stretch", "crop", "pad"])
+def test_selected_temporal_crop_keeps_spatial_order_and_pixels(fit: str) -> None:
+    from dinkster_video_runtime.runtime import select_video_pixels
+
+    source = video_from_source(_source(patterned=True))
+    reference = assemble_video(
+        np.stack([pixels for _, pixels in iter_video_pixels(source)]), fps=10
+    )
+    crop = {"crop": {"x": 3, "y": 5, "width": 41, "height": 21}}
+    scale = {"scale": {"width": 28, "height": 26, "fit": fit}}
+    for spatial in ([crop], [crop, scale], [scale, crop]):
+        values = [source, reference]
+        for edit in (
+            {"frames": {"start_frame": 2, "frame_count": 15}},
+            *spatial,
+            {"frames": {"start_frame": 1, "pick": {"kind": "every-nth", "nth": 3}}},
+            {"trim": {"start_time": Fraction(1, 10)}},
+        ):
+            values = [edit_video(value, edit) for value in values]
+        value, reference_value = values
+        expected = list(iter_video_pixels(reference_value))
+        actual = list(iter_video_pixels(value))
+        assert [t for t, _ in actual] == [t for t, _ in expected]
+        np.testing.assert_array_equal(
+            np.stack([pixels for _, pixels in actual]), np.stack([pixels for _, pixels in expected])
+        )
+        for index in (0, len(expected) // 2, len(expected) - 1):
+            selected = select_video_pixels(value, index, None)
+            assert selected is not None
+            assert selected[:2] == (index, expected[index][0])
+            np.testing.assert_array_equal(selected[2], expected[index][1])
+            by_time = select_video_pixels(value, None, expected[index][0])
+            assert by_time is not None
+            assert by_time[:2] == selected[:2]
+            np.testing.assert_array_equal(by_time[2], expected[index][1])
+
+
 def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     from dinkster_values import decode_image_array, encode_image_array, open_media_window
     from dinkster_values.image_edits import EditedImage, VideoRecipeSource

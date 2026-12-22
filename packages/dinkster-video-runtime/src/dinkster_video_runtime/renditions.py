@@ -24,7 +24,7 @@ from dinkster_values.media_work import check_media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 from dinkster_values.video_edits import mapping
 
-from ._temporal import has_temporal_edits, temporal_timed_frames
+from ._temporal import has_temporal_edits, temporal_frame_timing
 from .runtime import remux_streams, save_video_stream, select_video_pixels
 
 FRAME_EDGE = 1024
@@ -67,8 +67,8 @@ def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) 
     duration = cast(Fraction | None, facts["duration"])
     if duration is None and has_temporal_edits(value):
         duration = Fraction(0)
-        with closing(temporal_timed_frames(value)) as frames:
-            for index, (time, interval, _) in enumerate(frames):
+        with closing(temporal_frame_timing(value)) as frames:
+            for index, (time, interval) in enumerate(frames):
                 if index >= MEDIA_MAX_BATCH or interval is None:
                     raise RenditionUnavailable("video preview requires bounded frame timing")
                 duration = time + interval

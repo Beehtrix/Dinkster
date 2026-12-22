@@ -59,10 +59,9 @@ from dinkster_values.video_probe import color_space_label
 
 from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
+    deferred_frame_converter,
     deferred_frame_pixels,
-    deferred_frame_scales,
     has_temporal_edits,
-    preview_scaler,
     temporal_audio_count,
     temporal_audio_frames,
     temporal_encode_frames,
@@ -511,7 +510,9 @@ def _encoder_frame(array: np.ndarray, depth: int) -> Any:
     return _frame(array, depth)
 
 
-def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
+def _transform(
+    array: np.ndarray, segment: _Segment, depth: int, *, scale_converter: Any = None
+) -> np.ndarray:
     import numpy as np
 
     probe = mapping(segment.value["probe"], "probe")
@@ -549,7 +550,12 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
                 "bicubic": "BICUBIC",
                 "lanczos": "LANCZOS",
             }[str(params.get("interpolation", "bilinear"))]
-            resized = _frame(array, depth).reformat(width=w, height=h, interpolation=interpolation)
+            frame = _frame(array, depth)
+            resized = (
+                scale_converter.reformat(frame, width=w, height=h, interpolation=interpolation)
+                if scale_converter is not None
+                else frame.reformat(width=w, height=h, interpolation=interpolation)
+            )
             array = _pixels(resized, depth, array.shape[-1] == 4)
             if params.get("fit") == "crop":
                 array = array[y : y + out_h, x : x + out_w]
@@ -1134,10 +1140,10 @@ def select_video_pixels(
     import numpy as np
 
     temporal = has_temporal_edits(value)
-    scales = deferred_frame_scales(value) if temporal else None
+    convert = deferred_frame_converter(value) if temporal else None
     plan = [] if temporal else _plan(value)
     encoded = len(plan) == 1 and "source" in plan[0].value
-    if scales is not None:
+    if convert is not None:
         stream = deferred_frame_pixels(value)
     elif encoded:
         stream = _video_frames(plan, transform_pixels=False)
@@ -1149,16 +1155,16 @@ def select_video_pixels(
             check_media_work()
             if time is not None and float(timestamp) > float(time) and selected is not None:
                 break
-            selected = (index, timestamp, item if encoded or scales is not None else item.copy())
+            selected = (index, timestamp, item if encoded or convert is not None else item.copy())
             if target is not None and index >= target:
                 break
     check_media_work()
-    if (not encoded and scales is None) or selected is None:
+    if (not encoded and convert is None) or selected is None:
         return selected
     index, timestamp, frame = selected
-    segment = (
-        _Segment(value, Fraction(0), None, spatial=tuple(scales)) if scales is not None else plan[0]
-    )
+    if convert is not None:
+        return index, timestamp, image_input(cast(object, convert(frame)))
+    segment = plan[0]
     probe = mapping(segment.value["probe"], "probe")
     depth = int(cast(int, probe["bit_depth"]) or 8)
     if segment.spatial or probe["rotation"]:
@@ -2259,9 +2265,8 @@ def save_video_stream(
         rate = Fraction(round(rate * 1000), 1000)
     audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
-    # Frame windows have an exact presentation grid, including the clipped last interval.
-    scale_preview = preview_scaler(value) if browser_preview else None
-    if temporal_mode and audio_count and scale_preview is None:
+    spatial_converter = deferred_frame_converter(value, browser_preview=browser_preview)
+    if temporal_mode and audio_count:
         _, audio_duration = _measure_clip_span(value)
     if source_components:
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
@@ -2356,13 +2361,13 @@ def save_video_stream(
                 closing(
                     timeline_stream[1]
                     if timeline_stream
-                    else temporal_encode_frames(value, scale_preview)
+                    else temporal_encode_frames(value, spatial_converter)
                     if temporal_mode
                     else (
-                        (t, scale_preview(frame))
+                        (t, spatial_converter(frame))
                         for t, frame in _video_frames(plan, transform_pixels=False)
                     )
-                    if scale_preview is not None
+                    if spatial_converter is not None
                     else _video_frames(plan)
                 )
             )
