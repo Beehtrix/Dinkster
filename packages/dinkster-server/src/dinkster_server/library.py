@@ -2050,6 +2050,9 @@ async def handle_asset_video(
             if frame is not None or (edits and query.playback == "smaller"):
                 return _json_error(400, "invalid video playback selector")
             probe = query.playback in (None, "smaller")
+            # A smaller file is optional. Never queue behind renders to start the original.
+            if query.playback == "smaller" and library.video_rendition_slots.locked():
+                return web.Response(status=204, headers={"Cache-Control": "no-store"})
             # Bound slow range readers independently of work producing fresh pictures.
             async with library.video_rendition_slots if probe else library.video_delivery_slots:
                 ready = await run_owned_thread(

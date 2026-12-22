@@ -2538,6 +2538,10 @@ def test_small_player_reuses_only_a_complete_smaller_saved_file(tmp_path: Path) 
             assert miss.status == 204 and "X-Dinkster-Playback" not in miss.headers
             assert not list((library.vault.root / "video-renditions").rglob("preview"))
             cached = await (await client.get(path)).read()
+            async with library.video_rendition_slots, library.video_rendition_slots:
+                busy = await asyncio.wait_for(client.get(probe), timeout=5)
+                assert busy.status == 204 and "X-Dinkster-Playback" not in busy.headers
+                assert busy.headers["Cache-Control"] == "no-store"
             offer = await client.get(probe)
             playback = offer.headers["X-Dinkster-Playback"]
             assert await (await client.get(path, params={"playback": playback})).read() == cached
