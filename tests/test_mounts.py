@@ -1429,6 +1429,46 @@ def test_restart_keeps_verified_media_before_its_queued_scan(
     run_scenario(scenario())
 
 
+def test_restart_scan_preserves_previews_until_catalog_changes(tmp_path: Path) -> None:
+    indexes = tmp_path / "indexes"
+    previous = MountTable(index_root=indexes)
+    table = MountTable(index_root=indexes)
+    for i in range(12):
+        mount = MountDef(f"folder{i}", tmp_path / f"folder{i}")
+        mount.path.mkdir()
+        if i % 2:
+            seed(mount.path, {"image.png": b"original"})
+        previous.add(mount)
+        previous.scan(mount.id)
+        table.add(mount)
+    previous.close()
+    service = MountService(table)
+
+    async def scenario() -> None:
+        async with await make_client(service) as client:
+            async with client.ws_connect("/api/events?clientId=restart") as ws:
+
+                async def next_change() -> dict[str, object]:
+                    async with asyncio.timeout(5):
+                        while True:
+                            event = await ws.receive_json()
+                            if event.get("type") == "library_changed" or (
+                                event.get("type") == "mounts_changed"
+                                and not event.get("progressOnly")
+                            ):
+                                return event
+
+                await service.scan_all(client.app)
+                assert await next_change() == {"type": "library_changed", "kinds": ["observation"]}
+                # A replacement revokes the old digest even when count and size match.
+                seed(tmp_path / "folder1", {"image.png": b"replaced"})
+                await service.scan(client.app, "folder1")
+                assert await next_change() == {"type": "mounts_changed"}
+                assert table.entries("folder1")[0].digest == digest_bytes(b"replaced")
+
+    run_scenario(scenario())
+
+
 def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

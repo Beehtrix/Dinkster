@@ -32,9 +32,9 @@ shell survives a restart. Derived mounts (a ComfyUI
 install's own directories) are re-derived each boot: they never persist
 and cannot be deleted here - re-point the config instead.
 
-Every mutation and every finished scan publishes {"type":
-"mounts_changed"} non-droppable, the schema_changed pattern: a ping to
-refetch GET /api/mounts, never a diff.
+Every mutation and every finished scan publishes a non-droppable
+mounts_changed ping. An unchanged catalog advances progress only; it
+does not revoke access to already displayed files.
 
 folderSize is {status: "available", bytes: N, folder: "opaque identity"} or
 {status: "unavailable"}. It observes logical regular-file bytes in finished
@@ -717,24 +717,31 @@ class MountService:
                 assert helper is not None
                 self._scan_index(helper.sync, root, output, report)
 
-            scan_task: asyncio.Task[int] | None = None
-            try:
-                scan_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        self.table.scan,
-                        mount_id,
-                        on_progress=admit_progress,
-                        progress_interval=_SCAN_PROGRESS_INTERVAL,
-                        scan_index=scan_index if helper is not None else None,
-                    )
+            def scan_catalog() -> tuple[int, bool]:
+                # Compare before the first progress update replaces the live index.
+                # A count alone misses replacements, renames and new missing records.
+                entries = self.table.entries(mount_id)
+                missing = self.table.missing_entries(mount_id)
+                count = self.table.scan(
+                    mount_id,
+                    on_progress=admit_progress,
+                    progress_interval=_SCAN_PROGRESS_INTERVAL,
+                    scan_index=scan_index if helper is not None else None,
                 )
+                if entries != self.table.entries(mount_id):
+                    return count, True
+                return count, missing != self.table.missing_entries(mount_id)
+
+            scan_task: asyncio.Task[tuple[int, bool]] | None = None
+            try:
+                scan_task = asyncio.create_task(asyncio.to_thread(scan_catalog))
                 while not scan_task.done():
                     done, _ = await asyncio.wait({scan_task}, timeout=_SCAN_PROGRESS_INTERVAL)
                     if not done:
                         progress = self.table.scan_progress(mount_id)
                         if progress is not None:
                             publish_progress(progress)
-                count = await scan_task
+                count, changed = await scan_task
             except asyncio.CancelledError:
                 if scan_task is not None:
                     scan_task.add_done_callback(
@@ -755,7 +762,10 @@ class MountService:
                 "y" if count == 1 else "ies",
             )
             self.refresh_resolution_store()
-            self.publish(app, mount_ids=(mount_id,))
+            if changed:
+                self.publish(app, mount_ids=(mount_id,))
+            else:
+                self.publish(app, progress_only=True)
 
     def scan_soon(self, app: web.Application, mount_id: str, *, pending_only: bool = False) -> None:
         """Queue a scan behind whatever is already scanning (POST path)."""
@@ -786,9 +796,20 @@ class MountService:
         async with self._scan_lock:
             await asyncio.to_thread(self.table.restore_indexes)
             self.refresh_resolution_store()
-            self.publish(app, progress_only=True)
-        for mount_id in self.table.pending():
+            pending = self.table.pending()
+            # Lookups may have read the empty catalog before index restoration.
+            restored = (str(row["id"]) for row in self.table.descriptors() if row.get("entryCount"))
+            self.publish(app, mount_ids=restored, progress_only=True)
+        for mount_id in pending:
             await self.scan(app, mount_id, pending_only=True)
+        if pending:
+            # Locations require ready mounts even for restored entries. Discover
+            # them once without retiring positive availability or in-flight bytes.
+            app[STATE_KEY].hub.publish(
+                {"type": "library_changed", "kinds": ["observation"]},
+                client_id=None,
+                droppable=False,
+            )
 
     async def close(self) -> None:
         """Cancel and await queued POST-path scans so shutdown never
