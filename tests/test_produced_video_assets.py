@@ -526,6 +526,39 @@ def _value(ref: AssetRef, type_id: str = VIDEO_TYPE) -> Value:
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="process verification cache is POSIX only")
+def test_recovery_reuses_only_unchanged_engine_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+
+    from dinkster_assets import integrity
+    from dinkster_server.cleanup import recover_produced_publications
+
+    root = tmp_path / "scratch"
+    engine = AssetVault(tmp_path / "engine")
+    data = b"original"
+    digest = digest_bytes(data)
+    with closing(hold_produced_job(root, "job")), use_produced_output_job("job", 1):
+        scratch = produced_output_scratch({"DINKSTER_PACK_SCRATCH": str(root / "packs" / "av")})
+        assert scratch is not None
+        with scratch.writer(digest) as writer:
+            writer.write(data)
+            writer.commit()
+        ref = AssetRef(digest, "clip", len(data), resolver=scratch)
+        ProducedAssetAuthority(engine).capture({"clip": _value(ref)}, scratch)
+
+    path = engine.resolve(digest)
+    assert path is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(integrity, "_hash_handle", lambda _: pytest.fail("redundant read"))
+        assert recover_produced_publications(engine, root)["verifiedPublications"] == 1
+    before = path.stat()
+    path.write_bytes(b"tampered")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert recover_produced_publications(engine, root)["blockedInspections"] == 1
+
+
 @pytest.mark.parametrize("type_id", [VIDEO_TYPE, "dinkster.layers", AUDIO_TYPE, "custom.asset"])
 def test_adoption_survives_producer_removal_and_handles_list_values(
     vaults: tuple[AssetVault, AssetVault],

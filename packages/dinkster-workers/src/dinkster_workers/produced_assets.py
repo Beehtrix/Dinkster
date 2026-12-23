@@ -319,3 +319,4 @@ class ProducedAssetAuthority:
                     raise AssetError("source transfer is truncated")
                 writer.commit()
                 inventory.adopted(ref.digest, ref.size)
+                writer.remember_publication()

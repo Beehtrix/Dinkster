@@ -38,6 +38,7 @@ from .identity import AssetError, new_hasher, require_digest
 from .integrity import (
     AssetVerificationRecord,
     digest_file_with_record,
+    remember_verified,
     verification_record_for_publication,
 )
 from .model import AssetResolution
@@ -142,6 +143,7 @@ class _StagedAsset:
         self._tmp = root / f".ingest-{uuid.uuid4().hex}"
         self._hasher = new_hasher()
         self._committed = False
+        self._publication: AssetVerificationRecord | None = None
         self._secret_guard = SecretOutputStream()
         self._handle = self._tmp.open("xb")
 
@@ -176,6 +178,7 @@ class _StagedAsset:
         else:
             record = verification_record_for_publication(digest, verified_stat, target)
         _persist_verification_record(target, record)
+        self._publication = record
         self._committed = True
         return target
 
@@ -245,6 +248,19 @@ class VaultWriter(_StagedAsset):
             except Exception as exc:
                 raise AssetPublicationError("asset publication metadata is unavailable") from exc
         return self._publish(self._target, self._expected, verified_stat)
+
+    def remember_publication(self) -> None:
+        """Reuse only this writer's verified commit, never a record loaded from disk."""
+        record = self._publication
+        if record is not None and record.scheme == "posix-v1":
+            fingerprint = (
+                record.device,
+                record.inode,
+                record.size,
+                record.mtime_ns,
+                record.ctime_ns,
+            )
+            remember_verified(fingerprint, record.digest)
 
     def commit_with_result(self) -> tuple[Path, bool]:
         """Verify and atomically land bytes, reporting whether this writer won.

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
 import struct
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import closing
 from fractions import Fraction
-from io import BytesIO
+from io import BufferedReader, BytesIO, UnsupportedOperation
 from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, Protocol, cast, runtime_checkable
 
@@ -473,31 +474,38 @@ def _decode_source_window(
     count: int,
     batch_index: int | None = None,
 ) -> Any:
-    import numpy as np
-
     if probe["codec"] != "pcm_npy":
         with closing(_SourceWindowReader(source, probe)) as reader:
             return reader.read(start, count, retain=False)
-    measured = probe_audio(source, probe["stream_index"])
+    _check_pcm_probe(probe_audio(source, probe["stream_index"]), probe)
+    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
+        return _read_pcm(handle, probe, start, count, batch_index)
+
+
+def _check_pcm_probe(measured: dict[str, object], probe: Mapping[str, Any]) -> None:
     if measured["codec"] == "pcm_npy":
         # PCM headers store channel count, not speaker assignments; the value declares layout.
         measured["layout"] = probe["layout"]
     if measured != probe:
         raise ValueError("AUDIO probe does not match source stream")
+
+
+def _read_pcm(
+    handle: BinaryIO, probe: Mapping[str, Any], start: int, count: int, batch_index: int | None
+) -> Any:
+    import numpy as np
+
     channels = probe["channels"]
     batches = range(probe["batch"]) if batch_index is None else range(batch_index, batch_index + 1)
     result = np.empty((len(batches), channels, count), dtype=np.float32)
-    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
-        shape, dtype, offset = pcm_asset_header(handle)
-        for output_batch, batch in enumerate(batches):
-            for channel in range(channels):
-                handle.seek(
-                    offset + ((batch * channels + channel) * shape[2] + start) * dtype.itemsize
-                )
-                data = handle.read(count * dtype.itemsize)
-                if len(data) != count * dtype.itemsize:
-                    raise ValueError("truncated PCM asset window")
-                result[output_batch, channel] = np.frombuffer(data, dtype=dtype)
+    shape, dtype, offset = pcm_asset_header(handle)
+    for output_batch, batch in enumerate(batches):
+        for channel in range(channels):
+            handle.seek(offset + ((batch * channels + channel) * shape[2] + start) * dtype.itemsize)
+            data = handle.read(count * dtype.itemsize)
+            if len(data) != count * dtype.itemsize:
+                raise ValueError("truncated PCM asset window")
+            result[output_batch, channel] = np.frombuffer(data, dtype=dtype)
     if dtype == np.int16:
         result /= 32768.0
     return result
@@ -640,15 +648,31 @@ class _SourceWindowReader:
         return result
 
 
+def _pcm_identity(handle: BinaryIO) -> tuple[int, ...] | None:
+    if isinstance(handle, BufferedReader):
+        try:
+            st = os.fstat(handle.fileno())
+        except UnsupportedOperation:
+            return None
+        if st.st_dev and st.st_ino:
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return None
+
+
 class AudioWindowReader:
     """Consumer-owned AUDIO decoder; use with a context manager or close explicitly.
 
     Sequential reads reuse codec state and a bounded overlap buffer. Reads behind that buffer
     reopen deterministically. A reader is not thread-safe and never mutates its AUDIO value.
+    pcm_stop permits read-ahead up to that exclusive sample for plain file-backed PCM.
     """
 
-    def __init__(self, obj: object, *, _clip_at_eof: bool = False) -> None:
+    def __init__(
+        self, obj: object, *, _clip_at_eof: bool = False, pcm_stop: int | None = None
+    ) -> None:
         self._value = coerce_audio(obj)
+        self._pcm_stop = pcm_stop if not self._value["edits"] else None
+        self._pcm_block: tuple[tuple[int, ...], int, Any] | None = None
         self._sources: dict[tuple[int, ...], _SourceWindowReader] = {}
         self._used: set[tuple[int, ...]] = set()
         self._active: _SourceWindowReader | None = None
@@ -667,11 +691,34 @@ class AudioWindowReader:
 
     def close(self) -> None:
         self._closed = True
+        self._pcm_block = None
         for source in self._sources.values():
             source.close()
         self._sources.clear()
         self._used.clear()
         self._active = None
+
+    def _pcm_window(
+        self, source: AudioSource, probe: Mapping[str, Any], start: int, count: int, stop: int
+    ) -> Any:
+        # Resolve and verify on every window, even on a hit. Never retain a lease
+        # across encoder yields or reuse samples from a replaced descriptor.
+        with source.open() as handle:
+            key = _pcm_identity(handle)
+            if self._pcm_block is not None:
+                previous, first, data = self._pcm_block
+                i = start - first
+                if key == previous and 0 <= i and i + count <= data.shape[-1]:
+                    return data[..., i : i + count].copy()
+            self._pcm_block = None
+            _check_pcm_probe(probe_audio_handle(handle, probe["stream_index"]), probe)
+            capacity = (128 * 1024) // (4 * probe["channels"])
+            length = min(capacity, stop - start)
+            if length <= count or key is None:
+                return _read_pcm(handle, probe, start, count, 0)
+            data = _read_pcm(handle, probe, start, length, 0)
+            self._pcm_block = key, start, data
+            return data[..., :count].copy()
 
     def _decode(
         self,
@@ -683,6 +730,16 @@ class AudioWindowReader:
         batch_index: int | None = None,
     ) -> Any:
         if probe["codec"] == "pcm_npy":
+            if (
+                self._pcm_stop is not None
+                and probe["frames"] is not None
+                and batch_index == 0
+                and not isinstance(source, bytes)
+                and os.name == "posix"
+            ):
+                return self._pcm_window(
+                    source, probe, start, count, min(probe["frames"], self._pcm_stop)
+                )
             return _decode_source_window(source, probe, start, count, batch_index)
         self._used.add(path)
         if path not in self._sources:

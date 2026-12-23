@@ -925,7 +925,7 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             last = facts["frames"]
             if end is not None:
                 last = math.ceil(end * rate) if last is None else min(last, math.ceil(end * rate))
-            with AudioWindowReader(audio) as reader:
+            with AudioWindowReader(audio, pcm_stop=last) as reader:
                 while last is None or start < last:
                     count = 1024 if last is None else min(1024, last - start)
                     waveform = reader.read(start, count, batch_index=0)["waveform"][0]

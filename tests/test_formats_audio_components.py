@@ -116,6 +116,28 @@ def test_asset_audio_saver_reads_only_selected_canonical_windows(
         np.testing.assert_array_equal(actual, pcm[0, :, 4800:28800].astype(np.float32) / 32768)
 
 
+def test_pcm_read_ahead_revalidates_before_returning_cached_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets.integrity import AssetIntegrityError
+
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(tmp_path))
+    pcm = np.arange(100_000, dtype=np.float32).reshape(1, 2, -1)
+    audio = bind_audio_value({"waveform": pcm, "sample_rate": 48000})
+    source = audio["source"]
+    assert isinstance(source, AssetRef)
+    path = source.local_path()
+    with AudioWindowReader(audio, pcm_stop=3000) as reader:
+        np.testing.assert_array_equal(
+            reader.read(0, 1024, batch_index=0)["waveform"], pcm[..., :1024]
+        )
+        path.write_bytes(b"truncated")
+        with pytest.raises(AssetIntegrityError):
+            reader.read(1024, 1024, batch_index=0)
+        with pytest.raises(ValueError, match="closed"):
+            reader.read(0, 1)
+
+
 @pytest.mark.parametrize("channels", [9, 10, 17])
 @pytest.mark.parametrize("audio_layout", ["preserve", "stereo"])
 def test_discrete_audio_fails_before_unsafe_pyav_frame_conversion(

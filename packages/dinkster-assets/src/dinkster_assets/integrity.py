@@ -218,6 +218,16 @@ def _fingerprint(stat: os.stat_result) -> _Fingerprint:
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def remember_verified(fingerprint: _Fingerprint, digest: str) -> None:
+    """Record a local hash result, never a fingerprint supplied by a resolver."""
+    if _TRUST_FINGERPRINTS:
+        with _verified_lock:
+            _verified[fingerprint] = digest
+            _verified.move_to_end(fingerprint)
+            while len(_verified) > _CACHE_LIMIT:
+                _verified.popitem(last=False)
+
+
 def _path_binding_fingerprint(fingerprint: _Fingerprint) -> tuple[int, ...]:
     # Windows creation time can differ between stat() and fstat() for the same file.
     return fingerprint[:4] if os.name == "nt" else fingerprint
@@ -305,15 +315,8 @@ def open_verified(
                 raise AssetIntegrityError(
                     expected_digest, None, path, "changed_during_verification"
                 )
-            if _TRUST_FINGERPRINTS:
-                # Cache what the content IS (its proven hash), not what the
-                # caller hoped for: a later open with the honest digest may
-                # hit; one with a different digest still compares and fails.
-                with _verified_lock:
-                    _verified[after] = actual
-                    _verified.move_to_end(after)
-                    while len(_verified) > _CACHE_LIMIT:
-                        _verified.popitem(last=False)
+            # Remember the proven hash, even when the caller expected a different one.
+            remember_verified(after, actual)
         if actual != expected_digest:
             raise AssetIntegrityError(expected_digest, actual, path, "digest_mismatch")
         handle.seek(0)
