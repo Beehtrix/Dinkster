@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, MountsError
+from dinkster_assets.model import AssetResolution
 from dinkster_store.http_endpoints import EndpointError, Routes
 
 from ..auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
@@ -119,9 +120,7 @@ async def trash_retention(request: web.Request, *, body: Retention) -> web.Respo
     return await _execute(request, body, "settings:write")
 
 
-async def _execute(
-    request: web.Request, body: Context, action: str = "assets:read"
-) -> web.Response:
+async def _access(request: web.Request, body: Context, action: str):
     principal = principal_for(request)
     scope = resolve_scope(principal, "assets:read", body.scope)
     resolve_scope(principal, action, scope)
@@ -150,6 +149,63 @@ async def _execute(
         except _ERRORS:
             return False
         return True
+
+    return storage, rights, visible
+
+
+async def media_sources(
+    request: web.Request, scope: str | None, keys: list[str]
+) -> dict[str, tuple[str, AssetResolution]]:
+    # These identities are valid only for display. Never add a Trash resolver
+    # to the library, where a workflow could acquire the last copy by digest.
+    by_project: dict[str, list[str]] = {}
+    for key in keys:
+        _, project, identifier = key.split(":")
+        by_project.setdefault(project, []).append(identifier)
+    sources: dict[str, tuple[str, AssetResolution]] = {}
+
+    async def read_project(project: str, identifiers: list[str]) -> None:
+        try:
+            storage, rights, visible = await _access(
+                request, Context(project=project, scope=scope), "assets:read"
+            )
+        except (EndpointError, web.HTTPException):
+            return
+        if not any(rights.values()):
+            return
+
+        def resolve() -> None:
+            with storage.locked() as db:
+                for identifier in identifiers:
+                    result = db.execute(
+                        "SELECT document FROM outputs WHERE id=? AND state='trash'", (identifier,)
+                    ).fetchone()
+                    with contextlib.suppress(*_ERRORS):
+                        if (
+                            result
+                            and visible(row := Output.decode(result[0]))
+                            and row.id == identifier
+                        ):
+                            sources[f"trash:{project}:{identifier}"] = (
+                                row.proof.digest,
+                                storage.media(row),
+                            )
+
+        with contextlib.suppress(*_ERRORS):
+            await run_owned_thread(resolve)
+
+    for project, identifiers in by_project.items():
+        await read_project(project, identifiers)
+    return sources
+
+
+async def _execute(
+    request: web.Request, body: Context, action: str = "assets:read"
+) -> web.Response:
+    storage, rights, visible = await _access(request, body, action)
+    library = request.app[LIBRARY_KEY]
+    principal = principal_for(request)
+    scope = resolve_scope(principal, "assets:read", body.scope)
 
     def other_copy(row: Output) -> bool:
         # A retained vault original is independent of the selected location. Never

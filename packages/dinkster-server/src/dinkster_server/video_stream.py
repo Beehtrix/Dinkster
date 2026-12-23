@@ -143,11 +143,13 @@ async def stream_video(
     path: Path,
     digest: str,
     edits: list[dict[str, object]],
+    identity: str,
+    authorize: Callable[[], Awaitable[object]],
 ) -> web.StreamResponse:
     from dinkster_values.registry import RenditionUnavailable
     from dinkster_video_runtime.renditions import PREVIEW_END
 
-    key = (digest, json.dumps(edits, sort_keys=True, allow_nan=False))
+    key = (identity, json.dumps(edits, sort_keys=True, allow_nan=False))
     streams = library.video_streams
     stream = streams.get(key)
     if stream is None:
@@ -164,6 +166,8 @@ async def stream_video(
             if request.transport is None or request.transport.is_closing():
                 raise ConnectionResetError("video consumer disconnected")
             if index < len(stream.chunks):
+                # The encode is shared, but each reader owns its current grant.
+                await authorize()
                 if not response.prepared:
                     await response.prepare(request)
                 chunk = memoryview(stream.chunks[index])
@@ -172,6 +176,7 @@ async def stream_video(
                 index += 1
             elif job.done():
                 job.result()
+                await authorize()
                 if stream.cached is not None:
                     return await completed_video(
                         request, stream.cached, FRAGMENTED, {"Vary": "Authorization, Accept"}
@@ -185,7 +190,7 @@ async def stream_video(
                     await asyncio.wait_for(stream.changed.wait(), 0.25)
                 except TimeoutError:
                     continue
-    except (OSError, ValueError, RenditionUnavailable):
+    except (OSError, ValueError, RenditionUnavailable, web.HTTPException):
         if not response.prepared:
             raise
         # Headers already went out. Never certify a partial file with the final box.

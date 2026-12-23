@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import sqlite3
 import stat
@@ -17,6 +18,7 @@ from typing import cast
 from dinkster_assets import AssetError, is_digest
 from dinkster_assets.integrity import AssetVerificationRecord, digest_file_with_record
 from dinkster_assets.library import append_write_record
+from dinkster_assets.model import AssetResolution
 from dinkster_store.primitives import lock_file, open_sqlite
 
 
@@ -48,6 +50,7 @@ class Output:
         return dict(
             id=self.id,
             location=self.location,
+            mediaType=mimetypes.guess_type(self.relative)[0] or "application/octet-stream",
             size=self.proof.size,
             removed=self.removed,
             expires=self.expires,
@@ -222,6 +225,13 @@ class OutputTrash:
         folder = self.private / row.id
         _directory(folder)
         return folder / "file"
+
+    def media(self, row: Output) -> AssetResolution:
+        if row.state != "trash" or (row.expires is not None and row.expires <= self.clock()):
+            raise TrashConflict
+        path = self._payload(row)
+        _check(path, row.proof)
+        return AssetResolution(path, row.proof)
 
     def move(self, db: sqlite3.Connection, row: Output) -> Output:
         if row.state != "live":

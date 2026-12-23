@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from aiohttp import web
@@ -13,6 +14,10 @@ routes = Routes("assets")
 record_routes = Routes("libraryRecords")
 selection_routes = Routes("assets")
 export_routes = Routes("assetExport")
+
+
+def trash_key(value: str) -> bool:
+    return re.fullmatch(r"trash:[a-z0-9][a-z0-9-]{0,63}:[0-9a-f]{32}", value) is not None
 
 
 @dataclass(frozen=True)
@@ -132,8 +137,8 @@ class AccessBody:
     def __post_init__(self) -> None:
         if len(self.digests) > 256 or len(set(self.digests)) != len(self.digests):
             raise ValueError("digests must contain at most 256 unique digests")
-        if any(len(digest) != 71 or not is_digest(digest) for digest in self.digests):
-            raise ValueError("digests must be canonical blake3 digests")
+        if any(not trash_key(d) and (len(d) != 71 or not is_digest(d)) for d in self.digests):
+            raise ValueError("expected canonical blake3 digests or Trash media keys")
 
 
 @dataclass(frozen=True)
