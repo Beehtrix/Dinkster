@@ -262,7 +262,9 @@ class MountService:
     def copy_settings(self, *, refresh: bool = True) -> MountTable:
         if refresh:
             self.refresh_grants()
-        table = MountTable(output_mount=self.settings_table.output_mount)
+        table = MountTable(
+            output_mount=self.settings_table.output_mount, private_root=self.table.private_root
+        )
         for row in self.settings_table.descriptors():
             mount_id = str(row["id"])
             mount = self.settings_table.get(mount_id)
@@ -320,6 +322,21 @@ class MountService:
 
     def invalidate_mounts_cache(self) -> None:
         self._mounts_list_cache.clear()
+
+    def output_root(self, project: str, mount: str) -> Path | None:
+        self.refresh_grants()
+        if mount not in self.project_context(project).mounts:
+            return None
+        grant = self.settings_table.get(mount)
+        if (
+            grant is None
+            or grant != self.table.get(mount)
+            or grant.mode != "readwrite"
+            or self.table.source(mount) != "config"
+            or self.table.kind(mount).startswith("model/")
+        ):
+            return None
+        return grant.path
 
     def has_active_scans(self) -> bool:
         return any(row["state"] in ("pending", "scanning") for row in self.table.descriptors())
@@ -1977,8 +1994,20 @@ async def handle_mount_retry(request: web.Request, params: MountParams) -> web.R
 
 
 def add_mount_routes(app: web.Application, service: MountService) -> None:
+    from dinkster_server.routes import trash
+
     app[MOUNTS_KEY] = service
     add_model_settings_routes(app, service)
+    if LIBRARY_KEY in app and app[LIBRARY_KEY].trash is not None:
+
+        async def changed(mount: str | None) -> None:
+            if mount is not None:
+                await service.scan(app, mount)
+            service.publish(app, mount_ids=(mount,) if mount else ())
+
+        app[trash.CHANGED] = changed
+        app.cleanup_ctx.append(trash.lifetime)
+        install_routes(app, trash.routes)
     app[MOUNT_CONTROLS_KEY] = MountControls(
         list=handle_mounts_list,
         locations=handle_mount_locations,

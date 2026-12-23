@@ -204,7 +204,10 @@ def entry_to_wire(key: str, encoded: EncodedEntry, store_blob: BlobStore) -> dic
     }
     if encoded.artifacts or encoded.warnings:
         wire["version"] = 5 if encoded.warnings else 4
-        wire["artifacts"] = [asdict(item) for item in encoded.artifacts]
+        wire["artifacts"] = [
+            {key: value for key, value in asdict(item).items() if key != "publication"}
+            for item in encoded.artifacts
+        ]
     if encoded.warnings:
         wire["warnings"] = [dict(item) for item in encoded.warnings]
     return wire
@@ -424,6 +427,7 @@ def _artifacts_from_wire(wire: Mapping[str, Any]) -> tuple[SavedArtifact, ...]:
     artifacts: list[SavedArtifact] = []
     for raw in rows:
         item: dict[str, Any] = dict(raw)
+        item.pop("publication", None)
         preview = item.pop("preview", None)
         artifacts.append(
             SavedArtifact(**item, preview=SavedArtifact(**preview) if preview is not None else None)

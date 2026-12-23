@@ -568,6 +568,8 @@ class SavedArtifact:
     media_type: str
     virtual_path: str
     preview: SavedArtifact | None = None
+    # Only the host that verified a fresh save may attest to its file identity.
+    publication: Mapping[str, object] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.preview is not None and (

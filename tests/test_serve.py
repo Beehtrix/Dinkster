@@ -4156,6 +4156,29 @@ def test_serve_mounted_save_end_to_end(
             assert await _peek_value(session, base, "j0", "path") == (
                 "mounts/output/shots/frame_00001.pgm"
             )
+            target = {
+                "scope": "local",
+                "project": "default",
+                "location": "mounts/output/shots/frame_00001.pgm",
+                "digest": await _peek_value(session, base, "j0", "digest"),
+            }
+            async with session.post(base + "/api/trash/inspect", json=target) as resp:
+                assert resp.status == 200, await resp.text()
+                receipt = (await resp.json())["item"]
+            original = library_root / "output/shots/frame_00001.pgm"
+            generated = original.read_bytes()
+            async with session.post(
+                base + "/api/trash/move", json={**target, "id": receipt["id"], "confirmed": True}
+            ) as resp:
+                assert resp.status == 200, await resp.text()
+                moved = (await resp.json())["item"]
+            assert not original.exists()
+            async with session.post(
+                base + "/api/trash/restore",
+                json={"scope": "local", "project": "default", "id": moved["id"]},
+            ) as resp:
+                assert resp.status == 200, await resp.text()
+            assert original.read_bytes() == generated
 
             # Grant the directory readwrite while the process runs.
             async with session.post(

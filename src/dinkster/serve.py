@@ -126,6 +126,7 @@ from dinkster_server import (
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
+from dinkster_server.output_trash import OutputTrash
 from dinkster_server.workflow_facts import (
     is_node_number,
     node_shape_refusal,
@@ -2098,6 +2099,7 @@ def _serve(
         mount_table = MountTable(
             mounts_snapshot,
             index_root=mounts_snapshot.parent / "asset-indexes",
+            private_root=library_root.resolve() / ".trash",
             output_mount=grants.output_mount
             if grants is not None
             else load_output_mount(mounts_config),
@@ -2663,6 +2665,7 @@ def _serve(
             model_downloads = ModelDownloads(mount_service, provenance) if mount_service else None
             library = ServerLibrary(
                 vault=vault,
+                trash=OutputTrash(root, mount_service.output_root) if mount_service else None,
                 preview_vaults=preview_vaults,
                 temporary_vaults=(preview_vault,) if preview_vault is not None else (),
                 keep_temporary_files=args.keep_temporary_files,

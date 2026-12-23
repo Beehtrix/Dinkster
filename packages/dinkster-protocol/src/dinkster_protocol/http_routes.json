@@ -22,6 +22,15 @@
     "assets": [
       "assets:write"
     ],
+    "assetDelete": [
+      "assets:delete"
+    ],
+    "assetRestore": [
+      "assets:restore"
+    ],
+    "assetPurge": [
+      "assets:purge"
+    ],
     "settings": [
       "settings:write"
     ],
@@ -4546,6 +4555,118 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "deleteOutput",
+      "method": "POST",
+      "path": "/api/trash/delete",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:purge",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "inspectOutput",
+      "method": "POST",
+      "path": "/api/trash/inspect",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "moveOutput",
+      "method": "POST",
+      "path": "/api/trash/move",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:delete",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "purgeTrash",
+      "method": "POST",
+      "path": "/api/trash/purge",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:purge",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "restoreOutput",
+      "method": "POST",
+      "path": "/api/trash/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:restore",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "trash",
+      "method": "GET",
+      "path": "/api/trash",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "trashRetention",
+      "method": "POST",
+      "path": "/api/trash/retention",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
     }
   ]
 }

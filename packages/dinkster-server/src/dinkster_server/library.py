@@ -139,6 +139,7 @@ from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
 from .media_reads import MediaRead, read_media
+from .output_trash import OutputTrash, TrashConflict
 from .paging import decode_cursor, encode_cursor
 from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
 
@@ -220,6 +221,7 @@ class ServerLibrary:
 
     vault: AssetVault
     store: LibraryStore
+    trash: OutputTrash | None = field(default=None, kw_only=True)
     cleanup_policy: CleanupPolicy | None = field(default=None, kw_only=True)
     engine_references: EngineReferences | None = field(default=None, kw_only=True)
     preview_vaults: tuple[AssetVault, ...] = field(default=(), kw_only=True)
@@ -532,14 +534,21 @@ class ServerLibrary:
                 with AssetRef(
                     ref.digest, ref.name, ref.size, ref.media_type, resolver=self.vault
                 ).open() as source:
+                    publication: dict[str, object] = {}
                     retained = self.upload_writer.save_named_stream(
                         target,
                         source,
                         media_type=ref.media_type,
                         limit=ref.size,
                         before_publish=before_publish,
+                        published=publication.update,
                     )
-                artifact = replace(artifact, name=retained.name, virtual_path=retained.virtual_path)
+                artifact = replace(
+                    artifact,
+                    name=retained.name,
+                    virtual_path=retained.virtual_path,
+                    publication=publication,
+                )
             else:
                 prepare(ref, artifact.node_id, journal)
             recover_asset_observations(self, journals=(journal,))
@@ -547,6 +556,19 @@ class ServerLibrary:
                 raise AssetError(
                     "saved output is unavailable or its catalog could not be committed"
                 )
+            if self.trash and artifact.publication and job.project_uid:
+                # Missing custody evidence disables deletion, never the save itself.
+                with contextlib.suppress(AssetError, OSError, TrashConflict, sqlite3.Error):
+                    self.trash.record(
+                        job.owner_id or job.principal_id,
+                        job.scope,
+                        job.project,
+                        job.project_uid,
+                        artifact.virtual_path,
+                        artifact.digest,
+                        artifact.publication,
+                    )
+                artifact = replace(artifact, publication=None)
             if ref.virtual_path.startswith("previews/"):
                 vault_journal = (
                     self.vault.root / ".upload-observations" / f"{uuid.uuid4().hex}.json"

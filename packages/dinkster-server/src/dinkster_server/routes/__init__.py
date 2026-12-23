@@ -33,6 +33,7 @@ from . import (
     runtime_settings,
     storage_cleanup,
     training,
+    trash,
 )
 from . import (
     projects as project_environment,
@@ -44,6 +45,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     assets.record_routes,
     assets.selection_routes,
     assets.export_routes,
+    trash.routes,
     catalog.routes,
     catalog.choice_routes,
     catalog.template_routes,

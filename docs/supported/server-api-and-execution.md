@@ -1,5 +1,16 @@
 ## Server API and execution
 
+- Assets can move one verified generated file in the library's writable output
+  directory to private, same-filesystem Trash. Uploads, external locations and
+  files without an identity receipt from generation cannot be deleted this way.
+  Restore requires an unoccupied original path. Removing a location does not
+  remove other copies or vault content, so disk use and workflow availability
+  depend on what remains.
+- Trash requires current asset read access and separate `assets:delete`,
+  `assets:restore` and `assets:purge` permissions for moving, restoring and
+  permanent deletion respectively. All three default off for agents. Empty
+  Trash deletes only confirmed item IDs. Operators set retention for new moves
+  (seven days by default, or Never); the running engine expires due items.
 - Supervisor, station and fleet ingress listeners reject unlisted, malformed,
   missing or duplicate HTTP Host headers with `421 host-not-allowed`, including
   WebSocket upgrades. Loopback IP literals and the configured listen hostname

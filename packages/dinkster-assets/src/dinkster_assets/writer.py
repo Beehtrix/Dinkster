@@ -319,6 +319,7 @@ class AssetWriter:
         media_type: str = "application/octet-stream",
         limit: int,
         before_publish: Callable[[AssetRef], None] | None = None,
+        published: Callable[[Mapping[str, object]], None] | None = None,
     ) -> AssetRef:
         """Import bytes under the target's full filename, numbering collisions only."""
         parsed = self._validated_named_target(target, limit)
@@ -337,6 +338,7 @@ class AssetWriter:
                 expected_root=root,
                 prefer_exact_name=True,
                 before_publish=before_publish,
+                published=published,
             )
         return ref
 
@@ -897,6 +899,7 @@ class AssetWriter:
         strict_counter: bool = False,
         prefer_exact_name: bool = False,
         before_publish: Callable[[AssetRef], None] | None = None,
+        published: Callable[[Mapping[str, object]], None] | None = None,
         expected_sha256: str = "",
         expected_digest: str = "",
         progress: Callable[[str, int], None] | None = None,
@@ -1003,6 +1006,8 @@ class AssetWriter:
                 progress("reusing", size)
         else:
             record = verification_record_for_publication(digest, verified_stat, final)
+        if published is not None and record is not None:
+            published(record.to_json())
         relative = final.relative_to(root).as_posix()
         try:
             append_write_record(
