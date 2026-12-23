@@ -6,13 +6,9 @@ concrete workers or caches for you. Each ``--pack`` runs out-of-process as an
 IsolatedWorker by default. Trusted installed first-party packs may run in-process
 in the shared Dinkster environment.
 
-Startup is PROGRESSIVE: the port binds on a zero-node diagnostic surface,
-then installed catalogs are announced without starting their workers, and
-each announcement grows /api/nodes, bumps the surface epoch, and emits
-{"type": "schema_changed", "epoch": N} - clients interact immediately
-instead of waiting for every pack import (the ComfyUI startup-delta
-failure). /api/health narrates in-flight composition ("composition":
-{"done", "total", "phase"}) for the supervisor to mirror.
+The port binds on a zero-node diagnostic surface. /api/health reports
+progress while packs stage privately. One schema_changed announces the
+validated survivors, followed by composition_complete at the same epoch.
 
 Pack failures are RECORDED, not fatal (unless --strict-packs): a pack
 that fails to compose - bad manifest, worker death, schema refusal,
@@ -29,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import hashlib
 import importlib
 import ipaddress
@@ -161,7 +156,7 @@ from dinkster_workers.provision import workspace_packages_for
 
 from .account import AccountSession
 from .account_api import add_account_routes
-from .activation import add_activation_routes
+from .activation import add_activation_routes, startup_generation
 from .benchmark import (
     BenchmarkAssembler,
     HardwareSampler,
@@ -171,9 +166,7 @@ from .benchmark import (
 from .compose import (
     CompositionError,
     ExecutionCacheMode,
-    PackDelta,
     PackSpec,
-    RemoveResult,
     ServingComposer,
     cuda_vram_budgets,
     default_pack_ids,
@@ -3081,7 +3074,7 @@ def _serve(
                     await asyncio.sleep(1)
                     sync_external_token()
 
-            async def drive() -> None:
+            async def start_credentials() -> None:
                 if account is not None:
                     await refresh_account()
                     drive_tasks.append(asyncio.create_task(monitor_account()))
@@ -3089,52 +3082,9 @@ def _serve(
                     sync_external_token()
                     drive_tasks.append(asyncio.create_task(monitor_external_token()))
 
-                async def publish_delta(delta: PackDelta) -> int:
-                    validation = await state.prepare_replace(
-                        (), (), delta.schemas, delta.packs, delta.node_packs
-                    )
-                    return state.replace(
-                        (),
-                        (),
-                        delta.schemas,
-                        delta.packs,
-                        delta.node_packs,
-                        execution_arms=delta.execution_arms,
-                        remove_choices=tuple(delta.derived_choices),
-                        choices={**delta.choices, **delta.derived_choices},
-                        lazy_choices=delta.lazy_choices,
-                        schema_owners=delta.schema_owners,
-                        choice_owners=delta.choice_owners,
-                        compat_skips=delta.compat_skips,
-                        _validation=validation,
-                    )
-
-                async def publish_removal(result: RemoveResult) -> int:
-                    validation = await state.prepare_replace(
-                        result.removed_types,
-                        result.removed_packs,
-                        {},
-                        {},
-                        {},
-                    )
-                    return state.replace(
-                        result.removed_types,
-                        result.removed_packs,
-                        {},
-                        {},
-                        {},
-                        execution_arms=result.execution_arms,
-                        remove_choices=(
-                            *result.removed_choices,
-                            *result.derived_choices,
-                        ),
-                        choices=result.derived_choices,
-                        choice_owners=result.choice_owners,
-                        remove_compat_skips=result.removed_compat_skips,
-                        _validation=validation,
-                    )
-
-                try:
+            async def drive() -> None:
+                async def register(staged: ServingComposer) -> None:
+                    await start_credentials()
                     completed_before_packs = 0
                     for (pack_id, pack_failure), failure_key in zip(
                         default_pack_failures.items(), default_failure_keys, strict=True
@@ -3146,10 +3096,7 @@ def _serve(
                             pack_failure,
                         )
                         if args.strict_packs:
-                            failure.append(pack_failure)
-                            if main_task is not None:
-                                main_task.cancel()
-                            return
+                            raise pack_failure
                         completed_before_packs += 1
                         state.narrate_composition(completed_before_packs, total)
                     for spec_index, (entry, key) in enumerate(
@@ -3170,9 +3117,7 @@ def _serve(
                                     accelerator=default_pack_accelerator,
                                     development=development,
                                 )
-                            async with composer.publication_transaction():
-                                delta = await composer.add_pack(entry)
-                                epoch = await composer.finish_publication(publish_delta(delta))
+                            delta = await staged.add_pack(entry)
                         except asyncio.CancelledError:
                             raise
                         except BaseException as exc:
@@ -3185,32 +3130,17 @@ def _serve(
                             state.mark_pack_failed(key, str(exc))
                             log.error("pack %s failed to compose: %s", key, exc)
                             if args.strict_packs:
-                                failure.append(exc)
-                                if main_task is not None:
-                                    main_task.cancel()
-                                return
-                            state.narrate_composition(done, total)
-                            continue
-                        state.mark_pack_announced(key, epoch)
-                        pack_report_keys[delta.pack] = key
-                        if assembler is not None:
-                            assembler.environment["packs"] = sorted(composition.packs)
+                                raise
+                        else:
+                            pack_report_keys[delta.pack] = key
+                            log.debug("pack %s staged (%d/%d)", delta.pack, done, total)
                         state.narrate_composition(done, total)
-                        log.debug(
-                            "pack %s announced (%d/%d, epoch %d)",
-                            delta.pack,
-                            done,
-                            total,
-                            epoch,
-                        )
-                    # Dial all static remotes concurrently in parallel outside the
-                    # publication lock so unreachable endpoints never serialize 30s * N
-                    # timeouts, then publish each survivor atomically in order.
+                    # Dial concurrently, then validate each remote in configured order.
                     dialed_remotes: tuple[RemoteWorker | BaseException, ...] = ()
                     if len(remote_specs) > 1:
                         dialed_remotes = tuple(
                             await asyncio.gather(
-                                *(composer.dial_remote(spec) for spec in remote_specs),
+                                *(staged.dial_remote(spec) for spec in remote_specs),
                                 return_exceptions=True,
                             )
                         )
@@ -3222,78 +3152,32 @@ def _serve(
                         try:
                             if isinstance(pre_dialed, BaseException):
                                 raise pre_dialed
-                            async with composer.publication_transaction():
-                                delta = await composer.add_remote(
-                                    remote_spec,
-                                    connected_worker=pre_dialed,
-                                )
-                                epoch = await composer.finish_publication(publish_delta(delta))
+                            delta = await staged.add_remote(
+                                remote_spec, connected_worker=pre_dialed
+                            )
                         except asyncio.CancelledError:
-                            for rem in dialed_remotes[idx + 1 :]:
-                                if not isinstance(rem, BaseException):
-                                    with contextlib.suppress(Exception):
-                                        await rem.close()
                             raise
                         except BaseException as exc:
                             state.mark_pack_failed(key, str(exc))
                             log.error("remote worker %s failed to compose: %s", key, exc)
                             if args.strict_packs:
-                                for rem in dialed_remotes[idx + 1 :]:
-                                    if not isinstance(rem, BaseException):
-                                        with contextlib.suppress(Exception):
-                                            await rem.close()
-                                failure.append(exc)
-                                if main_task is not None:
-                                    main_task.cancel()
-                                return
-                            state.narrate_composition(done, total)
-                            continue
-                        state.mark_pack_announced(key, epoch)
-                        if assembler is not None:
-                            assembler.environment["packs"] = sorted(composition.packs)
+                                raise
+                        else:
+                            pack_report_keys[delta.pack] = key
+                            log.debug("remote worker %s staged (%d/%d)", delta.pack, done, total)
                         state.narrate_composition(done, total)
-                        log.debug(
-                            "remote worker %s announced (%d/%d, epoch %d)",
-                            delta.pack,
-                            done,
-                            total,
-                            epoch,
-                        )
-                    while incomplete := composer.incomplete_generation_removals():
-                        missing_types = sorted(
-                            node_type
-                            for node_types in incomplete.values()
-                            for node_type in node_types
-                        )
-                        reason = "schema-only nodes have no execution provider: " + ", ".join(
-                            missing_types
-                        )
-                        if args.strict_packs:
-                            raise CompositionError(reason)
-                        for pack, node_types in incomplete.items():
-                            async with composer.publication_transaction():
-                                result = await composer.remove_pack(pack)
-                                epoch = await composer.finish_publication(publish_removal(result))
-                            detail = (
-                                "schema-only nodes have no execution provider: "
-                                + ", ".join(sorted(node_types))
-                                if node_types
-                                else f"required pack was retracted because {reason}"
-                            )
-                            key = pack_report_keys.get(pack, pack)
-                            state.mark_pack_failed(key, detail)
-                            log.error("pack %s retracted: %s", pack, detail)
-                            if assembler is not None:
-                                assembler.environment["packs"] = sorted(composition.packs)
-                    composer.validate_complete_generation()
-                    # The positive "loading actually finished" moment:
-                    # clears the health/nodes narration and (when packs
-                    # composed) emits composition_complete with the final
-                    # epoch - after the last schema_changed, always.
-                    # "Complete" means every pack reached a terminal state,
-                    # not that every pack loaded: failures ride the event's
-                    # "failed" list and stay on /api/composition.
-                    state.complete_composition()
+
+                try:
+                    if total:
+                        async with startup_generation(
+                            state, composer, pack_report_keys, strict=args.strict_packs
+                        ) as staged:
+                            await register(staged)
+                    else:
+                        await start_credentials()
+                        composer.validate_complete_generation()
+                    if assembler is not None:
+                        assembler.environment["packs"] = sorted(composer.composition.packs)
                     if args.node_table_record is not None:
                         try:
                             write_node_table_record(
@@ -3307,7 +3191,8 @@ def _serve(
                     failed = [
                         key for key in keys if state.composition_packs[key].get("state") == "failed"
                     ]
-                    pack_note = f", {len(composition.packs)} pack(s)" if composition.packs else ""
+                    pack_count = len(composer.composition.packs)
+                    pack_note = f", {pack_count} pack(s)" if pack_count else ""
                     fail_note = (
                         f", FAILED: {', '.join(failed)} (see /api/composition)" if failed else ""
                     )

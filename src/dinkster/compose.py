@@ -1820,6 +1820,7 @@ class ServingComposer:
         self._cache_dir = Path(os.path.abspath(str(cache_dir))) if cache_dir is not None else None
         self._cache_disk_budget = cache_disk_budget
         self._private_staging = _private_staging
+        self._startup = False
         self._reusable_in_process = dict(_reusable_in_process or {})
         self._planned_manifests: dict[str, PackManifest] = {}
         if composition_mode not in ("production", "development"):
@@ -1943,6 +1944,11 @@ class ServingComposer:
         return ServingComposer(
             worker_env=worker_env,
             security=self._security,
+            saved_preview_vault=self._saved_preview_vault,
+            remote_asset_endpoint=self._remote_asset_endpoint,
+            remote_asset_token=self._remote_asset_token,
+            remote_value_store=self._remote_value_store,
+            machine_issuer=self._machine_issuer,
             saved_file_previews_enabled=self._saved_file_previews_enabled,
             excluded_node_types=self._excluded_node_types,
             runtime_offline=self._runtime_offline,
@@ -1979,6 +1985,63 @@ class ServingComposer:
                 for name, record in self._records.items()
                 if record.spec.in_process
             },
+        )
+
+    @asynccontextmanager
+    async def stage_startup(self) -> AsyncIterator[ServingComposer]:
+        """Keep the diagnostic host empty until the startup transaction commits."""
+        async with self.generation_transaction():
+            staged = self.spawn_empty()
+            staged._private_staging = False  # Initial imports, not live activation.
+            staged._startup = True
+            staged._planned_manifests = self._planned_manifests.copy()
+            # The empty host's engine and disk cache retain this registry by identity.
+            staged.composition._registry = self.composition._registry
+            staged._headroom_mirror = self._headroom_mirror
+            staged._security_workers = self._security_workers
+            staged._security_revoked = self._security_revoked
+            try:
+                yield staged
+            finally:
+                if self.composition is not staged.composition:
+                    self.composition._registry.replace_from(self._base_registry)
+                    await staged.close()
+
+    def prepare_startup_topology(self) -> None:
+        """A successful remote attachment already validated the combined topology."""
+        if not self._remotes:
+            self._topology = self._build_topology(self._records)
+
+    async def finish_startup(self) -> Composition:
+        self.validate_complete_generation()
+        topology = self._topology
+        (
+            snapshot,
+            samplers,
+            schedulers,
+            compilers,
+            transport,
+            unavailable,
+        ) = await self._build_extension_snapshot(self._records, topology)
+        choices = self._validated_derived_choices(samplers, schedulers, self._records, topology)
+        self._sync_execution_arms()
+        self._apply_derived_choices(choices)
+        self._apply_inference_unavailable(unavailable, self.composition.packs)
+        self._publish_runtime(topology, snapshot, samplers, compilers, transport)
+        self._startup = False
+        await self._commit_published_generation(snapshot, None)
+        # Keep optional schema-only declarations for future worker attachment,
+        # but never offer them as executable nodes without a dispatch arm.
+        hidden = {name for name, arms in topology.items() if not arms}
+        surface = self.composition
+        if not hidden:
+            return surface
+        return replace(
+            surface,
+            schemas={k: v for k, v in surface.schemas.items() if k not in hidden},
+            node_packs={k: v for k, v in surface.node_packs.items() if k not in hidden},
+            schema_owners={k: v for k, v in surface.schema_owners.items() if k not in hidden},
+            execution_arms={k: v for k, v in surface.execution_arms.items() if k not in hidden},
         )
 
     def _scratch_directory(
@@ -3624,6 +3687,8 @@ class ServingComposer:
         graph_compile_transport: GraphCompileTransport | None,
     ) -> None:
         routes = self._dispatch_routes(topology, tuple(topology))
+        if self._startup:
+            self._routing.add_routes(routes)
         worker = RoutingWorker(routes, default=self._core_worker)
         behavior_hash = None if not snapshot.extensions else extension_behavior_hash(snapshot)
         _choices, vision_provider_routes = self._validated_vision_providers(self._records, topology)
@@ -5536,21 +5601,28 @@ class ServingComposer:
             record_makers=makers,
         )
         staged_records = {**self._records, manifest.execution_id: record}
-        snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
+        extensions = None
+        derived_choices = None
         try:
-            topology = self._build_topology(staged_records)
-            (
-                snapshot,
-                sampler_registry,
-                scheduler_registry,
-                graph_compiler_registry,
-                graph_compile_transport,
-                inference_unavailable,
-            ) = await self._build_extension_snapshot(staged_records, topology)
-            derived_choices = self._validated_derived_choices(
-                sampler_registry, scheduler_registry, staged_records, topology
-            )
+            # Validate cross-pack contributions at their owner, while a refusal
+            # can still discard just this worker. Ordinary declarations need
+            # no dispatch projection until the whole startup set is known.
+            if not self._startup or manifest.vision_providers or manifest.generation_providers:
+                topology = self._build_topology(staged_records)
+                extensions = await self._build_extension_snapshot(staged_records, topology)
+                derived_choices = self._validated_derived_choices(
+                    extensions[1], extensions[2], staged_records, topology
+                )
+            else:
+                if any(schema.host_role is not None for schema in delta_schemas.values()):
+                    _refuse_shared_host_roles(
+                        (name, schema)
+                        for name, item in staged_records.items()
+                        for schema in item.delta.schemas.values()
+                    )
+                if record.extension is not None or record.extension_contributions:
+                    await self._build_extension_snapshot(staged_records, self._topology)
             staged_registry.remove_relayed_renditions(manifest.execution_id)
             if not spec.in_process:
                 self._register_worker_renditions(staged_registry, manifest.execution_id, worker)
@@ -5564,8 +5636,8 @@ class ServingComposer:
             }
             staged_packs.update(changed_host_packs)
         except BaseException:
-            if snapshot is not None and topology is not None:
-                await self._rollback_unpublished_generation(snapshot, topology)
+            if extensions is not None and topology is not None:
+                await self._rollback_unpublished_generation(extensions[0], topology)
             if group_new:
                 assert group_owner is not None
                 composition._isolated.remove(group_owner)  # type: ignore[arg-type]
@@ -5576,7 +5648,7 @@ class ServingComposer:
             if tenant_proxy is not None:
                 await tenant_proxy.close()
             raise
-        old_derived_choices = self._current_derived_choices()
+        old_derived_choices = {} if self._startup else self._current_derived_choices()
         # Publish validated declarations and routes atomically.
         if isinstance(worker, LazyWorker) and (spec.in_process or spec.worker_group is not None):
             composition._isolated.append(worker)
@@ -5604,6 +5676,27 @@ class ServingComposer:
             composition.compat_skips.setdefault(pack_id, {}).update(skips)
             for node_id in skips:
                 self._compat_skip_owners[(pack_id, node_id)] = manifest.execution_id
+        self._records[manifest.execution_id] = record
+        composition.generation = staged_generation
+        if spec.in_process and self._in_process_domain is None:
+            self._in_process_domain = domain
+        if tenant_proxy is not None:
+            composition._tenant_registries.append(tenant_proxy)
+        if group_new:
+            assert group_owner is not None and spec.worker_group is not None
+            self._group_owners[spec.worker_group] = group_owner
+            self._group_contracts[spec.worker_group] = contract
+        if self._startup:
+            return delta
+        assert topology is not None and extensions is not None and derived_choices is not None
+        (
+            snapshot,
+            sampler_registry,
+            _,
+            graph_compiler_registry,
+            graph_compile_transport,
+            inference_unavailable,
+        ) = extensions
         changed_types = (*manifest.executes, *delta.schemas)
         published_types = tuple(
             node_type
@@ -5618,16 +5711,6 @@ class ServingComposer:
             routed_executes,
             self._dispatch_routes(topology, changed_types),
         )
-        self._records[manifest.execution_id] = record
-        composition.generation = staged_generation
-        if spec.in_process and self._in_process_domain is None:
-            self._in_process_domain = domain
-        if tenant_proxy is not None:
-            composition._tenant_registries.append(tenant_proxy)
-        if group_new:
-            assert group_owner is not None and spec.worker_group is not None
-            self._group_owners[spec.worker_group] = group_owner
-            self._group_contracts[spec.worker_group] = contract
         self._topology = topology
         self._sync_execution_arms()
         self._apply_derived_choices(derived_choices)
@@ -5704,6 +5787,10 @@ class ServingComposer:
         """Dial and handshake one RemoteWorker without holding the composition lock."""
         worker = self._remote_worker(spec)
         await worker.start()
+        # A sibling dial may still be pending when startup is cancelled.
+        # Own completed connections until add_remote takes responsibility.
+        if self._startup:
+            self.composition._isolated.append(worker)
         return worker
 
     async def add_remote(
@@ -5724,6 +5811,8 @@ class ServingComposer:
         self, spec: RemoteSpec, *, connected_worker: RemoteWorker | None = None
     ) -> PackDelta:
         composition = self.composition
+        if self._startup and connected_worker is not None:
+            composition._isolated.remove(connected_worker)
         source = f"remote:{spec.host}:{spec.port}"
         if spec.name == CORE_PACK_ID or canonical_name(spec.name) == "local":
             if connected_worker is not None:
@@ -5809,7 +5898,7 @@ class ServingComposer:
             composition._isolated.remove(worker)
             await worker.close()
             raise
-        old_derived_choices = self._current_derived_choices()
+        old_derived_choices = {} if self._startup else self._current_derived_choices()
         # Commit point: every validation passed, the connection is up -
         # now merge everything at once (mirrors add_pack).
         self._seen_names[canonical] = spec.name
@@ -5829,6 +5918,10 @@ class ServingComposer:
             composition.compat_skips.setdefault(pack_id, {}).update(skips)
             for node_id in skips:
                 self._compat_skip_owners[(pack_id, node_id)] = spec.name
+        if self._startup:
+            self._remotes[spec.name] = record
+            self._topology = topology
+            return delta
         changed_types = record.node_types
         published_types = tuple(
             node_type
@@ -7240,7 +7333,10 @@ class ServingComposer:
                 if self._topology.get(node_type)
                 and (node_type in old_types or not topology.get(node_type))
             )
-            self._routing.swap_routes(removed_routes, self._dispatch_routes(topology, added_routes))
+            if not self._startup:
+                self._routing.swap_routes(
+                    removed_routes, self._dispatch_routes(topology, added_routes)
+                )
             del self._records[name]
             composition._registry.replace_from(staged_registry)
             composition.generation = staged_generation
@@ -7254,14 +7350,15 @@ class ServingComposer:
                 if old_packs.get(pack_id) != info
             }
             self._apply_inference_unavailable(inference_unavailable, changed_packs)
-            self._publish_runtime(
-                topology,
-                snapshot,
-                sampler_registry,
-                graph_compiler_registry,
-                graph_compile_transport,
-            )
-            await self._commit_published_generation(snapshot, None)
+            if not self._startup:
+                self._publish_runtime(
+                    topology,
+                    snapshot,
+                    sampler_registry,
+                    graph_compiler_registry,
+                    graph_compile_transport,
+                )
+                await self._commit_published_generation(snapshot, None)
             old_worker = record.worker
             group_name = record.spec.worker_group
             if record.tenant_registrations is not None and record.owns_tenant_registrations:

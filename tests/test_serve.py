@@ -1,7 +1,7 @@
-"""dinkster-serve progressive pack startup, end to end.
+"""dinkster-serve pack startup, end to end.
 
 The real process: the port binds on a zero-node diagnostic surface, pack
-workers compose behind it, each announcement grows /api/nodes and bumps the
+workers compose behind it, one publication fills /api/nodes and bumps the
 epoch, /api/health narrates the in-flight composition, and a failing
 pack is recorded on /api/composition while the survivors serve (or, under
 --strict-packs, takes the whole process down with a nonzero exit) - never
@@ -2803,11 +2803,10 @@ serve.main()
     return [sys.executable, "-c", bootstrap, *serve_command(port, *args)[3:]]
 
 
-def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
-    """The default and explicit packs announce after the diagnostic host binds."""
+def test_serve_publishes_default_and_explicit_packs_together(tmp_path: Path) -> None:
+    """The diagnostic host never serves a prefix of the startup catalog."""
     manifest = write_iso_manifest(tmp_path / "pack")
-    default_packs = ("example-tally",)
-    final_epoch = len(default_packs) + 2
+    final_epoch = 2
     port = free_port()
     env = {**os.environ, "PYTHONPATH": str(TESTS_DIR)}
     process, log = start_logged_serve(
@@ -2838,21 +2837,16 @@ def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
                     except aiohttp.ClientError:
                         pass
                     await asyncio.sleep(0.05)
-            # Default packs may already have announced by the first
-            # fetch; they are still ordinary first-party packs, not core.
-            async with session.get(base + "/api/nodes") as resp:
-                data = await resp.json()
-            # A server without the development manifest never serves its scaffolding.
-            assert not any(t.startswith("dev.") for t in data["nodes"])
-            # All packs land as live announcements after the epoch-1 core.
             async with asyncio.timeout(60):
                 while True:
                     assert process.poll() is None, "serve process died"
                     async with session.get(base + "/api/nodes") as resp:
                         data = await resp.json()
-                    if "iso.chatty" in data["nodes"] and "composing" not in data:
+                    if "composing" not in data:
                         break
+                    assert data["epoch"] == 1 and not data["nodes"]
                     await asyncio.sleep(0.1)
+            assert not any(t.startswith("dev.") for t in data["nodes"])
             async with session.get(base + "/api/composition") as resp:
                 composition = await resp.json()
             assert data["epoch"] == final_epoch, composition
@@ -2874,17 +2868,14 @@ def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
                     "epoch": final_epoch,
                 },
             }
-            # The pollable report tells the same story: the pack announced
-            # at their respective epochs, with nothing pending.
             async with session.get(base + "/api/composition") as resp:
                 report = await resp.json()
             assert report["epoch"] == final_epoch
             assert "composing" not in report
             expected_packs = {
-                name: {"state": "announced", "epoch": index + 2}
-                for index, name in enumerate(default_packs)
+                name: {"state": "announced", "epoch": final_epoch}
+                for name in ("example-tally", "isopack")
             }
-            expected_packs["isopack"] = {"state": "announced", "epoch": final_epoch}
             assert "StringLength" not in data["nodes"]
             assert "dinkster.ksampler" not in data["nodes"]
             assert report["packs"] == expected_packs
