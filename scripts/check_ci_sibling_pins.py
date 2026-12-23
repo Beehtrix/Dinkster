@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 import yaml
+from staging.inventory import SELECTION, inventory
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 PINS = Path(".github/ci-siblings.json")
@@ -74,6 +75,20 @@ def main() -> int:
         if not {".github", "scripts", "tools"}.intersection(path.parts) and not (
             len(path.parts) == 1 and path.suffix in {".py", ".sh", ".ps1", ".mjs", ".js"}
         ):
+            continue
+        if path == SELECTION:
+            # Only a complete, canonical proof inventory can carry producer identities.
+            try:
+                inventory(root)
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                subprocess.CalledProcessError,
+            ) as error:
+                print(f"{path}: invalid release inventory: {error}")
+                return 1
             continue
         text = (root / path).read_text(encoding="utf-8", errors="replace")
         if not SIBLING.search(text) or not COMMIT.search(text):

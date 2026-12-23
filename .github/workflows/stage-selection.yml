@@ -5,6 +5,7 @@ on:
     paths: [scripts/staging/selection.json]
 permissions:
   contents: read
+  actions: read
 jobs:
   seal:
     runs-on: ubuntu-latest
@@ -12,21 +13,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
       - name: Sign only the reviewed snapshot with a disposable key
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install cryptography==46.0.5
-          PYTHONPATH=packages/dinkster-supervisor/src/dinkster_supervisor python - <<'PY'
+          uv sync --locked --only-group release-publication
+          uv run --no-project --python .venv python - <<'PY'
           from pathlib import Path
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-          from security.signatures import canonical, parse_signed_json, sign_envelope
-          data = Path('scripts/staging/selection.json').read_bytes()
-          plan = parse_signed_json(data)
-          if canonical(plan) != data or plan['format'] != 'dinkster.staging/1':
-              raise ValueError('Expected a canonical staging selection')
+          from dinkster_supervisor.security.signatures import sign_envelope
+          from scripts.staging.inventory import landed_selection
+          plan = landed_selection()
           key = Ed25519PrivateKey.generate()
           Path('seal').mkdir()
           Path('seal/staging.pub').write_bytes(key.public_key().public_bytes_raw())
