@@ -37,6 +37,7 @@ from dinkster_values import (
     video_source,
 )
 from dinkster_values.audio_codec import coerce_audio
+from dinkster_values.image_limits import check_image_decode_budget
 from dinkster_values.media_edits import (
     FFmpegFrameResize,
     apply_flip_array,
@@ -704,12 +705,25 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
 
     threads = _video_thread_count()
     stream.codec_context.thread_count = threads
+    gif = stream.codec_context.codec.canonical_name == "gif"
+    if gif:
+        check_image_decode_budget(
+            stream.codec_context.width,
+            stream.codec_context.height,
+            max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2,
+        )
     if (
         stream.codec_context.codec.canonical_name != "vp9"
         or stream.metadata.get("alpha_mode") != "1"
     ):
         for frame in container.decode(stream):
             check_media_work()
+            if gif:
+                check_image_decode_budget(
+                    frame.width,
+                    frame.height,
+                    max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2,
+                )
             yield frame
         return
     decoder = cast(Any, av.CodecContext.create("libvpx-vp9", "r"))
@@ -1328,7 +1342,8 @@ def disassemble_video(
                 )
                 measured_end = max(measured_end, timestamp + frame_duration)
                 size += array.nbytes
-                if size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
+                # Keep the retained frames and their stacked copy within one budget.
+                if 2 * size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
                     raise ValueError("decoded video frames exceed the 512 MiB limit")
                 arrays.append(array)
         if not arrays:
@@ -1444,7 +1459,7 @@ def disassemble_video(
         if not isinstance(array, np.ndarray):
             array = _pixels(array, int(cast(int, probe["bit_depth"]) or 8), bool(probe["alpha"]))
         size += array.nbytes
-        if size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
+        if 2 * size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
             raise ValueError("decoded video frames exceed the 512 MiB limit")
         arrays.append(cast(np.ndarray, array))
     if not arrays:

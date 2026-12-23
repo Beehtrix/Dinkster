@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from fractions import Fraction
 from typing import Any, BinaryIO, Protocol, cast
 
+from .image_limits import check_gif_decode_budget
+from .limits import VIDEO_DECODE_WORKING_SET_LIMIT_BYTES
 from .media_containers import MediaBuffer, bmff_boxes, ebml_elements
 from .media_work import check_media_work
 
@@ -24,10 +26,16 @@ def open_video_source(source: bytes | VideoSource | BinaryIO) -> Generator[Binar
     if hasattr(source, "read"):
         handle = cast(BinaryIO, source)
         handle.seek(0)
+        check_gif_decode_budget(
+            handle, max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2
+        )
         yield handle
         return
     opened = io.BytesIO(source) if isinstance(source, bytes) else cast(VideoSource, source).open()
     with opened as handle:
+        check_gif_decode_budget(
+            handle, max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2
+        )
         yield handle
 
 

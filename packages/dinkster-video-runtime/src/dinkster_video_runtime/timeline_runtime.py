@@ -23,6 +23,7 @@ from dinkster_values import (
     video_from_source,
 )
 from dinkster_values.curve import coerce_curve
+from dinkster_values.image_limits import check_gif_decode_budget, check_image_decode_budget
 from dinkster_values.video_document import TimelineError, json_bytes, source_video
 from dinkster_values.video_edits import seconds
 from PIL import Image
@@ -105,10 +106,14 @@ class SourceMedia:
                 yield start, np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0
             return
         if reference["type"] == IMAGE_TYPE:
-            with self._asset(reference["asset"]).open() as handle, Image.open(handle) as image:
-                if image.width * image.height > 8192 * 8192:
-                    raise TimelineError("document_limit", "$", "image exceeds render budget")
-                pixels = np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0
+            try:
+                with self._asset(reference["asset"]).open() as handle:
+                    check_gif_decode_budget(handle)
+                    with Image.open(handle) as image:
+                        check_image_decode_budget(*image.size)
+                        pixels = np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0
+            except ValueError as error:
+                raise TimelineError("document_limit", "$", str(error)) from error
             yield start, pixels
             return
         if reference["type"] != VIDEO_TYPE:

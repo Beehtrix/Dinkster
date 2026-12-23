@@ -302,10 +302,11 @@ def test_decode_limits_charge_compact_array_bytes(
 ) -> None:
     data = _gray_source(depth)
     size = 2 * 32 * 64 * 3 * (1 if depth == 8 else 2)
-    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", size)
+    # Eager extraction retains decoded frames while allocating the stacked output.
+    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", 2 * size)
     images = cast(np.ndarray, disassemble_video(video_from_source(data))["images"])
     assert images.nbytes == size
-    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", size - 1)
+    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", 2 * size - 1)
     with pytest.raises(ValueError, match="decoded video frames exceed"):
         disassemble_video(video_from_source(data))
 

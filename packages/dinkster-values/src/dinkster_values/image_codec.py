@@ -1243,9 +1243,13 @@ def decode_image_file(asset: object) -> object:
         )
     np = _numpy()
     pil = _pillow()
+    from .image_limits import check_gif_decode_budget, check_image_decode_budget
+
     with opener() as handle:
         try:
+            check_gif_decode_budget(handle)
             with pil.Image.open(handle) as image:
+                check_image_decode_budget(*image.size)
                 icc_profile = image.info.get("icc_profile")
                 image = pil.ImageOps.exif_transpose(image)
                 if image.mode.startswith("I;16"):

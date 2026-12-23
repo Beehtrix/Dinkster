@@ -7,6 +7,7 @@ from fractions import Fraction
 from typing import Any, BinaryIO, cast
 
 from .audio_lazy import probe_audio_handle
+from .image_limits import check_gif_decode_budget, check_image_decode_budget
 from .video_probe import probe_video
 
 
@@ -18,7 +19,9 @@ def decoded_file_facts(
     if media_type.startswith("image/"):
         from PIL import Image
 
+        check_gif_decode_budget(handle, pixel_format="rgba")
         with Image.open(handle) as image:
+            check_image_decode_budget(*image.size, pixel_format="rgba")
             width, height = image.size
             if image.getexif().get(274) in (5, 6, 7, 8):
                 width, height = height, width
@@ -28,6 +31,7 @@ def decoded_file_facts(
             timed = True
             for index in range(first, count):
                 image.seek(index)
+                check_image_decode_budget(*image.size, pixel_format="rgba")
                 image.load()
                 delay = image.info.get("duration")
                 if not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay <= 0:

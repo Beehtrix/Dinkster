@@ -171,9 +171,15 @@ def _webp(image: bytes | Image.Image, size: int) -> bytes:
 
 def _render(source: _VerifiedSource, size: int) -> Thumbnail:
     from dinkster_values.image_codec import decode_image_file, render_image_png
+    from dinkster_values.image_limits import check_gif_decode_budget
     from dinkster_values.registry import RenditionUnavailable
     from PIL import Image
 
+    try:
+        with source.open() as handle:
+            check_gif_decode_budget(handle)
+    except ValueError as error:
+        raise ThumbnailUnavailable(str(error)) from error
     try:
         with source.open() as handle, Image.open(handle):
             pass

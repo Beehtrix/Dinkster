@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import io
+import struct
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -109,6 +112,52 @@ def test_packed_png_fits_frame_budget_but_still_checks_expansion(tmp_path: Path)
     assert decoded.alpha[0, 0, 0] == np.float32(63 / 255)
     with pytest.raises(ValueError, match="working-set"):
         decode_image_components(_asset(path), max_working_set_bytes=1024**2)
+
+
+@pytest.mark.parametrize(
+    "consumer", ["image", "components", "facts", "video", "thumbnail", "timeline"]
+)
+def test_oversized_gif_canvas_is_refused_before_codec_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consumer: str
+) -> None:
+    from dinkster_library.previews import ThumbnailUnavailable, file_thumbnail
+    from dinkster_values import IMAGE_TYPE, decode_image_file
+    from dinkster_values.file_facts import decoded_file_facts
+    from dinkster_values.video_document import TimelineError
+    from dinkster_values.video_probe import probe_video
+    from dinkster_video_runtime.timeline_runtime import SourceMedia
+
+    encoded = io.BytesIO()
+    Image.new("RGB", (2, 2), "red").save(encoded, format="GIF")
+    data = bytearray(encoded.getvalue())
+    # A tiny encoded rectangle can request a canvas much larger than the decode budget.
+    struct.pack_into("<HH", data, 6, 8192, 8192)
+    path = tmp_path / "large-canvas.gif"
+    path.write_bytes(data)
+    asset = _asset(path)
+
+    def refuse_codec(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("over-budget canvas reached a decoder")
+
+    monkeypatch.setattr(Image, "open", refuse_codec)
+    monkeypatch.setattr(av, "open", refuse_codec)
+    with pytest.raises((ValueError, ThumbnailUnavailable, TimelineError), match="working-set"):
+        if consumer == "image":
+            decode_image_file(asset)
+        elif consumer == "components":
+            decode_image_components(asset)
+        elif consumer == "facts":
+            decoded_file_facts(io.BytesIO(data), "image/gif")
+        elif consumer == "video":
+            probe_video(bytes(data))
+        elif consumer == "thumbnail":
+            file_thumbnail(path, asset.digest)
+        else:
+            next(
+                SourceMedia(lambda _: asset).frames(
+                    {"type": IMAGE_TYPE, "asset": asset.to_wire()}, Fraction(0), Fraction(1)
+                )
+            )
 
 
 def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, cast
 
 from .image_codec import canonical_media_semantics
+from .image_limits import check_gif_decode_budget, check_image_decode_budget
 from .limits import IMAGE_WORKING_SET_LIMIT_BYTES
 
 if TYPE_CHECKING:
@@ -105,18 +106,6 @@ def _convert(frame: Any, image_format: str, time_base: object) -> np.ndarray:
     )
 
 
-def _check_dimensions(
-    width: int, height: int, max_dimension: int, max_working_set_bytes: int, pixel_format: str
-) -> None:
-    if min(width, height) < 1 or max(width, height) > max_dimension:
-        raise ValueError(f"image dimensions must be between 1 and {max_dimension}")
-    # Packed bytes need one float output (16 bytes/pixel) plus the decoded
-    # plane, byte array and decoder scratch. Other formats may need padded planes.
-    bytes_per_pixel = 32 if pixel_format in {"rgb24", "rgba"} else 96
-    if width * height * bytes_per_pixel + 32_768 > max_working_set_bytes:
-        raise ValueError("decoded image exceeds the image working-set limit")
-
-
 def _png_color(handle: BinaryIO, source_size: int) -> Mapping[str, object] | None:
     # FFmpeg reports identical unspecified enums for absent and explicit unknown
     # PNG tags. Inspect cICP before decoding so explicit unknowns stay protected.
@@ -200,13 +189,18 @@ def open_image_components(
         handle.seek(position)
         if source_size > max_source_bytes:
             raise ValueError("image asset exceeds the input byte limit")
+        check_gif_decode_budget(
+            handle,
+            max_dimension=max_dimension,
+            max_working_set_bytes=max_working_set_bytes,
+        )
         color = _png_color(handle, source_size)
         with av.open(handle, mode="r") as opened:
             container = cast(Any, opened)
             stream = next((s for s in container.streams if s.type == "video"), None)
             if stream is None:
                 raise ValueError("image source has no decodable video stream")
-            _check_dimensions(
+            check_image_decode_budget(
                 stream.codec_context.width,
                 stream.codec_context.height,
                 max_dimension,
@@ -231,7 +225,7 @@ def _iter_components(
     found_frame = False
     for frame in container.decode(stream):
         found_frame = True
-        _check_dimensions(
+        check_image_decode_budget(
             frame.width, frame.height, max_dimension, max_working_set_bytes, frame.format.name
         )
         alpha = (
@@ -259,7 +253,7 @@ def _iter_components(
         if image_format in {"gbrpf32le", "gbrapf32le"} and frame.width % 32:
             aligned_width = ((frame.width + 31) // 32) * 32
             aligned_height = ((frame.height + 31) // 32) * 32
-            _check_dimensions(
+            check_image_decode_budget(
                 aligned_width,
                 aligned_height,
                 max_dimension + 31,
