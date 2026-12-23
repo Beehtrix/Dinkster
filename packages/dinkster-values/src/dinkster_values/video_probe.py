@@ -13,8 +13,9 @@ from typing import Any, BinaryIO, Protocol, cast
 
 from .image_limits import check_gif_decode_budget
 from .limits import VIDEO_DECODE_WORKING_SET_LIMIT_BYTES
-from .media_containers import MediaBuffer, bmff_boxes, ebml_elements
+from .media_containers import MediaBuffer, bmff_boxes, ebml_elements, transport_packet_size
 from .media_work import check_media_work
+from .transport_stream import transport_packets
 
 
 class VideoSource(Protocol):
@@ -144,7 +145,11 @@ def _container_facts(data: MediaBuffer, format_name: str, track_id: int) -> tupl
         return "avi", 0.0
     if format_name == "gif" and data[:6] in (b"GIF87a", b"GIF89a"):
         return "gif", 0.0
-    raise ValueError("unsupported video container; expected mp4, mkv, mov, webm, avi, or gif")
+    if format_name == "mpegts" and transport_packet_size(data):
+        return "mpegts", 0.0
+    raise ValueError(
+        "unsupported video container; expected mp4, mkv, mov, webm, avi, gif, or mpegts"
+    )
 
 
 def _stream_seconds(stream: Any, field: str) -> Fraction | None:
@@ -258,7 +263,11 @@ def video_has_constant_frame_clock(
 
 
 def probe_video(
-    source: bytes | VideoSource | BinaryIO, *, exact_frames: bool = False, check_first: bool = False
+    source: bytes | VideoSource | BinaryIO,
+    *,
+    exact_frames: bool = False,
+    check_first: bool = False,
+    preview_packets: int | None = None,
 ) -> dict[str, object]:
     """Probe an admitted source; edits never call this function."""
     import av
@@ -287,7 +296,30 @@ def probe_video(
             if duration is None and container.duration is not None:
                 duration, duration_kind = Fraction(container.duration, av.time_base), "container"
             count_kind = "header" if frame_count is not None else "unknown"
-            if exact_frames:
+            if kind == "mpegts":
+                rate = Fraction(stream.guessed_rate) if stream.guessed_rate else rate
+                # Endpoint subtraction is not a duration across clock changes.
+                duration, duration_kind = None, "unknown"
+                frame_count, count_kind = None, "unknown"
+                if preview_packets != 0 and not check_first:
+                    origin = stream.start_time or 0
+                    frame_count = 0
+                    stop = origin
+                    for packet in transport_packets(container, stream):
+                        if packet.size:
+                            stop = max(stop, packet.pts + packet.duration)
+                        frame_count += (
+                            len(packet.decode()) if exact_frames else int(bool(packet.size))
+                        )
+                        if frame_count == preview_packets:
+                            break
+                    count_kind = "decoded" if exact_frames else "estimated"
+                    if stop > origin:
+                        duration, duration_kind = (
+                            Fraction(stop - origin) * stream.time_base,
+                            "stream",
+                        )
+            elif exact_frames:
                 frame_count = 0
                 for _ in container.decode(stream):
                     check_media_work()

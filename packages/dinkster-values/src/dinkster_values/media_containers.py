@@ -1,4 +1,4 @@
-"""Bounded ISO BMFF and EBML framing shared by media admission and probing."""
+"""Bounded container framing shared by media admission and probing."""
 
 from __future__ import annotations
 
@@ -7,6 +7,34 @@ import struct
 
 MediaBuffer = bytes | mmap.mmap
 _STRUCTURE_ITEM_LIMIT = 100_000
+
+
+def transport_packet_size(data: MediaBuffer) -> int | None:
+    """Require repeated TS headers and a video PES start, not just sync bytes."""
+    for size in (188, 192):
+        prefix = size - 188
+        if len(data) < 3 * size or data[prefix] != 0x47:
+            continue
+        video = False
+        for offset in range(0, min(len(data), 65536) - size + 1, size):
+            start = offset + prefix
+            control = data[start + 3] & 0x30
+            if data[start] != 0x47 or not control:
+                break
+            if not (data[start + 1] & 0x40 and control & 0x10):
+                continue
+            payload = start + 4 + (1 + data[start + 4] if control & 0x20 else 0)
+            if (
+                payload + 9 <= offset + size
+                and data[payload : payload + 3] == b"\x00\x00\x01"
+                and data[payload + 3] & 0xF0 == 0xE0
+                and data[payload + 6] & 0xC0 == 0x80
+            ):
+                video = True
+        else:
+            if video:
+                return size
+    return None
 
 
 def bmff_boxes(data: MediaBuffer, start: int, end: int) -> list[tuple[bytes, int, int]]:

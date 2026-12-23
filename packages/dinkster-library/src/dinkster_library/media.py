@@ -24,6 +24,7 @@ MEDIA_FORMATS = (
     ("media/video", "video/mp4", "mp4"),
     ("media/video", "video/webm", "webm"),
     ("media/video", "video/x-matroska", "mkv"),
+    ("media/video", "video/mp2t", "ts"),
     ("media/model3d", "model/gltf-binary", "glb"),
     ("media/model3d", "model/ply", "ply"),
 )

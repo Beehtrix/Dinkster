@@ -22,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -33,6 +33,7 @@ from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
 from dinkster_store.primitives import lock_file, open_read, replace_file
+from dinkster_values.media_containers import transport_packet_size
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -164,7 +165,17 @@ def _resolve_asset_from_sidecar(root: Path, digest: str) -> AssetResolution | No
     return None
 
 
-def _guess_media_type(path: Path) -> str:
+def _guess_media_type(path: Path, *, indexed: bool = False) -> str:
+    if path.suffix.lower() in {".ts", ".mts", ".m2ts"}:
+        # Index keys are not authorized paths until ref() verifies containment.
+        if not indexed:
+            try:
+                with open_read(path, "rb") as handle:
+                    if transport_packet_size(handle.read(65536)):
+                        return "video/mp2t"
+            except OSError:
+                pass
+        return "application/octet-stream"
     guessed, _ = mimetypes.guess_type(path.name)
     return guessed or "application/octet-stream"
 
@@ -911,7 +922,7 @@ class IndexedAssetResolver:
                         virtual_path=str(relative),
                         digest=digest,
                         size=size,
-                        media_type=_guess_media_type(Path(str(relative))),
+                        media_type=_guess_media_type(Path(str(relative)), indexed=True),
                         modified_at=mtime / 1_000_000_000,
                     )
 
@@ -933,6 +944,8 @@ class IndexedAssetResolver:
                 raise AssetError("indexed file changed; scan the mount before selection")
         except OSError as error:
             raise AssetError("indexed file is unavailable") from error
+        if entry.media_type == "application/octet-stream":
+            entry = replace(entry, media_type=_guess_media_type(path))
         return entry.ref(resolver=self)
 
     def refs(self) -> Iterable[AssetRef]:

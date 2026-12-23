@@ -215,7 +215,7 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
     from dinkster_values.video_codec import video_from_source
 
     try:
-        video = video_from_source(source)
+        video = video_from_source(source, preview_packets=0)
     except ImportError as error:
         raise ThumbnailUnavailable("the media thumbnail decoder is unavailable") from error
     except (OSError, ValueError):
@@ -227,13 +227,11 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 
             facts = effective_video_facts(video)
             duration = facts["duration"]
-            if duration is None:
-                raise ThumbnailUnavailable("this video's duration is unavailable")
             with closing(iter_video_pixels(video)) as frames:
                 _, frame = next(frames)
                 return Thumbnail(
                     _webp(render_image_png(frame), size),
-                    float(cast(Fraction, duration)),
+                    float(cast(Fraction, duration)) if duration is not None else None,
                     source_size=(cast(int, facts["width"]), cast(int, facts["height"])),
                 )
         except ImportError as error:
@@ -291,7 +289,7 @@ def file_video_rendition(
     emit: Callable[[bytes], None] | None = None,
 ) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
-    from dinkster_values import edit_video
+    from dinkster_values import MEDIA_MAX_BATCH, edit_video
     from dinkster_values.media_work import check_media_work
     from dinkster_values.registry import Rendition
     from dinkster_values.video_codec import video_from_source
@@ -312,7 +310,9 @@ def file_video_rendition(
             _verify_file_identity(path, digest, check_media_work)
             return cached
         with _verified_snapshot(path, digest, check_media_work) as source:
-            value = video_from_source(source)
+            # Only ordinal sampling needs a count before decoding starts.
+            budget = MEDIA_MAX_BATCH if any("frames" in edit for edit in edits) else 0
+            value = video_from_source(source, preview_packets=budget)
             for edit in edits:
                 value = edit_video(value, edit)
             if frame is None:

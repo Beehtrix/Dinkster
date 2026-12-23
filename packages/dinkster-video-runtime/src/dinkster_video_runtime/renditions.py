@@ -65,6 +65,14 @@ def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) 
     value = coerce_video(obj)
     facts = effective_video_facts(value)
     duration = cast(Fraction | None, facts["duration"])
+    if (
+        duration is None
+        and "source" in value
+        and mapping(value["probe"], "probe")["container"] == "mpegts"
+    ):
+        # A bounded read cannot infer the recording length from endpoint PTS.
+        value = edit_video(value, {"trim": {"duration": PREVIEW_SECONDS}})
+        duration = Fraction(PREVIEW_SECONDS)
     if duration is None and has_temporal_edits(value):
         duration = Fraction(0)
         with closing(temporal_frame_timing(value)) as frames:

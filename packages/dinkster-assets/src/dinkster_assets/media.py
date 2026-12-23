@@ -22,6 +22,7 @@ from dinkster_store.primitives import open_read
 from dinkster_values import IMAGE_WORKING_SET_LIMIT_BYTES, MEBIBYTE, MEDIA_MAX_DIMENSION
 from dinkster_values.media_containers import bmff_boxes as _bmff_boxes
 from dinkster_values.media_containers import ebml_elements as _ebml_elements
+from dinkster_values.media_containers import transport_packet_size
 
 from .identity import AssetError
 from .kind import KIND_MEDIA_IMAGE
@@ -182,7 +183,9 @@ def classify_media_handle(handle: BinaryIO) -> MediaClassification:
 def _classify_media_buffer(data: Any) -> MediaClassification:
     try:
         prefix = data[:12]
-        if prefix.startswith(b"\x89PNG\r\n\x1a\n"):
+        if transport_packet_size(data):
+            media_type = "video/mp2t"
+        elif prefix.startswith(b"\x89PNG\r\n\x1a\n"):
             _validate_png(data)
             media_type = "image/png"
         elif prefix.startswith(b"\xff\xd8"):

@@ -2335,6 +2335,7 @@ def test_media_ingest_accepts_every_canonical_format(
     [
         ("matroska", "ffv1", "video/x-matroska", "mkv"),
         ("matroska", "ffv1", "video/matroska", "mkv"),
+        ("mpegts", "libx264", "video/mp2t", "mts"),
         ("mp4", "libx264", "video/mp4", "mp4"),
         ("webm", "libvpx", "video/webm", "webm"),
     ],

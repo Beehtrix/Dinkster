@@ -47,6 +47,12 @@ def canonical_asset_kind(kind: str) -> str:
 
 
 def file_asset_kind(name: str, media_type: str, mount_kind: str) -> str:
+    if (
+        mount_kind == KIND_MEDIA_VIDEO
+        and media_type == "application/octet-stream"
+        and Path(name).suffix.lower() in {".ts", ".mts", ".m2ts"}
+    ):
+        return ""
     if mount_kind and (
         not mount_kind.startswith("model/") or Path(name).suffix.lower() in MODEL_EXTENSIONS
     ):

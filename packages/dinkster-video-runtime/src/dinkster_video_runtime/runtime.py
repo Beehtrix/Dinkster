@@ -48,6 +48,7 @@ from dinkster_values.media_edits import (
 )
 from dinkster_values.media_work import check_media_work
 from dinkster_values.storage import image_input
+from dinkster_values.transport_stream import transport_frames
 from dinkster_values.video_edits import (
     crop_rectangle,
     frame_window,
@@ -705,6 +706,9 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
 
     threads = _video_thread_count()
     stream.codec_context.thread_count = threads
+    if container.format.name == "mpegts":
+        yield from transport_frames(container, stream)
+        return
     gif = stream.codec_context.codec.canonical_name == "gif"
     if gif:
         check_image_decode_budget(
@@ -745,7 +749,7 @@ def decoded_segment_frames(
     start_pts = int((origin + start) / stream.time_base)
     end_pts = int((origin + end) / stream.time_base) if end is not None else None
     gif = probe["container"] == "gif"
-    if start and not gif:
+    if start and not gif and probe["container"] != "mpegts":
         container.seek(start_pts, stream=stream)
     for frame in _decoded_video(container, stream):
         # VP8 cannot signal a matrix; the container outranks its decoder default.
@@ -962,15 +966,20 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
                 resampler = av.AudioResampler(
                     format="fltp", layout=stream.layout.name, rate=stream.rate
                 )
-                if segment.start:
+                transport = container.format.name == "mpegts"
+                if segment.start and not transport:
                     container.seek(int((origin + segment.start) / stream.time_base), stream=stream)
                 finished = False
-                for decoded in container.decode(stream):
+                audio_start = segment.start
+                decoded_frames = (
+                    transport_frames(container, stream) if transport else container.decode(stream)
+                )
+                for decoded in decoded_frames:
                     for frame in resampler.resample(decoded):
                         if frame.pts is None or frame.time_base is None:
                             raise ValueError("audio frame has no timestamp")
                         t = Fraction(frame.pts) * frame.time_base - origin
-                        first = max(0, math.ceil((segment.start - t) * frame.sample_rate))
+                        first = max(0, math.ceil((audio_start - t) * frame.sample_rate))
                         last = (
                             min(frame.samples, math.ceil((end - t) * frame.sample_rate))
                             if end is not None
@@ -988,6 +997,9 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
                             layout=frame.layout.name,
                         )
                         result.sample_rate = frame.sample_rate
+                        if transport:
+                            # Consecutive AAC encoders can overlap at a splice.
+                            audio_start = t + Fraction(last, frame.sample_rate)
                         yield (
                             offset + t + Fraction(first, frame.sample_rate) - segment.start,
                             result,
@@ -1589,6 +1601,8 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
         ):
             return False
         probe = mapping(value["probe"], "probe")
+        if probe["container"] == "mpegts":
+            return False
         with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
             source = cast(Any, opened)
             origin = cast(Fraction, probe["start_time"])
@@ -2086,6 +2100,7 @@ def save_video_stream(
         "source" in value
         and complete_audio is None
         and unchanged
+        and probe["container"] != "mpegts"
         and audio_aligned
         and name == probe["video_codec"]
         and copy_requested

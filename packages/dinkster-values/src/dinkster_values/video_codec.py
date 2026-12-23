@@ -54,6 +54,7 @@ _MAGIC = b"DINKSTER-VIDEO\x02"
 _MIMES = {
     "mp4": "video/mp4",
     "mkv": "video/x-matroska",
+    "mpegts": "video/mp2t",
     "mov": "video/quicktime",
     "webm": "video/webm",
     "avi": "video/x-msvideo",
@@ -138,23 +139,35 @@ def _remember_verified_probe(identity: str, facts_json: bytes) -> None:
             _VERIFIED_PROBES.popitem(last=False)
 
 
-def video_from_source(source: bytes | VideoAssetSource) -> dict[str, object]:
+def video_from_source(
+    source: bytes | VideoAssetSource, *, preview_packets: int | None = None
+) -> dict[str, object]:
     """Admit media once; descendants retain this probe without reopening the source."""
     if not isinstance(source, bytes):
         _asset_wire(source)
-    return {"source": source, "probe": _SourceProbe(probe_video(source), source), "edits": []}
+    facts = (
+        probe_video(source, preview_packets=preview_packets)
+        if preview_packets is not None
+        else probe_video(source)
+    )
+    probe = _SourceProbe(facts, source, remember=preview_packets is None)
+    return {"source": source, "probe": probe, "edits": []}
 
 
 class _SourceProbe(dict[str, object]):
     """Process-local evidence; serialized probe fields never convey this binding."""
 
     def __init__(
-        self, facts: Mapping[str, object], source: bytes | VideoAssetSource | None = None
+        self,
+        facts: Mapping[str, object],
+        source: bytes | VideoAssetSource | None = None,
+        *,
+        remember: bool = True,
     ) -> None:
         super().__init__(facts)
         self._identity = self._source_identity(source) if source is not None else None
         self._facts = _json(facts)
-        if self._identity is not None:
+        if self._identity is not None and remember:
             _remember_verified_probe(self._identity, self._facts)
 
     @staticmethod
@@ -210,7 +223,7 @@ def _probe(obj: object, *, components: bool) -> dict[str, object]:
             probe.get(key), str
         ):
             raise ValueError(f"VIDEO probe {key} must be a string")
-    if not components and probe["container"] not in VIDEO_CONTAINERS:
+    if not components and probe["container"] not in _MIMES:
         raise ValueError("unsupported VIDEO source container")
     for key in ("primaries", "transfer", "matrix", "range"):
         integer(probe.get(key), f"probe {key}", 0)

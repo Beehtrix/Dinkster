@@ -199,6 +199,7 @@ _MEDIA_TYPES = frozenset(
         "video/mp4",
         "video/webm",
         "video/x-matroska",
+        "video/mp2t",
         "model/gltf-binary",
         "model/ply",
     )

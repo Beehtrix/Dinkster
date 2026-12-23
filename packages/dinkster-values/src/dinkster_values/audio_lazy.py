@@ -13,6 +13,7 @@ from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, Protocol, cast, runtime_checkable
 
 from .limits import MEBIBYTE
+from .transport_stream import transport_packets
 
 AUDIO_INLINE_LIMIT = 256 * 1024
 AUDIO_WINDOW_LIMIT = 32 * MEBIBYTE
@@ -141,6 +142,17 @@ def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, obj
             if container.duration is not None and not container.streams.video
             else None
         )
+        if container.format.name == "mpegts" and container.streams.video:
+            origin = stream.start_time or 0
+            stop = max(
+                (
+                    p.pts + p.duration
+                    for p in transport_packets(container, stream)
+                    if p.pts is not None
+                ),
+                default=origin,
+            )
+            duration = Fraction(stop - origin, 90000)
         # Ogg Opus granule duration includes pre-skip; decoded timestamps exclude it.
         if (
             duration is not None
@@ -453,7 +465,8 @@ def _independent_packets(codec: str) -> bool:
 def _decode_frames(container: Any, stream: Any, start: int, rate: int) -> Iterator[Any]:
     independent = _independent_packets(stream.codec_context.name)
     origin = stream.start_time or 0
-    for packet in container.demux(stream):
+    transport = container.format.name == "mpegts" and container.streams.video
+    for packet in transport_packets(container, stream) if transport else container.demux(stream):
         # FLAC/PCM packets need no codec pre-roll, unlike MP3's bit reservoir or Opus overlap.
         if (
             independent
@@ -533,7 +546,7 @@ def _source_frames(
         seek_start = max(0, start - (0 if _independent_packets(probe["codec"]) else rate))
         # FFmpeg AAC PNS advances random_state across all prior frames (aacdec_proc_template.c,
         # NOISE_BT); decoder flush does not reset it. Only a fresh origin decode is exact.
-        if probe["codec"] == "aac" or probe["frames"] is None:
+        if probe["codec"] == "aac" or probe["frames"] is None or container.format.name == "mpegts":
             seek_start = 0
         if seek_start and stream.time_base is not None:
             container.seek(
@@ -554,6 +567,9 @@ def _source_frames(
                 else cursor
             )
             end = position + frame.samples
+            overlap = max(0, cursor - position) if container.format.name == "mpegts" else 0
+            if overlap >= frame.samples:
+                continue
             cursor = end
             extent = max(extent, end)
             if end <= start:
@@ -566,7 +582,7 @@ def _source_frames(
                 data = (data.astype(np.float32) - (128 if data.dtype.kind == "u" else 0)) / float(
                     128 if data.dtype.kind == "u" else max(abs(info.min), info.max)
                 )
-            yield position, np.asarray(data, dtype=np.float32)
+            yield position + overlap, np.asarray(data[:, overlap:], dtype=np.float32)
     return extent
 
 

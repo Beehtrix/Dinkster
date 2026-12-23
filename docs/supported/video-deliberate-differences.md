@@ -1,5 +1,23 @@
 # Video behavior differences
 
+## Local MPEG transport recordings
+
+Load Video and Assets recognize `.ts`, `.mts` and `.m2ts` by 188-byte TS or
+192-byte M2TS framing with a video PES start in the first 64 KiB. Audio-only
+transport streams, TypeScript and recordings without that evidence are not
+recognized as transport video. The original stays intact. Browser playback
+uses the shared MP4 preview limits (120 seconds, 1024-pixel edge, 32 MiB).
+Browsing does not infer duration from the last timestamp or count every frame.
+
+Cuts decode sequentially from the start, so late cuts cost more. The video
+clock unwraps 33-bit timestamps in decode order, allowing B pictures to arrive
+out of presentation order. A backward decode timestamp or a discontinuity flag
+on the video PES start joins the next epoch to the previous presentation end.
+The same shift applies to audio from that byte boundary. Overlapping encoder
+padding plays only once. An unmarked forward jump is indistinguishable from
+a real gap and stays a gap. Breaks signaled only on other PIDs or inside a
+PES, and audio crossing the break before its video marker, are ambiguous.
+
 ## Empty trim selections
 
 Trim Video rejects an empty selection with `ValueError`, including a start
