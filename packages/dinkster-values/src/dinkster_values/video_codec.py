@@ -288,6 +288,59 @@ def known_video_probe(
     return (candidate.source_identity(source), known) if known is not None else None
 
 
+@dataclass(frozen=True)
+class VideoPlayback:
+    """Private unchanged-original evidence bound to one complete encoded value.
+
+    Only the trusted value boundary captures this after source admission. It
+    confers no read authority and never enters the portable VIDEO or disk cache.
+    """
+
+    payload: str
+    digest: str
+    mime: str
+
+    @classmethod
+    def capture(cls, obj: object, data: bytes) -> VideoPlayback | None:
+        if not isinstance(obj, Mapping):
+            return None
+        value = cast(Mapping[str, object], obj)
+        if set(value) != {"source", "probe", "edits"} or value["edits"] != []:
+            return None
+        source, probe = value["source"], value["probe"]
+        if not isinstance(source, VideoAssetSource) or not isinstance(probe, Mapping):
+            return None
+        facts = cast(Mapping[str, object], probe)
+        known = known_video_probe(facts, source)
+        if known is None:
+            return None
+        mime = _MIMES.get(str(facts.get("container")))
+        if mime is None or not mime.startswith("video/"):
+            return None
+        return cls(stable_hash([data]), known[0], mime)
+
+    def matches(self, data: bytes | memoryview) -> bool:
+        return self.payload == stable_hash([data])
+
+    def to_wire(self) -> dict[str, str]:
+        return {"payload": self.payload, "digest": self.digest, "mime": self.mime}
+
+    @classmethod
+    def from_wire(cls, raw: object, data: bytes | memoryview) -> VideoPlayback:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid private VIDEO playback evidence")
+        row = cast(dict[str, object], raw)
+        if set(row) != {"payload", "digest", "mime"} or not all(
+            isinstance(item, str) for item in row.values()
+        ):
+            raise ValueError("invalid private VIDEO playback evidence")
+        proof = cls(cast(str, row["payload"]), cast(str, row["digest"]), cast(str, row["mime"]))
+        _asset_wire({"digest": proof.digest, "size": 0})
+        if proof.mime not in _MIMES.values() or not proof.matches(data):
+            raise ValueError("VIDEO playback evidence does not match its payload")
+        return proof
+
+
 def _probe(obj: object, *, components: bool) -> dict[str, object]:
     probe = dict(mapping(obj, "VIDEO probe"))
     if set(probe) != {

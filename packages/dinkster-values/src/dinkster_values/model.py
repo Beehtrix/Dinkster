@@ -17,7 +17,10 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import ClassVar, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast, runtime_checkable
+
+if TYPE_CHECKING:
+    from .video_codec import VideoPlayback
 
 TypeId = str
 Fingerprint = str
@@ -723,6 +726,9 @@ class Value:
     fingerprint: Fingerprint
     meta: ValueMeta
     payload: Payload
+    # Private worker evidence follows only this admitted value, never persisted
+    # metadata, public descriptors, or a content-addressed grant cache.
+    video_playback: VideoPlayback | None = field(default=None, compare=False, repr=False)
 
     def resolve(self) -> object:
         return self.payload.load()

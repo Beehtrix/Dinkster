@@ -9,6 +9,7 @@
   "packages/dinkster-server/src/dinkster_server/app.py": 5500,
   "packages/dinkster-server/src/dinkster_server/app.py::create_app": 750,
   "packages/dinkster-server/src/dinkster_server/app.py::handle_submit": 650,
+  "packages/dinkster-server/src/dinkster_server/app.py::handle_value": 503,
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py": 3600,
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py::_install": 1100,
   "packages/dinkster-supervisor/src/dinkster_supervisor/environment.py::_run": 600,

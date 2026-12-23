@@ -3845,7 +3845,7 @@ def _rendition_problem(status: int, reason: str, message: str) -> Never:
     raise EndpointError(status, reason.replace("_", "-"), message, available=False, reason=reason)
 
 
-async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Response:
+async def handle_value(request: web.Request, *, query: ValueQuery) -> web.StreamResponse:
     """GET /api/values - finished node output retrieval (DESIGN 3.5).
 
     Query: clientId, jobId, nodeId (runtime id, region iteration paths
@@ -3925,6 +3925,18 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
         value = held
 
+    playback = query.playback is not None
+    if playback and (
+        query.playback != "original-or-preview-v1"
+        or value.type_id != VIDEO_TYPE
+        or query.rendition != "preview/pts-v1"
+        or query.parameters
+        or query.fingerprint is None
+    ):
+        return _rendition_problem(400, "invalid_rendition_request", "invalid playback request")
+    if query.fingerprint is not None and query.fingerprint != value.fingerprint:
+        return _value_unavailable(409, "value-changed", "playback value has changed")
+
     registry = state.engine.registry
     kind = query.rendition
     renditions: list[tuple[Any, str]] = []
@@ -3939,6 +3951,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             {
                 "available": True,
                 "descriptor": value_descriptor(value, registry),
+                **({"playback": "original-or-preview-v1"} if value.type_id == VIDEO_TYPE else {}),
                 **({"resultOffer": offer} if offer is not None else {}),
                 "renditions": [
                     {
@@ -4084,7 +4097,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     document_rendition = library is not None and _mime == IMAGE_DOCUMENT_MEDIA_TYPE
     not_modified = any(tag.value in (etag_value, "*") for tag in (request.if_none_match or ()))
-    if not_modified and not document_rendition:
+    if not_modified and not document_rendition and not playback:
         return web.Response(
             status=304,
             headers={
@@ -4183,6 +4196,14 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
 
     admission = contextlib.ExitStack()
     try:
+        if playback and library is not None:
+            from .video_stream import original_value_video
+
+            streamed = await original_value_video(
+                request, library, value, job.scope, sources_available
+            )
+            if streamed is not None:
+                return streamed
         if value.type_id == VIDEO_TYPE and spec.kind in ("frame", "poster"):
             admission.enter_context(state.inspection.reader())
         if library is None:
@@ -4283,6 +4304,19 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         admission.close()
     if value.type_id == VIDEO_TYPE and not await sources_available():
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
+    if playback:
+        from .video_stream import completed_video
+
+        return await completed_video(
+            request,
+            rendition.data,
+            rendition.mime,
+            {
+                "X-Dinkster-Type-Id": value.type_id,
+                "X-Dinkster-Fingerprint": value.fingerprint,
+                "X-Dinkster-Rendition": rendition.kind,
+            },
+        )
     if not_modified:
         return web.Response(
             status=304,

@@ -133,6 +133,15 @@
 - String outputs have a lossless UTF-8 `text` rendition through `/api/values`.
   Long paths and documents can be read in full without the status descriptor's
   256-character inline preview limit. Retrieval retains job/scope authority.
+- VIDEO discovery can advertise `playback: original-or-preview-v1`. A result read
+  with that playback mode, `rendition=preview/pts-v1` and its exact `fingerprint`
+  streams an already-proven unchanged asset original, or renders the existing
+  bounded preview. Edits, composite values and missing private proof retain the
+  bounded path. Every range checks current result and source access, verifies the
+  opened source and uses no-store delivery. Discovery grants no source authority.
+  Ordinary preview limits remain 120 seconds, 1024-pixel edge and 32 MiB. Native
+  same-origin cookie playback and credential-preserving streaming bridges avoid
+  buffering originals; transports without either keep bounded preview/poster.
 - Library-backed completed-value renditions retain vault read ownership until
   rendering settles, including after request cancellation and before a source
   descriptor opens. Independent readers keep their own lifetime. This does not

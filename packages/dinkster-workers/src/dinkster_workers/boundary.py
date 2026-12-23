@@ -75,6 +75,7 @@ from dinkster_values import (
     RESOURCE_ID_META_KEY,
     TRANSPORT_LOCAL_SHM,
     TRANSPORT_NETWORK_COMPACT,
+    VIDEO_TYPE,
     WORKER_FRAME_HEADER_LIMIT_BYTES,
     BufferEncoding,
     EncodedPayload,
@@ -99,6 +100,7 @@ from dinkster_values.lists import list_child_matches_type
 from dinkster_values.model import DeferredBody, PyObjPayload
 from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
+from dinkster_values.video_codec import VideoPlayback
 
 #: Windows and macOS report shared-memory mappings rounded up to a page
 #: multiple (macOS ftruncates POSIX shm to 16 KiB pages on Apple Silicon);
@@ -764,6 +766,7 @@ class ValueCodec:
         payload = value.payload
         latent_cas = False
         retained_digest = None
+        playback = value.video_playback
         reused = isinstance(payload, EncodedPayload) and payload.type_id == value.type_id
         if reused:
             encoded = cast(EncodedPayload, payload)
@@ -901,6 +904,8 @@ class ValueCodec:
                 )
             else:
                 data = spec.encode(obj)
+            if value.type_id == VIDEO_TYPE:
+                playback = VideoPlayback.capture(obj, data)
         check_secret_data(data)
         codec_ms = (time.perf_counter() - started) * 1000.0
         declared = (
@@ -918,6 +923,8 @@ class ValueCodec:
         )
         if stored_by is not None:
             wire["storing"] = stored_by
+        if playback is not None and playback.matches(data):
+            wire["videoPlayback"] = playback.to_wire()
         blobs.append(meta_data)
         if self._use_shm and 0 < self._shm_threshold <= len(data):
             segment = _create_segment(data)
@@ -1288,6 +1295,13 @@ class ValueCodec:
                 )
             ),
         )
+        if "videoPlayback" in wire:
+            if type_id != VIDEO_TYPE:
+                raise BoundaryError("VIDEO playback evidence on another value type")
+            assert isinstance(value.payload, EncodedPayload)
+            with value.payload.borrow_data() as view:
+                playback = VideoPlayback.from_wire(wire["videoPlayback"], view)
+            value = replace(value, video_playback=playback)
         return value, TransferStat(transport, size_bytes, codec_ms, declared, False)
 
 
@@ -2316,8 +2330,9 @@ def _validate_value_descriptor(
         or positions is not None
         or not {"typeId", "fingerprint", "metaBlob", "payload"}
         <= set(wire)
-        <= {"typeId", "fingerprint", "metaBlob", "payload", "storing"}
+        <= {"typeId", "fingerprint", "metaBlob", "payload", "storing", "videoPlayback"}
         or ("storing" in wire and type(wire["storing"]) is not str)
+        or ("videoPlayback" in wire and wire["typeId"] != VIDEO_TYPE)
     ):
         raise BoundaryError("invalid value descriptor fields")
     payload = wire["payload"]

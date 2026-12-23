@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from collections.abc import Awaitable, Callable
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,12 +13,66 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 from dinkster_values.media_work import media_work
 
-from .asset_stream import stream_verified
+from .asset_stream import open_verified_sized, stream_verified
 
 if TYPE_CHECKING:
+    from dinkster_values import Value
+
     from .library import ServerLibrary
 
 FRAGMENTED = "video/mp4;profile=fragmented"
+
+
+async def original_value_video(
+    request: web.Request,
+    library: ServerLibrary,
+    value: Value,
+    scope: str,
+    authorize: Callable[[], Awaitable[bool]],
+) -> web.StreamResponse | None:
+    """Select only private exact-value evidence; cold values keep bounded preview."""
+    from contextlib import closing
+
+    from dinkster_assets import AssetError
+    from dinkster_assets.scratch import hold_produced_vault
+    from dinkster_values import EncodedPayload
+
+    from .library import require_asset_read, run_owned_thread
+
+    proof = value.video_playback
+    if proof is None or not isinstance(value.payload, EncodedPayload):
+        return None
+    with value.payload.borrow_data() as data:
+        if not proof.matches(data):
+            return None
+    with closing(hold_produced_vault(library.vault.root)):
+        async with library.video_delivery_slots:
+            if not await authorize():
+                raise AssetError("playback source is unavailable")
+            await require_asset_read(request, proof.digest, scope=scope)
+            resolution = await run_owned_thread(lambda: library.locate_resolution(proof.digest))
+            if resolution is None:
+                raise AssetError("playback source is unavailable")
+            try:
+                handle, size = await open_verified_sized(
+                    resolution.path, proof.digest, record=resolution.verification
+                )
+            except OSError as error:
+                raise AssetError("playback source is unavailable") from error
+            return await stream_verified(
+                request,
+                handle,
+                size,
+                content_type=proof.mime,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Vary": "Authorization, Cookie",
+                    "ETag": f'"{proof.payload}"',
+                    "X-Dinkster-Type-Id": value.type_id,
+                    "X-Dinkster-Fingerprint": value.fingerprint,
+                    "X-Dinkster-Rendition": "original",
+                },
+            )
 
 
 async def completed_video(

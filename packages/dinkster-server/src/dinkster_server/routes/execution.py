@@ -73,13 +73,15 @@ class ValueQuery:
     output_id: str
     element: str = ""
     rendition: str | None = None
+    playback: str | None = None
+    fingerprint: str | None = None
     parameters: dict[str, list[str]] = field(
         default_factory=dict[str, list[str]], metadata={"query_extra": True}
     )
 
 
 @routes.get("/api/values", audience={"frontend"}, capability="jobs:read", query=ValueQuery)
-async def value(request: web.Request, *, query: ValueQuery) -> web.Response:
+async def value(request: web.Request, *, query: ValueQuery) -> web.StreamResponse:
     return await handle_value(request, query=query)
 
 

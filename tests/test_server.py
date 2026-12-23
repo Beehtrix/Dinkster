@@ -4032,6 +4032,117 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
     run_scenario(scenario())
 
 
+def test_value_playback_streams_only_exact_admitted_originals_and_rechecks_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
+    from dinkster_assets.value import register_video_value_type
+    from dinkster_server import ServerLibrary
+    from dinkster_values import VIDEO_TYPE, RenditionUnavailable, edit_video, video_from_source
+    from dinkster_workers.boundary import ValueCodec
+
+    from tests.test_video_runtime import _source
+
+    data = _source(patterned=True)
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    source = video_from_source(AssetRef(digest, "clip.mp4", len(data), resolver=vault))
+    library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+    library.store.grant_asset("local", digest, data)
+    import dinkster_video_runtime.renditions as video_renditions
+
+    def refuse_preview(_value: object) -> bytes:
+        raise RenditionUnavailable("bounded preview refused")
+
+    monkeypatch.setattr(video_renditions, "render_preview", refuse_preview)
+    registry = TypeRegistry()
+    register_core_types(registry)
+    register_video_value_type(registry, VIDEO_TYPE, vault)
+
+    def factory(on_event: EventListener) -> Engine:
+        return Engine(
+            schemas=SCHEMAS,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(NODES), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    def cross(value: Value) -> Value:
+        blobs: list[bytes] = []
+        wire, _ = ValueCodec(registry, use_shm=False).encode(value, blobs, [])
+        return ValueCodec(registry, use_shm=False).decode(wire, blobs, [])[0]
+
+    original = cross(registry.wrap(VIDEO_TYPE, source))
+    flipped = cross(
+        registry.wrap(
+            VIDEO_TYPE, edit_video(source, {"flip": {"horizontal": True, "vertical": False}})
+        )
+    )
+    assert {k: v for k, v in original.meta.codec_entries.items() if k != "cost"} == {
+        k: v for k, v in flipped.meta.codec_entries.items() if k != "cost"
+    }
+
+    async def scenario() -> None:
+        client = TestClient(TestServer(create_app(factory, SCHEMAS, library=library)))
+        await client.start_server()
+        try:
+            await finish_job(client, echo_graph(), ["s"])
+            job = client.app[STATE_KEY].queue.get("c1", "j1")
+            assert job is not None and job.result is not None
+            retained = job.result
+            for value, expected in (
+                (original, 206),
+                (flipped, 404),
+                (replace(flipped, video_playback=original.video_playback), 404),
+                (replace(original, video_playback=None), 404),
+            ):
+                job.result = replace(retained, outputs={"s": {"out": value}})
+                url = values_url(
+                    "s",
+                    rendition="preview/pts-v1",
+                    playback="original-or-preview-v1",
+                    fingerprint=value.fingerprint,
+                )
+                response = await client.get(url, headers={"Range": "bytes=17-83"})
+                assert response.status == expected
+                if expected == 206:
+                    assert await response.read() == data[17:84]
+                    assert response.headers["Content-Range"] == f"bytes 17-83/{len(data)}"
+                    assert response.headers["Cache-Control"] == "no-store"
+                    assert response.headers["X-Dinkster-Rendition"] == "original"
+                else:
+                    assert (await response.json())["reason"] == "rendition_unavailable"
+            job.result = replace(retained, outputs={"s": {"out": original}})
+            url = values_url(
+                "s",
+                rendition="preview/pts-v1",
+                playback="original-or-preview-v1",
+                fingerprint=original.fingerprint,
+            )
+            changed = await client.get(url.replace(original.fingerprint, "obsolete"))
+            assert changed.status == 409
+            with monkeypatch.context() as access:
+                access.setattr(ServerLibrary, "asset_access", lambda *_args: "denied")
+                denied = await client.get(
+                    url, headers={"Range": "bytes=84-99", "If-None-Match": "*"}
+                )
+                assert denied.status == 404
+            path = vault.resolve(digest)
+            assert path is not None
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            replaced = await client.get(url, headers={"Range": "bytes=84-99"})
+            assert replaced.status == 404
+            assert (await replaced.json())["reason"] == "rendition_unavailable"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -> None:
     async def scenario() -> None:
         client = await make_values_client()
