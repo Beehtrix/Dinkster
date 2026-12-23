@@ -28,6 +28,7 @@ _REMOTE_ATTEMPTS = 3
 _METADATA_BUDGET_SECONDS = 120
 _ARTIFACT_BUDGET_SECONDS = 1800
 _SOCKET_TIMEOUT_SECONDS = 30
+STAGING_ROOT = "https://releases.dinkster.org/dev/v1"
 
 
 class DownloadError(ValueError):
@@ -48,6 +49,8 @@ class _SafeRedirects(HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> Request | None:
+        if req.full_url.startswith(STAGING_ROOT + "/"):
+            raise DownloadError("staged artifacts cannot redirect")
         _validate_remote_url(newurl, allow_query=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 

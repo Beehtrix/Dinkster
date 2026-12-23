@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import subprocess
-from importlib.metadata import PackageNotFoundError, distribution
+import sysconfig
+from importlib.metadata import Distribution, PackageNotFoundError, distribution
 from pathlib import Path
+
+from dinkster_store.primitives import open_read, read_bytes
+
+
+def _digest(package: Distribution, path: str) -> str:
+    for entry in package.files or ():
+        if entry.as_posix() == path and entry.hash and entry.hash.mode == "sha256":
+            return entry.hash.value
+    raise ValueError(f"No installed digest for {path}")
 
 
 def saved_workflow(arguments: list[str]) -> int:
@@ -26,11 +38,32 @@ def saved_workflow(arguments: list[str]) -> int:
     args = parser.parse_args(arguments[1:])
     try:
         package = distribution("dinkster-workflow")
+        runtime = distribution("dinkster-workflow-runtime")
+        platlib = Path(sysconfig.get_path("platlib")).resolve()
+        if any(Path(str(dist.locate_file(""))).resolve() != platlib for dist in (package, runtime)):
+            raise ValueError("Workflow components must belong to this installation")
+        manifest = Path(__file__).with_name("frontend_bundle") / "manifest.json"
+        if (
+            manifest.is_file()
+            and json.loads(read_bytes(manifest)).get("workflowVersion") != package.version
+        ):
+            raise ValueError("Mismatched workflow compiler")
+        if f"dinkster-workflow-runtime=={runtime.version}" not in (package.requires or ()):
+            raise ValueError("Mismatched workflow runtime")
         name = "workflow.exe" if os.name == "nt" else "workflow"
-        executable = package.locate_file(f"dinkster_workflow/{name}")
+        path = f"dinkster_workflow_runtime/{name}"
+        executable = platlib / path
+        with open_read(executable, "rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").digest()
+        if base64.urlsafe_b64encode(actual).decode().rstrip("=") != _digest(runtime, path):
+            raise ValueError("Invalid workflow runtime")
+        digest = _digest(package, "dinkster_workflow/workflow.cjs")
         request = [action, str(args.file), args.engine, args.project, *(args.target or [])]
-        return subprocess.run([str(executable), *request], check=False).returncode
-    except (PackageNotFoundError, OSError):
+        env = os.environ.copy()
+        env.pop("NODE_OPTIONS", None)
+        env.pop("NODE_PATH", None)
+        return subprocess.run([str(executable), digest, *request], env=env, check=False).returncode
+    except (PackageNotFoundError, OSError, ValueError):
         print(
             json.dumps(
                 {
@@ -38,7 +71,7 @@ def saved_workflow(arguments: list[str]) -> int:
                     "diagnostics": [
                         {
                             "code": "workflow.runtimeUnavailable",
-                            "message": "Install the dinkster-workflow wheel for this platform.",
+                            "message": "Reinstall the workflow compiler and runtime.",
                         }
                     ],
                 }

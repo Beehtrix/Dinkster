@@ -26,7 +26,7 @@ from packaging.version import Version
 from .environment_archives import extract_base
 from .environment_channel_signatures import verify_channel
 from .environment_constraints import effective_constraints, validate_base_requirements
-from .environment_downloads import fetch_artifact, read_metadata
+from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_frontend import (
     frontend_filename,
     frontend_requirements,
@@ -168,9 +168,16 @@ def validate_manifest(
         commit = document.get("commit")
         if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
             raise EnvironmentError("engine manifest must name its full commit")
-        select_frontend(document)
+        frontend = select_frontend(document)
+        staged = frontend is not None and str(frontend["url"]).startswith(STAGING_ROOT + "/")
+        if staged and not re.fullmatch("[0-9a-f]{40}", str(document.get("inferenceCommit"))):
+            raise EnvironmentError("development release requires its inference commit")
         rows = artifact_rows(document.get("artifacts"), "name")
         for row in rows:
+            if staged and str(row["name"]).endswith(".whl"):
+                if row.get("url") != f"{STAGING_ROOT}/objects/{row['sha256']}/{row['name']}":
+                    raise EnvironmentError("staged engine requires its exact content URL")
+                continue
             if "url" in row:
                 url = row["url"]
                 if not isinstance(url, str):
@@ -200,12 +207,16 @@ def validate_manifest(
                     Version(minimum)
                 except ValueError as exc:
                     raise EnvironmentError(f"invalid engine default pack minimum: {pack}") from exc
-        if "dependencies" in document:
-            dependencies = document["dependencies"]
+        if staged or "dependencies" in document:
+            dependencies = document.get("dependencies")
             if not isinstance(dependencies, dict) or not dependencies:
                 raise EnvironmentError("engine dependency selections must be a nonempty object")
-            for selection in cast("dict[str, object]", dependencies).values():
-                dependency_wheels(selection)
+            for target, selection in cast("dict[str, object]", dependencies).items():
+                locked = dependency_wheels(selection)
+                if staged and frontend is not None:
+                    validate_staged_wheels(
+                        target, locked, frontend, cast("str", document["version"])
+                    )
     else:
         if document.get("format") != "dinkster.base/1" or document.get("variant") != variant:
             raise EnvironmentError("base manifest format or variant mismatch")
@@ -584,6 +595,32 @@ def acquire_base(
     return base_root
 
 
+def validate_staged_wheels(
+    target: str, locked: tuple[dict[str, object], ...], frontend: dict[str, object], version: str
+) -> None:
+    tags = {"linux": "manylinux_2_28_x86_64", "win": "win_amd64", "mac": "macosx_13_0_arm64"}
+    tag = tags.get(target.partition("-")[0])
+    index = f"{STAGING_ROOT}/indexes/{version}/simple"
+    rows = {row["name"]: row for row in locked}
+    for project in ("dinkster-workflow", "dinkster-workflow-runtime", "dinkster-inference"):
+        row = rows.get(project)
+        if (
+            row is None
+            or row["index"] != index
+            or row["url"] != (f"{STAGING_ROOT}/objects/{row['sha256']}/{row['filename']}")
+        ):
+            raise EnvironmentError(f"missing or substituted staged dependency: {project}")
+        if project == "dinkster-workflow" and row["version"] != frontend["version"]:
+            raise EnvironmentError("compiler differs from the staged editor")
+        platform = tag if project == "dinkster-workflow-runtime" else "any"
+        if (
+            not tag
+            or row["filename"]
+            != f"{project.replace('-', '_')}-{row['version']}-py3-none-{platform}.whl"
+        ):
+            raise EnvironmentError(f"wrong staged wheel for {target}: {project}")
+
+
 def dependency_wheels(selection: object) -> tuple[dict[str, object], ...]:
     """Validate exact install-lock identities independently of uploaded release artifacts."""
     if not isinstance(selection, dict):
@@ -729,7 +766,7 @@ class WheelLinks(HTMLParser):
 
 
 def dependency_source(row: dict[str, object], package_index: str | None) -> str:
-    if package_index is None:
+    if package_index is None or str(row["url"]).startswith(STAGING_ROOT + "/"):
         return cast("str", row["url"]).rsplit("/", 1)[0]
     project = cast("str", row["name"])
     page = package_index.rstrip("/") + "/" + project + "/"
@@ -914,7 +951,8 @@ def acquire(
             continue
         sources = catalog.engine_sources
         if "url" in row:
-            sources = (cast("str", row["url"]).rsplit("/", 1)[0], *sources)
+            origin = cast("str", row["url"]).rsplit("/", 1)[0]
+            sources = (origin,) if origin.startswith(STAGING_ROOT + "/") else (origin, *sources)
         fetch_artifact(
             (str(destination.parent),) if offline else sources,
             name,

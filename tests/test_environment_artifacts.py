@@ -1457,6 +1457,8 @@ def test_nightly_publication_advances_only_once_per_utc_day_unless_requested(
         monkeypatch.setenv(name, value)
     old_channel = mirror / "channels/main.json"
     old_channel.write_bytes(before)
+    stable = mirror / "channels/stable.json"
+    stable.write_bytes(b"untouched stable")
 
     class Store:
         def delete_object(self, *, Bucket, Key):
@@ -1519,7 +1521,8 @@ def test_nightly_publication_advances_only_once_per_utc_day_unless_requested(
     selected_bytes = channel_path.read_bytes()
     publisher.publish(release, [base_path], "nightly", "0.2.0")
     assert channel_path.read_bytes() == selected_bytes
-    assert not (mirror / "channels/main.json").exists()
+    assert old_channel.read_bytes() == before
+    assert stable.read_bytes() == b"untouched stable"
 
 
 @pytest.mark.parametrize(

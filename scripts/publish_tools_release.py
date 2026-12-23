@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 from dinkster_supervisor.environment_artifacts import artifact_rows
 from dinkster_supervisor.environment_channel_signatures import verify_channel
-from dinkster_supervisor.environment_downloads import fetch_artifact, read_metadata
+from dinkster_supervisor.environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from dinkster_supervisor.environment_state import Channel, write_document
 from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
 from packaging.version import Version
@@ -59,7 +59,7 @@ def publish(release: Path) -> None:
                 "git",
                 "merge-base",
                 "--is-ancestor",
-                manifest["commit"],
+                str(manifest["commit"]),
                 "origin/feature/node-declaration",
             ],
             check=True,
@@ -75,7 +75,7 @@ def publish(release: Path) -> None:
                 "git",
                 "merge-base",
                 "--is-ancestor",
-                manifest["commit"],
+                str(manifest["commit"]),
                 "origin/feature/node-declaration",
             ],
             cwd=root,
@@ -281,6 +281,10 @@ def publish(release: Path) -> None:
             return
         channel = verify_channel(read_metadata(public, "channels/nightly.json"), "nightly")
         Channel.parse(channel)
+        frontend = channel.get("frontend")
+        if isinstance(frontend, dict) and str(frontend.get("url")).startswith(STAGING_ROOT + "/"):
+            print("Development Nightly advances tools only with its engine")
+            return
         reference = tools_reference(
             {
                 "label": label,

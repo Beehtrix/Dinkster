@@ -1,0 +1,54 @@
+name: Seal an isolated development selection
+on:
+  push:
+    branches: [feature/node-declaration]
+    paths: [scripts/staging/selection.json]
+permissions:
+  contents: read
+jobs:
+  seal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Sign only the reviewed snapshot with a disposable key
+        run: |
+          python -m pip install cryptography==46.0.5
+          PYTHONPATH=packages/dinkster-supervisor/src/dinkster_supervisor python - <<'PY'
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from security.signatures import canonical, parse_signed_json, sign_envelope
+          data = Path('scripts/staging/selection.json').read_bytes()
+          plan = parse_signed_json(data)
+          if canonical(plan) != data or plan['format'] != 'dinkster.staging/1':
+              raise ValueError('Expected a canonical staging selection')
+          key = Ed25519PrivateKey.generate()
+          Path('seal').mkdir()
+          Path('seal/staging.pub').write_bytes(key.public_key().public_bytes_raw())
+          Path('seal/selection.signed.json').write_bytes(sign_envelope(plan, key))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seal
+          path: seal/
+          if-no-files-found: error
+  attest:
+    needs: seal
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: seal
+          path: seal
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: seal/*

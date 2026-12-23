@@ -667,13 +667,30 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError(
                 "adoption requires one explicit --pack-lock for each recorded pack"
             )
+    catalog = None
+    if source_engine is not None:
+        from .environment_sources import installed_release_catalog
+
+        if previous_root is None:
+            raise EnvironmentError("Git engine selection requires an installed release base")
+        if settings is None or variant != settings["variant"] or args.variants is not None:
+            raise EnvironmentError("Git source selection preserves the installed release variant")
+        catalog = installed_release_catalog(previous_root, channel)
+        result["sources"] = {"engine": args.engine_origin}
+    elif not developing and not (args.operation == "setup" and args.from_scratch):
+        catalog = discover(mirrors, channel, store=store, offline=offline)
     inference = None
     if getattr(args, "inference", None):
         from .environment_inference import resolve_inference
 
         if offline:
             raise EnvironmentError("explicit inference selection requires online release metadata")
-        inference = resolve_inference(args.inference, cast("str | None", package_index))
+        if catalog is not None and "inferenceCommit" in catalog.engine:
+            from .environment_inference import locked_inference
+
+            inference = locked_inference(args.inference, catalog.engine, variant)
+        else:
+            inference = resolve_inference(args.inference, cast("str | None", package_index))
         approval = (
             "sha256:" + hashlib.sha256(json.dumps(inference, sort_keys=True).encode()).hexdigest()
         )
@@ -694,7 +711,6 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         )
     local = None
     development = None
-    catalog = None
     custom = None
     selection = None
     template = None
@@ -809,23 +825,18 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         else:
             plan.append("resolve registry default packs against the local engine and base")
     else:
-        if source_engine is not None:
-            from .environment_sources import installed_release_catalog
-
-            if previous_root is None:
-                raise EnvironmentError("Git engine selection requires an installed release base")
-            if settings is None or variant != settings["variant"] or args.variants is not None:
-                raise EnvironmentError(
-                    "Git source selection preserves the installed release variant"
-                )
-            catalog = installed_release_catalog(previous_root, channel)
-            result["sources"] = {"engine": args.engine_origin}
-        else:
-            catalog = discover(mirrors, channel, store=store, offline=offline)
+        assert catalog is not None
         if frontend_version:
+            from .environment_downloads import STAGING_ROOT
             from .environment_frontend import resolve_frontend, select_frontend
 
-            selected_frontend = resolve_frontend(frontend_version)
+            embedded = select_frontend(catalog.engine)
+            if embedded and str(embedded["url"]).startswith(STAGING_ROOT + "/"):
+                if frontend_version != embedded["version"]:
+                    raise EnvironmentError("select the complete matching development release")
+                selected_frontend = embedded
+            else:
+                selected_frontend = resolve_frontend(frontend_version)
             approval = (
                 "sha256:"
                 + hashlib.sha256(json.dumps(selected_frontend, sort_keys=True).encode()).hexdigest()

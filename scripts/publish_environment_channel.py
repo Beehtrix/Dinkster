@@ -633,9 +633,6 @@ def publish(
                         document.pop("nightlyDate", None)
                     write_document(path, document)
                     if published_document == document:
-                        client.delete_object(
-                            Bucket=os.environ["R2_BUCKET"], Key="channels/main.json"
-                        )
                         print(f"Verified Nightly channel for engine {identity}")
                         return
                     candidate = parse_metadata(path.read_bytes())
@@ -662,9 +659,6 @@ def publish(
                     if previous_date > publication_date or (
                         previous_date == publication_date and not (extra_nightly or feature_nightly)
                     ):
-                        client.delete_object(
-                            Bucket=os.environ["R2_BUCKET"], Key="channels/main.json"
-                        )
                         print(f"Nightly channel already advanced on {previous_date}")
                         return
         selected_frontend = select_frontend(engine, parse_metadata(path.read_bytes()))
@@ -691,8 +685,6 @@ def publish(
         if channel == "stable":
             Channel.parse(verify_channel(read_metadata(public, "channels/stable.json"), "stable"))
             initialize_nightly(client, path, public)
-        if channel == "nightly":
-            client.delete_object(Bucket=os.environ["R2_BUCKET"], Key="channels/main.json")
         print(f"Published {channel} channel for engine {identity}")
 
 

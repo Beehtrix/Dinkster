@@ -621,6 +621,14 @@ def build(
     source = build_source_archive(root, version, output)
     artifacts = sorted([*wheels, constraints, source], key=lambda path: path.name)
     stage_payloads(output, artifacts, payload_artifacts or [])
+    manifest = engine_manifest(root, version, api, sources, wheels, dependencies)
+    write_manifest(output, manifest, artifacts)
+    return manifest
+
+
+def engine_manifest(
+    root: Path, version: str, api: int, sources: dict, wheels: list[Path], dependencies: dict
+) -> dict[str, object]:
     boundary = (root / "packages/dinkster-workers/src/dinkster_workers/boundary.py").read_text()
     protocol = re.search(r"(?m)^PROTOCOL_VERSION = ([0-9]+)$", boundary)
     if protocol is None:
@@ -658,7 +666,6 @@ def build(
             (root / "src/dinkster/default-packs.toml").read_text(encoding="utf-8")
         )["packs"],
     }
-    write_manifest(output, manifest, artifacts)
     return manifest
 
 

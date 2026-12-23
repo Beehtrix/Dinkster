@@ -179,7 +179,7 @@ def installed_wheel_origins(
             str(row["name"]).endswith(".whl")
             and parse_wheel_filename(cast("str", row["name"]))[0] not in owned
         ):
-            origins[row["name"], row["size"], row["sha256"]] = issuer
+            origins[row["name"], row["size"], row["sha256"]] = row.get("index", issuer)
     frontend = select_frontend(engine, channel)
     if frontend is not None:
         origins[frontend_filename(frontend), frontend["size"], frontend["sha256"]] = frontend["url"]

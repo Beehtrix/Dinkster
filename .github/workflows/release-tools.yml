@@ -2,6 +2,10 @@ name: Supervisor tools publication
 
 on:
   workflow_call:
+    inputs:
+      paired:
+        type: boolean
+        default: false
   push:
     branches: [main]
     # Preview rules and version identity: release-tools.md.
@@ -50,7 +54,7 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.inputs.outputs.changed }}
@@ -64,7 +68,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-')
         run: git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
-        if: ${{ !startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') }}
+        if: ${{ !inputs.paired && !startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') }}
         with:
           version: '0.11.29'
           python-version: '3.12'
@@ -73,7 +77,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/tags/tools-node-declaration-preview-* || "$GITHUB_REF" == refs/tags/engine-node-declaration-preview-* ]]; then
+          if [[ '${{ inputs.paired }}' == true || "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/tags/tools-node-declaration-preview-* || "$GITHUB_REF" == refs/tags/engine-node-declaration-preview-* ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             uv sync --locked --no-dev --package dinkster-supervisor
@@ -92,10 +96,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+        if: ${{ !inputs.paired }}
         with:
           version: '0.11.29'
           python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        if: inputs.paired
+        with:
+          name: engine
+          path: .release/engine
+      - name: Use the exact attested supervisor
+        if: inputs.paired
+        run: mkdir .release/supervisor && cp .release/engine/dinkster_supervisor-*.whl .release/supervisor/
       - name: Build the supervisor with the same source identity as the engine wheel
+        if: ${{ !inputs.paired }}
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
@@ -237,6 +251,7 @@ jobs:
           uv sync --locked --no-dev --package dinkster-supervisor
           arguments=()
           if [ "$STABLE_TAG" = true ]; then arguments+=(--stable); fi
+          if [ '${{ inputs.paired }}' = true ]; then arguments+=(--paired-run "$GITHUB_RUN_ID"); fi
           if [ -n "$PREVIEW_TAG" ]; then arguments+=(--preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python .venv python -m scripts.build_tools_release --output .release/tools "${arguments[@]}"
           (cd .release/tools && sha256sum -c SHA256SUMS)
@@ -274,7 +289,7 @@ jobs:
 
   publish:
     needs: finalize
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-'))
+    if: ${{ !cancelled() && !inputs.paired && github.event_name == 'push' && ((needs.finalize.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-'))) || (needs.finalize.result == 'skipped' && startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

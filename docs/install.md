@@ -28,8 +28,9 @@ dinkster
 ```
 
 For an existing engine, releases with `workflowVersion` in their bundled
-frontend manifest install the matching `dinkster-workflow` runtime with
+frontend manifest install the matching `dinkster-workflow` compiler with
 `dinkster` on Linux x86-64 (glibc 2.28+), Windows x64 and Apple Silicon.
+Development snapshots pin a private `dinkster-workflow-runtime` separately.
 No local engine setup, browser or separate Node.js install is needed:
 
 ```sh
@@ -709,28 +710,17 @@ pickers such as `Load Checkpoint`.
 
 ## Release maintainers
 
-The frontend pin in `scripts/release_sources.json` names a landed
-`Dinkster-Frontend` commit and the SHA-256 of its published `bundle.zip`.
-The release job downloads the `dinkster-frontend-<sha256>` CI artifact from
-a successful frontend CI run and verifies its commit, hash and size. It
-packages the verified files under `dinkster_frontend/static`, with the
-original manifest alongside them; `bundle_path()` still returns `static`.
-No Node or pnpm toolchain builds the frontend during release packaging.
-The wheel version follows the engine release; the manifest retains the
-independently pinned frontend package version and commit.
+The frontend pin in `scripts/release_sources.json` identifies an exact wheel
+by version, URL, SHA-256 and size. Release packaging verifies the wheel and
+embeds its static files and manifest without rebuilding the editor. The
+manifest pins the same compiler version that the engine requires.
 
-For a frontend with `workflowVersion`, verify all three same-version
-`dinkster-workflow` wheels are available before pinning it. Run
-`uv add --group engine-base "dinkster-workflow==VERSION"` and commit the
-updated project and lock with the frontend pin. This gives managed snapshots
-the platform-specific hashes and URLs; the bundled manifest supplies the
-same exact requirement to pip. A release must not select a different compiler.
-
-To bump the frontend, update the commit and sha256 together. Public CI
-artifacts expire after 90 days. A missing or expired artifact fails the
-release with its required name and commit, never a rebuild fallback. Bump
-the pin to a landed commit with a live artifact, or ask the repository owner
-to re-run frontend CI for the pinned commit before releasing.
+For development releases follow the [verified handoff](../scripts/staging/README.md).
+Use the editor and universal compiler from the same landed build and the three
+private runtime wheels from one attested runtime build. Verify the snapshot's
+scoped index and lock before updating the frontend pin. Never add the
+development index as a fallback for unrelated dependencies. Stable releases
+use PyPI and require the platform-specific compiler wheels before pinning.
 
 The source ZIP is for maintainers and excludes tests, tools, and benchmarks. It
 is not the Desktop installation input. To publish the first release after this

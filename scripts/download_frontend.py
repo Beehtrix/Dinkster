@@ -15,11 +15,22 @@ from pathlib import Path, PurePosixPath
 REPOSITORY = "Kosinkadink/Dinkster-Frontend"
 
 
-def download(sources: dict, output: Path) -> None:
+def download(sources: dict, output: Path, *, staged: bool = False) -> None:
     url = urllib.parse.urlsplit(sources.get("url", ""))
+    staged = staged or url.hostname == "releases.dinkster.org"
+    if staged:
+        version = sources["version"]
+        filename = f"dinkster_frontend-{version}-py3-none-any.whl"
+        root = "https://releases.dinkster.org/dev/v1/objects"
+        if (
+            not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+", version)
+            or not re.fullmatch(r"[a-f0-9]{64}", sources["sha256"])
+            or sources["url"] != f"{root}/{sources['sha256']}/{filename}"
+        ):
+            raise ValueError("expected the exact staged editor wheel")
     if (
         url.scheme != "https"
-        or url.hostname != "files.pythonhosted.org"
+        or (not staged and url.hostname != "files.pythonhosted.org")
         or url.username
         or url.password
         or url.query
@@ -28,7 +39,17 @@ def download(sources: dict, output: Path) -> None:
         != f"dinkster_frontend-{sources.get('version')}-py3-none-any.whl"
     ):
         raise ValueError("frontend pin requires its permanent PyPI wheel URL")
-    with urllib.request.urlopen(url.geturl(), timeout=60) as response:
+    request = urllib.request.urlopen
+    if staged:
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect())
+        opener.addheaders = [("User-Agent", "dinkster-frontend")]
+        request = opener.open
+    with request(url.geturl(), timeout=60) as response:
         payload = response.read()
     verify_wheel(payload, sources)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -98,8 +119,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", type=Path, default=Path("scripts/release_sources.json"))
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--staged", action="store_true")
     args = parser.parse_args()
     try:
-        download(json.loads(args.sources.read_text(encoding="utf-8")), args.output)
+        download(
+            json.loads(args.sources.read_text(encoding="utf-8")), args.output, staged=args.staged
+        )
     except ValueError as error:
         parser.exit(1, f"{error}\n")

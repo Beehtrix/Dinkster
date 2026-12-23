@@ -1,22 +1,11 @@
 name: Versioned wheel release
 
 on:
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: Full landed main commit SHA to publish as an extra Nightly
-        required: true
-        type: string
-      reason:
-        description: Issue URL and why someone needs to test this extra Nightly
-        required: true
-        type: string
   push:
-    branches: [main]
     tags:
       - "v*.*.*"
+      - "!v*.dev*"
       - "engine-node-declaration-preview-*"
-      - "engine-node-declaration-artifacts-*"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -47,13 +36,13 @@ permissions:
   contents: read
 
 env:
-  DINKSTER_RELEASE_COMMIT: ${{ inputs.commit || github.sha }}
+  DINKSTER_RELEASE_COMMIT: ${{ github.sha }}
   # Raise only when engine layout or lifecycle needs a newer published Desktop;
   # publish that Desktop before offering an engine with the new requirement.
   DINKSTER_MINIMUM_DESKTOP_VERSION: "0.2.9"
 
 concurrency:
-  group: wheel-release-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
+  group: wheel-release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -73,62 +62,36 @@ jobs:
           node-version: 26.15.1
       - run: node --test scripts/test-release-provenance.mjs
       - name: Require exact release source on the declaration branch
-        if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-artifacts-')
+        if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
         run: |
-          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-preview-$GITHUB_SHA" || \
-            test "$GITHUB_REF" = "refs/tags/engine-node-declaration-artifacts-$GITHUB_SHA"
+          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-preview-$GITHUB_SHA"
           git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Validate and record the extra Nightly request
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          REQUEST_REASON: ${{ inputs.reason }}
-          REQUEST_ACTOR: ${{ github.actor }}
-          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-
-          commit = os.environ['DINKSTER_RELEASE_COMMIT']
-          reason = os.environ['REQUEST_REASON'].strip()
-          if os.environ['GITHUB_REF'] != 'refs/heads/main':
-              raise SystemExit('Extra Nightly requests must run from main')
-          if re.fullmatch(r'[0-9a-f]{40}', commit) is None:
-              raise SystemExit('Extra Nightly requires a full landed main commit SHA')
-          if re.search(r'https://github\.com/Kosinkadink/[^/\s]+/issues/[0-9]+\b', reason) is None:
-              raise SystemExit('Extra Nightly requires an issue URL and reason')
-          subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'origin/main'], check=True)
-          print(f"Extra Nightly requested by {os.environ['REQUEST_ACTOR']} "
-                f"(triggered by {os.environ['TRIGGERING_ACTOR']}) for {commit}: {json.dumps(reason)}")
-          PY
       - name: Select engine publication inputs
         id: inputs
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          VERSION_TAG: ${{ startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-artifacts-') }}
+          VERSION_TAG: ${{ github.ref_type == 'tag' }}
         run: |
           uv run --no-project --python 3.12 python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
           from scripts.build_release import inputs_changed
-          changed = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' or os.environ['VERSION_TAG'] == 'true' or inputs_changed(Path.cwd(), os.environ['BEFORE'])
+          changed = os.environ['VERSION_TAG'] == 'true' or inputs_changed(Path.cwd(), os.environ['BEFORE'])
           print(f'engine={str(changed).lower()}')
           PY
 
   validation:
     needs: changes
-    if: needs.changes.outputs.engine == 'true' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-artifacts-'))
+    if: needs.changes.outputs.engine == 'true' && github.ref_type == 'tag'
     uses: ./.github/workflows/ci.yml
     secrets: inherit
 
   build:
     needs: [changes, validation]
-    if: always() && !cancelled() && needs.changes.outputs.engine == 'true' && (needs.validation.result == 'success' || (needs.validation.result == 'skipped' && (github.event_name == 'pull_request' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'))))
+    if: always() && !cancelled() && needs.changes.outputs.engine == 'true' && (github.event_name == 'pull_request' || (startsWith(github.ref, 'refs/tags/v') && needs.validation.result == 'success'))
     permissions:
       actions: read
       contents: read
@@ -334,9 +297,47 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  readback:
+    needs: validation
+    if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Verify landed selection, public bytes and paired native tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv sync --locked --only-group release-publication
+          uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 python -m scripts.staging.preview
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published-engine-release
+          path: candidate/release/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supervisor-tools-release
+          path: candidate/tools/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: selected-base-manifests
+          path: candidate/bases/*/manifest.json
+          if-no-files-found: error
+
   release:
-    needs: published
-    if: ${{ !cancelled() && needs.published.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    needs: [published, readback]
+    if: ${{ !cancelled() && github.event_name == 'push' && ((startsWith(github.ref, 'refs/tags/v') && needs.published.result == 'success') || (startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') && needs.readback.result == 'success')) }}
     runs-on: ubuntu-latest
     outputs:
       engine-id: ${{ steps.identity.outputs.engine-id }}
@@ -441,55 +442,6 @@ jobs:
           fail_on_unmatched_files: true
           files: dist/*
 
-  stage-engine:
-    needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' && github.event_name == 'push' && github.ref == format('refs/tags/engine-node-declaration-artifacts-{0}', github.sha) }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.DINKSTER_RELEASE_COMMIT }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: Kosinkadink/Dinkster-Environments
-          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
-          path: .release/retention
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: published-engine-release
-          path: dist
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - name: Mirror and verify indexed engine artifacts without selecting a channel
-        env:
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv sync --locked --only-group release-publication
-          uv run --no-project --python .venv python - <<'PY'
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          sys.path.insert(0, str(Path('.release/retention').resolve()))
-          import retention
-          from publication import object_store
-
-          with retention.publication_lock(object_store(), os.environ['R2_BUCKET']):
-              subprocess.run([
-                  sys.executable, '-m', 'scripts.publish_environment_channel',
-                  '--release', 'dist', '--stage-engine',
-              ], check=True)
-          PY
-
   tools:
     needs: release
     if: ${{ !cancelled() && needs.release.result == 'success' && github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')) }}
@@ -500,14 +452,12 @@ jobs:
 
   channel:
     needs: [release, tools]
-    # Staged engine artifacts must never select a channel, even if tools become available.
-    if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/engine-node-declaration-artifacts-') && needs.release.result == 'success' && (needs.tools.result == 'success' || (github.ref == 'refs/heads/main' && needs.tools.result == 'skipped')) && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.tools.result == 'success' && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     concurrency:
-      # Dispatches wait on the durable publication lock, not a replaceable pending job.
-      group: ${{ github.event_name == 'workflow_dispatch' && format('environment-channel-publication-dispatch-{0}', github.run_id) || 'environment-channel-publication' }}
+      group: environment-channel-publication
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -554,6 +504,10 @@ jobs:
           uv sync --locked --only-group release-publication
           arguments=()
           if [ -d .release/tools ]; then arguments+=(--tools .release/tools); fi
+          if [ "$CHANNEL" = nightly ]; then
+            jq -ce '.frontend' dist/release-manifest.json > .release/frontend.json
+            arguments+=(--frontend .release/frontend.json)
+          fi
           for manifest in .release/bases/*/manifest.json; do arguments+=(--base-manifest "$manifest"); done
           if [ "$CHANNEL" = stable ]; then
             uv run --no-project --python .venv python - "${arguments[@]}" <<'PY'
@@ -678,7 +632,7 @@ jobs:
 
   publish:
     needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -702,7 +656,7 @@ jobs:
 
   publish-api:
     needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     environment:
       name: pypi-dinkster-api
@@ -726,7 +680,7 @@ jobs:
 
   publish-engine:
     needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     environment:
       name: pypi-dinkster-engine
@@ -750,7 +704,7 @@ jobs:
 
   supervisor-wheel:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.result == 'success' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -781,7 +735,7 @@ jobs:
 
   publish-supervisor:
     needs: [supervisor-wheel, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.supervisor-wheel.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.supervisor-wheel.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     environment:
       name: pypi-dinkster-supervisor
