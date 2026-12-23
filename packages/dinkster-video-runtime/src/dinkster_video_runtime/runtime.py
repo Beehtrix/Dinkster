@@ -792,7 +792,12 @@ def decoded_segment_frames(
             continue
         if end_pts is not None and frame.pts >= end_pts:
             break
-        yield Fraction(frame.pts) * frame.time_base - origin, frame
+        time = Fraction(frame.pts) * frame.time_base - origin
+        # A float trim can name this exact PTS with a different rational value.
+        # Rebase equal public seconds at the cut, retaining real tick offsets.
+        if float(time) == float(start):
+            time = start
+        yield time, frame
 
 
 def frame_selection_time(time: Fraction, rate: Fraction | None, tick: Fraction | None) -> Fraction:

@@ -1190,6 +1190,38 @@ def test_non_packet_aligned_trim_transcodes_without_snapping() -> None:
     assert np.max(np.abs(images[:, 0, 0, 0] - np.arange(2, 6) * 10 / 255)) < 0.02
 
 
+def test_fractional_float_trim_frame_origin_preserves_real_offsets() -> None:
+    from dinkster_video_runtime.renditions import render_frame
+
+    pixels = np.zeros((43, 4, 32, 3), dtype=np.uint8)
+    pixels[40, :, :, 0] = 255
+    encoded = io.BytesIO()
+    with av.open(encoded, "w", format="mp4") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("libx264", rate=12)
+        stream.width, stream.height, stream.pix_fmt = 32, 4, "yuv420p"
+        stream.codec_context.thread_count = 1
+        for index, array in enumerate(pixels):
+            frame = av.VideoFrame.from_ndarray(array, format="rgb24")
+            frame.pts, frame.time_base = index, Fraction(1, 12)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    source = video_from_source(encoded.getvalue())
+    boundary = Fraction(40, 12)
+    for start in (40 / 12, 40 / 12 - 1e-6, 40 / 12 + 1e-6):
+        trimmed = edit_video(source, {"trim": {"start_time": start}})
+        expected = Fraction(0) if start == float(boundary) else boundary - Fraction(str(start))
+        rendition = render_frame(trimmed, {"frame": "0"})
+        assert rendition.frame_index == 0
+        assert rendition.frame_time == float(expected)
+        frames = list(iter_video_pixels(trimmed))
+        assert frames[0][0] == expected
+        assert frames[0][1][0, 0, 0] > 0.9
+        assert frames[1][0] == Fraction(41, 12) - Fraction(str(start))
+
+
 @pytest.mark.parametrize("first", [0, 4])
 @pytest.mark.parametrize("origin", [0, 2])
 def test_fractional_encoded_trim_uses_half_open_stream_ticks(first: int, origin: int) -> None:
