@@ -2458,6 +2458,17 @@ def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path, kind
                 "mediaType": "application/octet-stream",
             }
             graph = Graph({"n": GraphNode("test.file_facts", {"file": reference})})
+            if kind == "video":
+                preview = await client.get(
+                    f"/api/assets/{digest}/metadata?scope=a", headers={"Prefer": "video-preview"}
+                )
+                assert preview.headers["Cache-Control"] == "no-store"
+                assert (await preview.json())["metadata"]["facts"] == {
+                    "width": 32,
+                    "height": 16,
+                    "fps": 25.0,
+                    "duration": 0.28,
+                }
             for warm in (False, True):
                 if warm:
                     metadata = await client.get(f"/api/assets/{digest}/metadata?scope=a")

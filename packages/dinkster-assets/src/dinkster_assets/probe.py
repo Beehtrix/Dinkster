@@ -57,7 +57,7 @@ def probe_file(path: Path) -> dict[str, object]:
         return {"format": "unknown"}
 
 
-def probe_handle(handle: BinaryIO) -> dict[str, object]:
+def probe_handle(handle: BinaryIO, *, video_preview: bool = False) -> dict[str, object]:
     """Probe an already-open, seekable handle. The point of taking a handle:
     callers that verified a descriptor against a digest (integrity.py) can
     probe the PROVEN bytes instead of reopening a reboundable path. Same
@@ -91,10 +91,17 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
 
     result: dict[str, object] = {"format": "media", "mediaType": media_type}
     try:
-        facts, reason = decoded_file_facts(handle, media_type)
+        if video_preview and media_type.startswith("video/"):
+            facts, reason = decoded_file_facts(handle, media_type, preview=True)
+            result["previewOnly"] = True
+        else:
+            facts, reason = decoded_file_facts(handle, media_type)
         result["facts"] = facts
         if reason is not None:
             result.update(reason)
+    except (ConnectionAbortedError, InterruptedError):
+        # A cancelled reader must never poison the immutable digest cache.
+        raise
     except Exception as error:  # noqa: BLE001 - codec failures are author diagnostics, not metadata failures
         result["facts"] = {}
         result["factsError"] = f"Cannot read file facts: {error}"

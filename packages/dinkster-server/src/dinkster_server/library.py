@@ -111,7 +111,7 @@ from dinkster_assets import (
     parse_latent_asset,
 )
 from dinkster_assets.model import AssetResolution, LocalAssetResolver, RecordedAssetResolver
-from dinkster_assets.probe import probe_cached
+from dinkster_assets.probe import probe_cached, probe_handle
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
@@ -132,6 +132,7 @@ from dinkster_values import (
     MEDIA_MODEL3D_UPLOAD_LIMIT_BYTES,
     MEDIA_VIDEO_UPLOAD_LIMIT_BYTES,
 )
+from dinkster_values.registry import Rendition
 
 from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
@@ -307,8 +308,17 @@ class ServerLibrary:
     video_streams: dict[tuple[str, str], VideoStream] = field(
         default_factory=dict[tuple[str, str], VideoStream], init=False, repr=False, compare=False
     )
-    video_reads: dict[str, MediaRead] = field(
-        default_factory=dict[str, MediaRead], init=False, repr=False, compare=False
+    video_reads: dict[str, MediaRead[Rendition]] = field(
+        default_factory=dict[str, MediaRead[Rendition]], init=False, repr=False, compare=False
+    )
+    metadata_reads: dict[str, MediaRead[dict[str, object] | None]] = field(
+        default_factory=dict[str, MediaRead[dict[str, object] | None]],
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    metadata_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -384,11 +394,15 @@ class ServerLibrary:
         resolution = self.locate_resolution(digest)
         return resolution.path if resolution is not None else None
 
-    def metadata(self, digest: str) -> dict[str, object] | None:
+    def metadata(self, digest: str, *, video_preview: bool = False) -> dict[str, object] | None:
         """Read retained source facts after the caller has authorized the digest."""
         resolution = self.locate_resolution(digest)
         if resolution is None:
             return None
+        if video_preview:
+            # Never queue a poster behind the full decode's cache lock.
+            with open_verified(resolution.path, digest, resolution.verification) as handle:
+                return probe_handle(handle, video_preview=True)
         return probe_cached(
             resolution.path,
             digest,
@@ -1968,8 +1982,14 @@ async def handle_asset_metadata(
         return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
     await require_asset_read(request, digest, scope=query.scope)
     library = request.app[LIBRARY_KEY]
+    preview = request.headers.get("Prefer") == "video-preview"
+
+    async def probe() -> dict[str, object] | None:
+        async with library.video_rendition_slots if preview else library.metadata_slots:
+            return await run_owned_thread(lambda: library.metadata(digest, video_preview=preview))
+
     try:
-        metadata = await asyncio.to_thread(library.metadata, digest)
+        metadata = await read_media(request, library.metadata_reads, f"{digest}:{preview}", probe)
     except AssetIntegrityError:
         return _json_error(
             409,
@@ -1982,15 +2002,19 @@ async def handle_asset_metadata(
         return _json_error(404, "asset not held here")
     if metadata is None:
         return _json_error(404, "asset not held here")
+    if preview:
+        return web.json_response(
+            {"digest": digest, "metadata": metadata}, headers={"Cache-Control": "no-store"}
+        )
     etag = f'"{digest}"'
     if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})
+        return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization, Prefer"})
     return web.json_response(
         {"digest": digest, "metadata": metadata},
         headers={
             "ETag": etag,
             "Cache-Control": "private, max-age=31536000, immutable",
-            "Vary": "Authorization",
+            "Vary": "Authorization, Prefer",
         },
     )
 
@@ -2000,7 +2024,7 @@ async def handle_asset_video(
 ) -> web.StreamResponse:
     """Browser playback and indexed pictures of a chosen video, without a run."""
     from dinkster_library.previews import ContentMismatch, completed_playback, file_video_rendition
-    from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
+    from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
     from dinkster_video_runtime.renditions import PREVIEW_SECONDS, normalize_frame
 
     digest = params.digest

@@ -1361,7 +1361,7 @@ class ServerState:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
         self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
-        self.media_reads: dict[str, MediaRead] = {}
+        self.media_reads: dict[str, MediaRead[Rendition]] = {}
         self._rendition_cache_bytes = 0
         self._rendition_cache_max_entries = 64
         self._rendition_cache_max_bytes = 16 * MEBIBYTE
