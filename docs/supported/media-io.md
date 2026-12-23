@@ -148,6 +148,15 @@
   storage with actual host-RAM byte accounting; ordinary typed consumers
   receive normalized float32 values at invocation, while inputs that declare
   compact-storage support receive the retained dtype unchanged
+- GIF admission budgets one logical canvas for frame-at-a-time use while
+  retaining encoded-size, dimension, structural-work and 4096-frame limits.
+  Loading an entire animation as IMAGE still requires the separate batch
+  working-set budget. Browser display uses bounded posters, MP4 playback and
+  indexed frame renditions rather than decoding the original GIF animation.
+  Single-frame GIFs display as stills. Missing or zero frame delays use 100 ms
+  consistently for facts, playback, Trim and execution; positive variable
+  delays stay unchanged. Metadata records the fallback-frame count separately
+  in `gifTiming`. Stored originals and source-copy downloads stay unchanged.
 - Public bound-image component decoding returns first-frame RGB float32 pixels
   or ordered frames with optional straight alpha under explicit source ownership,
   using the same PyAV precision, channel, alignment, and display-orientation

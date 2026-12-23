@@ -7,13 +7,21 @@ import math
 import mmap
 import struct
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
+from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, Protocol, cast
 
 from .image_limits import check_gif_decode_budget
 from .limits import VIDEO_DECODE_WORKING_SET_LIMIT_BYTES
-from .media_containers import MediaBuffer, bmff_boxes, ebml_elements, transport_packet_size
+from .media_containers import (
+    GIF_DEFAULT_DELAY,
+    MediaBuffer,
+    bmff_boxes,
+    ebml_elements,
+    gif_source_frames,
+    transport_packet_size,
+)
 from .media_work import check_media_work
 from .transport_stream import transport_packets
 
@@ -38,6 +46,41 @@ def open_video_source(source: bytes | VideoSource | BinaryIO) -> Generator[Binar
             handle, max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2
         )
         yield handle
+
+
+@contextmanager
+def open_video_container(handle: BinaryIO) -> Generator[Any]:
+    """Use one GIF delay policy for probing, preview and execution decoders."""
+    import av
+
+    position = handle.tell()
+    try:
+        handle.seek(0)
+        gif = handle.read(6) in (b"GIF87a", b"GIF89a")
+    finally:
+        handle.seek(position)
+    options = {"min_delay": "1", "default_delay": str(GIF_DEFAULT_DELAY)} if gif else {}
+    with ExitStack() as stack:
+        decoder_source = handle
+        controls: list[tuple[int, bytes]] = []
+        if gif:
+            gif_source_frames(handle, timing_controls=controls)
+        if controls:
+            # Keep the immutable source intact and bound encoded-copy memory as well as pixels.
+            normalized = stack.enter_context(SpooledTemporaryFile(max_size=1024 * 1024))
+            handle.seek(0)
+            for offset, control in controls:
+                while handle.tell() < offset:
+                    check_media_work()
+                    normalized.write(handle.read(min(65536, offset - handle.tell())))
+                normalized.write(control)
+            while chunk := handle.read(65536):
+                check_media_work()
+                normalized.write(chunk)
+            normalized.seek(0)
+            decoder_source = normalized
+        with closing(av.open(decoder_source, mode="r", options=options)) as container:
+            yield container
 
 
 def _matrix_rotation(matrix: tuple[int, ...]) -> float:
@@ -273,9 +316,7 @@ def probe_video(
     import av
 
     with open_video_source(source) as handle:
-        opened = av.open(handle, mode="r")
-        try:
-            container = cast(Any, opened)
+        with open_video_container(handle) as container:
             if not container.streams.video:
                 raise ValueError("source has no video stream")
             stream = container.streams.video[0]
@@ -329,8 +370,13 @@ def probe_video(
                 frame_count, count_kind = math.ceil(duration * rate), "estimated"
             if check_first and next(container.decode(stream), None) is None:
                 raise ValueError("video has no readable frame")
-            if kind == "gif" and frame_count and duration:
-                # The demuxer rounds average delay to a whole centisecond.
+            if kind == "gif":
+                _, _, delays = gif_source_frames(handle)
+                frame_count = len(delays)
+                count_kind = "header"
+                duration = Fraction(sum(delay or GIF_DEFAULT_DELAY for delay in delays), 100)
+                duration_kind = "frames"
+                # Derive the average from the exact effective delays, not rounded demuxer metadata.
                 rate = Fraction(frame_count) / duration
             fmt = codec.format
             alpha = bool(fmt and any(c.is_alpha for c in fmt.components))
@@ -372,5 +418,3 @@ def probe_video(
                     for s in container.streams.audio
                 ],
             }
-        finally:
-            opened.close()

@@ -1313,7 +1313,7 @@ def _decode_video_frames_by_index(
         return {}
     np = _numpy()
     av = importlib.import_module("av")
-    from .video_probe import open_video_source
+    from .video_probe import open_video_container, open_video_source
 
     if not isinstance(source.source, bytes) and not _is_asset_like(source.source):
         wire = _asset_wire(source.source)
@@ -1327,13 +1327,10 @@ def _decode_video_frames_by_index(
     min_needed = min(needed_raw_indices)
 
     def _close_cached() -> None:
-        container = cached_state.pop("container", None)
+        cached_state.pop("container", None)
         handle_cm = cached_state.pop("handle_cm", None)
         cached_state.pop("iter", None)
         cached_state.pop("next_index", None)
-        if container is not None:
-            with contextlib.suppress(Exception):
-                container.close()
         if handle_cm is not None:
             with contextlib.suppress(Exception):
                 handle_cm.__exit__(None, None, None)
@@ -1342,10 +1339,10 @@ def _decode_video_frames_by_index(
     next_index = cast("int | None", cached_state.get("next_index"))
     if next_index is None or min_needed < next_index:
         _close_cached()
-        handle_cm = open_video_source(cast(Any, source.source))
-        handle = handle_cm.__enter__()
+        handle_cm = contextlib.ExitStack()
         try:
-            container = av.open(handle)
+            handle = handle_cm.enter_context(open_video_source(cast(Any, source.source)))
+            container = handle_cm.enter_context(open_video_container(handle))
             stream = container.streams.video[0]
             stream.codec_context.thread_count = min(max(2, os.cpu_count() or 4), 16)
             if (
@@ -1608,15 +1605,12 @@ class MediaWindowReader:
             return
         self._closed = True
         self._close_npy()
-        container = self._video_state.pop("container", None)
+        self._video_state.pop("container", None)
         handle_cm = self._video_state.pop("handle_cm", None)
         iterator = self._video_state.pop("recipe_iter", None)
         if iterator is not None:
             iterator.close()
         self._video_state.clear()
-        if container is not None:
-            with contextlib.suppress(Exception):
-                container.close()
         if handle_cm is not None:
             with contextlib.suppress(Exception):
                 handle_cm.__exit__(None, None, None)

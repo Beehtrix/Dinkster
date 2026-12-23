@@ -57,7 +57,7 @@ from dinkster_values.video_edits import (
     seconds,
     trim_window,
 )
-from dinkster_values.video_probe import color_space_label
+from dinkster_values.video_probe import color_space_label, open_video_container
 
 from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
@@ -791,7 +791,6 @@ def frame_selection_time(time: Fraction, rate: Fraction | None, tick: Fraction |
 def _video_frames(
     segments: list[_Segment], *, transform_pixels: bool = True
 ) -> Generator[tuple[Fraction, Any]]:
-    import av
 
     offset = Fraction(0)
     for segment in segments:
@@ -889,7 +888,10 @@ def _video_frames(
                         transformed = transform.apply(array)
                         yield offset + t - segment.start, copy_media_semantics(array, transformed)
         else:
-            with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
+            with (
+                open_video_source(video_source(value)) as handle,
+                open_video_container(handle) as opened,
+            ):
                 for t, frame in decoded_segment_frames(opened, probe, segment.start, end):
                     if transform_pixels and (segment.spatial or probe["rotation"]):
                         yield offset + t - segment.start, transform.apply(frame)
@@ -2116,12 +2118,12 @@ def save_video_stream(
                 return "." + kind, mime
             progress.stage("Remuxing video")
             with (
-                av.open(handle) as source,
+                open_video_container(handle) as source,
                 av.open(
                     destination, "w", format=_CONTAINERS.get(kind, kind), options=mux_options
                 ) as target,
             ):
-                incoming, outgoing = cast(Any, source), cast(Any, target)
+                incoming, outgoing = source, cast(Any, target)
                 outgoing.metadata.update(incoming.metadata)
                 outgoing.metadata.update(tags)
                 remux_streams(incoming, outgoing)

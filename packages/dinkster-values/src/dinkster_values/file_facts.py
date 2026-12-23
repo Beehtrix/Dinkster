@@ -8,6 +8,8 @@ from typing import Any, BinaryIO, cast
 
 from .audio_lazy import probe_audio_handle
 from .image_limits import check_gif_decode_budget, check_image_decode_budget
+from .media_containers import GIF_DEFAULT_DELAY, gif_source_frames
+from .media_work import check_media_work
 from .transport_stream import transport_packets
 from .video_probe import probe_video
 
@@ -21,16 +23,18 @@ def decoded_file_facts(
         from PIL import Image
 
         check_gif_decode_budget(handle, pixel_format="rgba")
+        gif = gif_source_frames(handle) if media_type == "image/gif" else None
         with Image.open(handle) as image:
             check_image_decode_budget(*image.size, pixel_format="rgba")
             width, height = image.size
             if image.getexif().get(274) in (5, 6, 7, 8):
                 width, height = height, width
-            count = getattr(image, "n_frames", 1)
+            count = len(gif[2]) if gif is not None else getattr(image, "n_frames", 1)
             first = 1 if image.info.get("default_image") else 0
             duration = 0.0
             timed = True
             for index in range(first, count):
+                check_media_work()
                 image.seek(index)
                 check_image_decode_budget(*image.size, pixel_format="rgba")
                 image.load()
@@ -39,6 +43,9 @@ def decoded_file_facts(
                     timed = False
                 else:
                     duration += delay / 1000
+            if gif is not None:
+                duration = sum(delay or GIF_DEFAULT_DELAY for delay in gif[2]) / 100
+                timed = True
             frames = count - first
             facts: dict[str, int | float] = {
                 "width": width,
@@ -47,7 +54,25 @@ def decoded_file_facts(
             }
             if frames > 1 and timed and duration > 0:
                 facts.update(duration=duration, fps=frames / duration)
-            return facts, None
+            if gif is not None and frames > 1:
+                elapsed = uneven = 0
+                total = sum(delay or GIF_DEFAULT_DELAY for delay in gif[2])
+                for index, delay in enumerate(gif[2]):
+                    uneven += elapsed * frames != index * total
+                    elapsed += delay or GIF_DEFAULT_DELAY
+                if uneven:
+                    facts["unevenFrames"] = uneven
+            timing: dict[str, object] | None = (
+                {
+                    "gifTiming": {
+                        "fallbackFrames": sum(not delay for delay in gif[2]),
+                        "fallbackDelayMs": GIF_DEFAULT_DELAY * 10,
+                    }
+                }
+                if gif is not None and frames > 1
+                else None
+            )
+            return facts, timing
     if media_type.startswith("video/"):
         source = probe_video(handle, exact_frames=not preview, check_first=preview)
         width, height = cast(int, source["width"]), cast(int, source["height"])

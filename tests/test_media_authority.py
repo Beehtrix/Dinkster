@@ -394,13 +394,21 @@ def test_gif_requires_complete_bounded_frames() -> None:
     )
     data = output.getvalue()
     assert classify_media(data) == MediaClassification("media/image", "image/gif", "gif")
-    for broken in (
-        data[:-1],
-        data[:-5],
-        data[:6] + b"\x01\x00" + data[8:],
-        data[:6] + b"\x00\x0c" * 2 + data[10:],
+    animation = BytesIO()
+    frames = [Image.new("RGB", (2, 2), (index, 41, 97)) for index in range(52)]
+    frames[0].save(animation, format="GIF", save_all=True, append_images=frames[1:], duration=100)
+    # Small patches still occupy a full logical canvas. The animation exceeds
+    # whole-batch capacity but fits bounded playback's per-canvas budget.
+    large = animation.getvalue()
+    large = large[:6] + struct.pack("<HH", 512, 512) + large[10:]
+    assert classify_media(large).media_type == "image/gif"
+    for broken, reason in (
+        (data[:-1], "GIF"),
+        (data[:-5], "GIF"),
+        (data[:6] + b"\x01\x00" + data[8:], "GIF"),
+        (data[:6] + b"\x00\x0c" * 2 + data[10:], "decoded image exceeds"),
     ):
-        with pytest.raises(AssetError, match="GIF"):
+        with pytest.raises(AssetError, match=reason):
             classify_media(broken)
 
 

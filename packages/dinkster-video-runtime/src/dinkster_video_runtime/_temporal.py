@@ -34,6 +34,7 @@ from dinkster_values.video_edits import (
     validate_video_reverse,
     validate_video_select_range,
 )
+from dinkster_values.video_probe import open_video_container
 
 if TYPE_CHECKING:
     import numpy as np
@@ -210,7 +211,6 @@ def _base_timed_frames(
     timing_only: bool = False,
 ) -> Generator[tuple[Fraction, Fraction | None, Any]]:
     """Yield timestamps and durations with decoded frames or transformed pixels."""
-    import av
     import numpy as np
     from dinkster_values.image_edits import EditedImage
 
@@ -278,7 +278,10 @@ def _base_timed_frames(
         ):
             transform = _FrameTransform(segment, depth)
             end = segment.start + segment.duration if segment.duration is not None else None
-            with open_video_source(video_source(seg_val)) as handle, av.open(handle) as opened:
+            with (
+                open_video_source(video_source(seg_val)) as handle,
+                open_video_container(handle) as opened,
+            ):
                 for t, frame in decoded_segment_frames(opened, probe, segment.start, end):
                     pkt_dur = (
                         Fraction(frame.duration) * frame.time_base

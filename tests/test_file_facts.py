@@ -45,7 +45,19 @@ def test_upright_image_and_animation(tmp_path: Path) -> None:
         "frames": 3,
         "duration": pytest.approx(0.6),
         "fps": pytest.approx(5),
+        "unevenFrames": 2,
     }
+    digest = digest_bytes(path.read_bytes())
+    cache = tmp_path / "metadata"
+    probe_cached(path, digest, cache)
+    (entry,) = cache.rglob("*.json")
+    entry.write_text(
+        json.dumps({"format": "media", "mediaType": "image/gif", "facts": {"frames": 3}})
+    )
+    refreshed = probe_cached(path, digest, cache)
+    assert refreshed["facts"] == probe_file(path)["facts"]
+    assert refreshed["gifTiming"] == {"fallbackFrames": 0, "fallbackDelayMs": 100}
+    assert probe_cached(path, digest, cache) == refreshed
 
 
 def test_video_exact_frames_and_audio_duration(
@@ -289,3 +301,31 @@ def test_damaged_probe_cache_is_recomputed(tmp_path: Path, damaged: bytes) -> No
 
     assert metadata["facts"] == {"width": 19, "height": 11, "frames": 1}
     assert json.loads(entry.read_text("utf-8")) == metadata
+
+
+def test_cancelled_gif_classification_does_not_cache_unknown_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_values import media_work
+
+    path = tmp_path / "animation.gif"
+    Image.new("RGB", (19, 11), "blue").save(path, format="GIF")
+    digest = digest_bytes(path.read_bytes())
+    cache = tmp_path / "metadata"
+    stopped = threading.Event()
+    original = media_work.check_media_work
+    calls = 0
+
+    def cancel_during_classification() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            stopped.set()
+        original()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media_work, "check_media_work", cancel_during_classification)
+        with media_work.media_work(stopped), pytest.raises(ConnectionAbortedError):
+            probe_cached(path, digest, cache)
+    assert not list(cache.rglob("*.json"))
+    assert probe_cached(path, digest, cache)["facts"] == {"width": 19, "height": 11, "frames": 1}

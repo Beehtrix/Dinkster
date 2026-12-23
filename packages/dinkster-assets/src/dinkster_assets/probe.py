@@ -53,6 +53,8 @@ def probe_file(path: Path) -> dict[str, object]:
     try:
         with open_read(path, "rb") as handle:
             return probe_handle(handle)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except OSError:
         return {"format": "unknown"}
 
@@ -136,9 +138,18 @@ def probe_cached(
                 if isinstance(stored, dict):
                     stored = cast(dict[str, object], stored)
                     facts = stored.get("facts")
-                    if not (stored.get("factsError") and facts and "factsErrorCode" not in stored):
+                    stale_gif = (
+                        stored.get("mediaType") == "image/gif"
+                        and isinstance(facts, dict)
+                        and cast(dict[str, object], facts).get("frames") not in (None, 0, 1)
+                        and "gifTiming" not in stored
+                    )
+                    if not stale_gif and not (
+                        stored.get("factsError") and facts and "factsErrorCode" not in stored
+                    ):
                         if (
                             not isinstance(facts, dict)
+                            or stored.get("mediaType") == "image/gif"
                             or "unevenFrames" not in facts
                             or "nativeClock" in facts
                         ):

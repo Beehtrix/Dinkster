@@ -169,7 +169,7 @@ def open_image_components(
     scratch are checked before conversion. Retained frames require a separate
     caller budget. FFmpeg probing is not an allocation sandbox.
     """
-    import av
+    from .video_probe import open_video_container
 
     for name, limit in (
         ("max_dimension", max_dimension),
@@ -195,8 +195,8 @@ def open_image_components(
             max_working_set_bytes=max_working_set_bytes,
         )
         color = _png_color(handle, source_size)
-        with av.open(handle, mode="r") as opened:
-            container = cast(Any, opened)
+        with open_video_container(handle) as opened:
+            container = opened
             stream = next((s for s in container.streams if s.type == "video"), None)
             if stream is None:
                 raise ValueError("image source has no decodable video stream")

@@ -19,7 +19,7 @@ from typing import Any, BinaryIO, cast
 
 from dinkster_library.media import MEDIA_FORMATS
 from dinkster_store.primitives import open_read
-from dinkster_values import IMAGE_WORKING_SET_LIMIT_BYTES, MEBIBYTE, MEDIA_MAX_DIMENSION
+from dinkster_values import IMAGE_WORKING_SET_LIMIT_BYTES, MEBIBYTE
 from dinkster_values.media_containers import bmff_boxes as _bmff_boxes
 from dinkster_values.media_containers import ebml_elements as _ebml_elements
 from dinkster_values.media_containers import transport_packet_size
@@ -165,6 +165,8 @@ def classify_media_file(path: Path) -> MediaClassification:
             mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
         ):
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -175,6 +177,8 @@ def classify_media_handle(handle: BinaryIO) -> MediaClassification:
     try:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -233,59 +237,15 @@ def _classify_media_buffer(data: Any) -> MediaClassification:
 
 
 def _validate_gif(data: bytes) -> None:
-    def palette_size(flags: int) -> int:
-        return 3 << ((flags & 7) + 1) if flags & 128 else 0
+    from dinkster_values.image_limits import check_image_decode_budget
+    from dinkster_values.media_containers import gif_frames
 
-    if len(data) < 13:
-        raise ValueError("truncated GIF header")
-    width, height, flags = struct.unpack_from("<HHB", data, 6)
-    if not 1 <= min(width, height) <= max(width, height) <= MEDIA_MAX_DIMENSION:
-        raise ValueError("invalid GIF dimensions")
-    offset = 13 + palette_size(flags)
-    frames = blocks = 0
-    while offset < len(data):
-        marker = data[offset]
-        offset += 1
-        if marker == 0x3B:
-            if not frames or offset != len(data):
-                raise ValueError("empty GIF or data after GIF trailer")
-            return
-        if marker == 0x2C:
-            if offset + 9 > len(data):
-                raise ValueError("truncated GIF image descriptor")
-            x, y, w, h, local = struct.unpack_from("<HHHHB", data, offset)
-            if not w or not h or x + w > width or y + h > height:
-                raise ValueError("GIF frame outside logical screen")
-            frames += 1
-            # Each patch expands to a full canvas. Load Image retains float RGBA
-            # and an inverse alpha mask alongside the stacked batch.
-            if frames > 4096 or width * height * frames * 40 > IMAGE_WORKING_SET_LIMIT_BYTES:
-                raise ValueError("GIF exceeds the frame or decoded pixel limit")
-            offset += 9 + palette_size(local)
-            if (
-                not palette_size(flags | local)
-                or offset + 1 >= len(data)
-                or not 2 <= data[offset] <= 8
-                or not data[offset + 1]
-            ):
-                raise ValueError("invalid GIF palette or image data")
-            offset += 1
-        elif marker == 0x21 and offset + 1 < len(data):
-            label = data[offset]
-            offset += 1
-            if label == 0xF9 and (data[offset] != 4 or offset + 5 >= len(data) or data[offset + 5]):
-                raise ValueError("invalid GIF graphic control extension")
-        else:
-            raise ValueError("invalid GIF block")
-        while offset < len(data):
-            blocks += 1
-            if blocks > _STRUCTURE_ITEM_LIMIT:
-                raise ValueError("too many GIF sub-blocks")
-            length = data[offset]
-            offset += 1 + length
-            if not length:
-                break
-    raise ValueError("truncated GIF data or missing trailer")
+    width, height, _ = gif_frames(data)
+    # Admission permits bounded frame-at-a-time use; IMAGE consumers budget
+    # their retained batches separately before allocation.
+    check_image_decode_budget(
+        width, height, max_working_set_bytes=IMAGE_WORKING_SET_LIMIT_BYTES // 2
+    )
 
 
 def _validate_png(data: bytes) -> None:

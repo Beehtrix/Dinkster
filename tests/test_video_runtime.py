@@ -42,6 +42,78 @@ from dinkster_video_runtime import (
 from tests.async_scenarios import run_scenario
 
 
+@pytest.mark.parametrize(
+    "delays", [(None, None, None, None), (0, 0, 0, 0), (200, None, 40, None), (10, 40, 200, 500)]
+)
+def test_gif_effective_timing_agrees_for_facts_trim_execution_and_preview(
+    delays: tuple[int | None, ...],
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from dinkster_api.v1 import open_image_components
+    from dinkster_values.file_facts import decoded_file_facts
+    from dinkster_values.video_probe import probe_video
+    from dinkster_video_runtime.renditions import render_preview
+    from PIL import Image
+
+    frames = [Image.new("RGB", (32, 16), color) for color in ("red", "green", "blue", "yellow")]
+    encoded = io.BytesIO()
+    frames[0].save(
+        encoded,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[delay or 100 for delay in delays],
+    )
+    extensions = iter(delays)
+
+    def keep_control(match: re.Match[bytes]) -> bytes:
+        delay = next(extensions)
+        if delay is None:
+            return b""
+        control = bytearray(match.group())
+        struct.pack_into("<H", control, 4, delay // 10)
+        return bytes(control)
+
+    data = re.sub(rb"\x21\xf9\x04.{4}\x00", keep_control, encoded.getvalue(), flags=re.DOTALL)
+    effective = [Fraction(delay if delay else 100, 1000) for delay in delays]
+    times = [sum(effective[:index], Fraction(0)) for index in range(4)]
+    duration = sum(effective, Fraction(0))
+    facts, metadata = decoded_file_facts(io.BytesIO(data), "image/gif")
+    assert facts["duration"] == float(duration)
+    assert facts["fps"] == float(4 / duration)
+    assert metadata == {
+        "gifTiming": {"fallbackFrames": sum(not delay for delay in delays), "fallbackDelayMs": 100}
+    }
+    value = video_from_source(data)
+    assert effective_video_facts(value)["duration"] == duration
+    decoded = list(iter_video_pixels(value))
+    assert [time for time, _ in decoded] == times
+    for (_, pixels), channel in zip(decoded[:3], (0, 1, 2), strict=True):
+        assert pixels[0, 0, channel] > pixels[0, 0, (channel + 1) % 3]
+    expected_pixels = np.stack([pixels for _, pixels in decoded])
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected_pixels
+        )
+    vault = AssetVault(tmp_path / "assets")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    asset = AssetRef(digest, "animation.gif", len(data), resolver=vault)
+    with open_image_components(asset) as components:
+        assert len(list(components)) == 4
+    trimmed = edit_video(value, {"trim": {"start_time": times[1], "duration": sum(effective[1:3])}})
+    selected = list(iter_video_pixels(trimmed))
+    assert [time for time, _ in selected] == [Fraction(0), effective[1]]
+    np.testing.assert_array_equal(selected[0][1], decoded[1][1])
+    np.testing.assert_array_equal(selected[1][1], decoded[2][1])
+    preview = render_preview(value)
+    assert probe_video(preview)["duration"] == duration
+
+
 def _source(
     *,
     depth: int = 8,

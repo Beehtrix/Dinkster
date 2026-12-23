@@ -30,7 +30,7 @@ _ENTRY = re.compile(
 
 class VideoCache:
     def __init__(self, root: Path, digest: str, edits: Sequence[Mapping[str, object]]) -> None:
-        self.root = root / "v2"
+        self.root = root / "v3"
         identity = require_digest(digest)[7:]
         self.directory = self.root / identity[:2] / identity
         for directory in (root, self.root, self.directory.parent, self.directory):
