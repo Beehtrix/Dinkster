@@ -1690,11 +1690,11 @@ class BoundarySession:
         frame_index, frame_time = reply.get("frameIndex"), reply.get("frameTime")
         if frame_index is not None or frame_time is not None:
             if (
-                type(frame_index) is not int
-                or frame_index < 0
+                (frame_index is not None and (type(frame_index) is not int or frame_index < 0))
                 or isinstance(frame_time, bool)
                 or not isinstance(frame_time, int | float)
                 or not math.isfinite(frame_time)
+                or frame_time < 0
             ):
                 raise BoundaryError("worker returned malformed frame position")
         return Rendition(

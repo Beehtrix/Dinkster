@@ -270,6 +270,51 @@ def test_encoded_buffer_borrow_pins_owner_past_payload_lifetime() -> None:
     assert released == [True]
 
 
+def test_resident_reader_borrows_mapping_without_copying_or_retiring_worker() -> None:
+    import asyncio
+    import mmap
+    import tracemalloc
+
+    mapping = mmap.mmap(-1, 16 * 1024 * 1024)
+    mapping[:7] = b"payload"
+    released: list[bool] = []
+
+    async def read(_profile: object) -> mmap.mmap:
+        return mapping
+
+    async def scenario() -> None:
+        payload = EncodedPayload.from_deferred(
+            "test.value",
+            "handle",
+            "worker",
+            len(mapping),
+            None,
+            read,
+            lambda: released.append(True),
+        )
+        tracemalloc.start()
+        try:
+            readable = await payload.readable_here_async()
+            with readable.borrow_data() as view:
+                assert view.readonly and bytes(view[:7]) == b"payload"
+                # This is an allocation budget, not a timing bound. A mapping
+                # reader must not allocate another complete encoded value.
+                assert tracemalloc.get_traced_memory()[1] < 1024 * 1024
+                del readable
+                gc.collect()
+                with pytest.raises(BufferError):
+                    mapping.close()
+        finally:
+            tracemalloc.stop()
+        del view
+        gc.collect()
+        assert payload.handle_ref == ("worker", "handle")
+        assert payload.is_deferred_unmaterialized and released == []
+        mapping.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "selected", [False, True, 0, 1, 8, 10, 1.5, -2.75, "8", -(2**53 - 1), 2**53 - 1]
 )

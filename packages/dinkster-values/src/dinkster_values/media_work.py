@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event
 
-_stopped: ContextVar[Event | None] = ContextVar("media_work_stopped", default=None)
+_stopped: ContextVar[tuple[Event, ...]] = ContextVar("media_work_stopped", default=())
 
 
 @dataclass(frozen=True)
@@ -25,14 +25,13 @@ def check_media_work() -> None:
     feedback = media_feedback.get()
     if feedback is not None and feedback.cancelled():
         raise InterruptedError("media work cancelled")
-    stopped = _stopped.get()
-    if stopped is not None and stopped.is_set():
+    if any(stopped.is_set() for stopped in _stopped.get()):
         raise ConnectionAbortedError("no media consumers remain")
 
 
 @contextmanager
 def media_work(stopped: Event) -> Generator[None]:
-    token = _stopped.set(stopped)
+    token = _stopped.set((*_stopped.get(), stopped))
     try:
         check_media_work()
         yield

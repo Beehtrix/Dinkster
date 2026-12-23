@@ -45,6 +45,7 @@ from dinkster_server.library import (
     handle_media_upload,
     require_asset_read,
 )
+from dinkster_server.media_reads import read_media
 from dinkster_server.routes.assets import UploadQuery
 from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_values import TypeRegistry, register_core_types
@@ -2406,6 +2407,19 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                     pixel = cast(tuple[int, int, int], image.convert("RGB").getpixel((48, 32)))
                     assert pixel[channel] > 180
                     assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
+            for selector, offset, expected in (("0", 1, 1), ("2", 1, 2), ("0.2s", -1, 0)):
+                picture = await client.get(
+                    f"/api/assets/{digest}/video", params={"frame": selector, "offset": offset}
+                )
+                assert picture.status == 200, await picture.text() if picture.status != 200 else ""
+                assert int(picture.headers["X-Dinkster-Frame-Index"]) == expected
+                with Image.open(BytesIO(await picture.read())) as image:
+                    pixel = cast(tuple[int, int, int], image.convert("RGB").getpixel((48, 32)))
+                    assert pixel[expected] > 180
+                    assert all(value < 60 for at, value in enumerate(pixel) if at != expected)
+            for parameters in ({"offset": "1"}, {"frame": "3", "offset": "-1"}):
+                invalid = await client.get(f"/api/assets/{digest}/video", params=parameters)
+                assert invalid.status == 400
             playback = await client.get(f"/api/assets/{digest}/video")
             assert playback.status == 200
             assert playback.content_type == "video/mp4"
@@ -2657,6 +2671,347 @@ def test_edited_video_readers_share_progress_before_encoding_finishes(
                 assert calls == 1
         finally:
             release.set()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_video_frame_completion_rechecks_each_readers_grant(tmp_path, monkeypatch):
+    from dinkster_server import library as server_library
+    from dinkster_values.registry import Rendition
+
+    from tests.test_video_runtime import _source
+
+    completed, release = threading.Barrier(3), threading.Event()
+
+    async def hold_completion(*args, **kwargs):
+        result = await read_media(*args, **kwargs)
+        if isinstance(result, Rendition) and result.kind == "frame":
+            await asyncio.to_thread(completed.wait, 10)
+            assert await asyncio.to_thread(release.wait, 10)
+        return result
+
+    monkeypatch.setattr(server_library, "read_media", hold_completion)
+
+    async def scenario():
+        principal = Principal(
+            "both", {scope: frozenset({"assets:read", "assets:write"}) for scope in ("a", "b")}
+        )
+        client, library = await _media_client(tmp_path, authenticator=_Tokens({"both": principal}))
+        requests = []
+        try:
+            data = _source()
+            digest = digest_bytes(data)
+            for scope in ("a", "b"):
+                response = await client.post(
+                    _media_path(scope, "media/video", "movie.mp4"),
+                    data=data,
+                    headers=_media_headers("video/mp4", "both"),
+                )
+                assert response.status == 201, await response.text()
+            for scope in ("a", "b"):
+                requests.append(
+                    asyncio.ensure_future(
+                        client.get(
+                            f"/api/assets/{digest}/video",
+                            params={"scope": scope, "frame": "1"},
+                            headers={"Authorization": "Bearer both"},
+                        )
+                    )
+                )
+            await asyncio.to_thread(completed.wait, 10)
+            with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                connection.execute(
+                    "DELETE FROM media_grants WHERE scope = ? AND digest = ?", ("b", digest)
+                )
+            assert library.asset_access("b", digest) == "denied"
+            release.set()
+            allowed, refused = await asyncio.gather(*requests)
+            assert allowed.status == 200 and (await allowed.read()).startswith(b"\x89PNG")
+            assert refused.status == 404 and not (await refused.read()).startswith(b"\x89PNG")
+        finally:
+            release.set()
+            await asyncio.gather(*requests, return_exceptions=True)
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch, mixed):
+    import numpy as np
+    from dinkster_assets import register_video_value_type
+    from dinkster_server import app as server_app
+    from dinkster_server import library as server_library
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_video_runtime import assemble_video
+
+    from tests.test_video_runtime import _source
+
+    async def scenario():
+        client, _library = await _media_client(tmp_path)
+        release, full, departed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        replaced = asyncio.Event()
+        entered = 0
+
+        async def held_read(request, pending, key, render, **kwargs):
+            nonlocal entered
+            entered += 1
+            if entered == 8:
+                full.set()
+            if entered == 9:
+                replaced.set()
+
+            async def held_render():
+                await release.wait()
+                return await render()
+
+            try:
+                return await read_media(request, pending, key, held_render, **kwargs)
+            finally:
+                departed.set()
+
+        monkeypatch.setattr(server_app, "read_media", held_read)
+        monkeypatch.setattr(server_library, "read_media", held_read)
+        tasks = []
+        try:
+            response = await client.post(
+                _media_path("local", "media/video", "movie.mp4"),
+                data=_source(),
+                headers=_media_headers("video/mp4"),
+            )
+            assert response.status == 201, await response.text()
+            digest = (await response.json())["asset"]["digest"]
+            state = cast(TestServer, client.server).app[server_app.STATE_KEY]
+            register_video_value_type(state.engine.registry, VIDEO_TYPE)
+            value = state.engine.registry.wrap(
+                VIDEO_TYPE, assemble_video(np.full((2, 16, 32, 3), 173, np.uint8), fps=30)
+            )
+            job = SimpleNamespace(
+                scope="local",
+                run_id="retained-video",
+                result_offers={},
+                result=SimpleNamespace(outputs={"source": {"video": value}}),
+            )
+            monkeypatch.setattr(state.queue, "get", lambda *_: job)
+
+            def read(index):
+                if mixed and index % 2:
+                    return client.get(
+                        "/api/values",
+                        params={
+                            "clientId": "c",
+                            "jobId": "j",
+                            "nodeId": "source",
+                            "outputId": "video",
+                            "rendition": "frame",
+                            "frame": "1",
+                        },
+                    )
+                return client.get(f"/api/assets/{digest}/video", params={"frame": "1"})
+
+            tasks = [asyncio.ensure_future(read(index)) for index in range(8)]
+            async with asyncio.timeout(10):
+                await full.wait()
+            # Aliases consume reader capacity, not additional producer slots.
+            async with asyncio.timeout(10):
+                excess = await asyncio.gather(*(read(index) for index in range(8, 16)))
+            assert [response.status for response in excess] == (
+                [422, 404] * 4 if mixed else [422] * 8
+            )
+            for response in excess:
+                assert not (await response.read()).startswith(b"\x89PNG")
+            tasks[0].cancel()
+            await asyncio.gather(tasks[0], return_exceptions=True)
+            async with asyncio.timeout(10):
+                await departed.wait()
+            tasks.append(asyncio.ensure_future(read(16)))
+            async with asyncio.timeout(10):
+                await replaced.wait()
+            release.set()
+            responses = await asyncio.gather(*tasks[1:])
+            bodies = [await response.read() for response in responses]
+            assert all(response.status == 200 for response in responses)
+            assert all(body.startswith(b"\x89PNG") for body in bodies)
+            assert len(set(bodies)) == (2 if mixed else 1)
+            # Refused aliases never poison the completed shared or cached PNG.
+            state.inspection.pause()
+            refused = await read(0)
+            assert refused.status == 422
+            state.inspection.resume()
+            recovered = await read(0)
+            assert recovered.status == 200 and await recovered.read() == bodies[-1]
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("with_library", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_video_value_completion_rechecks_job_permission(
+    tmp_path, monkeypatch, with_library, cached
+):
+    import numpy as np
+    from dinkster_assets import register_video_value_type
+    from dinkster_server import app as server_app
+    from dinkster_server.auth import PRINCIPAL_PERMISSIONS_KEY
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_video_runtime import assemble_video
+
+    async def scenario():
+        principal = Principal("reader", {"local": frozenset({"jobs:read"})}, kind="agent")
+        tokens = _Tokens({"reader": principal})
+        if with_library:
+            client, _ = await _media_client(tmp_path, authenticator=tokens)
+        else:
+            client = TestClient(
+                TestServer(create_app(_media_engine, _MEDIA_SCHEMAS, authenticator=tokens))
+            )
+            await client.start_server()
+        try:
+            app = cast(TestServer, client.server).app
+            state = app[server_app.STATE_KEY]
+            register_video_value_type(state.engine.registry, VIDEO_TYPE)
+            value = state.engine.registry.wrap(
+                VIDEO_TYPE, assemble_video(np.full((2, 16, 32, 3), 173, np.uint8), fps=30)
+            )
+            job = SimpleNamespace(
+                scope="local",
+                run_id="retained-video",
+                result_offers={},
+                result=SimpleNamespace(outputs={"source": {"video": value}}),
+            )
+            monkeypatch.setattr(state.queue, "get", lambda *_: job)
+            params = {
+                "clientId": "c",
+                "jobId": "j",
+                "nodeId": "source",
+                "outputId": "video",
+                "rendition": "frame",
+                "frame": "1",
+            }
+            headers = {"Authorization": "Bearer reader"}
+            if cached:
+                response = await client.get("/api/values", params=params, headers=headers)
+                assert response.status == 200 and (await response.read()).startswith(b"\x89PNG")
+                original = state.cached_rendition
+
+                def revoke_after_lookup(*args):
+                    result = original(*args)
+                    assert result is not None
+                    app[PRINCIPAL_PERMISSIONS_KEY].update("reader", {"read": False})
+                    return result
+
+                monkeypatch.setattr(state, "cached_rendition", revoke_after_lookup)
+            else:
+
+                async def revoke_after_render(*args, **kwargs):
+                    result = await read_media(*args, **kwargs)
+                    app[PRINCIPAL_PERMISSIONS_KEY].update("reader", {"read": False})
+                    return result
+
+                monkeypatch.setattr(server_app, "read_media", revoke_after_render)
+            response = await client.get("/api/values", params=params, headers=headers)
+            assert response.status == 404
+            assert (await response.json())["reason"] == "unknown-job"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("with_library", [False, True])
+def test_video_value_handler_cancellation_settles_shared_source_reads(
+    tmp_path, monkeypatch, with_library
+):
+    import numpy as np
+    from dinkster_assets import register_video_value_type
+    from dinkster_server import app as server_app
+    from dinkster_server.library import run_owned_thread
+    from dinkster_server.routes import execution
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.media_work import check_media_work
+    from dinkster_video_runtime import assemble_video
+
+    started, cleaning, release = threading.Event(), threading.Event(), threading.Event()
+
+    def render():
+        started.set()
+        try:
+            while not release.wait(0.01):
+                check_media_work()
+        finally:
+            cleaning.set()
+            assert release.wait(10)
+
+    async def slow_read(request, pending, key, _produce, **kwargs):
+        return await read_media(request, pending, key, lambda: run_owned_thread(render), **kwargs)
+
+    monkeypatch.setattr(server_app, "read_media", slow_read)
+
+    async def scenario():
+        if with_library:
+            client, _ = await _media_client(tmp_path)
+        else:
+            client = TestClient(TestServer(create_app(_media_engine, _MEDIA_SCHEMAS)))
+            await client.start_server()
+        handlers = []
+        requests = []
+        original_handler = server_app.handle_value
+
+        async def capture(request, **kwargs):
+            handlers.append(asyncio.current_task())
+            return await original_handler(request, **kwargs)
+
+        monkeypatch.setattr(execution, "handle_value", capture)
+        try:
+            state = cast(TestServer, client.server).app[server_app.STATE_KEY]
+            register_video_value_type(state.engine.registry, VIDEO_TYPE)
+            value = state.engine.registry.wrap(
+                VIDEO_TYPE, assemble_video(np.full((2, 16, 32, 3), 173, np.uint8), fps=30)
+            )
+            job = SimpleNamespace(
+                scope="local",
+                run_id="retained-video",
+                result_offers={},
+                result=SimpleNamespace(outputs={"source": {"video": value}}),
+            )
+            monkeypatch.setattr(state.queue, "get", lambda *_: job)
+            requests.append(
+                asyncio.ensure_future(
+                    client.get(
+                        "/api/values",
+                        params={
+                            "clientId": "c",
+                            "jobId": "j",
+                            "nodeId": "source",
+                            "outputId": "video",
+                            "rendition": "frame",
+                            "frame": "1",
+                        },
+                    )
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 5)
+            handler = handlers[0]
+            handler.cancel()
+            assert await asyncio.to_thread(cleaning.wait, 5)
+            # A second cancellation must not return borrowed storage while the
+            # offloaded read still owns it, even with a live HTTP connection.
+            handler.cancel()
+            await asyncio.sleep(0)
+            assert not handler.done()
+            release.set()
+            await asyncio.gather(handler, return_exceptions=True)
+            assert handler.cancelled() and not state.media_reads
+        finally:
+            release.set()
+            for pending in requests:
+                pending.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
             await client.close()
 
     run_scenario(scenario())

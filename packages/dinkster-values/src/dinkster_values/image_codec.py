@@ -34,12 +34,14 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
+from .media_bytes import MediaBytes, MediaExtent, media_view
 from .media_edits import (
     MASK_INTERPRETATIONS,
     MEDIA_DEFAULT_WINDOW_BYTES,
     MEDIA_INTERPRETER_VERSION,
     MEDIA_RECIPE_VERSION,
 )
+from .media_work import check_media_work
 from .model import stable_hash
 from .registry import BufferEncoding, InvalidRenditionRequest
 from .resources import COST_META_KEY
@@ -293,7 +295,7 @@ def _is_v2_recipe_bytes(data: bytes | memoryview) -> bool:
     return prefix.startswith(_IMAGE_EDIT_PREFIX) or prefix.startswith(_MASK_EDIT_PREFIX)
 
 
-def _v2_magic_and_kind(data: bytes | memoryview) -> tuple[bytes, str]:
+def _v2_magic_and_kind(data: MediaBytes) -> tuple[bytes, str]:
     prefix = bytes(data[: len(IMAGE_EDIT_MAGIC)])
     if prefix.startswith(IMAGE_EDIT_MAGIC):
         return IMAGE_EDIT_MAGIC, "image"
@@ -460,7 +462,7 @@ def _encode_edited_media(obj: Any) -> bytes:
     return magic + struct.pack("<I", len(header_bytes)) + header_bytes + tail
 
 
-def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None = None) -> Any:
+def _decode_edited_media(data: MediaBytes, *, expected_kind: str | None = None) -> Any:
     from .image_edits import (
         ArrayPixelSource,
         EditedImage,
@@ -510,7 +512,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
     if header["kind"] != magic_kind:
         raise ValueError("media recipe kind does not match wire magic")
 
-    tail = bytes(data[header_prefix + header_len :])
+    tail = media_view(data, header_prefix + header_len)
     raw_src = header["source"]
     if not isinstance(raw_src, dict):
         raise ValueError("media recipe source must be an object")
@@ -544,7 +546,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             n = src_obj["inline_bytes"]
             if type(n) is not int or n < 0 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
                 raise ValueError("invalid inline video payload size")
-            raw_source: object = tail
+            raw_source: object = bytes(tail)
         else:
             if tail:
                 raise ValueError("asset-backed media recipe must not carry trailing bytes")
@@ -642,7 +644,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             n = src_obj["inline_npy"]
             if type(n) is not int or n < 16 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
                 raise ValueError("invalid inline_npy payload size")
-            hdr_shape, hdr_fortran, hdr_dtype, hdr_offset = read_npy_header(tail)
+            hdr_shape, hdr_fortran, hdr_dtype, hdr_offset = read_npy_header(bytes(tail[:10_032]))
             if (
                 hdr_shape != shape
                 or hdr_fortran != fortran_order
@@ -654,7 +656,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
                 shape=shape,
                 storage_dtype=storage_kind,
                 dtype=dtype_name,
-                inline_npy=tail,
+                inline_npy=bytes(tail),
                 data_offset=data_offset,
                 fortran_order=fortran_order,
             )
@@ -709,23 +711,32 @@ def encode_image_array_compact(obj: object) -> bytes:
 
 
 def _unwrap_compact_image_bytes(data: bytes | memoryview) -> bytes | memoryview:
+    expected_len = compact_image_size(data)
+    if expected_len is None:
+        return data
     header_len = len(IMAGE_COMPACT_MAGIC) + 8
-    if len(data) < len(IMAGE_COMPACT_MAGIC):
-        return data
-    prefix = bytes(data[: len(IMAGE_COMPACT_MAGIC)])
-    if prefix != IMAGE_COMPACT_MAGIC:
-        return data
-    if len(data) < header_len:
-        raise ValueError("truncated compact media payload header")
-    expected_len = struct.unpack("<Q", bytes(data[len(IMAGE_COMPACT_MAGIC) : header_len]))[0]
-    if expected_len > _COMPACT_MAX_BYTES:
-        raise ValueError("compact media payload exceeds decompression limit")
     decompressor = zlib.decompressobj()
     # flush() would inflate any remaining input without the output bound.
     out = decompressor.decompress(data[header_len:], max_length=expected_len + 1)
     if not decompressor.eof or decompressor.unused_data or len(out) != expected_len:
         raise ValueError("compact media payload length mismatch")
     return out
+
+
+def compact_image_size(data: bytes | memoryview) -> int | None:
+    """Validate the compact envelope without allocating its expanded payload."""
+    if len(data) < len(IMAGE_COMPACT_MAGIC):
+        return None
+    prefix = bytes(data[: len(IMAGE_COMPACT_MAGIC)])
+    if prefix != IMAGE_COMPACT_MAGIC:
+        return None
+    header_len = len(IMAGE_COMPACT_MAGIC) + 8
+    if len(data) < header_len:
+        raise ValueError("truncated compact media payload header")
+    expected_len = struct.unpack("<Q", bytes(data[len(IMAGE_COMPACT_MAGIC) : header_len]))[0]
+    if expected_len > _COMPACT_MAX_BYTES:
+        raise ValueError("compact media payload exceeds decompression limit")
+    return expected_len
 
 
 class _HeaderCapture:
@@ -845,13 +856,20 @@ _array_header = read_npy_header
 def _encoded_parts(
     data: bytes | memoryview,
 ) -> tuple[tuple[int, ...], bool, Any, int, dict[str, object]]:
-    shape, fortran, dtype, offset = _array_header(data)
+    return read_image_array_parts(lambda start, size: data[start : start + size], len(data))
+
+
+def read_image_array_parts(
+    read: Callable[[int, int], bytes | memoryview], size: int
+) -> tuple[tuple[int, ...], bool, Any, int, dict[str, object]]:
+    """Validate array extents and semantics without materializing pixel storage."""
+    shape, fortran, dtype, offset = _array_header(read(0, min(size, 10_032)))
     end = offset + math.prod(shape) * int(dtype.itemsize)
-    if end > len(data):
+    if end > size:
         raise ValueError("media array dimensions exceed its payload")
-    if len(data) - end > _MEDIA_LIMIT + len(_MEDIA_MAGIC) + 4:
+    if size - end > _MEDIA_LIMIT + len(_MEDIA_MAGIC) + 4:
         raise ValueError("media metadata exceeds its budget")
-    trailer = bytes(data[end:])
+    trailer = bytes(read(end, size - end))
     if not trailer:
         return shape, fortran, dtype, offset, {}
     header_size = len(_MEDIA_MAGIC) + 4
@@ -867,12 +885,21 @@ def _encoded_parts(
     return shape, fortran, dtype, offset, _canonical_semantics(metadata, shape)
 
 
-def _decode_array(data: bytes | memoryview, *, expected_kind: str | None = None) -> object:
+def _decode_array(
+    data: bytes | memoryview, *, expected_kind: str | None = None, borrow: bool = False
+) -> object:
     raw = _unwrap_compact_image_bytes(data)
     if _is_v2_recipe_bytes(raw):
         return _decode_edited_media(raw, expected_kind=expected_kind)
     shape, fortran, dtype, offset, metadata = _encoded_parts(raw)
-    array = _numpy().empty(shape, dtype=dtype, order="F" if fortran else "C")
+    np = _numpy()
+    if borrow:
+        array = np.ndarray(
+            shape, dtype=dtype, buffer=raw, offset=offset, order="F" if fortran else "C"
+        )
+        array.flags.writeable = False
+        return _annotate(array, metadata) if metadata else array
+    array = np.empty(shape, dtype=dtype, order="F" if fortran else "C")
     # Copy in storage order, excluding the trailer. No array aliases the mapping.
     if array.nbytes:
         with memoryview(raw)[offset : offset + array.nbytes] as pixels:
@@ -883,6 +910,11 @@ def _decode_array(data: bytes | memoryview, *, expected_kind: str | None = None)
 def decode_image_array(data: bytes | memoryview) -> object:
     """Validate header and semantics before allocating the array or recipe."""
     return _decode_array(data)
+
+
+def borrow_image_array(data: memoryview) -> object:
+    """Validate without copying pixels; the caller must own the input lease."""
+    return _decode_array(data, borrow=True)
 
 
 def decode_mask_array(data: bytes | memoryview) -> object:
@@ -1149,6 +1181,21 @@ def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[
         meta[COST_META_KEY] = {"ram": len(data)}
         return meta
     shape, _, dtype, _, semantics = _encoded_parts(data)
+    return image_array_encoded_meta(shape, dtype, semantics, mask=mask)
+
+
+def read_image_recipe(data: MediaExtent) -> tuple[object, dict[str, object]]:
+    """Use the portable recipe validator on caller-owned bounded read extents."""
+    edited = _decode_edited_media(data, expected_kind="image")
+    metadata = _edited_media_meta(edited, mask=False)
+    metadata[COST_META_KEY] = {"ram": len(data)}
+    return edited, metadata
+
+
+def image_array_encoded_meta(
+    shape: tuple[int, ...], dtype: Any, semantics: Mapping[str, object], *, mask: bool = False
+) -> dict[str, object]:
+    """Describe validated storage identically for contiguous and bounded readers."""
     kind = storage_dtype(_numpy().empty(0, dtype=dtype))
     return {
         **_array_meta(shape, "float32" if kind == "bf16" else str(dtype), semantics, mask=mask),
@@ -1388,21 +1435,6 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
 
-def _stored_zlib(data: bytes) -> bytes:
-    result = bytearray(b"\x78\x01")
-    if not data:
-        result.extend(b"\x01\x00\x00\xff\xff")
-    for offset in range(0, len(data), 65_535):
-        block = data[offset : offset + 65_535]
-        final = offset + len(block) == len(data)
-        length = len(block)
-        result.append(1 if final else 0)
-        result.extend(struct.pack("<HH", length, length ^ 0xFFFF))
-        result.extend(block)
-    result.extend(struct.pack(">I", zlib.adler32(data)))
-    return bytes(result)
-
-
 def encode_canonical_png(pixels: bytes, *, width: int, height: int, color_type: int) -> bytes:
     """Encode packed 8-bit pixels in the canonical dependency-free PNG container."""
     channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
@@ -1411,16 +1443,48 @@ def encode_canonical_png(pixels: bytes, *, width: int, height: int, color_type: 
     row_size = width * channels
     if len(pixels) != row_size * height:
         raise ValueError("canonical PNG pixel payload has the wrong size")
-    scanlines = b"".join(
-        b"\0" + pixels[offset : offset + row_size] for offset in range(0, len(pixels), row_size)
-    )
+    scanline_size = (row_size + 1) * height
     header = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", header)
-        + _png_chunk(b"IDAT", _stored_zlib(scanlines))
-        + _png_chunk(b"IEND", b"")
-    )
+    output = io.BytesIO()
+    output.write(b"\x89PNG\r\n\x1a\n")
+    output.write(_png_chunk(b"IHDR", header))
+    blocks = (scanline_size + 65_534) // 65_535
+    output.write(struct.pack(">I", 2 + scanline_size + 5 * blocks + 4))
+    output.write(b"IDAT")
+    checksum = zlib.crc32(b"IDAT")
+
+    def write(data: bytes | bytearray | memoryview) -> None:
+        nonlocal checksum
+        output.write(data)
+        checksum = zlib.crc32(data, checksum)
+
+    # Insert filter bytes within each bounded stored block, preserving canonical
+    # boundaries without complete scanline, zlib and PNG-chunk intermediates.
+    write(b"\x78\x01")
+    view = memoryview(pixels)
+    adler = 1
+    for offset in range(0, scanline_size, 65_535):
+        end = min(offset + 65_535, scanline_size)
+        position = offset
+        block = bytearray()
+        while position < end:
+            row, column = divmod(position, row_size + 1)
+            if column == 0:
+                block.append(0)
+                position += 1
+            else:
+                count = min(end - position, row_size + 1 - column)
+                start = row * row_size + column - 1
+                block.extend(view[start : start + count])
+                position += count
+        length = end - offset
+        write(struct.pack("<BHH", int(end == scanline_size), length, length ^ 0xFFFF))
+        write(block)
+        adler = zlib.adler32(block, adler)
+    write(struct.pack(">I", adler))
+    output.write(struct.pack(">I", checksum))
+    output.write(_png_chunk(b"IEND", b""))
+    return output.getvalue()
 
 
 def normalize_image_png_request(
@@ -1487,10 +1551,17 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
         color_type = 6  # RGBA
     else:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
-    pixels = np.rint(np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
-    height, width = pixels.shape[0], pixels.shape[1]
+    height, width = array.shape[0], array.shape[1]
     if height < 1 or width < 1:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
+    pixels = np.empty(array.shape, dtype=np.uint8)
+    rows = max(1, 256 * 1024 // array[0].nbytes)
+    for start in range(0, height, rows):
+        check_media_work()
+        scaled = np.clip(array[start : start + rows], 0.0, 1.0)
+        np.multiply(scaled, 255.0, out=scaled)
+        np.rint(scaled, out=scaled)
+        pixels[start : start + rows] = scaled
     return encode_canonical_png(pixels.tobytes(), width=width, height=height, color_type=color_type)
 
 

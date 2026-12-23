@@ -35,7 +35,7 @@ import time
 import traceback
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
@@ -224,7 +224,10 @@ class JobQueue:
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
-        job_context: Callable[[Job], AbstractContextManager[object]] | None = None,
+        job_context: (
+            Callable[[Job], AbstractContextManager[object] | AbstractAsyncContextManager[object]]
+            | None
+        ) = None,
         publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None,
         publish_image_documents: (
             Callable[[str, Sequence[ImageDocumentArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
@@ -672,14 +675,18 @@ class JobQueue:
                 self._emit(job)
 
     async def _run_job(self, job: Job) -> None:
-        ownership = ExitStack()
+        ownership = AsyncExitStack()
         terminal_state: JobState = "completed"
         error: dict[str, Any] | None = None
         try:
             if self._prepare_job is not None:
                 await self._prepare_job(job)
             if self._job_context is not None:
-                ownership.enter_context(self._job_context(job))
+                context = self._job_context(job)
+                if isinstance(context, AbstractAsyncContextManager):
+                    await ownership.enter_async_context(context)
+                else:
+                    ownership.enter_context(context)
             if job.execution is not None:
 
                 def receive_artifacts(artifacts: tuple[SavedArtifact, ...]) -> None:
@@ -823,7 +830,7 @@ class JobQueue:
                     self._finish(job, terminal_state, error=error)
                 finally:
                     try:
-                        ownership.close()
+                        await ownership.aclose()
                     finally:
                         self._running.discard(job.key)
                         self._wakeup.set()

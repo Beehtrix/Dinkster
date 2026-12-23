@@ -221,12 +221,27 @@ def test_scrub_cache_shares_resolved_pictures_and_evicts_only_disposable_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import video_cache
+    from dinkster_values.registry import InvalidRenditionRequest
+    from dinkster_video_runtime import renditions
 
     source = tmp_path / "original.mp4"
     data = _make_sample_mp4()
     source.write_bytes(data)
     digest = digest_bytes(data)
     cache = tmp_path / "renditions"
+    zero = file_video_rendition(source, digest, cache, frame="0")
+    one = file_video_rendition(source, digest, cache, frame="1")
+    with monkeypatch.context() as cached_only:
+
+        def unavailable(*args: object, **kwargs: object) -> None:
+            raise AssertionError("cached relative frame should not decode again")
+
+        cached_only.setattr(renditions, "render_frame", unavailable)
+        assert file_video_rendition(source, digest, cache, frame="0", offset=1) == one
+        assert file_video_rendition(source, digest, cache, frame="1", offset=-1) == zero
+        assert file_video_rendition(source, digest, cache, frame="1", offset=-10) == zero
+    with pytest.raises(InvalidRenditionRequest):
+        file_video_rendition(source, digest, cache, frame="1000", offset=-1000)
     monkeypatch.setattr(video_cache, "MAX_FILES", 4)
     first = file_video_rendition(source, digest, cache, frame="0.001s")
     assert file_video_rendition(source, digest, cache, frame="0.002s") == first

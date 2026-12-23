@@ -73,6 +73,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
@@ -138,7 +139,7 @@ from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
-from .media_reads import MediaRead, read_media
+from .media_reads import INSPECTION_KEY, MediaRead, media_body, read_media
 from .output_trash import OutputTrash, TrashConflict
 from .paging import decode_cursor, encode_cursor
 from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
@@ -2057,8 +2058,18 @@ async def handle_asset_video(
     selector = query.frame
     if query.quality is not None and (selector is None or query.quality != "source"):
         return _json_error(400, "source quality requires a video frame")
+    if query.offset is not None and selector is None:
+        return _json_error(400, "offset requires a video frame")
     try:
-        frame = None if selector is None else normalize_frame({"frame": selector}, {})["frame"]
+        parameters: Mapping[str, str] = (
+            normalize_frame(
+                {"frame": selector, "offset": query.offset if query.offset is not None else "0"}, {}
+            )
+            if selector is not None
+            else {}
+        )
+        frame = parameters.get("frame")
+        offset = int(parameters.get("offset", "0"))
     except InvalidRenditionRequest as error:
         return _json_error(400, str(error))
     edits: list[dict[str, object]] = []
@@ -2083,15 +2094,9 @@ async def handle_asset_video(
     path = await asyncio.to_thread(library.locate, digest)
     if path is None:
         return _json_error(404, "asset not held here")
+    inspection = request.app.get(INSPECTION_KEY)
+    inspection_ownership = json.dumps([query.scope, digest, edits], sort_keys=True, allow_nan=False)
     try:
-        if frame is not None and not frame.endswith("s") and not edits:
-            metadata = await asyncio.to_thread(library.metadata, digest)
-            facts = metadata.get("facts") if metadata is not None else None
-            count = (
-                cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
-            )
-            if not isinstance(count, int) or int(frame) >= count:
-                return _json_error(400, "frame is outside the video's source frames")
         streaming = edits and frame is None and request.headers.get("Accept") == FRAGMENTED
         if query.playback is not None or (
             streaming and request.headers.get("Prefer") == "indexed-video"
@@ -2146,28 +2151,57 @@ async def handle_asset_video(
         async def render() -> Rendition:
             # Leave capacity for status reads, even across multiple players.
             async with library.video_rendition_slots:
+                produce = partial(
+                    file_video_rendition,
+                    path,
+                    digest,
+                    library.vault.root / "video-renditions",
+                    frame,
+                    edits,
+                    offset=offset,
+                    source_frame=query.quality == "source",
+                )
                 return await run_owned_thread(
-                    lambda: file_video_rendition(
-                        path,
-                        digest,
-                        library.vault.root / "video-renditions",
-                        frame,
-                        edits,
-                        source_frame=query.quality == "source",
-                    )
+                    partial(inspection.produce, produce)
+                    if frame is not None and inspection is not None and inspection.supported
+                    else produce
                 )
 
-        rendition = await read_media(
-            request,
-            library.video_reads,
-            json.dumps([digest, frame, edits, query.quality], sort_keys=True, allow_nan=False),
-            render,
-        )
+        with (
+            inspection.reader()
+            if frame is not None and inspection is not None
+            else contextlib.nullcontext()
+        ):
+            rendition = await read_media(
+                request,
+                library.video_reads,
+                json.dumps(
+                    [digest, frame, offset, edits, query.quality], sort_keys=True, allow_nan=False
+                ),
+                render,
+                ownership=inspection_ownership,
+            )
+    except InvalidRenditionRequest as error:
+        return _json_error(400, str(error))
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
+    # Shared work supplies pixels, not a grant. A reader may lose access
+    # while another authorized reader continues waiting for those pixels.
+    try:
+        await require_asset_read(request, digest, scope=query.scope)
+    except web.HTTPException:
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        raise
+    if not await run_owned_thread(lambda: library.asset_available(digest)):
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        return _json_error(404, "video source is unavailable")
     variant = f"source-{frame}" if query.quality else frame or "preview"
+    if offset:
+        variant += f"-by{offset}"
     etag = f'"{digest}-video-v3-{variant}"'
     if edits:
         hasher = new_hasher()
@@ -2180,6 +2214,7 @@ async def handle_asset_video(
     }
     if rendition.frame_index is not None:
         headers["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
+    if rendition.frame_time is not None:
         headers["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
     elif edits:
         headers["Vary"] = "Authorization, Accept"
@@ -2187,7 +2222,9 @@ async def handle_asset_video(
         return web.Response(status=304, headers=headers)
     if frame is None:
         return await completed_video(request, rendition.data, rendition.mime, headers)
-    return web.Response(body=rendition.data, content_type=rendition.mime, headers=headers)
+    return web.Response(
+        body=media_body(request, rendition.data), content_type=rendition.mime, headers=headers
+    )
 
 
 async def handle_model_output_profile(

@@ -285,6 +285,7 @@ def file_video_rendition(
     frame: str | None = None,
     edits: Sequence[Mapping[str, object]] = (),
     *,
+    offset: int = 0,
     source_frame: bool = False,
     emit: Callable[[bytes], None] | None = None,
 ) -> Rendition:
@@ -295,17 +296,22 @@ def file_video_rendition(
     from dinkster_values.video_codec import video_from_source
     from dinkster_video_runtime.renditions import (
         PREVIEW_SECONDS,
+        cached_frame_offset,
         render_frame,
         render_preview,
         render_source_frame,
     )
 
     key = "preview" if frame is None else f"frame-{frame}"
+    if offset:
+        key += f"-by{offset}"
     if emit is not None:
         key = "fragmented"
     cache = VideoCache(cache_root, digest, edits)
     with cache.producer(key):
         cached = None if source_frame else cache.read(key)
+        if cached is None and frame is not None and not source_frame:
+            cached = cached_frame_offset(frame, offset, lambda index: cache.read(f"frame-{index}"))
         if cached is not None:
             _verify_file_identity(path, digest, check_media_work)
             return cached
@@ -322,9 +328,9 @@ def file_video_rendition(
                 result = Rendition("preview", "video/mp4", render_preview(value, emit=emit))
             elif source_frame:
                 # Inspection reads must neither consume nor replace bounded strip pictures.
-                return render_source_frame(value, {"frame": frame})
+                return render_source_frame(value, {"frame": frame, "offset": str(offset)})
             else:
-                result = render_frame(value, {"frame": frame})
+                result = render_frame(value, {"frame": frame, "offset": str(offset)})
         check_media_work()
         cache.store(key, result)
         return result

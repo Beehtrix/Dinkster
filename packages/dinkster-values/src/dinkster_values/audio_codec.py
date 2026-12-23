@@ -272,24 +272,34 @@ def _wire(data: bytes | memoryview) -> tuple[dict[str, Any] | None, bytes | memo
     return header, payload, facts["sample_rate"]
 
 
-def decode_audio(data: bytes) -> object:
+def decode_audio(
+    data: bytes | memoryview,
+    *,
+    source: Callable[[memoryview, int | None], object] | None = None,
+) -> object:
     """Validate allocation sizes before decoding small inline PCM; assets stay lazy."""
     header, payload, rate = _wire(data)
     if header is None:
+        if source is not None:
+            return audio_from_source(cast(Any, source(memoryview(payload), rate)))
         return {
             "waveform": _numpy().load(io.BytesIO(payload), allow_pickle=False),
             "sample_rate": rate,
         }
-    for record, source, chunk in _wire_records(header, payload):
-        if "inline_pcm" in source:
-            record["source"] = {
-                "pcm": _numpy().load(io.BytesIO(chunk), allow_pickle=False),
-                "sample_rate": record["probe"]["sample_rate"],
-            }
-        elif "inline_encoded" in source:
-            record["source"] = bytes(chunk)
+    for record, descriptor, chunk in _wire_records(header, payload):
+        if "inline_pcm" in descriptor:
+            if source is not None:
+                record["source"] = source(chunk, record["probe"]["sample_rate"])
+                record["probe"]["codec"] = "pcm_npy"
+            else:
+                record["source"] = {
+                    "pcm": _numpy().load(io.BytesIO(chunk), allow_pickle=False),
+                    "sample_rate": record["probe"]["sample_rate"],
+                }
+        elif "inline_encoded" in descriptor:
+            record["source"] = source(chunk, None) if source is not None else bytes(chunk)
         else:
-            record["source"] = asset_wire(source["asset"])
+            record["source"] = asset_wire(descriptor["asset"])
     return coerce_audio(header)
 
 

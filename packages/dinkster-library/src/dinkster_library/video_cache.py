@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dinkster_store.primitives import atomic_write, lock_file, read_bytes, read_text
+from dinkster_store.primitives import atomic_write, lock_file, open_read, read_bytes, read_text
 
 from .asset_identity import digest_bytes, require_digest
 
@@ -24,7 +24,7 @@ MAX_BYTES = 1024**3
 MAX_FILES = 4096
 FREE_RESERVE = 512 * 1024**2
 _ENTRY = re.compile(
-    r"(?:preview|fragmented|indexed|frame-[0-9.e+\-]+s?)(?:-[0-9a-f]{64})?(?:\.json)?"
+    r"(?:preview|fragmented|indexed|frame-[0-9.e+\-]+s?(?:-by-?[0-9]+)?)(?:-[0-9a-f]{64})?(?:\.json)?"
 )
 
 
@@ -58,6 +58,7 @@ class VideoCache:
 
     def read(self, key: str) -> Rendition | None:
         from dinkster_values.registry import Rendition
+        from dinkster_video_runtime.renditions import frame_png_reader
 
         target = self.path(key)
         try:
@@ -71,12 +72,22 @@ class VideoCache:
                 if sidecar.is_symlink():
                     return None
                 timing = json.loads(read_text(sidecar))
-                index = int(timing["index"])
-                if not target.exists():
+                index = int(timing["index"]) if timing["index"] is not None else None
+                selector = key.removeprefix("frame-")
+                if selector.isdecimal() and index != int(selector):
+                    # Old renderers aliased invalid ordinals to the last frame.
+                    return None
+                if not target.exists() and index is not None:
                     target = self.path(f"frame-{index}")
                     if target.is_symlink():
                         return None
-                result = Rendition("frame", "image/png", read_bytes(target), index, timing["time"])
+                reader = frame_png_reader.get()
+                if reader is None:
+                    data = read_bytes(target)
+                else:
+                    with open_read(target, "rb", buffering=0) as handle:
+                        data = reader(handle)
+                result = Rendition("frame", "image/png", data, index, timing["time"])
                 with suppress(OSError):
                     os.utime(sidecar, follow_symlinks=False)
             with suppress(OSError):
@@ -88,8 +99,12 @@ class VideoCache:
     def store(self, key: str, result: Rendition) -> bool:
         target = self.path(key)
         files: dict[Path, bytes] = {}
-        if result.frame_index is not None:
-            canonical = self.path(f"frame-{result.frame_index}")
+        if result.frame_time is not None:
+            canonical = (
+                self.path(f"frame-{result.frame_index}")
+                if result.frame_index is not None
+                else target
+            )
             timing = json.dumps(
                 {"index": result.frame_index, "time": result.frame_time}, allow_nan=False
             ).encode()

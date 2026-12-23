@@ -93,6 +93,7 @@ class ThumbnailQuery(ScopeQuery):
 @dataclass(frozen=True)
 class VideoQuery(ScopeQuery):
     frame: str | None = None
+    offset: str | None = None
     quality: str | None = None
     edits: str | None = None
     playback: str | None = None

@@ -459,10 +459,14 @@ class _EncodedDeferredStorage:
         Unlike ``ensure_materialized`` this keeps the worker handle and holds
         no copy here, so later consumers in the owning process still receive
         the handle."""
+        return bytes(await self.read_buffer(profile))
+
+    async def read_buffer(self, profile: TransportProfile) -> DeferredBody:
+        """Pin the received mapping without converting it into owned bytes."""
         with self._lock:
             if self._materialized is not None:
-                return bytes(self._materialized)
-        return bytes(await self._materialize_async(profile))
+                return self._materialized
+        return await self._materialize_async(profile)
 
     def materialize(self) -> bytes:
         with self._lock:
@@ -647,8 +651,19 @@ class EncodedPayload:
         holds the value."""
         if not self.is_deferred_unmaterialized:
             return self
-        data = await self.read_resident_async(profile)
-        return EncodedPayload(self.type_id, data, self.decoder, storing=self.storing)
+        encoded = self._encoded
+        assert isinstance(encoded, _EncodedDeferredStorage)
+        data = await encoded.read_buffer(profile)
+        if isinstance(data, bytes):
+            return EncodedPayload(self.type_id, data, self.decoder, storing=self.storing)
+        return EncodedPayload.from_buffer(
+            self.type_id,
+            memoryview(data),
+            self.decoder,
+            "shm",
+            lambda: None,
+            storing=self.storing,
+        )
 
     def __getattribute__(self, name: str) -> object:
         if name == "data":

@@ -4422,6 +4422,19 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
                     assert response.headers["X-Dinkster-Frame-Index"] == "1"
                     assert float(response.headers["X-Dinkster-Frame-Time"]) > 0
                     assert (await response.read()).startswith(b"\x89PNG\r\n\x1a\n")
+                    shifted = await client.get(
+                        url + f"&rendition={frame_info['cacheKey']}&frame=1&offset=-1"
+                    )
+                    assert shifted.status == 200
+                    assert shifted.headers["X-Dinkster-Frame-Index"] == "0"
+                    assert float(shifted.headers["X-Dinkster-Frame-Time"]) == 0
+                    direct = await client.get(url + f"&rendition={frame_info['cacheKey']}&frame=0")
+                    assert await shifted.read() == await direct.read()
+                    for parameters in ("offset=1", "frame=999&offset=-998"):
+                        invalid = await client.get(
+                            url + f"&rendition={frame_info['cacheKey']}&{parameters}"
+                        )
+                        assert invalid.status == 400
 
             audio_url = values_url("av", output_id="audio")
             response = await client.get(

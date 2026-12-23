@@ -3012,6 +3012,7 @@ async def serve_connection(
                 reply["mime"] = rendition.mime
                 if rendition.frame_index is not None:
                     reply["frameIndex"] = rendition.frame_index
+                if rendition.frame_time is not None:
                     reply["frameTime"] = rendition.frame_time
                 reply["dataBlob"] = 0
                 result_blobs.append(rendition.data)

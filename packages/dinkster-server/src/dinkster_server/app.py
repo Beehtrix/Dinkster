@@ -352,6 +352,7 @@ from dinkster_values import (
     list_children,
 )
 from dinkster_values.asset_folders import use_asset_folders
+from dinkster_video_runtime.inspection import FrameInspection
 
 from ._federated_asset_catalog import add_federated_asset_routes
 from .asset_stream import open_verified_sized, stream_verified
@@ -397,7 +398,7 @@ from .lookups import (
     recorded_asset_kinds,
 )
 from .machines import MachineTrustStore, add_machine_routes
-from .media_reads import MediaRead, read_media
+from .media_reads import INSPECTION_KEY, MediaRead, media_body, read_media, read_video_payload
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -1255,10 +1256,20 @@ class ServerState:
         redactor: PathRedactor | None = None,
         execution_journal: ExecutionJournal | None = None,
         full_free: FullFree | None = None,
+        inspection_sources: Callable[[], contextlib.AbstractContextManager[object]] = (
+            contextlib.nullcontext
+        ),
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
-        job_context: Callable[[Job], contextlib.AbstractContextManager[object]] | None = None,
+        job_context: (
+            Callable[
+                [Job],
+                contextlib.AbstractContextManager[object]
+                | contextlib.AbstractAsyncContextManager[object],
+            ]
+            | None
+        ) = None,
         publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None,
         publish_image_documents: (
             Callable[[str, Sequence[ImageDocumentArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
@@ -1362,6 +1373,7 @@ class ServerState:
         self.hub = EventHub()
         self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
         self.media_reads: dict[str, MediaRead[Rendition]] = {}
+        self.inspection = FrameInspection(inspection_sources)
         self._rendition_cache_bytes = 0
         self._rendition_cache_max_entries = 64
         self._rendition_cache_max_bytes = 16 * MEBIBYTE
@@ -3986,6 +3998,9 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         if values:
             raw_parameters[name] = values[0]
 
+    if "offset" in raw_parameters and "frame" not in raw_parameters:
+        return _rendition_problem(400, "invalid_rendition_request", "offset requires a video frame")
+
     def unavailable(error: RenditionUnavailable) -> web.Response:
         if value.type_id == VIDEO_TYPE and spec.kind == "preview":
             state.on_engine_event(
@@ -4025,14 +4040,48 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         else "private, no-cache"
     )
     library = request.app.get(LIBRARY_KEY)
-    for digest in value_asset_references({output_id: value}):
-        await require_asset_read(request, digest, scope=job.scope)
-        if library is not None and not await run_owned_thread(
-            lambda digest=digest: library.asset_available(digest)
-        ):
-            return _rendition_problem(
-                404, "rendition_unavailable", "rendition source is unavailable"
-            )
+    inspection_ownership = json.dumps(
+        [
+            job.scope,
+            job.run_id,
+            node_id,
+            output_id,
+            element_path,
+            value.fingerprint,
+            offer["token"] if offer is not None else None,
+        ]
+    )
+
+    async def sources_available() -> bool:
+        available = True
+        try:
+            if not principal_for(request).allows_in(job.scope, "jobs:read"):
+                _value_unavailable(404, "unknown-job", "no such job")
+            for digest in value_asset_references({output_id: value}):
+                await require_asset_read(request, digest, scope=job.scope)
+                if library is not None and not await run_owned_thread(
+                    lambda digest=digest, library=library: library.asset_available(digest)
+                ):
+                    available = False
+            if value.type_id == VIDEO_TYPE and library is not None and offer is not None:
+                available = available and await run_owned_thread(
+                    lambda library=library, offer=offer: library.store.result_source_available(
+                        job.scope,
+                        cast(str, offer["token"]),
+                        vault=library.vault,
+                        resolver=library.local_resolver,
+                    )
+                )
+        except (web.HTTPException, EndpointError):
+            if value.type_id == VIDEO_TYPE:
+                await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
+            raise
+        if not available and value.type_id == VIDEO_TYPE:
+            await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
+        return available
+
+    if not await sources_available():
+        return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     document_rendition = library is not None and _mime == IMAGE_DOCUMENT_MEDIA_TYPE
     not_modified = any(tag.value in (etag_value, "*") for tag in (request.if_none_match or ()))
     if not_modified and not document_rendition:
@@ -4052,6 +4101,25 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         readable = value
         if isinstance(value.payload, EncodedPayload):
             try:
+                if (
+                    value.type_id == VIDEO_TYPE
+                    and spec.kind in ("frame", "poster")
+                    and state.inspection.supported
+                ):
+                    loop = asyncio.get_running_loop()
+                    encoded = value.payload
+                    result = await run_owned_thread(
+                        lambda: state.inspection.inspect(
+                            encoded,
+                            normalized_parameters if spec.kind == "frame" else {"frame": "0"},
+                            ownership=inspection_ownership,
+                            resolve=lambda check: read_video_payload(encoded, loop, check),
+                        )
+                    )
+                    assert result is not None
+                    return (
+                        result if spec.kind == "frame" else Rendition("poster", _mime, result.data)
+                    )
                 handle = value.payload.handle_ref
                 if handle and spec.kind == "png" and state.resident_png is not None:
                     png = await state.resident_png(
@@ -4074,6 +4142,19 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         if value.type_id != VIDEO_TYPE:
             return await _produce_value()
 
+        if spec.kind == "frame":
+            from dinkster_video_runtime.renditions import cached_frame_offset
+
+            cached = cached_frame_offset(
+                normalized_parameters["frame"],
+                int(normalized_parameters["offset"]),
+                lambda index: state.cached_rendition(
+                    spec.cache_key(value.fingerprint, {"frame": str(index), "offset": "0"})
+                ),
+            )
+            if cached is not None:
+                return cached
+
         async def produce() -> Rendition:
             if library is None:
                 return await _produce_value()
@@ -4084,9 +4165,26 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                 async with library.video_rendition_slots:
                     return await _produce_value()
 
-        return await read_media(request, state.media_reads, etag_value, produce)
+        result = await read_media(
+            request,
+            state.media_reads,
+            etag_value,
+            produce,
+            ownership=inspection_ownership,
+        )
+        if spec.kind == "frame" and result.frame_index is not None:
+            state.store_rendition(
+                spec.cache_key(
+                    value.fingerprint, {"frame": str(result.frame_index), "offset": "0"}
+                ),
+                result,
+            )
+        return result
 
+    admission = contextlib.ExitStack()
     try:
+        if value.type_id == VIDEO_TYPE and spec.kind in ("frame", "poster"):
+            admission.enter_context(state.inspection.reader())
         if library is None:
             cached_rendition = state.cached_rendition(etag_value) if cacheable_thumbnail else None
             if cached_rendition is not None:
@@ -4099,6 +4197,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                         await asyncio.wait({rendering})
                     except asyncio.CancelledError:
                         cancelled = True
+                        rendering.cancel()
                 if cancelled:
                     if not rendering.cancelled():
                         rendering.exception()
@@ -4129,10 +4228,11 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                     cancelled = False
                     while not rendering.done():
                         try:
-                            # Request cancellation must not interrupt a worker's source read.
+                            # Shared producers and offloaded source reads own their cleanup.
                             await asyncio.wait({rendering})
                         except asyncio.CancelledError:
                             cancelled = True
+                            rendering.cancel()
                     if cancelled:
                         if not rendering.cancelled():
                             rendering.exception()
@@ -4165,6 +4265,8 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
     except RenditionUnavailable as error:
         return unavailable(error)
     except (AssetError, InvalidDocument):
+        if value.type_id == VIDEO_TYPE:
+            await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     except _ResidentValueGone:
         return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
@@ -4177,6 +4279,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             available=False,
             reason="type-not-loadable",
         ) from None
+    finally:
+        admission.close()
+    if value.type_id == VIDEO_TYPE and not await sources_available():
+        return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     if not_modified:
         return web.Response(
             status=304,
@@ -4187,7 +4293,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             },
         )
     return web.Response(
-        body=rendition.data,
+        body=media_body(request, rendition.data),
         content_type=rendition.mime,
         headers={
             "ETag": f'"{etag_value}"',
@@ -4197,11 +4303,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,
             **(
-                {
-                    "X-Dinkster-Frame-Index": str(rendition.frame_index),
-                    "X-Dinkster-Frame-Time": str(rendition.frame_time),
-                }
+                {"X-Dinkster-Frame-Index": str(rendition.frame_index)}
                 if rendition.frame_index is not None
+                else {}
+            ),
+            **(
+                {"X-Dinkster-Frame-Time": str(rendition.frame_time)}
+                if rendition.frame_time is not None
                 else {}
             ),
         },
@@ -4814,25 +4922,29 @@ def create_app(
             finally:
                 app[POLICY_WAKE_KEY].set()
 
-    @contextlib.contextmanager
-    def job_context(job: Job) -> Generator[None]:
+    @contextlib.asynccontextmanager
+    async def job_context(job: Job) -> AsyncGenerator[None]:
         from dinkster_assets.scratch import (
             hold_produced_asset_read,
             use_produced_asset_path_owner,
         )
 
-        held: set[Path] = set()
-        with contextlib.ExitStack() as resources:
+        try:
+            await run_owned_thread(state.inspection.pause)
+            held: set[Path] = set()
+            with contextlib.ExitStack() as resources:
 
-            def retain(path: Path) -> None:
-                if path not in held:
-                    lease = hold_produced_asset_read(path)
-                    if lease is not None:
-                        resources.callback(lease.close)
-                    held.add(path)
+                def retain(path: Path) -> None:
+                    if path not in held:
+                        lease = hold_produced_asset_read(path)
+                        if lease is not None:
+                            resources.callback(lease.close)
+                        held.add(path)
 
-            with use_produced_asset_path_owner(retain):
-                yield
+                with use_produced_asset_path_owner(retain):
+                    yield
+        finally:
+            state.inspection.resume()
 
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
@@ -4997,9 +5109,21 @@ def create_app(
                 )
         return engine
 
+    @contextlib.contextmanager
+    def inspection_sources() -> Generator[None]:
+        from dinkster_assets.scratch import hold_produced_vault
+
+        # Preview adapters can open plain descriptors. Keep produced-vault
+        # ownership until the child exits, including its short idle window.
+        with contextlib.ExitStack() as resources:
+            if library is not None:
+                resources.callback(hold_produced_vault(library.vault.root).close)
+            yield
+
     state = ServerState(
         prepare_engine,
         schemas,
+        inspection_sources=inspection_sources,
         max_running_jobs=max_running_jobs,
         governor=governor,
         history_limit=history_limit,
@@ -5061,6 +5185,7 @@ def create_app(
 
         app.middlewares.append(restrict_move_health)
     app[STATE_KEY] = state
+    app[INSPECTION_KEY] = state.inspection
     app[PACK_SETTINGS_KEY] = PackSettingsStore(pack_settings_root)
     app[CALL_BUDGETS_KEY] = call_budgets()
     permission_store = principal_permissions or PrincipalPermissionStore()
@@ -5184,6 +5309,7 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await sampler_task
         await state.queue.close()
+        await run_owned_thread(state.inspection.close)
         if export_grants is not None:
             await asyncio.to_thread(export_grants.close)
         if library is not None and not library.keep_temporary_files:
