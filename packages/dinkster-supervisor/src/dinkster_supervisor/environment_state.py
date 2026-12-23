@@ -57,6 +57,7 @@ class SandboxUnavailable(EnvironmentError):
 
 writer_operation: ContextVar[str] = ContextVar("writer_operation", default="environment")
 _MAINTENANCE_WAIT_SECONDS = 30.0
+_RELEASING = b"!"
 
 
 @contextmanager
@@ -71,7 +72,10 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
         handle.seek(1)
         holder: dict[str, object] = {}
         try:
-            value: object = json.loads(handle.read(4096))
+            record = handle.read(4096)
+            if record.startswith(_RELEASING) and time.monotonic() < deadline:
+                return
+            value: object = json.loads(record)
             if isinstance(value, dict) and value:
                 holder = cast("dict[str, object]", value)
         except (OSError, ValueError):
@@ -110,7 +114,11 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
             finally:
                 writer_operation.reset(token)
         finally:
-            handle.truncate(1)
+            # Mark the completed transaction before removing its details. A waiter
+            # can see either record until native unlock, never an empty handoff.
+            handle.seek(1)
+            handle.write(_RELEASING)
+            handle.truncate()
             handle.flush()
 
 

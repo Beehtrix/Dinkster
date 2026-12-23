@@ -132,6 +132,28 @@ def test_writer_lock_serializes_processes_and_survives_owner_exit(tmp_path: Path
     assert subprocess.run(command, capture_output=True, text=True, timeout=10).stdout == "locked\n"
 
 
+def test_update_waits_through_maintenance_unlock(tmp_path: Path):
+    from contextlib import ExitStack, nullcontext
+    from unittest.mock import patch
+
+    from dinkster_supervisor import environment_state as state
+
+    # Separate writer cleanup from native unlock, then advance past publication grace.
+    with ExitStack() as native:
+        handle = native.enter_context(state.lock_file(tmp_path / ".lock"))
+        with patch.object(state, "lock_file", return_value=nullcontext(handle)):
+            with writer_lock(tmp_path, operation="maintenance"):
+                pass
+        with (
+            patch.object(state, "time") as clock,
+            patch("time.sleep", side_effect=lambda _: native.close()) as retry,
+        ):
+            clock.monotonic.side_effect = [0.0, 1.0]
+            with writer_lock(tmp_path, operation="update"):
+                retry.assert_called_once()
+                assert handle.closed
+
+
 @pytest.mark.parametrize("replacement_record", [b"", b"{", b"[]"])
 def test_writer_lock_does_not_keep_maintenance_identity_after_holder_changes(
     tmp_path: Path, replacement_record: bytes
