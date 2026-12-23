@@ -308,6 +308,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Checking out the event ref rewrites annotated tags to their peeled commit.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
