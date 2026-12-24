@@ -41,10 +41,28 @@ botocore 1.45.7. Run from the repository root.
    bases candidate --minimum-desktop-version 0.2.9`. This reads every object
    back into a new cache and validates the native tools and all base pins.
    The local Nightly document is unsigned and cannot activate anything.
-6. After verification and approval, the desk annotates the preview tag at the
-   exact landed engine artifacts commit. Use a JSON object with `transfer`
+6. Prepare the preview annotation as a JSON object with `transfer`
    (the transfer array), `sha256` (its reviewed digest), `tools` (the SHA256
-   of tools-manifest.json) and `seal` (the object from step 2). The tag job
+   of tools-manifest.json) and `seal` (the object from step 2). Independently
+   review its exact bytes and SHA256. From a full checkout containing the seal,
+   the designated desk issuer can check the two release tags with `python -m
+   scripts.staging.release_pair annotation.json ANNOTATION_SHA256
+   candidate/release/release-manifest.json tools/tools-manifest.json`.
+   This reads GitHub and fetches objects, but creates no refs by default.
+7. Only with approval for both release tags, the desk can append `--issue-pair`.
+   It pushes only missing annotations atomically and verifies remote object IDs,
+   source and messages. After interruption, rerun the check before retrying.
+   Stop on any disagreement. If a release or preview trigger already exists,
+   inspect the original run and resume only its failed jobs after checking
+   completed assets. Never replace a tag or start a second preview.
+8. The helper cannot trigger a preview. Only after verified pair readback and
+   separate trigger clearance, the desk annotates the preview tag at the exact
+   landed engine artifacts commit with the reviewed bytes. The tag job
    reads only the selection data from the later landed seal revision. It checks
    the proofs and public bytes before publishing the engine and tools, then
    signs Nightly last. Keep the prior sealed selection. Never tag a branch build.
+
+The tools mirror checks existing files by size and SHA256. Matching files with
+missing or generic historical media types stay untouched. New files require
+conditional creation and exact media types. The mutable tools index is written
+separately after public verification. No historical metadata repair is needed.

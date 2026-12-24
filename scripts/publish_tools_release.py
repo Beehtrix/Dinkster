@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from botocore.exceptions import ClientError
 from dinkster_supervisor.environment_artifacts import artifact_rows
 from dinkster_supervisor.environment_channel_signatures import verify_channel
 from dinkster_supervisor.environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
@@ -20,7 +21,7 @@ from dinkster_supervisor.environment_state import Channel, write_document
 from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
 from packaging.version import Version
 
-from scripts.build_release import tools_preview_version
+from scripts.build_release import sha256, tools_preview_version
 from scripts.publish_environment_channel import (
     check_collision,
     object_store,
@@ -28,6 +29,51 @@ from scripts.publish_environment_channel import (
     upload,
     write_index,
 )
+
+
+def mirror_tools(client, prefix: str, files: list[Path]) -> None:
+    """Create only missing immutable files. The index has a separate mutable lifecycle."""
+    bucket = os.environ["R2_BUCKET"]
+    types = {"tools-manifest.json": "application/json", "SHA256SUMS": "text/plain"}
+
+    def matches(path: Path, *, created: bool = False) -> bool:
+        try:
+            result = client.get_object(Bucket=bucket, Key=f"{prefix}/{path.name}")
+        except ClientError as error:
+            if not created and error.response["Error"]["Code"] == "NoSuchKey":
+                return False
+            raise
+        body = result["Body"]
+        try:
+            digest = hashlib.file_digest(body, "sha256").hexdigest()
+        finally:
+            body.close()
+        if digest != sha256(path) or result["ContentLength"] != path.stat().st_size:
+            raise ValueError(f"conflicting tools object: {path.name}")
+        # Older mirrors omitted Content-Type. Never rewrite matching historical bytes.
+        expected = types.get(path.name, "application/octet-stream")
+        actual = result.get("ContentType")
+        missing_type = actual in (None, "binary/octet-stream", "application/octet-stream")
+        if actual != expected and (created or not missing_type):
+            raise ValueError(f"unexpected tools media type: {path.name}")
+        return True
+
+    missing = [path for path in files if not matches(path)]
+    # Collision checks need the manifest to identify an interrupted directory on retry.
+    for path in sorted(missing, key=lambda p: p.name != "tools-manifest.json"):
+        with path.open("rb") as body:
+            try:
+                client.put_object(
+                    Bucket=bucket,
+                    Key=f"{prefix}/{path.name}",
+                    Body=body,
+                    ContentType=types.get(path.name, "application/octet-stream"),
+                    IfNoneMatch="*",
+                )
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                    raise
+        matches(path, created=True)
 
 
 def publish(release: Path) -> None:
@@ -98,10 +144,7 @@ def publish(release: Path) -> None:
         raise ValueError("tools checksums differ from the complete release")
     files = [release / str(row["name"]) for row in rows]
     for path, row in zip(files, rows, strict=True):
-        if (
-            path.stat().st_size != row["size"]
-            or hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]
-        ):
+        if path.stat().st_size != row["size"] or sha256(path) != row["sha256"]:
             raise ValueError(f"tools payload differs from its manifest: {path.name}")
     files.extend([release / "tools-manifest.json", release / "SHA256SUMS"])
     if {path.name for path in release.iterdir()} != {path.name for path in files}:
@@ -244,7 +287,7 @@ def publish(release: Path) -> None:
                     (github,),
                     path.name,
                     work / "github" / path.name,
-                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                    sha256(path),
                     path.stat().st_size,
                 )
         missing = [str(path) for path in files if path.name not in present]
@@ -254,12 +297,17 @@ def publish(release: Path) -> None:
                 check=True,
             )
         for path in files:
-            sha = hashlib.sha256(path.read_bytes()).hexdigest()
-            size = path.stat().st_size
-            fetch_artifact((github,), path.name, work / "github" / path.name, sha, size)
-            upload(client, path, f"{prefix}/{path.name}")
             fetch_artifact(
-                (public + "/" + prefix,), path.name, work / "mirror" / path.name, sha, size
+                (github,), path.name, work / "github" / path.name, sha256(path), path.stat().st_size
+            )
+        mirror_tools(client, prefix, files)
+        for path in files:
+            fetch_artifact(
+                (public + "/" + prefix,),
+                path.name,
+                work / "mirror" / path.name,
+                sha256(path),
+                path.stat().st_size,
             )
         index = work / "tools-index.json"
         write_index(client, index, "tools")
