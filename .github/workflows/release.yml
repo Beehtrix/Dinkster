@@ -470,7 +470,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Kosinkadink/Dinkster-Environments
-          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
+          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
           path: .release/retention
           persist-credentials: false
       - uses: actions/download-artifact@v4
