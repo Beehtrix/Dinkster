@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-inference-wire"
-version = "0.0.22"
+version = "0.0.24"
 description = "Torch-free inference value and wire contracts for Dinkster"
 requires-python = ">=3.12"
 dependencies = ["aiohttp>=3.10", "dinkster-assets", "dinkster-memory", "dinkster-schema", "dinkster-values"]

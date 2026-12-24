@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-schema"
-version = "0.0.22"
+version = "0.0.24"
 description = "Dinkster node schema model: the single source of truth (hazard H1)"
 requires-python = ">=3.12"
 dependencies = ["dinkster-values", "packaging>=24"]

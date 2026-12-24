@@ -801,7 +801,7 @@ nvtx = [
 
 [[package]]
 name = "dinkster"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -906,7 +906,7 @@ angle = [
 ]
 dev = [
     { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "dinkster-frontend", specifier = "==0.1.1.dev2959" },
+    { name = "dinkster-frontend", specifier = "==0.1.1" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio", specifier = "==0.19.0" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
@@ -924,7 +924,7 @@ dev = [
     { name = "typing-extensions" },
 ]
 engine-base = [
-    { name = "dinkster-workflow", specifier = "==0.1.1.dev2959" },
+    { name = "dinkster-workflow", specifier = "==0.1.1" },
     { name = "numpy", specifier = "==2.5.1" },
     { name = "opencv-contrib-python-headless", specifier = "==5.0.0.93" },
 ]
@@ -935,7 +935,7 @@ release-publication = [
 
 [[package]]
 name = "dinkster-api"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-api" }
 dependencies = [
     { name = "aiohttp" },
@@ -974,7 +974,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-assets"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-assets" }
 dependencies = [
     { name = "alembic" },
@@ -997,7 +997,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-caches"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-caches" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1016,7 +1016,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-collab"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-collab" }
 dependencies = [
     { name = "aiohttp" },
@@ -1027,7 +1027,7 @@ requires-dist = [{ name = "aiohttp", specifier = ">=3.10" }]
 
 [[package]]
 name = "dinkster-engine"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-engine" }
 dependencies = [
     { name = "dinkster-api" },
@@ -1038,15 +1038,15 @@ requires-dist = [{ name = "dinkster-api", editable = "packages/dinkster-api" }]
 
 [[package]]
 name = "dinkster-frontend"
-version = "0.1.1.dev2959"
+version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b6/d6/2e1f944c58c8c3d21f69a9393edd3fdfcddcba4e91f4b2bd3150facec0cb/dinkster_frontend-0.1.1.dev2959-py3-none-any.whl", hash = "sha256:93458fcf46947bbd3cc63fb17da6cb1c1a5143053f4635f0d12a0741883eeec2", size = 11809160, upload-time = "2026-12-22T19:15:08.207Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/81/29df0f1e2458896c2a0f761692886c90b1afadb9422cb9278c345bf7c841/dinkster_frontend-0.1.1-py3-none-any.whl", hash = "sha256:72d0d34f99e03c6dd7d7934a3c8a294b976b81731b19ee64fe2cbb299dad9ffb", size = 11847045, upload-time = "2026-12-24T03:51:42.289Z" },
 ]
 
 [[package]]
 name = "dinkster-graph"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-graph" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -1061,7 +1061,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-image-document"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-image-document" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1110,7 +1110,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-inference-wire"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-inference-wire" }
 dependencies = [
     { name = "aiohttp" },
@@ -1131,7 +1131,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-library"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-library" }
 dependencies = [
     { name = "blake3" },
@@ -1148,7 +1148,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-memory"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-memory" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1163,7 +1163,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-nodes-dev"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-nodes-dev" }
 dependencies = [
     { name = "dinkster-api" },
@@ -1200,7 +1200,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-protocol"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-protocol" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -1215,7 +1215,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-registry"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-registry" }
 dependencies = [
     { name = "blake3" },
@@ -1234,7 +1234,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-schema"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-schema" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1249,7 +1249,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-server"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-server" }
 dependencies = [
     { name = "aiohttp" },
@@ -1294,7 +1294,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-supervisor"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-supervisor" }
 dependencies = [
     { name = "aiohttp" },
@@ -1358,12 +1358,12 @@ wheels = [
 
 [[package]]
 name = "dinkster-values"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-values" }
 
 [[package]]
 name = "dinkster-video-runtime"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-video-runtime" }
 dependencies = [
     { name = "av" },
@@ -1386,7 +1386,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workers"
-version = "0.0.22"
+version = "0.0.24"
 source = { editable = "packages/dinkster-workers" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -1415,12 +1415,12 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workflow"
-version = "0.1.1.dev2959"
+version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9b/9a/61ab69b5dc37b083eef42d584f095d995359173eae2692e1b88a3779ef93/dinkster_workflow-0.1.1.dev2959-py3-none-macosx_13_0_arm64.whl", hash = "sha256:bdfce0cf7f06176cd26cc963991360569de04950326c0500fd5d22c3626e8f52", size = 44663704, upload-time = "2026-12-22T19:14:33.71Z" },
-    { url = "https://files.pythonhosted.org/packages/00/f7/a38883dce4299440cad59c1210bfa0ed237145771ad1f8891fa7334d62a1/dinkster_workflow-0.1.1.dev2959-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:0d153ee7191d024566e1bf55a073a327cfbf8ba9dbb41979b24dfe883c9e1df9", size = 49126790, upload-time = "2026-12-22T19:14:36.603Z" },
-    { url = "https://files.pythonhosted.org/packages/7e/9a/179e5344e443f9173b1e0b5b6da2aadca7668825907e540ffed2fc0023c8/dinkster_workflow-0.1.1.dev2959-py3-none-win_amd64.whl", hash = "sha256:d5e49d890ffe3ccc2ab4ad3518066419da8def20eeca7e7cf88b769ac9a7dbbc", size = 39646366, upload-time = "2026-12-22T19:14:39.401Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/ed/acaf5aa99f89e91ae3e1b3f54a7504ce83e2f819ddb80cc1f5e0fa062387/dinkster_workflow-0.1.1-py3-none-macosx_13_0_arm64.whl", hash = "sha256:69c13263db282fb663348f2a929739aabe842ed6c1098af269d8428e075c4638", size = 44668069, upload-time = "2026-12-24T03:51:08.443Z" },
+    { url = "https://files.pythonhosted.org/packages/03/9e/586f5234ceed58c55c0a5dfe3f04486967cf7b7d469cdd6b7fac0e051354/dinkster_workflow-0.1.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:94bbd9964c9e81fa3409d135eae004906485afff130b109371c8bc4b65e77af9", size = 49132316, upload-time = "2026-12-24T03:51:11.174Z" },
+    { url = "https://files.pythonhosted.org/packages/70/a5/c842b0c9d115cdb68ca2e21c8af6f6705dcc7873e9dbc4483e34ad0850b6/dinkster_workflow-0.1.1-py3-none-win_amd64.whl", hash = "sha256:e6023dbb3b646e79d26e594d015d2c2ed37a40121a20bab4a3497fe06b83c5ce", size = 39652879, upload-time = "2026-12-24T03:51:14.369Z" },
 ]
 
 [[package]]

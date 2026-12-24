@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-caches"
-version = "0.0.22"
+version = "0.0.24"
 description = "Dinkster CacheStore implementations"
 requires-python = ">=3.12"
 dependencies = ["dinkster-values", "dinkster-protocol", "dinkster-memory", "dinkster-assets"]

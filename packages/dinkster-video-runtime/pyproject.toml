@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-video-runtime"
-version = "0.0.22"
+version = "0.0.24"
 description = "Bounded VIDEO materialization shared by native and compatibility nodes"
 requires-python = ">=3.12"
 dependencies = [

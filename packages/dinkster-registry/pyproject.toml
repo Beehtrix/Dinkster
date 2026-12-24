@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-registry"
-version = "0.0.22"
+version = "0.0.24"
 description = "Dinkster registry client, artifact, lockfile, and install models"
 requires-python = ">=3.12"
 dependencies = ["blake3>=0.4", "dinkster-schema", "dinkster-workers", "packaging>=25"]

@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-memory"
-version = "0.0.22"
+version = "0.0.24"
 description = "Dinkster memory governance: budgets, reservations, pressure-driven shedding"
 requires-python = ">=3.12"
 dependencies = ["dinkster-values", "psutil>=5.9"]

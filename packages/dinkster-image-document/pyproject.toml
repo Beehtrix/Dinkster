@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-image-document"
-version = "0.0.22"
+version = "0.0.24"
 description = "Strict ImageDocument format and deterministic CPU reference renderer"
 requires-python = ">=3.12"
 dependencies = [

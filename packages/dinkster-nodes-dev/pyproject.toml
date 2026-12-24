@@ -1,6 +1,6 @@
 [project]
 name = "dinkster-nodes-dev"
-version = "0.0.22"
+version = "0.0.24"
 description = "Dinkster dev node pack: test/demo scaffolding, never a user surface"
 requires-python = ">=3.12"
 classifiers = ["Private :: Do Not Upload"]
