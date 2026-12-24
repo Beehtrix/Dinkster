@@ -62,49 +62,6 @@ def sign_channel_file(path: Path, channel: str) -> None:
     print(f"Channel {channel} signing and self-verification: {elapsed_ms:.5f} ms")
 
 
-def initialize_nightly(client, stable_path: Path, public: str) -> None:
-    """Initialize Nightly solely from authenticated Stable selections."""
-    stable = verify_channel(stable_path.read_bytes(), "stable")
-    Channel.parse(stable)
-    try:
-        previous = read_metadata(public, "channels/nightly.json")
-    except DownloadError as error:
-        cause = error.__cause__
-        if not isinstance(cause, HTTPError) or cause.code != 404:
-            raise
-    else:
-        document = parse_metadata(previous)
-        if "signed" in document or "signatures" in document:
-            Channel.parse(verify_channel(previous, "nightly"))
-            client.delete_object(Bucket=os.environ["R2_BUCKET"], Key="channels/main.json")
-            print("Signed Nightly already exists; initialization is unnecessary")
-            return
-        if (
-            document.get("format") != "dinkster.channel/1"
-            or document.get("signature") is not None
-            or document.get("channel") not in {None, "nightly"}
-        ):
-            raise ValueError("Nightly initialization requires a missing or legacy unsigned channel")
-    document = dict(stable, channel="nightly")
-    document.pop("nightlyDate", None)
-    Channel.parse(document)
-    path = stable_path.with_name("nightly.json")
-    write_document(path, document)
-    sign_channel_file(path, "nightly")
-    upload(
-        client,
-        path,
-        "channels/nightly.json",
-        extra={"ContentType": "application/json", "CacheControl": "no-cache"},
-    )
-    published = read_metadata(public, "channels/nightly.json")
-    if published != path.read_bytes():
-        raise ValueError("public Nightly differs after authenticated initialization")
-    Channel.parse(verify_channel(published, "nightly"))
-    client.delete_object(Bucket=os.environ["R2_BUCKET"], Key="channels/main.json")
-    print("Initialized Nightly from authenticated Stable; no unsigned selections retained")
-
-
 def object_store():
     return boto3.client(
         "s3",
@@ -684,7 +641,6 @@ def publish(
             raise ValueError("public channel differs after publication")
         if channel == "stable":
             Channel.parse(verify_channel(read_metadata(public, "channels/stable.json"), "stable"))
-            initialize_nightly(client, path, public)
         print(f"Published {channel} channel for engine {identity}")
 
 

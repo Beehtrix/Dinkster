@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -280,6 +281,74 @@ def tools_publication(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
         (output / name).write_bytes(data)
     build_tools_release.build(tmp_path, output)
     return output, payloads
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize("nightly_exists", [True, False])
+def test_stable_publication_only_writes_stable(
+    tools_publication: tuple[Path, dict[str, bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nightly_exists: bool,
+):
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+    from dinkster_supervisor.environment_channel_signatures import verify_channel
+
+    from scripts import publish_environment_channel as publisher
+    from tests.fixtures.environments.build import KEY
+
+    mirror = tmp_path / "mirror"
+    base, engine, channel = _mirror(mirror)
+    release = mirror / "engine" / channel["engine"]["release"][7:]
+    engine.update(version="0.4.0", tag="v0.4.0")
+    (release / "release-manifest.json").write_text(json.dumps(engine), encoding="ascii")
+    base_path = mirror / "base/fixture-cpu" / base["id"][7:] / "manifest.json"
+    nightly = mirror / "channels/nightly.json"
+    before = nightly.read_bytes()
+    if not nightly_exists:
+        nightly.unlink()
+    output, _ = tools_publication
+    path = output / "tools-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["commit"] = engine["commit"]
+    path.write_text(json.dumps(manifest), encoding="ascii")
+    label = f"{manifest['label']}-{sha256(path)[:8]}"
+    shutil.copytree(output, mirror / "tools" / label)
+    for name, value in {
+        "GITHUB_REPOSITORY": "Kosinkadink/Dinkster",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/tags/v{engine['version']}",
+        "GITHUB_SHA": engine["commit"],
+        "GITHUB_TOKEN": "test-only",
+        "R2_ACCESS_KEY_ID": "test-only",
+        "R2_SECRET_ACCESS_KEY": "test-only",
+        "R2_ACCOUNT_ID": "test-only",
+        "R2_BUCKET": "test-only",
+        "R2_PUBLIC_BASE_URL": str(mirror),
+        "DINKSTER_CHANNEL_SIGNING_KEY": KEY.private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+        ).decode("ascii"),
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    def upload(client, source, key, **kwargs):
+        assert key == "channels/stable.json"
+        (mirror / key).write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(publisher, "object_store", object)
+    monkeypatch.setattr(publisher, "mirror_engine", lambda *args: None)
+    monkeypatch.setattr(publisher, "upload", upload)
+    monkeypatch.setattr(
+        publisher,
+        "urlopen",
+        lambda *a, **kw: io.BytesIO((release / "release-manifest.json").read_bytes()),
+    )
+    publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
+    stable = verify_channel((mirror / "channels/stable.json").read_bytes(), "stable")
+    assert stable["minimumDesktopVersion"] == "0.7.1"
+    tools = stable["tools"]
+    assert isinstance(tools, dict) and tools["label"] == label
+    assert nightly.read_bytes() == before if nightly_exists else not nightly.exists()
 
 
 def test_independent_tools_versions_keep_the_supervisor_release_line(
