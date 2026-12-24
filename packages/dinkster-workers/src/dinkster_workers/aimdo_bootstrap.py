@@ -68,6 +68,13 @@ def bootstrap_aimdo(
             initialized,
         )
         return False, effective_headroom
+    # CUDA frees log under the allocator lock. A Python callback would need
+    # the GIL, which telemetry can hold while waiting for that same lock.
+    # Use Aimdo's native stderr sink before Torch starts allocating.
+    set_callback = getattr(control.lib, "set_log_callback", None)
+    if set_callback is not None:
+        control.set_log_warning()
+        set_callback(set_callback.argtypes[0]())
     if effective_headroom is None:
         log.info("comfy_aimdo.control.init() completed successfully")
     else:
