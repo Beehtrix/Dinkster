@@ -323,7 +323,7 @@ class MountService:
     def invalidate_mounts_cache(self) -> None:
         self._mounts_list_cache.clear()
 
-    def output_root(self, project: str, mount: str) -> Path | None:
+    def trash_grant(self, project: str, mount: str) -> MountDef | None:
         self.refresh_grants()
         if mount not in self.project_context(project).mounts:
             return None
@@ -331,12 +331,11 @@ class MountService:
         if (
             grant is None
             or grant != self.table.get(mount)
-            or grant.mode != "readwrite"
             or self.table.source(mount) != "config"
             or self.table.kind(mount).startswith("model/")
         ):
             return None
-        return grant.path
+        return grant
 
     def has_active_scans(self) -> bool:
         return any(row["state"] in ("pending", "scanning") for row in self.table.descriptors())

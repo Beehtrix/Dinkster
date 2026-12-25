@@ -13,7 +13,7 @@ from dinkster_assets import AssetVault, AssetWriter, LibraryStore, MountDef, Mou
 from dinkster_graph import Graph
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_server import Principal, ServerLibrary, StaticBearerAuthenticator
-from dinkster_server.auth import install_auth
+from dinkster_server.auth import PrincipalPermissionStore, install_auth
 from dinkster_server.library import LIBRARY_KEY
 from dinkster_server.output_trash import OutputTrash
 from dinkster_server.queue import Job, JobKey
@@ -35,7 +35,7 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     writer = AssetWriter(table)
     vault = AssetVault(tmp_path / "vault")
     now = 1000.0
-    storage = OutputTrash(tmp_path, lambda _project, mount: table.writable_root(mount), lambda: now)
+    storage = OutputTrash(tmp_path, lambda _project, mount: table.get(mount), table, lambda: now)
     library = ServerLibrary(
         vault,
         LibraryStore(tmp_path / "catalog.sqlite"),
@@ -79,6 +79,8 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     app[LIBRARY_KEY] = library
     app[trash.CHANGED] = changed
     caps = {"read", "write", "delete", "purge", "restore"}
+    permissions = PrincipalPermissionStore()
+    permissions.update("local", {"assetDelete": True, "assetPurge": True, "assetRestore": True})
     install_auth(
         app,
         StaticBearerAuthenticator(
@@ -89,15 +91,19 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                         "local": frozenset(
                             {
                                 "assets:" + action
-                                for action in (caps if key in {"other", "owner"} else {"read", key})
+                                for action in (
+                                    caps if key in {"other", "owner", "agent"} else {"read", key}
+                                )
                             }
                             | ({"settings:write"} if key == "owner" else set())
                         )
                     },
+                    kind="agent" if key == "agent" else "human",
                 )
-                for key in {*caps, "other", "owner"}
+                for key in {*caps, "other", "owner", "agent"}
             }
         ),
+        permission_store=permissions,
     )
     install_routes(app, trash.routes)
     install_routes(app, assets.routes)
@@ -131,9 +137,9 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             await call("move", "write", 403, **args)
             await call("delete", "delete", 403, **args)
             await call("move", "other", 409, **args)
-            await call("move", "delete", 409, **{**args, "confirmed": False})
+            await call("delete", "purge", 409, **{**args, "confirmed": False})
             assert original.read_bytes() == b"ordinary"
-            moved = (await call("move", "delete", **args))["item"]
+            moved = (await call("move", "delete", **{**args, "confirmed": False}))["item"]
             assert not original.exists() and not library.asset_available(first.digest)
 
             async def read_copy(
@@ -174,9 +180,62 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             await call("delete", "purge", 409, **args)
             assert original.read_bytes() == b"ordinary"
             upload = writer.save_bytes(SaveTarget("output", "upload"), b"ordinary", suffix=".txt")
-            assert (await call("inspect", location=upload.virtual_path, digest=upload.digest))[
-                "item"
-            ] is None
+            uploaded: dict[str, Any] = dict(location=upload.virtual_path, digest=upload.digest)
+            assert (await call("inspect", "agent", **uploaded))["item"] is None
+            inspected = (await call("inspect", **uploaded))["item"]
+            await call("move", "agent", 409, **uploaded, id=inspected["id"], confirmed=False)
+            await call("move", **uploaded, id=inspected["id"], confirmed=False)
+            assert not (root / upload.name).exists() and original.read_bytes() == b"ordinary"
+            assert (await call("", "agent"))["items"] == []
+            await call("restore", id=inspected["id"])
+
+            for name, mode in (
+                ("imports", "readwrite"),
+                ("linked", "readwrite"),
+                ("readonly", "read"),
+            ):
+                folder = tmp_path / name
+                folder.mkdir()
+                manual = folder / "manual.txt"
+                manual.write_bytes(b"ordinary")
+                table.add(MountDef(name, folder, mode))
+                table.scan(name)
+                fields: dict[str, Any] = dict(
+                    location=f"mounts/{name}/manual.txt", digest=first.digest
+                )
+                checked = await call("inspect", **fields)
+                assert checked["removeOnly"] == (name != "imports")
+                assert checked["configureFolder"] == (name == "linked")
+                selected = dict(**fields, id=checked["item"]["id"])
+                if name != "imports":
+                    await call("delete", status=409, **selected, confirmed=True)
+                    await call("folder", "agent", 403, **selected, physical=True)
+                await call("move", **selected, confirmed=False)
+                assert manual.exists() == (name != "imports")
+                assert table.scan(name) == 0
+                assert original.read_bytes() == b"ordinary"
+                if name == "linked":
+                    restarted = MountTable(tmp_path / "reopened.json")
+                    restarted.add(MountDef(name, folder, mode))
+                    OutputTrash(
+                        tmp_path,
+                        lambda _project, mount, mounts=restarted: mounts.get(mount),
+                        restarted,
+                    )
+                    assert restarted.scan(name) == 0
+                    restarted.close()
+                await call("restore", id=selected["id"])
+                assert manual.read_bytes() == b"ordinary" and table.scan(name) == 1
+                if name == "linked":
+                    await call("folder", **selected, physical=True)
+                    await call("move", status=409, **selected, confirmed=False)
+                    updated = await call("inspect", **fields)
+                    assert not updated["removeOnly"]
+                    identifier = updated["item"]["id"]
+                    await call("move", **fields, id=identifier, confirmed=False)
+                    assert not manual.exists()
+                    await call("restore", id=identifier)
+                    assert manual.read_bytes() == b"ordinary"
             await call("retention", "delete", 403, seconds=1)
             await call("retention", seconds=None)
             clip = publish(b"encoded", True)

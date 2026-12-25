@@ -1,4 +1,4 @@
-"""Private, library-local custody of verified output publications."""
+"""Private, library-local custody of individually verified asset locations."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from dinkster_assets import AssetError, is_digest
+from dinkster_assets import AssetError, MountDef, MountTable, is_digest
 from dinkster_assets.integrity import AssetVerificationRecord, digest_file_with_record
 from dinkster_assets.library import append_write_record
 from dinkster_assets.model import AssetResolution
@@ -41,6 +41,8 @@ class Output:
     state: str = "live"
     removed: float | None = None
     expires: float | None = None
+    publication: bool = True
+    exclude: bool = False
 
     @property
     def location(self) -> str:
@@ -122,14 +124,34 @@ class OutputTrash:
     def __init__(
         self,
         library: Path,
-        writable: Callable[[str, str], Path | None],
+        grant: Callable[[str, str], MountDef | None],
+        table: MountTable,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.library = library.resolve()
         self.private = self.library / ".trash"
         self.root = self.library / "output"
-        self.writable = writable
+        self.grant = grant
+        self.table = table
         self.clock = clock
+        self._excluded: dict[tuple[int, int], frozenset[str]] = {}
+        if self.private.exists():
+            with self.locked() as db:
+                self._refresh_exclusions(db)
+        table.exclusions = self.exclusions
+
+    def exclusions(self, mount: MountDef) -> frozenset[str]:
+        if not self._excluded:
+            return frozenset()
+        info = mount.path.stat()
+        return self._excluded.get((info.st_dev, info.st_ino), frozenset())
+
+    def _refresh_exclusions(self, db: sqlite3.Connection) -> None:
+        paths: dict[tuple[int, int], set[str]] = {}
+        for (raw,) in db.execute("SELECT document FROM outputs WHERE state='excluded'"):
+            row = Output.decode(raw)
+            paths.setdefault((row.root_device, row.root_inode), set()).add(row.relative)
+        self._excluded = {key: frozenset(value) for key, value in paths.items()}
 
     @contextmanager
     def locked(self) -> Generator[sqlite3.Connection]:
@@ -149,6 +171,7 @@ class OutputTrash:
                     "CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY, seconds INTEGER)"
                 )
                 db.execute("INSERT OR IGNORE INTO policy VALUES (1,604800)")
+                db.execute("CREATE TABLE IF NOT EXISTS linked_trash (folder TEXT PRIMARY KEY)")
                 yield db
 
     @staticmethod
@@ -163,23 +186,93 @@ class OutputTrash:
         )
         return row
 
+    def _mount(self, project: str, mount: str) -> MountDef:
+        current = self.grant(project, mount)
+        if current is None or current.path.resolve(strict=True) != current.path:
+            raise TrashConflict
+        return current
+
+    def managed(self, mount: MountDef) -> bool:
+        return mount.path in (self.root, self.library / "imports")
+
+    @staticmethod
+    def folder(row: Output) -> str:
+        return json.dumps([row.mount, row.root_device, row.root_inode])
+
+    def inspect(
+        self,
+        db: sqlite3.Connection,
+        owner: str,
+        scope: str,
+        project: str,
+        uid: str,
+        location: str,
+        digest: str,
+    ) -> Output:
+        parts = location.split("/", 2)
+        if len(parts) != 3 or parts[0] != "mounts" or not is_digest(digest):
+            raise TrashConflict
+        _, mount, relative = parts
+        current = self._mount(project, mount)
+        root = _directory(current.path)
+        proof = self.table.location_proof(mount, relative, digest)
+        if proof is None:
+            raise TrashConflict
+        row = Output(
+            "",
+            owner,
+            scope,
+            project,
+            uid,
+            mount,
+            relative,
+            root.st_dev,
+            root.st_ino,
+            proof,
+            publication=False,
+        )
+        if not self.managed(current):
+            physical = (
+                current.mode == "readwrite"
+                and db.execute(
+                    "SELECT 1 FROM linked_trash WHERE folder=?", (self.folder(row),)
+                ).fetchone()
+            )
+            row = replace(row, exclude=not physical)
+        self.original(row)
+        # Bind the inspection to the principal, project, file and action without
+        # writing a new receipt each time the user changes selection.
+        return replace(row, id=uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(asdict(row))).hex)
+
     def original(self, row: Output) -> Path:
-        current = self.writable(row.project, row.mount)
-        root = _directory(self.root)
-        if current != self.root or (root.st_dev, root.st_ino) != (row.root_device, row.root_inode):
+        current = self._mount(row.project, row.mount)
+        root = _directory(current.path)
+        if (root.st_dev, root.st_ino) != (row.root_device, row.root_inode):
+            raise TrashConflict
+        if row.publication and current.path != self.root:
+            raise TrashConflict
+        if not row.exclude and (
+            current.mode != "readwrite" or root.st_dev != self.library.stat().st_dev
+        ):
             raise TrashConflict
         parts = row.relative.split("/")
-        path = self.root
+        path = current.path
         for part in parts:
             if not part or part.startswith(".") or "\\" in part or ":" in part or "\0" in part:
                 raise TrashConflict
             path /= part
-            if path != self.root / row.relative:
+            if path != current.path / row.relative:
                 _directory(path)
         if path.parent.resolve(strict=True) != path.parent:
             raise TrashConflict
-        if row.state == "live":
+        if row.state in ("live", "excluded"):
             _check(path, row.proof)
+            if not row.exclude and (
+                not path.stat().st_mode & 0o222
+                or not os.access(path, os.W_OK)
+                or not os.access(path.parent, os.W_OK)
+            ):
+                raise TrashConflict
         return path
 
     def record(
@@ -237,7 +330,15 @@ class OutputTrash:
         if row.state != "live":
             raise TrashConflict
         source = self.original(row)
+        # Linked folders can carry their own writer sidecars. Verify the bytes
+        # before taking custody, not just the sidecar's descriptor metadata.
+        if not row.publication and digest_file_with_record(source)[1] != row.proof:
+            raise TrashConflict
         _check(source, row.proof)
+        if row.exclude:
+            excluded = self._save(db, replace(row, state="excluded"))
+            self._refresh_exclusions(db)
+            return excluded
         seconds = self.retention(db)
         now = self.clock()
         (self.private / row.id).mkdir(mode=0o700)
@@ -264,6 +365,11 @@ class OutputTrash:
         return self._save(db, replace(row, state="trash", proof=proof))
 
     def restore(self, db: sqlite3.Connection, row: Output) -> Output:
+        if row.state == "excluded":
+            self.original(row)
+            db.execute("DELETE FROM outputs WHERE id=?", (row.id,))
+            self._refresh_exclusions(db)
+            return replace(row, state="live")
         if row.state != "trash":
             raise TrashConflict
         target = self.original(row)
@@ -294,18 +400,22 @@ class OutputTrash:
             payload.unlink()
         proof = _after_move(target, row.proof)
         append_write_record(
-            self.root, row.relative, proof.digest, proof.size, proof.mtime_ns, proof
+            self._mount(row.project, row.mount).path,
+            row.relative,
+            proof.digest,
+            proof.size,
+            proof.mtime_ns,
+            proof,
         )
         # A new id prevents a stale confirmation from applying after Undo and a second move.
         with db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM outputs WHERE id=?", (row.id,))
-            live = self._save(
-                db,
-                replace(
-                    row, state="live", id=uuid.uuid4().hex, proof=proof, removed=None, expires=None
-                ),
+            live = replace(
+                row, state="live", id=uuid.uuid4().hex, proof=proof, removed=None, expires=None
             )
+            if row.publication:
+                self._save(db, live)
         payload.parent.rmdir()
         return live
 
@@ -326,7 +436,9 @@ class OutputTrash:
             return False
         with self.locked() as db:
             before = db.total_changes
-            rows = db.execute("SELECT document FROM outputs WHERE state!='live'").fetchall()
+            rows = db.execute(
+                "SELECT document FROM outputs WHERE state NOT IN ('live','excluded')"
+            ).fetchall()
             for (document,) in rows:
                 try:
                     row = Output.decode(document)

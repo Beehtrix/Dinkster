@@ -880,6 +880,7 @@ class MountTable:
         private_root: Path | None = None,
     ) -> None:
         self.private_root = private_root
+        self.exclusions: Callable[[MountDef], frozenset[str]] | None = None
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
@@ -1376,7 +1377,7 @@ class MountTable:
                 if on_progress is not None:
                     on_progress(update)
 
-            if scan_index is None or not library.can_persist_index:
+            if scan_index is None or not library.can_persist_index or library.excluded:
                 count = library.scan(
                     on_progress=progress,
                     progress_interval=progress_interval,
@@ -1433,7 +1434,17 @@ class MountTable:
                 index_path=index_path,
                 root_writable=row.mount.mode == "readwrite",
             )
+        if self.exclusions is not None:
+            row.library.excluded = self.exclusions(row.mount)
         return row.library
+
+    def location_proof(
+        self, mount: str, relative: str, digest: str
+    ) -> AssetVerificationRecord | None:
+        with self._lock:
+            row = self._rows.get(mount)
+            library = row.library if row is not None else None
+        return library.location_proof(relative, digest) if library else None
 
     def restore_indexes(self) -> None:
         """Restore verified, unchanged files without waiting for queued scans.
