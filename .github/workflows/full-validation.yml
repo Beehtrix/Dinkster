@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    secrets:
+      DINKSTER_EVIDENCE_READ_KEY:
+        required: true
     inputs:
       platform:
         type: string

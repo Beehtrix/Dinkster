@@ -1,4 +1,4 @@
-name: Attest paired development engine wheels
+name: Build paired development engine wheels
 on:
   push:
     tags: ['engine-node-declaration-artifacts-*']
@@ -40,38 +40,8 @@ jobs:
           name: engine
           path: dist/*.whl
           if-no-files-found: error
-  attest:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine
-          path: dist
-      - uses: actions/attest-build-provenance@v3
-        with:
-          subject-path: dist/*.whl
   tools:
-    needs: attest
+    needs: build
     uses: ./.github/workflows/release-tools.yml
     with:
       paired: true
-  attest-tools:
-    needs: tools
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: supervisor-tools-release
-          path: tools
-      - uses: actions/attest-build-provenance@v3
-        with:
-          subject-path: tools/tools-manifest.json

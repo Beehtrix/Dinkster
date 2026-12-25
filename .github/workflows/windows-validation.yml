@@ -41,7 +41,8 @@ jobs:
     uses: ./.github/workflows/full-validation.yml
     with:
       platform: windows
-    secrets: inherit
+    secrets:
+      DINKSTER_EVIDENCE_READ_KEY: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
 
   dependencies:
     needs: admission
@@ -49,4 +50,3 @@ jobs:
     uses: ./.github/workflows/dependency-runtime.yml
     with:
       windows: true
-    secrets: inherit

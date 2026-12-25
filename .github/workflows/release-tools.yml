@@ -85,7 +85,7 @@ jobs:
         with:
           name: engine
           path: .release/engine
-      - name: Use the exact attested supervisor
+      - name: Use the supervisor from the paired engine build
         if: inputs.paired
         run: mkdir .release/supervisor && cp .release/engine/dinkster_supervisor-*.whl .release/supervisor/
       - name: Build the supervisor with the same source identity as the engine wheel

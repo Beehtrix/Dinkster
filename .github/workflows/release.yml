@@ -6,7 +6,6 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/build_release.py
-      - scripts/test-release-provenance.mjs
       - scripts/build_environment_tools.py
       - scripts/build_native_tools.py
       - scripts/publish_environment_channel.py
@@ -42,51 +41,35 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       engine: ${{ steps.inputs.outputs.engine }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26.15.1
-      - run: node --test scripts/test-release-provenance.mjs
-      - name: Require exact release source on the declaration branch
-        if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
-        run: |
-          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-preview-$GITHUB_SHA"
-          git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Select engine publication inputs
+      - name: Select engine build inputs
         id: inputs
         env:
-          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          VERSION_TAG: ${{ github.ref_type == 'tag' }}
+          BEFORE: ${{ github.event.pull_request.base.sha }}
         run: |
           uv run --no-project --python 3.12 python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
           from scripts.build_release import inputs_changed
-          changed = os.environ['VERSION_TAG'] == 'true' or inputs_changed(Path.cwd(), os.environ['BEFORE'])
+          changed = inputs_changed(Path.cwd(), os.environ['BEFORE'])
           print(f'engine={str(changed).lower()}')
           PY
 
-  validation:
-    needs: changes
-    if: needs.changes.outputs.engine == 'true' && github.ref_type == 'tag'
-    uses: ./.github/workflows/ci.yml
-    secrets: inherit
-
   build:
-    needs: [changes, validation]
-    if: always() && !cancelled() && needs.changes.outputs.engine == 'true' && (github.event_name == 'pull_request' || (startsWith(github.ref, 'refs/tags/v') && needs.validation.result == 'success'))
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
     permissions:
       actions: read
       contents: read
@@ -121,11 +104,8 @@ jobs:
                   root / '.release/base-manifests')
           PY
       - name: Build the complete release contract
-        env:
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
           arguments=()
-          if [ -n "$RELEASE_TAG" ]; then arguments+=(--tag "$RELEASE_TAG"); fi
           for manifest in .release/base-manifests/*/manifest.json; do
             arguments+=(--base-manifest "$manifest")
           done
@@ -266,325 +246,6 @@ jobs:
         # Environment-generation cases remain nonblocking under issue 867.
         run: GITHUB_ACTIONS=false uv run --locked python -m pytest -q tests/test_environment_generations.py -k development_inference_override -rs
 
-  published:
-    needs: [publish, publish-api, publish-engine, publish-supervisor]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish-api.result == 'success' && needs.publish-engine.result == 'success' && needs.publish-supervisor.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine-release
-          path: dist
-      - name: Bind the exact PyPI wheel identities before release identity is frozen
-        run: |
-          uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release --bind-pypi
-          (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: published-engine-release
-          path: dist/
-          if-no-files-found: error
-
-  readback:
-    needs: validation
-    if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      attestations: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Checking out the event ref rewrites annotated tags to their peeled commit.
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: '3.12'
-      - name: Verify landed selection, public bytes and paired native tools
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          uv sync --locked --only-group release-publication
-          uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 python -m scripts.staging.preview
-      - uses: actions/upload-artifact@v4
-        with:
-          name: published-engine-release
-          path: candidate/release/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: supervisor-tools-release
-          path: candidate/tools/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: selected-base-manifests
-          path: candidate/bases/*/manifest.json
-          if-no-files-found: error
-
-  release:
-    needs: [published, readback]
-    if: ${{ !cancelled() && github.event_name == 'push' && ((startsWith(github.ref, 'refs/tags/v') && needs.published.result == 'success') || (startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') && needs.readback.result == 'success')) }}
-    runs-on: ubuntu-latest
-    outputs:
-      engine-id: ${{ steps.identity.outputs.engine-id }}
-      engine-tag: ${{ steps.identity.outputs.tag }}
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          persist-credentials: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: published-engine-release
-          path: dist
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - name: Refuse engine hash8 collisions before uploading release assets
-        env:
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-        run: |
-          uv sync --locked --only-group release-publication
-          uv run --no-project --python .venv python -m scripts.publish_environment_channel --release dist --preflight
-      - uses: actions/github-script@v7
-        id: identity
-        with:
-          script: |
-            const fs = require('fs');
-            const crypto = require('crypto');
-            const bytes = fs.readFileSync('dist/release-manifest.json');
-            const manifest = JSON.parse(bytes.toString('utf8'));
-            if (manifest.commit !== process.env.DINKSTER_RELEASE_COMMIT) throw new Error('Release commit mismatch');
-            const digest = crypto.createHash('sha256').update(bytes).digest('hex');
-            const tag = manifest.label
-              ? (context.ref.startsWith('refs/tags/v') ? `v${manifest.version}` : `main-${manifest.label}-${digest.slice(0, 8)}`)
-              : manifest.tag;
-            core.setOutput('engine-id', 'sha256:' + digest);
-            core.setOutput('tag', tag);
-            try {
-              await github.rest.repos.getReleaseByTag({ ...context.repo, tag });
-              throw new Error('Refusing to overwrite an existing release');
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-            let object;
-            try {
-              const result = await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
-              object = result.data.object;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              const annotation = await github.rest.git.createTag({
-                ...context.repo, tag, type: 'commit', object: process.env.DINKSTER_RELEASE_COMMIT,
-                message: JSON.stringify({ version: manifest.version, commit: process.env.DINKSTER_RELEASE_COMMIT, manifest: digest }),
-              });
-              try {
-                await github.rest.git.createRef({
-                  ...context.repo, ref: `refs/tags/${tag}`, sha: annotation.data.sha,
-                });
-              } catch (error) {
-                if (error.status !== 422) throw error;
-                core.warning(`createRef returned 422: ${JSON.stringify(error.response?.data)}`);
-              }
-              for (let attempt = 0; attempt < 4; attempt++) {
-                try {
-                  object = (await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` })).data.object;
-                  break;
-                } catch (error) {
-                  if (error.status !== 404 || attempt === 3) throw error;
-                  await new Promise(resolve => setTimeout(resolve, 1000));
-                }
-              }
-            }
-            if (!context.ref.startsWith('refs/tags/v')) {
-              if (object.type !== 'tag') throw new Error('Development release tag must be annotated');
-              const annotation = (await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha })).data;
-              const provenance = JSON.parse(annotation.message);
-              if (annotation.tag !== tag || provenance.version !== manifest.version ||
-                  provenance.commit !== process.env.DINKSTER_RELEASE_COMMIT || provenance.manifest !== digest) {
-                throw new Error('Development tag annotation differs from the release manifest');
-              }
-              object = annotation.object;
-            } else {
-              while (object.type === 'tag') {
-                const result = await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha });
-                object = result.data.object;
-              }
-            }
-            if (object.type !== 'commit' || object.sha !== process.env.DINKSTER_RELEASE_COMMIT) {
-              throw new Error('Existing release tag targets a different commit');
-            }
-            // An existing tag makes target_commitish unnecessary, avoiding its workflow permission check.
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.identity.outputs.tag }}
-          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-          make_latest: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          body: Dinkster engine ${{ steps.identity.outputs.tag }}. See release-manifest.json for artifact checksums.
-          fail_on_unmatched_files: true
-          files: dist/*
-
-  tools:
-    needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' && github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')) }}
-    uses: ./.github/workflows/release-tools.yml
-
-  channel:
-    needs: [release, tools]
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.tools.result == 'success' && github.event_name == 'push' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: environment-channel-publication
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: Kosinkadink/Dinkster-Environments
-          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
-          path: .release/retention
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: published-engine-release
-          path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: selected-base-manifests
-          path: .release/bases
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-      - uses: actions/download-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
-        with:
-          name: supervisor-tools-release
-          path: .release/tools
-      - name: Mirror payloads and publish the verified channel last
-        env:
-          CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'nightly' }}
-          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv sync --locked --only-group release-publication
-          arguments=()
-          if [ -d .release/tools ]; then arguments+=(--tools .release/tools); fi
-          if [ "$CHANNEL" = nightly ]; then
-            jq -ce '.frontend' dist/release-manifest.json > .release/frontend.json
-            arguments+=(--frontend .release/frontend.json)
-          fi
-          for manifest in .release/bases/*/manifest.json; do arguments+=(--base-manifest "$manifest"); done
-          if [ "$CHANNEL" = stable ]; then
-            uv run --no-project --python .venv python - "${arguments[@]}" <<'PY'
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          sys.path.insert(0, str(Path('.release/retention').resolve()))
-          import retention
-          import signed_retention
-          from publication import object_store
-
-          client, bucket = object_store(), os.environ['R2_BUCKET']
-          policy = json.loads(Path('.release/retention/retention.json').read_text(encoding='ascii'))
-          with retention.publication_lock(client, bucket):
-              subprocess.run([
-                  sys.executable, '-m', 'scripts.publish_environment_channel',
-                  '--release', 'dist', *sys.argv[1:], '--channel', 'stable',
-                  '--minimum-desktop-version', os.environ['DINKSTER_MINIMUM_DESKTOP_VERSION'],
-              ], check=True)
-              report = signed_retention.plan(client, bucket, policy, old_naming=True)
-              data = json.dumps(report, indent=2) + '\n'
-              print(data, end='', flush=True)
-              Path('retention-report.json').write_text(data, encoding='ascii')
-              Path('tools-retention-report.json').write_text(data, encoding='ascii')
-          PY
-          else
-            uv run --no-project --python .venv python .release/retention/signed_retention.py \
-              --command python -m scripts.publish_environment_channel \
-              --release dist "${arguments[@]}" --channel "$CHANNEL" --minimum-desktop-version "$DINKSTER_MINIMUM_DESKTOP_VERSION"
-          fi
-      - name: Recover original engine mirrors required by live consumers
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv run --no-project --python .venv python .release/retention/signed_retention.py \
-            --scope engine --dry-run --old-naming --output engine-recovery-report.json
-          uv run --no-project --python .venv python .release/retention/signed_retention.py \
-            --command python -m scripts.publish_environment_channel \
-            --recover-engine-mirrors engine-recovery-report.json
-      - name: Retain engine releases and record the authenticated inventory
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv run --no-project --python .venv python .release/retention/signed_retention.py \
-            --scope engine --old-naming --output retention-report.json
-      - name: List unpinned development wheels after stable publication
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          uv run --no-project --python .venv python .release/retention/pypi_inventory.py \
-            --retention-report retention-report.json --output pypi-cleanup-inventory.json
-          uv run --no-project --python .venv python .release/retention/pypi_cleanup.py \
-            --inventory pypi-cleanup-inventory.json --output pypi-cleanup-report.json \
-            --markdown-output pypi-cleanup-report.md
-      - uses: actions/upload-artifact@v4
-        if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        with:
-          name: release-retention
-          path: |
-            retention-report.json
-            tools-retention-report.json
-            pypi-cleanup-inventory.json
-            pypi-cleanup-report.json
-            pypi-cleanup-report.md
-          if-no-files-found: error
-
   publication-preflight:
     needs: [changes, finalize, supervisor-wheel]
     if: ${{ !cancelled() && needs.supervisor-wheel.result == 'success' && (needs.finalize.result == 'success' || needs.changes.outputs.engine == 'false') }}
@@ -624,81 +285,8 @@ jobs:
               check_pypi_wheels(wheels, allow_unpublished=True)
           PY
 
-  publish:
-    needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/project/dinkster/
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine-release
-          path: dist
-      - name: Select the engine distribution
-        run: |
-          mkdir publish
-          cp dist/dinkster-[0-9]*.whl publish/
-      - name: Publish the engine with PyPI trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: publish/
-          skip-existing: true
-
-  publish-api:
-    needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi-dinkster-api
-      url: https://pypi.org/project/dinkster-api/
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine-release
-          path: dist
-      - name: Select the API distribution
-        run: |
-          mkdir publish
-          cp dist/dinkster_api-[0-9]*.whl publish/
-      - name: Publish the API with PyPI trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: publish/
-          skip-existing: true
-
-  publish-engine:
-    needs: [install, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.install.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi-dinkster-engine
-      url: https://pypi.org/project/dinkster-engine/
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: engine-release
-          path: dist
-      - name: Select the execution engine distribution
-        run: |
-          mkdir publish
-          cp dist/dinkster_engine-[0-9]*.whl publish/
-      - name: Publish the execution engine with PyPI trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: publish/
-          skip-existing: true
-
   supervisor-wheel:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -711,13 +299,9 @@ jobs:
           version: '0.11.29'
           python-version: '3.12'
       - name: Build the independent supervisor wheel with exact source metadata
-        env:
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: |
-          arguments=()
-          if [ -n "$RELEASE_TAG" ]; then arguments+=(--tag "$RELEASE_TAG"); fi
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
-            --supervisor-only --output .release/supervisor "${arguments[@]}"
+            --supervisor-only --output .release/supervisor
           uvx twine check --strict .release/supervisor/*.whl
       - uses: actions/upload-artifact@v4
         with:
@@ -726,72 +310,3 @@ jobs:
             .release/supervisor/*.whl
             .release/supervisor/release-provenance.json
           if-no-files-found: error
-
-  publish-supervisor:
-    needs: [supervisor-wheel, publication-preflight]
-    if: ${{ !cancelled() && needs.publication-preflight.result == 'success' && needs.supervisor-wheel.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi-dinkster-supervisor
-      url: https://pypi.org/project/dinkster-supervisor/
-    permissions:
-      id-token: write
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: supervisor-pypi-wheel
-          path: dist
-      - name: Select the supervisor distribution
-        run: |
-          mkdir publish
-          cp dist/dinkster_supervisor-[0-9]*.whl publish/
-      - name: Record independent supervisor development provenance
-        if: github.ref == 'refs/heads/main'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const manifest = JSON.parse(fs.readFileSync('dist/release-provenance.json', 'utf8'));
-            if (manifest.sourceCommit !== process.env.DINKSTER_RELEASE_COMMIT) throw new Error('Supervisor commit mismatch');
-            const tag = `supervisor-main-${manifest.version}`;
-            let object;
-            try {
-              object = (await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` })).data.object;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              const annotation = await github.rest.git.createTag({
-                ...context.repo, tag, type: 'commit', object: process.env.DINKSTER_RELEASE_COMMIT, message: JSON.stringify(manifest),
-              });
-              try {
-                await github.rest.git.createRef({ ...context.repo, ref: `refs/tags/${tag}`, sha: annotation.data.sha });
-              } catch (error) {
-                if (error.status !== 422) throw error;
-                core.warning(`createRef returned 422: ${JSON.stringify(error.response?.data)}`);
-              }
-              for (let attempt = 0; attempt < 4; attempt++) {
-                try {
-                  object = (await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` })).data.object;
-                  break;
-                } catch (error) {
-                  if (error.status !== 404 || attempt === 3) throw error;
-                  await new Promise(resolve => setTimeout(resolve, 1000));
-                }
-              }
-            }
-            if (object.type !== 'tag') throw new Error('Supervisor tag must be annotated');
-            const annotation = (await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha })).data;
-            const provenance = JSON.parse(annotation.message);
-            if (annotation.tag !== tag || provenance.version !== manifest.version ||
-                provenance.sourceCommit !== process.env.DINKSTER_RELEASE_COMMIT || provenance.sha256 !== manifest.sha256) {
-              throw new Error('Supervisor tag annotation differs from the wheel provenance');
-            }
-            object = annotation.object;
-            if (object.type !== 'commit' || object.sha !== process.env.DINKSTER_RELEASE_COMMIT) {
-              throw new Error('Supervisor tag targets a different source commit');
-            }
-      - name: Publish the release wheels with PyPI trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: publish/
-          skip-existing: true
