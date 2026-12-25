@@ -1,4 +1,4 @@
-"""Source-only VIDEO facts without decoding frames or reading a full file into RAM."""
+"""Source-only VIDEO facts, with optional exact decoded frame counts."""
 
 from __future__ import annotations
 
@@ -7,12 +7,23 @@ import math
 import mmap
 import struct
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
-from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, Protocol, cast
 
-from .media_containers import MediaBuffer, bmff_boxes, ebml_elements
+from .image_limits import check_gif_decode_budget
+from .limits import VIDEO_DECODE_WORKING_SET_LIMIT_BYTES
+from .media_containers import (
+    GIF_DEFAULT_DELAY,
+    MediaBuffer,
+    bmff_boxes,
+    ebml_elements,
+    gif_source_frames,
+    transport_packet_size,
+)
+from .media_work import check_media_work
+from .transport_stream import transport_packets
 
 
 class VideoSource(Protocol):
@@ -20,16 +31,56 @@ class VideoSource(Protocol):
 
 
 @contextmanager
-def open_video_source(source: bytes | VideoSource | Path) -> Generator[BinaryIO]:
-    opened = (
-        io.BytesIO(source)
-        if isinstance(source, bytes)
-        else source.open("rb")
-        if isinstance(source, Path)
-        else source.open()
-    )
-    with opened as handle:
+def open_video_source(source: bytes | VideoSource | BinaryIO) -> Generator[BinaryIO]:
+    if hasattr(source, "read"):
+        handle = cast(BinaryIO, source)
+        handle.seek(0)
+        check_gif_decode_budget(
+            handle, max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2
+        )
         yield handle
+        return
+    opened = io.BytesIO(source) if isinstance(source, bytes) else cast(VideoSource, source).open()
+    with opened as handle:
+        check_gif_decode_budget(
+            handle, max_working_set_bytes=VIDEO_DECODE_WORKING_SET_LIMIT_BYTES // 2
+        )
+        yield handle
+
+
+@contextmanager
+def open_video_container(handle: BinaryIO) -> Generator[Any]:
+    """Use one GIF delay policy for probing, preview and execution decoders."""
+    import av
+
+    position = handle.tell()
+    try:
+        handle.seek(0)
+        gif = handle.read(6) in (b"GIF87a", b"GIF89a")
+    finally:
+        handle.seek(position)
+    options = {"min_delay": "1", "default_delay": str(GIF_DEFAULT_DELAY)} if gif else {}
+    with ExitStack() as stack:
+        decoder_source = handle
+        controls: list[tuple[int, bytes]] = []
+        if gif:
+            gif_source_frames(handle, timing_controls=controls)
+        if controls:
+            # Keep the immutable source intact and bound encoded-copy memory as well as pixels.
+            normalized = stack.enter_context(SpooledTemporaryFile(max_size=1024 * 1024))
+            handle.seek(0)
+            for offset, control in controls:
+                while handle.tell() < offset:
+                    check_media_work()
+                    normalized.write(handle.read(min(65536, offset - handle.tell())))
+                normalized.write(control)
+            while chunk := handle.read(65536):
+                check_media_work()
+                normalized.write(chunk)
+            normalized.seek(0)
+            decoder_source = normalized
+        with closing(av.open(decoder_source, mode="r", options=options)) as container:
+            yield container
 
 
 def _matrix_rotation(matrix: tuple[int, ...]) -> float:
@@ -126,7 +177,7 @@ def _container_facts(data: MediaBuffer, format_name: str, track_id: int) -> tupl
         if header[0] != 0x1A45DFA3:
             raise ValueError("Matroska source has no EBML header")
         types = [
-            data[s:e]
+            data[s:e].split(b"\x00", 1)[0]
             for k, s, e in ebml_elements(data, header[1], header[2])
             if k == 0x4282 and e - s <= 32
         ]
@@ -137,7 +188,11 @@ def _container_facts(data: MediaBuffer, format_name: str, track_id: int) -> tupl
         return "avi", 0.0
     if format_name == "gif" and data[:6] in (b"GIF87a", b"GIF89a"):
         return "gif", 0.0
-    raise ValueError("unsupported video container; expected mp4, mkv, mov, webm, avi, or gif")
+    if format_name == "mpegts" and transport_packet_size(data):
+        return "mpegts", 0.0
+    raise ValueError(
+        "unsupported video container; expected mp4, mkv, mov, webm, avi, gif, or mpegts"
+    )
 
 
 def _stream_seconds(stream: Any, field: str) -> Fraction | None:
@@ -149,20 +204,127 @@ def color_space_label(transfer: int) -> str:
     return {1: "sRGB", 13: "sRGB", 18: "HDR", 16: "HDR PQ"}.get(transfer, "unknown")
 
 
-def probe_video(source: bytes | VideoSource | Path) -> dict[str, object]:
+def _constant_bmff_clock(data: MediaBuffer, track_id: int, probe: dict[str, object]) -> bool:
+    """Prove a uniform presentation clock from sample tables, without reading packets."""
+    for kind, movie_start, movie_end in bmff_boxes(data, 0, len(data)):
+        if kind != b"moov":
+            continue
+        for kind, start, end in bmff_boxes(data, movie_start, movie_end):
+            if kind != b"trak":
+                continue
+            track = {k: (s, e) for k, s, e in bmff_boxes(data, start, end)}
+            if b"tkhd" not in track or b"mdia" not in track:
+                continue
+            header, header_end = track[b"tkhd"]
+            if header_end - header < 84 or data[header] not in (0, 1):
+                return False
+            if data[header] == 1 and header_end - header < 96:
+                return False
+            if (
+                struct.unpack_from(">I", data, header + (20 if data[header] == 1 else 12))[0]
+                != track_id
+            ):
+                continue
+            boxes = track
+            for child in (b"mdia", b"minf", b"stbl"):
+                if child not in boxes:
+                    return False
+                boxes = {k: (s, e) for k, s, e in bmff_boxes(data, *boxes[child])}
+            if b"stts" not in boxes:
+                return False
+            start, end = boxes[b"stts"]
+            if end - start != 16 or struct.unpack_from(">I", data, start + 4)[0] != 1:
+                return False
+            count, delta = struct.unpack_from(">II", data, start + 8)
+            tick = cast(Fraction, probe["time_base"])
+            rate = cast(Fraction, probe["fps"])
+            if not count or not delta or count != probe["frame_count"] or delta * tick * rate != 1:
+                return False
+            spans: list[tuple[int, int]] = [(0, count * delta)]
+            if b"ctts" in boxes:
+                start, end = boxes[b"ctts"]
+                if end - start < 8 or data[start] not in (0, 1):
+                    return False
+                entries = struct.unpack_from(">I", data, start + 4)[0]
+                if end - start != 8 + entries * 8:
+                    return False
+                spans = []
+                cursor = 0
+                for entry in range(entries):
+                    length, offset = struct.unpack_from(
+                        ">Ii" if data[start] == 1 else ">II", data, start + 8 + entry * 8
+                    )
+                    spans.append((cursor + offset, cursor + offset + length * delta))
+                    cursor += length * delta
+                if cursor != count * delta:
+                    return False
+                spans.sort()
+            first = spans[0][0]
+            cursor = first
+            for start, end in spans:
+                if start != cursor or (end - start) % delta:
+                    return False
+                cursor = end
+            media_start = 0
+            if b"edts" in track:
+                edits = {k: (s, e) for k, s, e in bmff_boxes(data, *track[b"edts"])}
+                if b"elst" not in edits:
+                    return False
+                start, end = edits[b"elst"]
+                if end - start < 20:
+                    return False
+                version = data[start]
+                if version not in (0, 1) or end - start != (28 if version else 20):
+                    return False
+                if struct.unpack_from(">I", data, start + 4)[0] != 1:
+                    return False
+                _, media_start, speed, fraction = struct.unpack_from(
+                    ">Qqhh" if version else ">Iihh", data, start + 8
+                )
+                if media_start < 0 or (speed, fraction) != (1, 0):
+                    return False
+            return (first - media_start) * tick == probe[
+                "start_time"
+            ] and count * delta * tick == probe["duration"]
+    return False
+
+
+def video_has_constant_frame_clock(
+    source: bytes | VideoSource | BinaryIO, probe: dict[str, object]
+) -> bool:
+    """Recognize exact MP4/MOV clocks; other sources still need timestamp counting."""
+    import av
+
+    if probe["container"] not in ("mp4", "mov") or not probe["fps"] or not probe["time_base"]:
+        return False
+    with open_video_source(source) as handle, av.open(handle) as container:
+        track_id = container.streams.video[0].id
+        if isinstance(handle, io.BytesIO):
+            return _constant_bmff_clock(handle.getvalue(), track_id, probe)
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _constant_bmff_clock(data, track_id, probe)
+
+
+def probe_video(
+    source: bytes | VideoSource | BinaryIO,
+    *,
+    exact_frames: bool = False,
+    check_first: bool = False,
+    preview_packets: int | None = None,
+) -> dict[str, object]:
     """Probe an admitted source; edits never call this function."""
     import av
 
     with open_video_source(source) as handle:
-        opened = av.open(handle, mode="r")
-        try:
-            container = cast(Any, opened)
+        with open_video_container(handle) as container:
             if not container.streams.video:
                 raise ValueError("source has no video stream")
             stream = container.streams.video[0]
             codec = stream.codec_context
-            if isinstance(source, bytes):
-                kind, rotation = _container_facts(source, container.format.name, stream.id)
+            if isinstance(handle, io.BytesIO):
+                kind, rotation = _container_facts(
+                    handle.getvalue(), container.format.name, stream.id
+                )
             else:
                 with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
                     kind, rotation = _container_facts(data, container.format.name, stream.id)
@@ -175,8 +337,47 @@ def probe_video(source: bytes | VideoSource | Path) -> dict[str, object]:
             if duration is None and container.duration is not None:
                 duration, duration_kind = Fraction(container.duration, av.time_base), "container"
             count_kind = "header" if frame_count is not None else "unknown"
-            if frame_count is None and duration is not None and rate:
+            if kind == "mpegts":
+                rate = Fraction(stream.guessed_rate) if stream.guessed_rate else rate
+                # Endpoint subtraction is not a duration across clock changes.
+                duration, duration_kind = None, "unknown"
+                frame_count, count_kind = None, "unknown"
+                if preview_packets != 0 and not check_first:
+                    origin = stream.start_time or 0
+                    frame_count = 0
+                    stop = origin
+                    for packet in transport_packets(container, stream):
+                        if packet.size:
+                            stop = max(stop, packet.pts + packet.duration)
+                        frame_count += (
+                            len(packet.decode()) if exact_frames else int(bool(packet.size))
+                        )
+                        if frame_count == preview_packets:
+                            break
+                    count_kind = "decoded" if exact_frames else "estimated"
+                    if stop > origin:
+                        duration, duration_kind = (
+                            Fraction(stop - origin) * stream.time_base,
+                            "stream",
+                        )
+            elif exact_frames:
+                frame_count = 0
+                for _ in container.decode(stream):
+                    check_media_work()
+                    frame_count += 1
+                count_kind = "decoded"
+            elif frame_count is None and duration is not None and rate:
                 frame_count, count_kind = math.ceil(duration * rate), "estimated"
+            if check_first and next(container.decode(stream), None) is None:
+                raise ValueError("video has no readable frame")
+            if kind == "gif":
+                _, _, delays = gif_source_frames(handle)
+                frame_count = len(delays)
+                count_kind = "header"
+                duration = Fraction(sum(delay or GIF_DEFAULT_DELAY for delay in delays), 100)
+                duration_kind = "frames"
+                # Derive the average from the exact effective delays, not rounded demuxer metadata.
+                rate = Fraction(frame_count) / duration
             fmt = codec.format
             alpha = bool(fmt and any(c.is_alpha for c in fmt.components))
             alpha = alpha or stream.metadata.get("alpha_mode") == "1"
@@ -217,5 +418,3 @@ def probe_video(source: bytes | VideoSource | Path) -> dict[str, object]:
                     for s in container.streams.audio
                 ],
             }
-        finally:
-            opened.close()

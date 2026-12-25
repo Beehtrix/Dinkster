@@ -2,14 +2,14 @@
 
 - Pack authors can import `parse_color` from `dinkster_api.v1` for normalized
   float32 RGBA from supported color names, hex RGB/RGBA or comma-separated channels.
-- `WebcamCapture` decodes a granted browser-captured PNG into a single image
-  batch. Its `WEBCAM` input retains the uploaded asset identity across worker
-  transport; filesystem path literals are not accepted. Width, height and
+- `WebcamCapture` accepts a granted browser-captured PNG as a single image
+  batch through its socketless `IMAGE` field; filesystem path literals are
+  not accepted. Width, height and
   capture-on-queue configure browser capture, not resizing of the saved frame.
 - Native `ImageCompare` previews each nonempty image batch independently without
   adding graph outputs. The existing two-output image comparison remains available.
 - Native `GLSLShader` renders four ordered image outputs with bounded image and
-  scalar/curve input families, source-order uniform assignment and custom sizing.
+  scalar/curve input groups, source-order uniform assignment and custom sizing.
   The existing prefixed shader remains available with its original member names.
 - Native `Painter` composites a granted uploaded RGBA image over the first base
   frame or a solid background, resizes paint with LANCZOS and returns the painted
@@ -40,23 +40,24 @@
   folders, retaining nested relative names and bytes without overwriting earlier
   exports. Resource-free files retain flat numbered filenames. Original packet
   and viewport outputs are preserved.
-- `DA3_GEOMETRY`, `FACE_LANDMARKS`, `MHR_POSE_DATA` and `KIMODO_POSE_DATA`
-  transport depth, source images and cameras, per-frame face and body detections,
-  face topology, masks, canonical colors and external rig state without dropping
+- `GEOMETRY`, `MHR_POSE_DATA` and `KIMODO_POSE_DATA`
+  transport depth, source images and cameras, per-frame body detections,
+  masks, canonical colors and external rig state without dropping
   optional fields or converting NumPy arrays to tensors. Numeric dtypes, scalar
   arrays, frame order and unsigned rig indices survive transport.
-- `BOUNDING_BOX` transports single, flat or per-frame pixel boxes; `comfy.ARRAY`
-  transports flat or per-frame pixel boxes and normalized prompt elements.
-  Both accept JSON only, retaining frame order, integer/float coordinates,
+- `REGION` transports per-frame regions with pixel boxes and optional labels,
+  scores, soft or packed masks, tracked ids and properties. `comfy.ARRAY`
+  transports flat or per-frame pixel boxes and normalized prompt elements,
+  accepting JSON only, retaining frame order, integer/float coordinates,
   negative origins, zero dimensions, labels, scores and declared metadata.
   Normalized elements retain thousandths in ymin/xmin/ymax/xmax order, text
   and palettes. Unknown fields, embedded references, nonfinite coordinates
   and pickle payloads are refused before reconstruction. Global `ARRAY`
   remains unrestricted by the placement contract. Layer placement retains
   first-frame selection, source-size zero fallback and canvas-based conversion.
-  `CropByBBoxes` broadcasts a single box or flat box list across image frames;
-  per-frame lists retain last-frame repetition and per-frame union cropping.
-  Box and placement payloads have no external resource fields; declared
+  Crop broadcasts single-frame regions across image frames and handles
+  each region or their union. Region and placement payloads have no external
+  resource fields; declared
   auxiliary asset references remain retained across worker boundaries.
   Conflicting sizes for one identity refuse reference accounting. Cleanup
   remains disabled.
@@ -162,8 +163,8 @@
   retains accelerator construction and the separate extraction-headroom fallback.
 - Native `TripoSplatConditioning` combines normalized vision tokens and VAE
   reference latents with zero negative conditioning and fixed shape/camera noise targets.
-- Native `MoGeRender` visualizes geometry as normalized inverse depth, Turbo-colored
-  depth, OpenGL or DirectX normals, or an RGB mask.
+- Render Geometry visualizes common geometry as normalized inverse depth,
+  Turbo-colored depth, OpenGL or DirectX normals, mask, confidence, or sky.
 - Native `Trellis2UpsampleStage` cascades sparse shape latents through a VAE
   and prepares second-pass conditioning, projection features, and padded sparse latents.
 - Native `MoGePanoramaInference` estimates spherical geometry for a single
@@ -173,9 +174,9 @@
 - Native `LoadDA3Model` loads one bound Depth Anything 3 model file with optional
   weight dtype selection. `DA3Inference` predicts monocular or multi-view depth,
   optional confidence and sky, and multi-view cameras at the source image size.
-- Native `DA3Render` visualizes raw or normalized depth, confidence and sky.
-  `DA3GeometryToMesh` unprojects one frame with confidence/sky filtering,
-  stride and discontinuity selection, UVs and optional source-image texture.
+- Geometry to Mesh uses points or reconstructs depth with each view's camera,
+  with confidence/sky filtering, stride and discontinuity selection, UVs and
+  optional source-image texture.
 - Native `MediaPipeFaceMeshVisualize` draws selected face connections, points
   or a filled outline on an optional image. `MediaPipeFaceMask` unions selected
   face regions into one binary mask per frame, including empty frames.
@@ -260,7 +261,7 @@
   rounding/outside policies; mask-aware uncrop with opacity, clipping, resize,
   and singleton batch broadcast
 - Per-frame tracked crop and uncrop for IMAGE and VIDEO from masks or
-  Region/Detection lists, with fixed largest-visible pixel windows, empty-frame
+  regions, with fixed largest-visible pixel windows, empty-frame
   preservation, soft-mask and opacity compositing, and processed-crop resizing.
   VIDEO retains frame rate, audio, bit depth, and color metadata; encoded or
   edited inputs require 8/10-bit sRGB, HDR, or HDR PQ metadata.

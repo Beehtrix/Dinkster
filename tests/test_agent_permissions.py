@@ -17,9 +17,9 @@ from dinkster_server import (
 from dinkster_server.auth import (
     AGENT_PERMISSION_DEFAULTS,
     add_principal_routes,
-    handle_ws_ticket,
     install_auth,
 )
+from dinkster_store.http_endpoints import Routes, install_routes
 
 from tests.async_scenarios import run_scenario
 
@@ -117,6 +117,14 @@ workspace = ["jobs:read"]
     with pytest.raises(AuthError, match="must match other tokens"):
         load_authenticator(path)
 
+    # agent: ids name the engine's own agents; an operator-named principal cannot take one.
+    _write_auth(path)
+    path.write_text(path.read_text().replace('"worker"', '"agent:worker"'), encoding="utf-8")
+    with pytest.raises(AuthError, match="must not start with 'agent:'"):
+        load_authenticator(path)
+    with pytest.raises(ValueError, match="reserved for agents"):
+        Principal("agent:worker", {}, kind="agent")
+
 
 def test_agent_mask_defaults_intersect_token_grants_and_humans_are_unmasked() -> None:
     store = PrincipalPermissionStore()
@@ -156,7 +164,12 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
         authenticator = _authenticator()
         store = PrincipalPermissionStore()
         app = web.Application()
-        install_auth(app, authenticator, permission_store=store)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=store,
+            route_capabilities={("PUT", "/api/settings/probe"): "settings:write"},
+        )
         add_principal_routes(app, authenticator, store)
 
         async def write_setting(_: web.Request) -> web.Response:
@@ -242,7 +255,53 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
             assert (await client.put("/api/settings/probe", headers=agent_headers)).status == 403
         finally:
             await client.close()
-            store.close()
+
+    run_scenario(scenario())
+
+
+def test_authority_reports_current_effective_scoped_grants() -> None:
+    async def scenario() -> None:
+        store = PrincipalPermissionStore()
+        authenticator = StaticBearerAuthenticator(
+            {
+                "agent-token": Principal(
+                    "worker",
+                    {
+                        "writable": frozenset({"history:read", "jobs:cancel"}),
+                        "readonly": frozenset({"history:read"}),
+                    },
+                    kind="agent",
+                ),
+                "reader-token": Principal("reader", {"readonly": frozenset({"history:read"})}),
+            }
+        )
+        app = web.Application()
+        install_auth(app, authenticator, permission_store=store)
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/api/auth/authority")).status == 401
+            agent = {"Authorization": "Bearer agent-token"}
+            response = await client.get("/api/auth/authority", headers=agent)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            assert await response.json() == {
+                "principalId": "worker",
+                "local": False,
+                "grants": {
+                    "writable": ["history:read", "jobs:cancel"],
+                    "readonly": ["history:read"],
+                },
+                "sessionId": None,
+            }
+            store.update("worker", {"execute": False})
+            denied = await client.get("/api/auth/authority", headers=agent)
+            assert (await denied.json())["grants"] == {
+                "writable": ["history:read"],
+                "readonly": ["history:read"],
+            }
+            reader = await client.get(
+                "/api/auth/authority", headers={"Authorization": "Bearer reader-token"}
+            )
+            assert (await reader.json())["grants"] == {"readonly": ["history:read"]}
 
     run_scenario(scenario())
 
@@ -258,7 +317,12 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
             store = PrincipalPermissionStore(helper)
             app = web.Application()
             authenticator = _authenticator()
-            install_auth(app, authenticator, permission_store=store)
+            install_auth(
+                app,
+                authenticator,
+                permission_store=store,
+                route_capabilities={("PUT", "/api/settings/probe"): "settings:write"},
+            )
             add_principal_routes(app, authenticator, store)
 
             async def probe(request: web.Request) -> web.Response:
@@ -291,11 +355,9 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
                 assert response.status == 200
                 assert (await response.json())["future"] is True
                 assert (await client.put("/api/settings/probe", headers=agent)).status == 200
-            store.close()
             assert peer.call("permissions.get", principalId="worker") == helper.call(
                 "permissions.get", principalId="worker"
             )
-            assert not (tmp_path / "library" / "principals.sqlite").exists()
 
             unavailable = web.Application()
             install_auth(
@@ -311,46 +373,6 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("legacy", ["principals.sqlite", "library.sqlite"])
-def test_helper_permissions_refuse_legacy_stores_without_fallback(
-    tmp_path: Path, legacy: str
-) -> None:
-    from dinkster_server.auth import DelegationStore
-
-    with LibraryClient(tmp_path / "library") as helper:
-        marker = tmp_path / "library" / legacy
-        marker.write_bytes(b"legacy")
-        before = helper.call("changes")
-        permissions = PrincipalPermissionStore(helper)
-        delegations = DelegationStore(helper)
-        with pytest.raises(web.HTTPServiceUnavailable):
-            permissions.categories("owner")
-        with pytest.raises(web.HTTPServiceUnavailable):
-            permissions.update("owner", {"read": False})
-        with pytest.raises(web.HTTPServiceUnavailable):
-            delegations.mint(Principal("owner", {"scope": frozenset()}), "scope", "Agent", None)
-        assert marker.read_bytes() == b"legacy"
-        assert helper.call("changes") == before
-
-
-def test_permission_store_persists_explicit_values_and_memory_matches(tmp_path: Path) -> None:
-    path = tmp_path / "principals.sqlite"
-    first = PrincipalPermissionStore(path)
-    first.update("worker", {"settings": True, "read": False})
-    first.close()
-
-    reopened = PrincipalPermissionStore(path)
-    expected = dict(AGENT_PERMISSION_DEFAULTS)
-    expected.update({"settings": True, "read": False})
-    assert reopened.categories("worker") == expected
-    reopened.close()
-
-    memory = PrincipalPermissionStore()
-    memory.update("worker", {"settings": True, "read": False})
-    assert memory.categories("worker") == expected
-    memory.close()
-
-
 def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> None:
     async def scenario() -> None:
         authenticator = _authenticator(include_limited=True)
@@ -358,14 +380,17 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
         app = web.Application()
         install_auth(app, authenticator, permission_store=store)
 
-        async def websocket(request: web.Request) -> web.WebSocketResponse:
+        async def websocket(request: web.Request, **_: object) -> web.WebSocketResponse:
             response = web.WebSocketResponse()
             await response.prepare(request)
             await response.close()
             return response
 
-        app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
-        app.router.add_get("/api/events", websocket)
+        probe = Routes("probe")
+        probe.get("/api/events", audience={"frontend"}, capability="jobs:read", socket_ticket=True)(
+            websocket
+        )
+        install_routes(app, probe)
         client = TestClient(TestServer(app))
         await client.start_server()
         agent_headers = {"Authorization": "Bearer agent-token"}
@@ -397,6 +422,5 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
             assert absent_grant.value.status == 403
         finally:
             await client.close()
-            store.close()
 
     run_scenario(scenario())

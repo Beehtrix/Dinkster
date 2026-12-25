@@ -45,6 +45,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from dinkster_store.primitives import open_sqlite
+
 from .catalog import validate_virtual_path
 from .identity import AssetError, digest_bytes, digest_file, require_digest
 from .integrity import open_verified
@@ -95,11 +97,11 @@ def _clean_media_type(media_type: object) -> str:
     return media_type.strip()
 
 
-def _clean_byte_size(byte_size: object) -> int:
+def _clean_byte_size(byte_size: object, *, minimum: int = 1) -> int:
     if isinstance(byte_size, bool) or not isinstance(byte_size, int):
         raise AssetError("media grant byte size must be an integer")
-    if byte_size <= 0:
-        raise AssetError("media grant byte size must be positive")
+    if byte_size < minimum:
+        raise AssetError(f"media grant byte size must be at least {minimum}")
     return byte_size
 
 
@@ -156,7 +158,7 @@ class LibraryRecord:
 
 @dataclass(frozen=True)
 class MediaGrant:
-    """Immutable authority for one classified digest in exactly one scope."""
+    """Immutable scoped byte authority, with optional verified classification."""
 
     scope: str
     digest: str
@@ -168,13 +170,16 @@ class MediaGrant:
     def __post_init__(self) -> None:
         object.__setattr__(self, "scope", _clean_scope(self.scope))
         object.__setattr__(self, "digest", require_digest(self.digest))
-        if (self.kind, self.media_type, self.extension) != (
-            "data/latent",
-            "application/x-comfy-latent",
-            "latent",
+        if (self.kind, self.media_type, self.extension) not in (
+            ("data/latent", "application/x-comfy-latent", "latent"),
+            ("asset/file", "application/octet-stream", "bin"),
         ):
             MediaClassification(self.kind, self.media_type, self.extension)
-        object.__setattr__(self, "byte_size", _clean_byte_size(self.byte_size))
+        object.__setattr__(
+            self,
+            "byte_size",
+            _clean_byte_size(self.byte_size, minimum=0 if self.kind == "asset/file" else 1),
+        )
 
 
 @dataclass(frozen=True)
@@ -356,10 +361,12 @@ class LibraryStore:
 
         if not read_only:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        database = Path(path).resolve().as_uri() + "?mode=ro" if read_only else str(path)
+        database = Path(path).resolve() if read_only else Path(path)
         self._engine = sa.create_engine(
             "sqlite://",
-            creator=lambda: sqlite3.connect(database, uri=read_only, check_same_thread=False),
+            creator=lambda: open_sqlite(
+                database, mode="ro" if read_only else "rwc", check_same_thread=False
+            ),
             poolclass=StaticPool,
         )
         try:
@@ -1081,6 +1088,7 @@ class LibraryStore:
         *,
         project: str = "default",
         digest: str = "",
+        digests: Sequence[str] = (),
         text: str = "",
         kind: str = "",
         origin: str = "",
@@ -1095,6 +1103,7 @@ class LibraryStore:
         scope = _clean_scope(scope)
         if digest:
             digest = require_digest(digest)
+        normalized_digests = tuple(dict.fromkeys(require_digest(item) for item in digests))
         if kind:
             kind = require_asset_kind(kind)
         if self._helper is not None:
@@ -1108,6 +1117,8 @@ class LibraryStore:
                 "since": since,
                 "until": until,
             }
+            if normalized_digests:
+                arguments["digests"] = list(normalized_digests)
             if after is not None:
                 arguments["after"] = list(after)
             rows = self._pages("assets.list", "assets", limit, arguments)
@@ -1125,6 +1136,7 @@ class LibraryStore:
                 scope,
                 project=project,
                 digest=digest,
+                digests=normalized_digests,
                 text=text,
                 kind=kind,
                 origin=origin,
@@ -1253,7 +1265,9 @@ class LibraryStore:
         *,
         labels: Sequence[str] = (),
         folder: str = "",
+        project: str | None = None,
     ) -> LibraryRecord:
+        """Create a record; a shared library files it in ``project`` (Default when None)."""
         scope = _clean_scope(scope)
         name = _clean_name(name)
         digest = require_digest(digest)
@@ -1265,6 +1279,7 @@ class LibraryStore:
                 self._call(
                     "records.create",
                     scope=scope,
+                    **({} if project is None else {"project": project}),
                     record={
                         "name": name,
                         "digest": digest,
@@ -1349,8 +1364,38 @@ class LibraryStore:
         )
         if derived != grant:
             raise AssetError("media grant facts do not match supplied bytes")
+        return self._persist_grant_result(grant)
+
+    def grant_asset(
+        self,
+        scope: str,
+        digest: str,
+        data: bytes | Path | AssetRef,
+        *,
+        mount: tuple[str, str] | None = None,
+    ) -> bool:
+        """Grant verified opaque bytes without claiming a media kind or adoption."""
+        digest = require_digest(digest)
+        if isinstance(data, AssetRef):
+            if data.digest != digest:
+                raise AssetError("asset grant digest does not match supplied reference")
+            with data.open() as handle:
+                size = os.fstat(handle.fileno()).st_size
+        elif isinstance(data, Path):
+            with open_verified(data, digest) as handle:
+                size = os.fstat(handle.fileno()).st_size
+        else:
+            if digest_bytes(data) != digest:
+                raise AssetError("asset grant digest does not match supplied bytes")
+            size = len(data)
+        grant = MediaGrant(scope, digest, "asset/file", "application/octet-stream", "bin", size)
+        return self._persist_grant_result(grant, source=json.dumps(mount) if mount else "")[1]
+
+    def _persist_grant_result(
+        self, grant: MediaGrant, *, source: str = ""
+    ) -> tuple[MediaGrant, bool]:
         if self._helper is not None:
-            return self._put_grant(grant)
+            return self._put_grant(grant, source=source)
         with self._lock, self._conn:
             inserted = self._conn.execute(
                 "INSERT OR IGNORE INTO media_grants VALUES (?, ?, ?, ?, ?, ?)",
@@ -1367,12 +1412,16 @@ class LibraryStore:
                 "SELECT * FROM media_grants WHERE scope = ? AND digest = ? AND kind = ?",
                 (grant.scope, grant.digest, grant.kind),
             ).fetchone()
-        assert row is not None
-        stored = _media_grant_from_row(row)
-        if stored != grant:
-            raise AssetError(
-                "media grant conflict: immutable authority already exists "
-                "for this scope, digest, and kind"
+            assert row is not None
+            stored = _media_grant_from_row(row)
+            if stored != grant:
+                raise AssetError(
+                    "media grant conflict: immutable authority already exists "
+                    "for this scope, digest, and kind"
+                )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO asset_grant_sources VALUES (?, ?, ?)",
+                (grant.scope, grant.digest, source),
             )
         return stored, inserted.rowcount == 1
 
@@ -1386,34 +1435,13 @@ class LibraryStore:
         ):
             raise AssetError("invalid latent grant")
         require_digest(grant.digest)
-        if self._helper is not None:
-            return self._put_grant(grant)
-        with self._lock, self._conn:
-            inserted = self._conn.execute(
-                "INSERT OR IGNORE INTO media_grants VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    grant.scope,
-                    grant.digest,
-                    grant.kind,
-                    grant.media_type,
-                    grant.extension,
-                    grant.byte_size,
-                ),
-            )
-            row = self._conn.execute(
-                "SELECT * FROM media_grants WHERE scope = ? AND digest = ? AND kind = ?",
-                (grant.scope, grant.digest, grant.kind),
-            ).fetchone()
-        assert row is not None
-        stored = _media_grant_from_row(row)
-        if stored != grant:
-            raise AssetError("latent grant conflicts with immutable scoped authority")
-        return stored, inserted.rowcount == 1
+        return self._persist_grant_result(grant)
 
-    def _put_grant(self, grant: MediaGrant) -> tuple[MediaGrant, bool]:
+    def _put_grant(self, grant: MediaGrant, *, source: str = "") -> tuple[MediaGrant, bool]:
         reply = self._call(
             "grants.put",
             scope=grant.scope,
+            source=source,
             grant={
                 "digest": grant.digest,
                 "kind": grant.kind,
@@ -1437,6 +1465,44 @@ class LibraryStore:
                 (scope, digest, kind),
             ).fetchone()
         return _media_grant_from_row(row) if row is not None else None
+
+    def has_asset_grant(self, scope: str, digest: str) -> bool:
+        """Byte read authority in exactly one scope, independent of media kind."""
+        scope = _clean_scope(scope)
+        digest = require_digest(digest)
+        if self._helper is not None:
+            return bool(self._call("grants.has", scope=scope, digest=digest)["granted"])
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM media_grants WHERE scope = ? AND digest = ? LIMIT 1",
+                    (scope, digest),
+                ).fetchone()
+                is not None
+            )
+
+    def asset_grant_sources(self, scope: str, digest: str) -> tuple[str, ...]:
+        """Independent authority is empty; other sources bind a mount id and root.
+
+        Legacy opaque grants alone have no recoverable provenance. Typed grants
+        and recorded ingest origins retain independent authority after migration.
+        """
+        scope = _clean_scope(scope)
+        digest = require_digest(digest)
+        if self._helper is not None:
+            return tuple(
+                cast(list[str], self._call("grants.sources", scope=scope, digest=digest)["sources"])
+            )
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT source FROM asset_grant_sources WHERE scope=? AND digest=? "
+                "UNION SELECT '' FROM media_grants "
+                "WHERE scope=? AND digest=? AND kind!='asset/file' "
+                "UNION SELECT '' FROM asset_observations WHERE scope=? AND digest=? "
+                "AND json_extract(origin, '$.kind') IN ('upload','transfer','produced','download')",
+                (scope, digest, scope, digest, scope, digest),
+            ).fetchall()
+        return tuple(row[0] for row in rows)
 
     def update(
         self,

@@ -67,6 +67,8 @@ def violations(root: Path) -> list[str]:
                     concrete = node.func.attr == "concrete"
                     if concrete or node.func.attr in REGISTRY_CALLS:
                         values = list(node.args)
+                        if node.func.attr == "register_rendition":
+                            values = values[:1]
                 elif isinstance(node, ast.Compare):
                     operands = [node.left, *node.comparators]
                     if any(type_test(operand) for operand in operands):

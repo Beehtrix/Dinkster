@@ -1,5 +1,11 @@
 ## Installed pack startup
 
+- During startup, `/api/health` reports pack progress and `/api/composition`
+  reports failures. `/api/nodes` stays empty until the engine publishes all
+  usable packs together. For a nonempty startup plan, `schema_changed` and
+  `composition_complete` share one epoch, even if every pack failed. Strict
+  mode aborts on failure. Later reloads publish incrementally.
+
 - Managed environments can persist named node-type exclusions, independently of
   pack selection and grants. Excluded nodes disclose their unavailability and
   refuse directly submitted workflows; sibling nodes remain usable. Clearing

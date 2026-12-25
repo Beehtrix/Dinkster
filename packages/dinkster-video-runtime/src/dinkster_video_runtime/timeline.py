@@ -397,15 +397,21 @@ def _compose_tree(
 
 
 def iter_timeline_frames(
-    value: object, media: TimelineMedia, kernels: TimelineKernels
+    value: object,
+    media: TimelineMedia,
+    kernels: TimelineKernels,
+    *,
+    start: Fraction = Fraction(0),
+    end: Fraction | None = None,
 ) -> Generator[tuple[Fraction, Pixels], None, None]:
     obj, placements, total = compile_timeline(value)
     rate = seconds(obj["settings"]["rate"], "rate")
     width, height = obj["settings"]["width"], obj["settings"]["height"]
     visual = [p for p in placements if not p.tracks or p.tracks[-1]["kind"] == "Video"]
     readers: dict[str, tuple[_FrameReader, ExitStack]] = {}
+    stop = total if end is None else min(total, end)
     try:
-        for index in range(math.ceil(total * rate)):
+        for index in range(math.ceil(start * rate), math.ceil(stop * rate)):
             time = Fraction(index) / rate
             active = [p for p in visual if p.start <= time < p.end]
             if width * height * 4 * 4 * (4 * len(active) + 22) > TIMELINE_ACTIVE_FRAME_LIMIT_BYTES:
@@ -425,12 +431,16 @@ def iter_timeline_frames(
                 if placement.path not in readers:
                     resources = ExitStack()
                     reference = source_for(obj, placement.item, placement.path)
-                    start = (
+                    source_start = (
                         source_time
                         if placement.speed < 0
-                        else placement.source_time(placement.start)
+                        else placement.source_time(max(placement.start, time))
                     )
-                    end = start if placement.speed < 0 else placement.source_time(placement.end)
+                    source_end = (
+                        source_start
+                        if placement.speed < 0
+                        else placement.source_time(min(placement.end, stop))
+                    )
                     try:
                         media_end = None
                         if reference["type"] == VIDEO_TYPE:
@@ -446,8 +456,8 @@ def iter_timeline_frames(
                             media_end = seconds(duration, "duration")
                         iterator = media.frames(
                             reference,
-                            start,
-                            end + 1 / rate,
+                            source_start,
+                            source_end + 1 / rate,
                             crop=extension(placement.item).get("video_edit", {}).get("crop"),
                         )
                         resources.enter_context(closing(iterator))
@@ -493,14 +503,18 @@ def iter_timeline_audio(
     *,
     rate: int = 48000,
     window: int = 1024,
+    start: Fraction = Fraction(0),
+    end: Fraction | None = None,
 ) -> Generator[tuple[Fraction, Pixels], None, None]:
     if not 1 <= window <= 65536 or not 1 <= rate <= 384000:
         raise TimelineError("document_limit", "$", "invalid audio rate/window")
     obj, placements, total = compile_timeline(value)
     audio = [p for p in placements if p.tracks and p.tracks[-1]["kind"] == "Audio"]
     channels: int | None = None
-    for first in range(0, math.ceil(total * rate), window):
-        count = min(window, math.ceil(total * rate) - first)
+    first_sample = math.ceil(start * rate)
+    last_sample = math.ceil((total if end is None else min(total, end)) * rate)
+    for first in range(first_sample, last_sample, window):
+        count = min(window, last_sample - first)
         time = Fraction(first, rate)
         windows: list[Pixels] = []
         gains: list[Pixels] = []
@@ -541,7 +555,7 @@ def iter_timeline_audio(
         if windows:
             if channels is None:
                 channels = int(windows[0].shape[0])
-                for leading in range(0, first, window):
+                for leading in range(first_sample, first, window):
                     yield (
                         Fraction(leading, rate),
                         np.zeros((channels, min(window, first - leading)), np.float32),

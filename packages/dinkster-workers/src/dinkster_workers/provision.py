@@ -27,6 +27,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_text
 from packaging.requirements import Requirement
 from packaging.utils import NormalizedName, canonicalize_name
 
@@ -166,7 +167,7 @@ def _project_inputs(root: Path) -> dict[str, object]:
     if not path.is_file():
         return {"root": str(root.resolve()), "name": None, "dependencies": []}
     try:
-        project = tomllib.loads(path.read_text(encoding="utf-8"))["project"]
+        project = tomllib.loads(read_text(path, encoding="utf-8"))["project"]
         return {
             "root": str(root.resolve()),
             "name": project["name"],
@@ -192,7 +193,7 @@ def workspace_packages_for(
         try:
             document = cast(
                 "dict[str, object]",
-                tomllib.loads(project_path.read_text(encoding="utf-8")),
+                tomllib.loads(read_text(project_path, encoding="utf-8")),
             )
         except (OSError, tomllib.TOMLDecodeError):
             continue
@@ -239,7 +240,7 @@ def workspace_packages_for(
         try:
             document = cast(
                 "dict[str, object]",
-                tomllib.loads(project_path.read_text(encoding="utf-8")),
+                tomllib.loads(read_text(project_path, encoding="utf-8")),
             )
         except (OSError, tomllib.TOMLDecodeError):
             continue
@@ -360,7 +361,7 @@ def _ensure_venv(
     )
     if python.exists() and complete.is_file() and not reinstall:
         try:
-            if complete.read_text(encoding="utf-8").strip() == digest:
+            if read_text(complete, encoding="utf-8").strip() == digest:
                 return _preflight_venv(python)
         except OSError:
             pass
@@ -491,7 +492,7 @@ def hash_pins(pins: Sequence[str], *, uv: str = "uv") -> tuple[str, ...]:
             ]
         )
         annotated = _validated_compiled_pins(
-            _logical_requirement_lines(reqs_out.read_text()), portable
+            _logical_requirement_lines(read_text(reqs_out)), portable
         )
     finally:
         reqs_in.unlink(missing_ok=True)

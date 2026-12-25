@@ -17,9 +17,9 @@ Properties that make it a value and not a sentinel:
   (``on_absent="accept"``, arriving as plain ``None``). The engine applies
   input policies before invocation; propagation is an engine decision
   recorded in the run report, not a value smuggled through node returns.
-- It cannot hide inside collections: workers wrap list outputs elementwise
-  by declared element type, so a "list with a hole" is unrepresentable
-  through any normal path.
+- A list may retain an absent position with a matching ``absent.standsFor``
+  element type. Its envelope keeps that position's provenance across boundaries;
+  selecting it returns absence rather than skipping consumers of other positions.
 - It crosses boundaries and caches like any value (registered core type),
   so a deliberate absence (a loader with no VAE) caches and replays exactly
   like the value it stands in for.

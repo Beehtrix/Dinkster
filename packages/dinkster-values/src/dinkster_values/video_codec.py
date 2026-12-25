@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
-import math
 import struct
-from collections.abc import Callable, Mapping
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, BinaryIO, Protocol, cast, runtime_checkable
 
 from .audio_codec import (
-    append_audio_edit,
     audio_encoded_meta,
     audio_meta,
     bind_audio_sources,
@@ -23,10 +27,13 @@ from .builtin_types import VIDEO_TYPE
 from .image_codec import (
     decode_image_array,
     encode_image_array,
+    image_array_fingerprint,
     image_array_meta,
     image_encoded_meta,
 )
+from .image_edits import EditedImage, EditedMedia, is_edited_media
 from .limits import MEBIBYTE, VIDEO_AUDIO_COMPONENT_LIMIT_BYTES, VIDEO_VALUE_LIMIT_BYTES
+from .media_bytes import MediaBytes, MediaExtent, media_view
 from .model import stable_hash
 from .resources import COST_META_KEY
 from .storage import BFLOAT16_FIELD, array_storage_meta, storage_dtype
@@ -36,7 +43,11 @@ from .video_edits import (
     integer,
     mapping,
     seconds,
-    trim_window,
+    validate_video_reinterpret_fps,
+    validate_video_repeat,
+    validate_video_resample_fps,
+    validate_video_reverse,
+    validate_video_select_range,
 )
 from .video_probe import VideoSource, color_space_label, open_video_source, probe_video
 
@@ -48,6 +59,7 @@ _MAGIC = b"DINKSTER-VIDEO\x02"
 _MIMES = {
     "mp4": "video/mp4",
     "mkv": "video/x-matroska",
+    "mpegts": "video/mp2t",
     "mov": "video/quicktime",
     "webm": "video/webm",
     "avi": "video/x-msvideo",
@@ -59,6 +71,28 @@ _RATIONAL_FIELDS = ("fps", "time_base", "start_time", "duration")
 @runtime_checkable
 class VideoAssetSource(VideoSource, Protocol):
     def to_wire(self) -> dict[str, object]: ...
+
+
+@dataclass(frozen=True)
+class VideoInlineSource:
+    """Borrowed inline bytes retain inline metadata, without claiming an asset grant.
+
+    Only a process-local storage owner can construct this view. The portable
+    decoder still validates its source probe; no wire descriptor creates it.
+    """
+
+    size: int
+    digest: str
+    reader: Callable[[], BinaryIO]
+
+    def open(self) -> BinaryIO:
+        # Container admission needs a buffer or file descriptor. A portable
+        # inline leaf is at most 256 KiB; never materialize the surrounding tree.
+        with self.reader() as handle:
+            data = handle.read(VIDEO_INLINE_LIMIT + 1)
+        if len(data) != self.size or len(data) > VIDEO_INLINE_LIMIT:
+            raise ValueError("borrowed VIDEO inline extent has invalid size")
+        return io.BytesIO(data)
 
 
 def _json(value: object) -> bytes:
@@ -119,35 +153,192 @@ def source_video(reference: Mapping[str, object]) -> dict[str, object]:
     return coerce_video(_unpack_video(reference["video"], [], set(), [0, 0]))
 
 
-def video_from_source(source: bytes | VideoAssetSource) -> dict[str, object]:
+_VERIFIED_PROBES: OrderedDict[str, bytes] = OrderedDict()
+_VERIFIED_PROBES_LOCK = threading.Lock()
+_VERIFIED_PROBES_LIMIT = 512
+_inspection_probes: ContextVar[Mapping[str, tuple[bytes, ...]] | None] = ContextVar(
+    "inspection_video_probes", default=None
+)
+_buffer_materializer: ContextVar[Callable[[str, memoryview | MediaExtent], object] | None] = (
+    ContextVar("video_buffer_materializer", default=None)
+)
+
+
+@contextmanager
+def video_buffer_materialization(
+    materialize: Callable[[str, memoryview | MediaExtent], object],
+) -> Generator[None]:
+    """Scope storage borrowing to an internal reader that owns the input lease.
+
+    Validation and source verification still use the ordinary decoder. The
+    callback supplies validated image metadata and changes where component
+    bytes are held and read.
+    """
+    token = _buffer_materializer.set(materialize)
+    try:
+        yield
+    finally:
+        _buffer_materializer.reset(token)
+
+
+@contextmanager
+def inspection_probe_evidence(probes: Mapping[str, tuple[bytes, ...]]) -> Generator[None]:
+    """Install parent-verified facts only while using its private snapshot.
+
+    This is not a VIDEO decoder option. The inspection transport owns the
+    descriptor leases, snapshot binding and single-use child admission.
+    Neither these facts nor a content identity grants permission to read.
+    """
+    token = _inspection_probes.set(probes)
+    try:
+        yield
+    finally:
+        _inspection_probes.reset(token)
+
+
+def _remember_verified_probe(identity: str, facts_json: bytes) -> None:
+    with _VERIFIED_PROBES_LOCK:
+        _VERIFIED_PROBES[identity] = facts_json
+        _VERIFIED_PROBES.move_to_end(identity)
+        while len(_VERIFIED_PROBES) > _VERIFIED_PROBES_LIMIT:
+            _VERIFIED_PROBES.popitem(last=False)
+
+
+def video_from_source(
+    source: bytes | VideoAssetSource | VideoInlineSource, *, preview_packets: int | None = None
+) -> dict[str, object]:
     """Admit media once; descendants retain this probe without reopening the source."""
-    if not isinstance(source, bytes):
+    if not isinstance(source, (bytes, VideoInlineSource)):
         _asset_wire(source)
-    return {"source": source, "probe": _SourceProbe(probe_video(source), source), "edits": []}
+    facts = (
+        probe_video(source, preview_packets=preview_packets)
+        if preview_packets is not None
+        else probe_video(source)
+    )
+    probe = _SourceProbe(facts, source, remember=preview_packets is None)
+    return {"source": source, "probe": probe, "edits": []}
 
 
 class _SourceProbe(dict[str, object]):
     """Process-local evidence; serialized probe fields never convey this binding."""
 
     def __init__(
-        self, facts: Mapping[str, object], source: bytes | VideoAssetSource | None = None
+        self,
+        facts: Mapping[str, object],
+        source: bytes | VideoAssetSource | VideoInlineSource | None = None,
+        *,
+        remember: bool = True,
     ) -> None:
         super().__init__(facts)
-        self._identity = self._source_identity(source) if source is not None else None
+        self._identity = self.source_identity(source) if source is not None else None
         self._facts = _json(facts)
+        if self._identity is not None and remember:
+            _remember_verified_probe(self._identity, self._facts)
 
     @staticmethod
-    def _source_identity(source: bytes | VideoAssetSource) -> str:
+    def source_identity(source: bytes | VideoAssetSource | VideoInlineSource) -> str:
+        if isinstance(source, VideoInlineSource):
+            return source.digest
         return _digest(source) if isinstance(source, bytes) else str(_asset_wire(source)["digest"])
 
-    def verify(self, source: bytes | VideoAssetSource) -> None:
-        identity = self._source_identity(source)
+    def known_facts(self, source: bytes | VideoAssetSource | VideoInlineSource) -> bytes | None:
+        """Export existing local evidence without probing or granting source access."""
+        identity = self.source_identity(source)
         facts = _json(self)
         if self._identity == identity and self._facts == facts:
+            return facts
+        with _VERIFIED_PROBES_LOCK:
+            cached_facts = _VERIFIED_PROBES.get(identity)
+            if cached_facts is not None:
+                _VERIFIED_PROBES.move_to_end(identity)
+        if cached_facts is not None:
+            if cached_facts != facts:
+                raise ValueError("VIDEO probe does not match source bytes")
+            return facts
+        return None
+
+    def verify(self, source: bytes | VideoAssetSource | VideoInlineSource) -> None:
+        identity = self.source_identity(source)
+        facts = _json(self)
+        known = self.known_facts(source)
+        if known is not None:
+            self._identity, self._facts = identity, facts
             return
-        if _json(probe_video(source)) != facts:
+        evidence = _inspection_probes.get()
+        transferred = evidence.get(identity) if evidence is not None else None
+        if transferred is not None:
+            if facts not in transferred:
+                raise ValueError("VIDEO probe does not match inspection snapshot")
+            # Do not seed the process-wide cache from transferred evidence.
+            self._identity, self._facts = identity, facts
+            return
+        actual_facts = _json(probe_video(source))
+        _remember_verified_probe(identity, actual_facts)
+        if actual_facts != facts:
             raise ValueError("VIDEO probe does not match source bytes")
         self._identity, self._facts = identity, facts
+
+
+def known_video_probe(
+    facts: Mapping[str, object], source: bytes | VideoAssetSource | VideoInlineSource
+) -> tuple[str, bytes] | None:
+    """Export existing facts to the private inspection transport, never to VIDEO wire."""
+    candidate = facts if isinstance(facts, _SourceProbe) else _SourceProbe(facts)
+    known = candidate.known_facts(source)
+    return (candidate.source_identity(source), known) if known is not None else None
+
+
+@dataclass(frozen=True)
+class VideoPlayback:
+    """Private unchanged-original evidence bound to one complete encoded value.
+
+    Only the trusted value boundary captures this after source admission. It
+    confers no read authority and never enters the portable VIDEO or disk cache.
+    """
+
+    payload: str
+    digest: str
+    mime: str
+
+    @classmethod
+    def capture(cls, obj: object, data: bytes) -> VideoPlayback | None:
+        if not isinstance(obj, Mapping):
+            return None
+        value = cast(Mapping[str, object], obj)
+        if set(value) != {"source", "probe", "edits"} or value["edits"] != []:
+            return None
+        source, probe = value["source"], value["probe"]
+        if not isinstance(source, VideoAssetSource) or not isinstance(probe, Mapping):
+            return None
+        facts = cast(Mapping[str, object], probe)
+        known = known_video_probe(facts, source)
+        if known is None:
+            return None
+        mime = _MIMES.get(str(facts.get("container")))
+        if mime is None or not mime.startswith("video/"):
+            return None
+        return cls(stable_hash([data]), known[0], mime)
+
+    def matches(self, data: bytes | memoryview) -> bool:
+        return self.payload == stable_hash([data])
+
+    def to_wire(self) -> dict[str, str]:
+        return {"payload": self.payload, "digest": self.digest, "mime": self.mime}
+
+    @classmethod
+    def from_wire(cls, raw: object, data: bytes | memoryview) -> VideoPlayback:
+        if not isinstance(raw, dict):
+            raise ValueError("invalid private VIDEO playback evidence")
+        row = cast(dict[str, object], raw)
+        if set(row) != {"payload", "digest", "mime"} or not all(
+            isinstance(item, str) for item in row.values()
+        ):
+            raise ValueError("invalid private VIDEO playback evidence")
+        proof = cls(cast(str, row["payload"]), cast(str, row["digest"]), cast(str, row["mime"]))
+        _asset_wire({"digest": proof.digest, "size": 0})
+        if proof.mime not in _MIMES.values() or not proof.matches(data):
+            raise ValueError("VIDEO playback evidence does not match its payload")
+        return proof
 
 
 def _probe(obj: object, *, components: bool) -> dict[str, object]:
@@ -178,7 +369,7 @@ def _probe(obj: object, *, components: bool) -> dict[str, object]:
             probe.get(key), str
         ):
             raise ValueError(f"VIDEO probe {key} must be a string")
-    if not components and probe["container"] not in VIDEO_CONTAINERS:
+    if not components and probe["container"] not in _MIMES:
         raise ValueError("unsupported VIDEO source container")
     for key in ("primaries", "transfer", "matrix", "range"):
         integer(probe.get(key), f"probe {key}", 0)
@@ -234,8 +425,21 @@ def _probe(obj: object, *, components: bool) -> dict[str, object]:
 
 def _component_properties(obj: object) -> dict[str, object]:
     components = dict(mapping(obj, "VIDEO components"))
-    if set(components) != {"images", "audio", "fps", "bit_depth", "color_space", "color"}:
+    if set(components) - {"chroma_subsampling"} != {
+        "images",
+        "audio",
+        "fps",
+        "bit_depth",
+        "color_space",
+        "color",
+    }:
         raise ValueError("invalid VIDEO components fields")
+    if "chroma_subsampling" in components and components["chroma_subsampling"] not in (
+        "444",
+        "422",
+        "420",
+    ):
+        raise ValueError("invalid VIDEO chroma_subsampling")
     rate = seconds(components["fps"], "components fps")
     if rate <= 0:
         raise ValueError("components fps must be positive")
@@ -281,23 +485,27 @@ def _components(obj: object) -> dict[str, object]:
 
     components = _component_properties(obj)
     images = components["images"]
-    if not isinstance(images, np.ndarray):
-        raise ValueError("VIDEO images must be a numpy array")
-    images = cast(np.ndarray, images)
-    if (
-        images.ndim != 4
-        or min(images.shape) < 1
-        or images.shape[-1] not in (3, 4)
-        or (images.dtype.kind not in "fiu" and storage_dtype(images) != "bf16")
-    ):
-        raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
-    finite = (
-        (images[BFLOAT16_FIELD] & 0x7F80) != 0x7F80
-        if storage_dtype(images) == "bf16"
-        else np.isfinite(images)
-    )
-    if not bool(finite.all()):
-        raise ValueError("VIDEO images contain non-finite pixels")
+    if isinstance(images, EditedImage):
+        batch = images.batch_size
+        if batch is None or batch < 1 or images.channels not in (3, 4):
+            raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
+    else:
+        if not isinstance(images, np.ndarray):
+            raise ValueError("VIDEO images must be a numpy array or EditedImage")
+        images = cast(np.ndarray, images)
+        if (
+            images.ndim != 4
+            or min(images.shape) < 1
+            or images.shape[-1] not in (3, 4)
+            or (images.dtype.kind not in "fiu" and storage_dtype(images) != "bf16")
+        ):
+            raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
+        if images.dtype.kind not in "iu":
+            bf16 = storage_dtype(images) == "bf16"
+            for frame in images:
+                finite = (frame[BFLOAT16_FIELD] & 0x7F80) != 0x7F80 if bf16 else np.isfinite(frame)
+                if not bool(finite.all()):
+                    raise ValueError("VIDEO images contain non-finite pixels")
     if components["audio"] is not None:
         audio = coerce_audio(components["audio"])
         if effective_audio_facts(audio)["batch"] != 1:
@@ -322,7 +530,14 @@ def coerce_video(obj: object) -> dict[str, object]:
         return result
     if ("source" in value) == ("components" in value):
         raise ValueError("VIDEO requires exactly one of source and components")
-    if set(value) - {"source", "components", "probe", "edits", "complete_audio"}:
+    if set(value) - {
+        "source",
+        "components",
+        "probe",
+        "edits",
+        "complete_audio",
+        "complete_audio_start",
+    }:
         raise ValueError("VIDEO contains unknown fields")
     result = dict(value)
     if "source" in value:
@@ -333,7 +548,7 @@ def coerce_video(obj: object) -> dict[str, object]:
             if isinstance(previous, _SourceProbe) and previous == facts
             else _SourceProbe(facts)
         )
-        if not isinstance(value["source"], bytes):
+        if not isinstance(value["source"], (bytes, VideoInlineSource)):
             wire = _asset_wire(value["source"])
             if not isinstance(value["source"], VideoAssetSource):
                 result["source"] = wire
@@ -349,6 +564,12 @@ def coerce_video(obj: object) -> dict[str, object]:
         if effective_audio_facts(audio)["batch"] != 1:
             raise ValueError("VIDEO audio requires a single batch")
         result["complete_audio"] = audio
+        start = value.get("complete_audio_start", len(cast(list[object], value["edits"])))
+        if type(start) is not int or not 0 <= start <= len(cast(list[object], value["edits"])):
+            raise ValueError("complete_audio_start must be an edit index in [0, len(edits)]")
+        result["complete_audio_start"] = start
+    elif "complete_audio_start" in value:
+        raise ValueError("complete_audio_start requires complete_audio")
     effective_video_facts(result)
     edits: list[object] = []
     for raw in cast("list[object]", value["edits"]):
@@ -356,27 +577,78 @@ def coerce_video(obj: object) -> dict[str, object]:
         if "concat" in edit:
             edit["concat"] = [coerce_video(child) for child in cast("list[object]", edit["concat"])]
         else:
-            key = next(key for key in ("trim", "crop", "scale") if key in edit)
+            key = next(
+                key
+                for key in (
+                    "trim",
+                    "crop",
+                    "scale",
+                    "resize",
+                    "frames",
+                    "flip",
+                    "rotate_90",
+                    "select_range",
+                    "reverse",
+                    "repeat",
+                    "resample_fps",
+                    "reinterpret_fps",
+                )
+                if key in edit
+            )
             params = dict(mapping(edit[key], key))
             if key == "trim":
                 params = {k: seconds(params.get(k, 0), k) for k in ("start_time", "duration")}
                 edit["strict_duration"] = edit.get("strict_duration", False)
-            elif key == "scale" and "pad_color" in params:
+            elif key == "frames":
+                params["fps"] = float(seconds(params.get("fps", 0), "fps"))
+                if "pick" in params:
+                    params["pick"] = dict(mapping(params["pick"], "pick"))
+            elif key in {"scale", "resize"} and "pad_color" in params:
                 params["pad_color"] = list(cast("list[object]", params["pad_color"]))
+            elif key == "flip":
+                from .media_edits import validate_flip
+
+                params = dict(validate_flip(params))
+            elif key == "rotate_90":
+                from .media_edits import validate_rotate_90
+
+                params = dict(validate_rotate_90(params))
+            elif key == "select_range":
+                params = validate_video_select_range(params)
+            elif key == "reverse":
+                params = validate_video_reverse(params)
+            elif key == "repeat":
+                params = validate_video_repeat(params)
+            elif key == "resample_fps":
+                params = validate_video_resample_fps(params)
+            elif key == "reinterpret_fps":
+                params = validate_video_reinterpret_fps(params)
             edit[key] = params
         edits.append(edit)
     result["edits"] = edits
-    if isinstance(result.get("source"), bytes):
-        cast(_SourceProbe, result["probe"]).verify(cast(bytes, result["source"]))
+    if isinstance(result.get("source"), (bytes, VideoInlineSource)):
+        cast(_SourceProbe, result["probe"]).verify(
+            cast(bytes | VideoInlineSource, result["source"])
+        )
     return result
 
 
-def video_source(obj: object) -> bytes | VideoAssetSource:
+def video_asset_wire(value: object) -> dict[str, object]:
+    """Validate and normalize an AssetRef or wire asset dict for video/media sources."""
+    return _asset_wire(value)
+
+
+def validate_video_probe(value: object, *, components: bool) -> dict[str, object]:
+    """Validate a video source probe dictionary."""
+    return _probe(value, components=components)
+
+
+def video_source(obj: object) -> bytes | VideoAssetSource | VideoInlineSource:
     value = coerce_video(obj)
     if "source" not in value:
         raise ValueError("component-backed VIDEO has no original encoded source")
     source = value["source"]
-    if isinstance(source, (bytes, VideoAssetSource)):
+    if isinstance(source, (bytes, VideoAssetSource, VideoInlineSource)):
         cast(_SourceProbe, value["probe"]).verify(source)
         return source
     raise ValueError(f"VIDEO source {_asset_wire(source)['digest']} has no local asset binding")
@@ -391,10 +663,19 @@ def bind_video_sources(
         from .timeline_video import TimelineVideo
 
         return TimelineVideo(value["timeline"], factory)
-    if "source" in value and not isinstance(value["source"], (bytes, VideoAssetSource)):
+    if "source" in value and not isinstance(
+        value["source"], (bytes, VideoAssetSource, VideoInlineSource)
+    ):
         value["source"] = factory(_asset_wire(value["source"]))
     if "components" in value:
         components = dict(mapping(value["components"], "VIDEO components"))
+        if isinstance(components["images"], EditedImage):
+            edited = components["images"]
+            bound_source = edited.source.bind(factory)
+            if bound_source is not edited.source:
+                components["images"] = EditedImage(
+                    source=bound_source, edits=edited.edits, semantics=edited.semantics
+                )
         if components["audio"] is not None:
             components["audio"] = bind_audio_sources(components["audio"], factory)
         value["components"] = components
@@ -415,28 +696,72 @@ def bind_video_sources(
 def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
     value = coerce_video(obj)
     if "timeline" in value:
-        raise ValueError("VIDEO v3 edits must use video_document nodes")
-    if "complete_audio" in value and "trim" in edit:
-        params = mapping(edit["trim"], "trim")
-        start, duration = trim_window(
-            cast(Fraction | None, effective_video_facts(value)["duration"]),
-            params.get("start_time", 0),
-            params.get("duration", 0),
-            edit.get("strict_duration", False),
+        from .timeline_video import TimelineVideo
+        from .video_document import document, extension, rational_time, set_extension
+
+        timeline = document(value["timeline"])
+        normalized = dict(edit)
+        if "trim" in normalized:
+            normalized["trim"] = {
+                key: rational_time(item.numerator, item.denominator)
+                if isinstance(item, Fraction)
+                else item
+                for key, item in mapping(normalized["trim"], "trim").items()
+            }
+        elif "frames" in normalized:
+            frames = dict(mapping(normalized["frames"], "frames"))
+            frames["fps"] = float(seconds(frames.get("fps", 0), "fps"))
+            normalized["frames"] = frames
+        elif "flip" in normalized:
+            from .media_edits import validate_flip
+
+            normalized["flip"] = dict(validate_flip(mapping(normalized["flip"], "flip")))
+        elif "rotate_90" in normalized:
+            from .media_edits import validate_rotate_90
+
+            normalized["rotate_90"] = dict(
+                validate_rotate_90(mapping(normalized["rotate_90"], "rotate_90"))
+            )
+        elif "select_range" in normalized:
+            normalized["select_range"] = validate_video_select_range(
+                mapping(normalized["select_range"], "select_range")
+            )
+        elif "reverse" in normalized:
+            normalized["reverse"] = validate_video_reverse(
+                mapping(normalized["reverse"], "reverse")
+            )
+        elif "repeat" in normalized:
+            normalized["repeat"] = validate_video_repeat(mapping(normalized["repeat"], "repeat"))
+        elif "resample_fps" in normalized:
+            res = validate_video_resample_fps(mapping(normalized["resample_fps"], "resample_fps"))
+            fps_val = cast(Fraction, res["fps"])
+            normalized["resample_fps"] = {
+                **res,
+                "fps": rational_time(fps_val.numerator, fps_val.denominator),
+            }
+        elif "reinterpret_fps" in normalized:
+            rei = validate_video_reinterpret_fps(
+                mapping(normalized["reinterpret_fps"], "reinterpret_fps")
+            )
+            fps_val = cast(Fraction, rei["fps"])
+            normalized["reinterpret_fps"] = {
+                **rei,
+                "fps": rational_time(fps_val.numerator, fps_val.denominator),
+            }
+        set_extension(
+            timeline["timeline"],
+            presentation_edits=[
+                *extension(timeline["timeline"]).get("presentation_edits", []),
+                normalized,
+            ],
         )
-        audio = value["complete_audio"]
-        facts = effective_audio_facts(audio)
-        rate = facts["sample_rate"]
-        first = math.ceil(start * rate)
-        if duration is None:
-            duration = seconds(params.get("duration", 0), "duration") or None
-        last = math.ceil((start + duration) * rate) if duration is not None else facts["frames"]
-        if last is None:
-            raise ValueError("soundtrack trim requires a finite AUDIO or VIDEO duration")
-        # The soundtrack is attached in current presentation time, not source time.
-        value["complete_audio"] = append_audio_edit(
-            audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
-        )
+        return TimelineVideo(timeline, cast(TimelineVideo, value).factory)
+    if set(edit) == {"frames"} and mapping(value["probe"], "probe")["container"] == "gif":
+        frames = dict(mapping(edit["frames"], "frames"))
+        if seconds(frames.get("fps", 0), "fps") > 0:
+            # A GIF's average rate cannot map requested times to source indices.
+            value = edit_video(value, {"resample_fps": {"fps": frames.pop("fps")}})
+            edit = {"frames": frames}
     value["edits"] = [*cast("list[object]", value["edits"]), dict(edit)]
     return coerce_video(value)
 
@@ -459,16 +784,21 @@ def _pack_video(
     wire: dict[str, object] = {"probe": value["probe"]}
     if "source" in value:
         source = value["source"]
-        if isinstance(source, bytes):
+        if isinstance(source, (bytes, VideoInlineSource)):
             if identity:
-                wire["source"] = {"digest": _digest(source)}
+                wire["source"] = {"digest": _SourceProbe.source_identity(source)}
             else:
-                if len(source) > VIDEO_INLINE_LIMIT:
+                size = source.size if isinstance(source, VideoInlineSource) else len(source)
+                if size > VIDEO_INLINE_LIMIT:
                     raise ValueError(
                         "VIDEO inline source exceeds 256 KiB; publish it to an asset store"
                     )
                 wire["source"] = {"chunk": len(chunks)}
-                chunks.append(source)
+                if isinstance(source, VideoInlineSource):
+                    with source.open() as handle:
+                        chunks.append(handle.read(size))
+                else:
+                    chunks.append(source)
         else:
             asset = _asset_wire(source)
             wire["source"] = {"digest": asset["digest"]} if identity else {"asset": asset}
@@ -481,17 +811,24 @@ def _pack_video(
             component = components.get(key)
             if component is None:
                 continue
-            data = encoder(component)
-            if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
             metadata = dict(meta(component))
             metadata.pop(COST_META_KEY, None)
             if identity:
                 metadata.pop("storage_dtype", None)
+                metadata.pop("asset_refs", None)
             descriptor: dict[str, object] = {"meta": metadata, "codec": key}
             if identity:
-                descriptor["digest"] = _digest(data)
+                if key == "images" and isinstance(component, EditedMedia):
+                    descriptor["digest"] = image_array_fingerprint("comfy.IMAGE")(component)
+                else:
+                    data = encoder(component)
+                    if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
+                        raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
+                    descriptor["digest"] = _digest(data)
             else:
+                data = encoder(component)
+                if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
+                    raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
                 descriptor["chunk"] = len(chunks)
                 chunks.append(data)
             components[key] = descriptor
@@ -510,6 +847,7 @@ def _pack_video(
             descriptor["chunk"] = len(chunks)
             chunks.append(data)
         wire["complete_audio"] = descriptor
+        wire["complete_audio_start"] = value["complete_audio_start"]
     packed_edits: list[object] = []
     for raw in edits:
         edit = dict(mapping(raw, "VIDEO edit"))
@@ -523,6 +861,15 @@ def _pack_video(
     return wire
 
 
+def _check_video_sizes(header: int, media: int) -> None:
+    if header > VIDEO_HEADER_LIMIT:
+        raise ValueError(
+            f"VIDEO header ({header} bytes) exceeds limit ({VIDEO_HEADER_LIMIT} bytes)"
+        )
+    if media > VIDEO_BYTE_LIMIT:
+        raise ValueError(f"VIDEO media ({media} bytes) exceeds limit ({VIDEO_BYTE_LIMIT} bytes)")
+
+
 def encode_video(obj: object) -> bytes:
     if "timeline" in mapping(obj, "VIDEO"):
         from .timeline_video import TIMELINE_MAGIC, coerce_timeline_video
@@ -532,8 +879,7 @@ def encode_video(obj: object) -> bytes:
     chunks: list[bytes] = []
     video = _pack_video(obj, chunks)
     header = _json({"video": video, "chunks": [len(chunk) for chunk in chunks]})
-    if len(header) > VIDEO_HEADER_LIMIT or sum(map(len, chunks)) > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload exceeds its header or media size limit")
+    _check_video_sizes(len(header), sum(map(len, chunks)))
     return _MAGIC + struct.pack("<Q", len(header)) + header + b"".join(chunks)
 
 
@@ -550,11 +896,18 @@ def _reject_constant(value: str) -> object:
     raise ValueError(f"non-finite VIDEO JSON constant {value}")
 
 
-def _validate_array_chunk(data: memoryview, metadata: object, *, audio: bool) -> tuple[int, ...]:
+def _validate_array_chunk(
+    data: memoryview | MediaExtent, metadata: object, *, audio: bool
+) -> tuple[int, ...]:
     if not audio:
         import numpy as np
 
-        expected_image = image_encoded_meta(data)
+        materialize = _buffer_materializer.get()
+        expected_image = (
+            cast(dict[str, object], materialize("images-meta", data))
+            if materialize is not None
+            else image_encoded_meta(bytes(data) if isinstance(data, MediaExtent) else data)
+        )
         shape = cast("tuple[int, ...]", expected_image["shape"])
         kind = expected_image["storage_dtype"]
         if len(shape) != 4 or min(shape) < 1 or shape[-1] not in (3, 4):
@@ -568,7 +921,7 @@ def _validate_array_chunk(data: memoryview, metadata: object, *, audio: bool) ->
             raise ValueError("VIDEO component metadata does not match payload")
         return shape
 
-    expected = audio_encoded_meta(data)
+    expected = audio_encoded_meta(bytes(data) if isinstance(data, MediaExtent) else data)
     shape = cast("tuple[int, ...]", expected["shape"])
     if shape[0] != 1:
         raise ValueError("VIDEO audio requires a single batch")
@@ -596,7 +949,7 @@ def _read_rational(value: object) -> object:
 
 def _unpack_video(
     obj: object,
-    chunks: list[memoryview],
+    chunks: list[memoryview | MediaExtent],
     used: set[int],
     budget: list[int],
     depth: int = 0,
@@ -608,6 +961,7 @@ def _unpack_video(
         "probe",
         "edits",
         "complete_audio",
+        "complete_audio_start",
     }:
         raise ValueError("invalid VIDEO header value fields")
     budget[1] += 1
@@ -627,7 +981,7 @@ def _unpack_video(
     probe["audio"] = audio
     wire["probe"] = _probe(probe, components="components" in wire)
 
-    def take(descriptor: Mapping[str, object]) -> memoryview:
+    def take(descriptor: Mapping[str, object]) -> memoryview | MediaExtent:
         index = integer(descriptor.get("chunk"), "VIDEO chunk", 0)
         if index >= len(chunks) or index in used:
             raise ValueError("VIDEO chunk is missing or referenced more than once")
@@ -696,6 +1050,12 @@ def _unpack_video(
                 if isinstance(trim.get(key), list):
                     trim[key] = _read_rational(trim[key])
             edit["trim"] = trim
+        for rate_op in ("resample_fps", "reinterpret_fps"):
+            if rate_op in edit:
+                rate_params = dict(mapping(edit[rate_op], rate_op))
+                if isinstance(rate_params.get("fps"), list):
+                    rate_params["fps"] = _read_rational(rate_params["fps"])
+                edit[rate_op] = rate_params
         decoded_edits.append(edit)
     wire["edits"] = decoded_edits
     effective_video_facts(wire)
@@ -703,16 +1063,22 @@ def _unpack_video(
 
 
 def _materialize_video(wire: dict[str, object]) -> dict[str, object]:
+    materialize = _buffer_materializer.get()
     source = wire.get("source")
-    if isinstance(source, memoryview):
-        wire["source"] = bytes(cast(memoryview, source))
+    if isinstance(source, (memoryview, MediaExtent)):
+        data = cast(memoryview | MediaExtent, source)
+        wire["source"] = materialize("source", data) if materialize else bytes(data)
     if "components" in wire:
         components = cast("dict[str, object]", wire["components"])
         for key, decoder in (("images", decode_image_array), ("audio", decode_audio)):
             if components[key] is not None:
-                components[key] = decoder(bytes(cast(memoryview, components[key])))
+                data = cast(memoryview | MediaExtent, components[key])
+                components[key] = materialize(key, data) if materialize else decoder(bytes(data))
     if "complete_audio" in wire:
-        wire["complete_audio"] = decode_audio(bytes(cast(memoryview, wire["complete_audio"])))
+        data = cast(memoryview | MediaExtent, wire["complete_audio"])
+        wire["complete_audio"] = (
+            materialize("audio", data) if materialize else decode_audio(bytes(data))
+        )
     for edit in cast("list[dict[str, object]]", wire["edits"]):
         if "concat" in edit:
             edit["concat"] = [
@@ -722,40 +1088,43 @@ def _materialize_video(wire: dict[str, object]) -> dict[str, object]:
     return coerce_video(wire)
 
 
-def decode_video(data: bytes) -> dict[str, object]:
+def decode_video(data: MediaBytes) -> dict[str, object]:
     from .timeline_video import TIMELINE_MAGIC, TimelineVideo
     from .video_document import decode_document
 
-    if data.startswith(TIMELINE_MAGIC):
-        return TimelineVideo(decode_document(data[len(TIMELINE_MAGIC) :]))
-    if not data.startswith(b"DINKSTER-VIDEO"):
-        if len(data) > VIDEO_BYTE_LIMIT:
-            raise ValueError("legacy VIDEO exceeds its byte limit")
-        return video_from_source(data)
-    if not data.startswith(_MAGIC) or len(data) < len(_MAGIC) + 8:
+    prefix = bytes(data[: max(len(TIMELINE_MAGIC), len(_MAGIC))])
+    if prefix.startswith(TIMELINE_MAGIC):
+        return TimelineVideo(decode_document(bytes(data[len(TIMELINE_MAGIC) :])))
+    if not prefix.startswith(b"DINKSTER-VIDEO"):
+        _check_video_sizes(0, len(data))
+        materialize = _buffer_materializer.get()
+        source = materialize("source", media_view(data)) if materialize else bytes(data)
+        return video_from_source(cast(bytes | VideoAssetSource, source))
+    if not prefix.startswith(_MAGIC) or len(data) < len(_MAGIC) + 8:
         raise ValueError("unsupported or truncated VIDEO version")
-    length = struct.unpack_from("<Q", data, len(_MAGIC))[0]
+    length = struct.unpack("<Q", bytes(data[len(_MAGIC) : len(_MAGIC) + 8]))[0]
     start = len(_MAGIC) + 8
     end = start + length
-    if length > VIDEO_HEADER_LIMIT or end > len(data):
-        raise ValueError("VIDEO header exceeds its bound or payload")
+    _check_video_sizes(length, len(data) - end)
+    if end > len(data):
+        raise ValueError("truncated VIDEO header")
     header = mapping(
-        json.loads(data[start:end], object_pairs_hook=_pairs, parse_constant=_reject_constant),
+        json.loads(
+            bytes(data[start:end]), object_pairs_hook=_pairs, parse_constant=_reject_constant
+        ),
         "VIDEO header",
     )
     if set(header) != {"video", "chunks"} or not isinstance(header["chunks"], list):
         raise ValueError("invalid VIDEO header fields")
-    if len(data) - end > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload exceeds its limit")
-    chunks: list[memoryview] = []
+    chunks: list[memoryview | MediaExtent] = []
     for size in cast("list[object]", header["chunks"]):
         count = integer(size, "VIDEO chunk size", 0)
         if count > VIDEO_BYTE_LIMIT or end + count > len(data):
             raise ValueError("VIDEO chunk exceeds its payload")
-        chunks.append(memoryview(data)[end : end + count])
+        chunks.append(media_view(data, end, end + count))
         end += count
-    if end != len(data) or len(data) - start - length > VIDEO_BYTE_LIMIT:
-        raise ValueError("VIDEO payload has trailing bytes or exceeds its limit")
+    if end != len(data):
+        raise ValueError("VIDEO payload has trailing bytes")
     used: set[int] = set()
     video = _unpack_video(header["video"], chunks, used, [0, 0])
     if len(used) != len(chunks):
@@ -795,16 +1164,23 @@ def video_meta(obj: object) -> Mapping[str, object]:
         nonlocal resident, byte_size
         if "source" in video:
             source = video["source"]
-            if isinstance(source, bytes):
-                resident["ram"] += len(source)
-                byte_size += len(source)
+            if isinstance(source, (bytes, VideoInlineSource)):
+                size = source.size if isinstance(source, VideoInlineSource) else len(source)
+                resident["ram"] += size
+                byte_size += size
             else:
                 include_reference(_asset_wire(source))
         else:
             components = mapping(video["components"], "components")
-            image_cost = cast(
-                "Mapping[str, int]", array_storage_meta(components["images"])[COST_META_KEY]
-            )
+            if is_edited_media(components["images"]):
+                img_meta = image_array_meta(components["images"])
+                image_cost = cast("Mapping[str, int]", img_meta[COST_META_KEY])
+                for raw in cast("list[object]", img_meta.get("asset_refs", [])):
+                    include_reference(dict(mapping(raw, "image asset reference")))
+            else:
+                image_cost = cast(
+                    "Mapping[str, int]", array_storage_meta(components["images"])[COST_META_KEY]
+                )
             for residency, size in image_cost.items():
                 resident[residency] = resident.get(residency, 0) + size
             if components["audio"] is not None:
@@ -830,7 +1206,13 @@ def video_meta(obj: object) -> Mapping[str, object]:
         "storage_dtype": (
             "encoded"
             if "source" in value
-            else storage_dtype(mapping(value["components"], "components")["images"])
+            else (
+                cast(
+                    EditedImage, mapping(value["components"], "components")["images"]
+                ).storage_dtype
+                if isinstance(mapping(value["components"], "components")["images"], EditedImage)
+                else storage_dtype(mapping(value["components"], "components")["images"])
+            )
         ),
         "container": mapping(value["probe"], "probe").get("container"),
         "byte_size": byte_size,
@@ -883,7 +1265,6 @@ def validate_video_encoded(data: bytes | memoryview, metadata: Mapping[str, obje
             if len(typed_cost) != 1:
                 raise ValueError("VIDEO metadata cost must contain one RAM residency")
             residency, amount = next(iter(typed_cost.items()))
-            expected_cost = cast("Mapping[str, int]", value)
             if (
                 not isinstance(residency, str)
                 or (residency != "ram" and not residency.startswith("ram@"))
@@ -893,8 +1274,10 @@ def validate_video_encoded(data: bytes | memoryview, metadata: Mapping[str, obje
                 or amount < 0
             ):
                 raise ValueError("VIDEO metadata cost must contain one RAM residency")
-            if amount not in (next(iter(expected_cost.values())), len(raw)):
-                raise ValueError("VIDEO metadata cost does not match encoded payload")
+            # The amount is what the sender holds, which the bytes cannot
+            # state: frames that share storage with another array cost less
+            # or more than their decoded copy. The receiver charges what it
+            # holds itself.
             continue
         if key == "storage_dtype" and key not in metadata:
             continue

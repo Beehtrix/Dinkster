@@ -30,7 +30,8 @@ parent's governor via the memory relay when the pack runs isolated.
 reported across the boundary in hello/memoryReport frames for the
 parent's observability. Informational only, never admission.
 Optional ``[pack.presentation]`` declares badge data,
-``[[pack.blueprints]]`` entries declare starter workflow documents, and
+``[[pack.blueprints]]`` entries declare starter workflow documents,
+``[[pack.removed]]`` entries name node types the pack no longer serves, and
 ``[[pack.assets]]`` entries declare distributable assets (models the
 pack's nodes need, digest-pinned, packaged and/or remote) - all
 advisory, warn-and-drop validated, never identity. Model packs use strict
@@ -82,6 +83,7 @@ from dinkster_protocol.frontend_modules import FrontendModule
 from dinkster_protocol.pack_surfaces import PACK_SETTINGS_SCHEMA_MAX_BYTES, pack_surfaces_from_wire
 from dinkster_schema import (
     PackCompatibility,
+    ReplacementRule,
     canonical_claim,
     canonical_name,
     claim_covers,
@@ -91,11 +93,13 @@ from dinkster_schema import (
     validate_claim,
     validate_name,
 )
+from dinkster_store.primitives import open_read, read_bytes, read_text
 from dinkster_values import MEBIBYTE
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from .egress import normalize_egress_origin
+from .removed_nodes import parse_removed_nodes
 
 
 class ManifestError(Exception):
@@ -259,7 +263,7 @@ def _parse_frontend_assets(raw: object, manifest_path: Path) -> tuple[PackFronte
                 raise ManifestError(
                     f"{manifest_path}: frontend.assets exceeds {FRONTEND_ASSET_MAX_FILES} files"
                 )
-            data = path.read_bytes()
+            data = read_bytes(path)
             if len(data) > FRONTEND_ASSET_MAX_BYTES:
                 raise ManifestError(
                     f"{manifest_path}: frontend asset {path.name!r} exceeds "
@@ -292,7 +296,7 @@ def _parse_pack_settings(raw: object, manifest_path: Path) -> PackSettingsSchema
     if not path.is_file():
         raise ManifestError(f"{manifest_path}: settings.schema is not a file: {path}")
     try:
-        data = path.read_bytes()
+        data = read_bytes(path)
         if len(data) > PACK_SETTINGS_SCHEMA_MAX_BYTES:
             raise ManifestError(
                 f"{manifest_path}: settings.schema exceeds {PACK_SETTINGS_SCHEMA_MAX_BYTES} bytes"
@@ -397,7 +401,7 @@ def validate_pack_icon(manifest_path: Path, declared: str) -> tuple[PackIcon | N
         source_size = path.stat().st_size
         if source_size > ICON_MAX_BYTES:
             return None, f"is {source_size} bytes; the cap is {ICON_MAX_BYTES}"
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, f"file unreadable: {exc}"
     if len(data) > ICON_MAX_BYTES:
@@ -452,7 +456,7 @@ def _read_document_file(
                     f"the cap is {max_bytes} ({cap_reason})"
                 ),
             )
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, None, f"file {declared!r} unreadable: {exc}"
     if len(data) > max_bytes:
@@ -494,6 +498,8 @@ class PackBlueprint:
     path: Path
     description: str = ""
     tags: tuple[str, ...] = ()
+    replaces: str | None = None
+    unless_nodes: tuple[str, ...] = ()
     boundary_inputs: tuple[str, ...] = ()
     """Author-declared boundary input type ids, passed through VERBATIM to
     the wire descriptor. Search-affordance hints for frontends (port
@@ -557,6 +563,13 @@ def validate_pack_blueprint(
     if boundary_outputs is None:
         return None, "'boundary_outputs' must be a list of non-empty strings"
 
+    replaces = table.get("replaces")
+    if replaces is not None and (not isinstance(replaces, str) or not replaces):
+        return None, "'replaces' must name a node in this pack"
+    unless_nodes = string_list("unless_nodes")
+    if unless_nodes is None or (unless_nodes and replaces is None):
+        return None, "'unless_nodes' must list node types that require the original node"
+
     data, path, problem = _read_document_file(
         manifest_path,
         table.get("file"),
@@ -575,6 +588,8 @@ def validate_pack_blueprint(
             path=path,
             description=description,
             tags=tags,
+            replaces=replaces,
+            unless_nodes=unless_nodes,
             boundary_inputs=boundary_inputs,
             boundary_outputs=boundary_outputs,
             data=data,
@@ -647,7 +662,7 @@ def load_pack_blueprints(path: Path | str) -> tuple[PackBlueprint, ...]:
     loading - blueprints can never break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -799,11 +814,12 @@ def _validate_locale_catalog(
     namespaces: tuple[str, ...],
     blueprint_ids: set[str],
     guide_ids: set[str],
+    removed_names: set[str],
 ) -> tuple[tuple[str, ...] | None, str | None]:
     if not isinstance(document, dict):
         return None, f"{path} root must be an object"
     table = cast("dict[str, object]", document)
-    unknown = set(table) - {"nodes", "blueprints", "guides", "searchTerms"}
+    unknown = set(table) - {"nodes", "blueprints", "guides", "searchTerms", "removed"}
     if unknown:
         return None, f"{path} has unknown fields: {', '.join(sorted(unknown))}"
     node_references: set[str] = set()
@@ -892,6 +908,15 @@ def _validate_locale_catalog(
         ):
             return None, problem
 
+    removed = table.get("removed", {})
+    if not isinstance(removed, dict):
+        return None, f"{path} removed must be an object"
+    for source, note in cast("dict[str, object]", removed).items():
+        if source not in removed_names:
+            return None, f"{path} translates {source!r}, which no [[pack.removed]] entry lists"
+        if problem := _catalog_text(note, f"{path} removed.{source}"):
+            return None, problem
+
     search_terms = table.get("searchTerms", {})
     if not isinstance(search_terms, dict):
         return None, f"{path} searchTerms must be an object"
@@ -914,6 +939,7 @@ def _parse_locale_catalogs(
     namespaces: tuple[str, ...],
     blueprint_ids: set[str],
     guide_ids: set[str],
+    removed_names: set[str],
 ) -> tuple[tuple[PackLocaleCatalog, ...], tuple[str, ...]]:
     root = manifest_path.parent / "locales"
     if not root.exists() and not root.is_symlink():
@@ -969,7 +995,7 @@ def _parse_locale_catalogs(
             problems.append(f"{path} exceeds the {LOCALE_CATALOG_PACK_MAX_BYTES}-byte pack budget")
             continue
         try:
-            data = path.read_bytes()
+            data = read_bytes(path)
         except OSError as exc:
             problems.append(f"{path} is unreadable: {exc}")
             continue
@@ -992,7 +1018,7 @@ def _parse_locale_catalogs(
             problems.append(f"{path} is invalid JSON: {exc}")
             continue
         node_references, problem = _validate_locale_catalog(
-            document, path, namespaces, blueprint_ids, guide_ids
+            document, path, namespaces, blueprint_ids, guide_ids, removed_names
         )
         if node_references is None:
             assert problem is not None
@@ -1040,7 +1066,7 @@ def _read_doc_file(path: Path, root: Path, max_bytes: int) -> tuple[bytes | None
         size = path.stat().st_size
         if size > max_bytes:
             return None, f"{path} is {size} bytes; the cap is {max_bytes}"
-        data = path.read_bytes()
+        data = read_bytes(path)
     except OSError as exc:
         return None, f"{path} is unreadable: {exc}"
     if len(data) > max_bytes:
@@ -1211,7 +1237,7 @@ def _guide_metadata(path: Path) -> tuple[int | None, tuple[str, ...], str | None
     if not config.is_file():
         return None, (), None, None
     try:
-        values = tomllib.loads(config.read_text(encoding="utf-8"))
+        values = tomllib.loads(read_text(config, encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return None, (), None, f"{config} is invalid: {exc}"
     unknown = set(values) - {"order", "tags", "guide_kind"}
@@ -1582,7 +1608,7 @@ def load_pack_templates(path: Path | str, *, pack: str) -> tuple[PackTemplate, .
     break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -1775,7 +1801,7 @@ def load_pack_assets(path: Path | str, *, pack: str) -> tuple[DeclaredAsset, ...
     break composition."""
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return ()
@@ -2084,6 +2110,8 @@ class PackManifest:
     """Checkout publisher identity; installed publisher authority comes from the registry."""
     type_namespaces: tuple[str, ...] = ()
     """Exclusive type ids or namespaces declared in [pack] type-namespaces."""
+    uses_types: tuple[str, ...] = ()
+    """Other packs' type ids this pack uses without requiring their owner."""
     requirements: PackRequirements = PackRequirements()
     """Versioned capabilities this pack consumes."""
     sandbox: PackSandboxNeeds = PackSandboxNeeds()
@@ -2112,6 +2140,11 @@ class PackManifest:
     nothing downloads at load, composition, or install; acquisition
     stays behind digest-exact consent. Warn-and-drop per entry; never
     identity."""
+    removed: tuple[ReplacementRule, ...] = ()
+    """Validated [[pack.removed]] entries: node types the pack no longer
+    serves, each a rule without cases that carries the user's note."""
+    removed_problems: tuple[str, ...] = ()
+    """Dropped [[pack.removed]] entries, retained for doctor findings."""
     templates: tuple[PackTemplate, ...] = ()
     """Validated [[pack.templates]] entries: complete starter workflow
     documents the pack ships as plain data, with asset requirements as
@@ -2167,8 +2200,6 @@ class PackManifest:
     The empty declaration is a useful value default, but absence is behavior:
     packs without the additive table must not appear in ExtensionSnapshot.
     """
-    workgroup_handler_entry: str | None = None
-    """Optional zero-argument factory for a launched-child workgroup handler."""
     frontend_assets: tuple[PackFrontendAsset, ...] = ()
     """Immutable bytes from the optional ``[pack.frontend] assets`` tree."""
     settings_schema: PackSettingsSchema | None = None
@@ -2697,7 +2728,7 @@ def _parse_sandbox(raw: object, manifest_path: Path) -> PackSandboxNeeds:
 def load_manifest(path: Path | str, *, part: str | None = None) -> PackManifest:
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError as exc:
         raise ManifestError(f"pack manifest not found: {manifest_path}") from exc
@@ -2809,16 +2840,8 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         raise ManifestError(
             f"{manifest_path}: [pack.entry] arm_nodes must be a 'module:attr' string"
         )
-    workgroup_handler_entry = entry.get("workgroup_handler")
-    if workgroup_handler_entry is not None and (
-        not isinstance(workgroup_handler_entry, str)
-        or workgroup_handler_entry.count(":") != 1
-        or not all(workgroup_handler_entry.split(":"))
-        or any(char.isspace() for char in workgroup_handler_entry)
-    ):
-        raise ManifestError(
-            f"{manifest_path}: [pack.entry] workgroup_handler must be a 'module:attr' string"
-        )
+    if "workgroup_handler" in entry:
+        raise ManifestError(f"{manifest_path}: [pack.entry] workgroup_handler is unsupported")
     executes = _parse_executes(pack.get("executes"), manifest_path)
     if not namespaces and not executes:
         raise ManifestError(
@@ -2855,6 +2878,9 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
 
     assets = _parse_assets(pack.get("assets"), manifest_path, name)
     blueprints = _parse_blueprints(pack.get("blueprints"), manifest_path)
+    removed, removed_problems = parse_removed_nodes(pack.get("removed"))
+    for problem in removed_problems:
+        core_logger("workers").warning("%s: %s; dropping it", manifest_path, problem)
     templates = _parse_templates(
         pack.get("templates"), manifest_path, tuple(asset.id for asset in assets)
     )
@@ -2869,7 +2895,9 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         namespaces,
         {blueprint.id for blueprint in blueprints},
         {page.id for page in (() if docs is None else docs.pages) if page.kind == "guide"},
+        {rule.from_type for rule in removed},
     )
+    type_namespaces = _parse_type_namespaces(pack.get("type-namespaces"), name, manifest_path)
     manifest = PackManifest(
         name=name,
         namespaces=namespaces,
@@ -2890,7 +2918,8 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         node_source=cast("str | None", node_source),
         dependencies=_parse_pack_dependencies(pack.get("dependencies"), manifest_path),
         publisher=publisher,
-        type_namespaces=_parse_type_namespaces(pack.get("type-namespaces"), name, manifest_path),
+        type_namespaces=type_namespaces,
+        uses_types=_parse_uses_types(pack.get("uses-types"), type_namespaces, manifest_path),
         requirements=_parse_requirements(pack.get("requirements"), manifest_path),
         sandbox=_parse_sandbox(pack.get("sandbox"), manifest_path),
         sandbox_declared="sandbox" in pack,
@@ -2906,9 +2935,10 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
             manifest_path=manifest_path,
             executes=executes,
         ),
-        workgroup_handler_entry=workgroup_handler_entry,
         presentation=_parse_presentation(pack.get("presentation"), name, manifest_path),
         blueprints=blueprints,
+        removed=removed,
+        removed_problems=removed_problems,
         assets=assets,
         templates=templates,
         docs=docs,
@@ -2938,6 +2968,7 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
         "sandbox",
         "namespaces",
         "type-namespaces",
+        "uses-types",
     }
     for item in cast("list[object]", raw_parts):
         if not isinstance(item, dict):
@@ -2971,6 +3002,7 @@ def _parse_manifest(pack: dict[str, object], manifest_path: Path) -> PackManifes
                 "platforms",
                 "namespaces",
                 "type-namespaces",
+                "uses-types",
             }
         }
         selected.update(raw)
@@ -3143,6 +3175,36 @@ def _parse_type_namespaces(raw: object, pack_name: str, manifest_path: Path) -> 
     return claims
 
 
+def _parse_uses_types(
+    raw: object, type_namespaces: tuple[str, ...], manifest_path: Path
+) -> tuple[str, ...]:
+    """Parse ``[pack] uses-types``: type ids owned by other packs.
+
+    Each id must sit under another pack's name; built-ins are always present
+    and the pack's own types belong in ``type-namespaces``."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or any(
+        not isinstance(item, str)
+        or re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*\.[^<>\s]+", item) is None
+        for item in cast("list[object]", raw)
+    ):
+        raise ManifestError(
+            f"{manifest_path}: [pack] uses-types must be a list of type ids "
+            "under another pack's name"
+        )
+    type_ids = tuple(cast("list[str]", raw))
+    if len(set(type_ids)) != len(type_ids):
+        raise ManifestError(f"{manifest_path}: [pack] uses-types lists a type id twice")
+    for type_id in type_ids:
+        if any(type_id == claim or claim_covers(claim, type_id) for claim in type_namespaces):
+            raise ManifestError(
+                f"{manifest_path}: [pack] uses-types lists {type_id!r}, which is the "
+                "pack's own type under type-namespaces"
+            )
+    return type_ids
+
+
 def _parse_executes(raw: object, manifest_path: Path) -> tuple[str, ...]:
     """Parse ``[pack] executes``: node types the pack claims to implement
     as an alternative executor. Absent means none.
@@ -3269,7 +3331,7 @@ def load_pack_presentation(path: Path | str, *, pack_name: str = "") -> PackPres
     """
     manifest_path = Path(path)
     try:
-        with open(manifest_path, "rb") as fh:
+        with open_read(manifest_path, "rb") as fh:
             document = tomllib.load(fh)
     except FileNotFoundError:
         return None

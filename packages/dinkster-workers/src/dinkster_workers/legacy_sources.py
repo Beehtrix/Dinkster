@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from dinkster_inference_wire import load_safetensors_header
+from dinkster_store.primitives import open_read, replace_file
 from dinkster_values import MEBIBYTE
 
 __all__ = [
@@ -98,7 +99,7 @@ def classify_weight_source(path: Path, logical_name: str | None = None) -> str:
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(MEBIBYTE), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -115,10 +116,6 @@ def _save_file(tensors: Mapping[str, Any], path: Path) -> None:
             f"legacy-checkpoint-converter-unavailable: safetensors runtime: {exc}"
         ) from exc
     save_file(tensors, path, metadata=None)
-
-
-def _replace_file(source: Path, destination: Path) -> None:
-    os.replace(source, destination)
 
 
 def _remove_file(path: Path) -> None:
@@ -305,7 +302,7 @@ def resolve_weight_source(path: Path, logical_name: str | None = None) -> Path:
                 f"legacy-checkpoint-source-changed: {path} changed during conversion"
             )
         try:
-            _replace_file(temporary, sidecar)
+            replace_file(temporary, sidecar, durable=False)
         except OSError as exc:
             try:
                 load_safetensors_header(sidecar)

@@ -31,13 +31,16 @@ from dinkster_assets import (
 )
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
+from dinkster_nodes_dev import PACK_NODES
 from dinkster_registry.artifact import build_artifact
 from dinkster_registry.install import LockedPack, Lockfile
+from dinkster_schema import schema_signature
 from dinkster_server import PackInfo, ServerLibrary, create_app
 from dinkster_values import TypeRegistry
 from dinkster_workers import InProcessWorker, PackSandboxNeeds, VisionProvider, load_manifest
 
 from dinkster.mounts_api import MountService, add_mount_routes
+from dinkster.packs import template_assets
 from dinkster.project_requirements import load_project_requirements, plan_project_requirements
 from dinkster.workflow_requirements import (
     PackRequirement,
@@ -50,6 +53,7 @@ from dinkster.workflow_requirements import (
 from dinkster.workflow_requirements_api import add_workflow_requirement_routes
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
+from tests.test_settings import settings
 
 
 def workflow() -> dict[str, object]:
@@ -112,6 +116,75 @@ def test_unstamped_workflow_does_not_guess_pack_namespace_or_versions() -> None:
     requirements = derive_workflow_requirements(document)
     assert requirements.packs == (PackRequirement("not-the-namespace", None, ("a.load",)),)
     assert requirements.unattributed_nodes == ("b.save",)
+
+
+@pytest.mark.parametrize("template_id", ["dev-gallery", "node-features"])
+def test_shipped_template_public_bytes_identify_requirements(
+    tmp_path: Path, template_id: str
+) -> None:
+    manifest = load_manifest(
+        Path(__file__).parents[1] / "packages/dinkster-nodes-dev/dinkster-pack.toml"
+    )
+    assert manifest.compatibility is not None
+    version = manifest.compatibility.version
+    store = LibraryStore(tmp_path / "library.sqlite")
+    library = ServerLibrary(AssetVault(tmp_path / "vault"), store)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        app = create_app(
+            lambda listener: Engine(
+                schemas={},
+                registry=registry,
+                worker=InProcessWorker({}, registry),
+                cache=MemoryLRUCache(),
+                on_event=listener,
+            ),
+            {},
+            library=library,
+            settings=settings(features={"templates": {"enabled": True}}),
+            packs={
+                manifest.name: PackInfo(
+                    manifest.name,
+                    version=version,
+                    templates=template_assets(manifest.templates),
+                )
+            },
+        )
+        add_workflow_requirement_routes(
+            app, manifests=lambda: {manifest.name: manifest}, engine_variant="linux-cpu"
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(f"/api/packs/{manifest.name}/templates/{template_id}")
+            assert response.status == 200
+            data = await response.read()
+            template = next(item for item in manifest.templates if item.id == template_id)
+            assert data == template.path.read_bytes()
+            assert template.digest == f"sha256:{hashlib.sha256(data).hexdigest()}"
+            assert response.headers["ETag"] == f'"{template.digest}"'
+            document = json.loads(data)
+            requirements = derive_workflow_requirements(document)
+            assert requirements.unattributed_nodes == ()
+            assert requirements.to_wire() == {
+                "packs": [{"pack": "dinkster-nodes-dev", "version": version}],
+                "assets": [],
+                "unattributedNodes": [],
+            }
+            schemas = {
+                schema.node_type: schema for schema in (node.define_schema() for node in PACK_NODES)
+            }
+            for node_type in requirements.packs[0].node_types:
+                assert document["environment"]["nodes"][node_type]["signature"] == schema_signature(
+                    schemas[node_type]
+                )
+            response = await client.post("/api/workflows/plan", json={"workflows": [document]})
+            assert response.status == 200
+            assert await response.json() == {"packs": [], "assets": [], "errors": []}
+
+    try:
+        run_scenario(scenario())
+    finally:
+        store.close()
 
 
 def test_project_union_preserves_workflows_and_explicit_additions() -> None:
@@ -276,6 +349,8 @@ def custom_generation(root: Path, device: str) -> Path:
 def test_public_plan_is_read_only_project_filtered_and_verified(
     tmp_path: Path, engine_variant: str | None, device: str | None
 ) -> None:
+    from dinkster_library import LibraryClient
+
     generation = (
         custom_generation(tmp_path, cast("str", device))
         if engine_variant == "user-target"
@@ -283,7 +358,8 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
     )
     store = LibraryStore(tmp_path / "library.sqlite")
     vault = AssetVault(tmp_path / "vault")
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
+    helper = LibraryClient(tmp_path / "library")
+    provenance = ProvenanceStore(helper)
     first_digest = digest_bytes(b"first")
     second_digest = digest_bytes(b"second")
     url = "https://models.example.test/first.bin"
@@ -341,7 +417,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
             )
             if engine_variant is None:
                 assert response.status == 400
-                assert "engine variant is undeclared" in (await response.json())["error"]
+                assert "engine variant is undeclared" in (await response.json())["message"]
             else:
                 assert response.status == 200
                 assert await response.json() == {"packs": [], "assets": [], "errors": []}
@@ -445,7 +521,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
                     "/api/workflows/plan", json={"workflows": [workflow()]}
                 )
                 assert response.status == 400
-                assert "differs from its inventory" in (await response.json())["error"]
+                assert "differs from its inventory" in (await response.json())["message"]
                 metadata.write_bytes(original_metadata)
                 base_path = generation / "base-manifest.json"
                 base = json.loads(base_path.read_bytes())
@@ -456,7 +532,7 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
                 )
                 assert response.status == 400
                 assert (
-                    "base manifest differs from its inventory" in (await response.json())["error"]
+                    "base manifest differs from its inventory" in (await response.json())["message"]
                 )
 
     try:
@@ -465,35 +541,50 @@ def test_public_plan_is_read_only_project_filtered_and_verified(
         assert provenance.sources(first_digest) == (url,)
     finally:
         store.close()
+        helper.close()
 
 
 def test_project_registered_records_are_scoped_verified_and_read_only(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
+    from dinkster_library import LibraryClient
+
     scratch = tmp_path_factory.mktemp("workflow-plan-scratch")
     library = tmp_path / "dinkster-library"
     vault = AssetVault(library / "vault")
-    store = LibraryStore(library / "library.sqlite")
     data = json.dumps(workflow()).encode()
     digest = digest_bytes(data)
     with vault.writer(digest) as writer:
         writer.write(data)
         blob = writer.commit()
-    try:
-        record = store.create(
-            "local", "Saved workflow", digest, "application/x-dinkster-workflow+json"
+    with LibraryClient(library) as helper:
+        record, other = (
+            cast(
+                "dict[str, object]",
+                helper.call(
+                    "records.create",
+                    scope="local",
+                    record={"name": name, "digest": digest, "mediaType": media_type},
+                )["record"],
+            )
+            for name, media_type in (
+                ("Saved workflow", "application/x-dinkster-workflow+json"),
+                ("Not a workflow", "application/json"),
+            )
         )
-        other = store.create("local", "Not a workflow", digest, "application/json")
-    finally:
-        store.close()
+        recorded = helper.call("changes")
+
+    def library_changes() -> object:
+        with LibraryClient(library) as helper:
+            return helper.call("changes")
+
     project = {
         "format": "dinkster.project/1",
-        "workflows": [{"scope": "local", "id": record.id}],
+        "workflows": [{"scope": "local", "id": record["id"]}],
         "additions": {"packs": [{"pack": "user-added", "version": "7.0.0"}]},
     }
     path = tmp_path / "environment.json"
     path.write_text(json.dumps(project))
-    database = (library / "library.sqlite").read_bytes()
     before = path.read_bytes()
     requirements, inputs = load_project_requirements(tmp_path)
     assert requirements.packs == (
@@ -506,9 +597,9 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
         digest_bytes(b"second"),
     }
     assert inputs == (
-        {"scope": "local", "id": record.id, "revision": record.revision, "digest": digest},
+        {"scope": "local", "id": record["id"], "revision": record["revision"], "digest": digest},
     )
-    assert (library / "library.sqlite").read_bytes() == database
+    assert library_changes() == recorded
     assert path.read_bytes() == before
     assert blob.read_bytes() == data
 
@@ -689,15 +780,15 @@ def test_project_registered_records_are_scoped_verified_and_read_only(
     inventory.unlink()
     assert run_plan("win-nvidia").returncode == 1
     assert list(scratch.iterdir()) == []
-    assert (library / "library.sqlite").read_bytes() == database
+    assert library_changes() == recorded
     assert path.read_bytes() == before
     assert blob.read_bytes() == data
 
-    project["workflows"] = [{"scope": "other", "id": record.id}]
+    project["workflows"] = [{"scope": "other", "id": record["id"]}]
     path.write_text(json.dumps(project))
     with pytest.raises(RequirementError, match="workflow record other/.* is unavailable"):
         load_project_requirements(tmp_path)
-    project["workflows"] = [{"scope": "local", "id": other.id}]
+    project["workflows"] = [{"scope": "local", "id": other["id"]}]
     path.write_text(json.dumps(project))
     with pytest.raises(RequirementError, match="is not a workflow"):
         load_project_requirements(tmp_path)
@@ -802,53 +893,6 @@ def test_confirmed_project_apply_revalidates_and_materializes_only_approved_asse
     assert AssetRef(identity, "model.bin", len(payload), resolver=vault).read_bytes() == payload
     assert project.read_bytes() == original_settings
     assert (source / "dinkster.lock").read_text() == Lockfile().record_json()
-
-
-def test_project_plan_preserves_migrated_provenance(tmp_path: Path) -> None:
-    from dinkster_library import LibraryClient
-
-    library = tmp_path / "dinkster-library"
-    payload = b"missing model bytes"
-    identity = digest_bytes(payload)
-    source = "https://example.invalid/original-model.bin"
-    ProvenanceStore(library / "provenance.json").add(ProvenanceRecord(identity, sources=(source,)))
-    (tmp_path / "environment.json").write_text(
-        json.dumps(
-            {
-                "format": "dinkster.project/1",
-                "additions": {"assets": [AssetRef(identity, "model.bin", len(payload)).to_wire()]},
-            }
-        )
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "dinkster_library",
-            "--library",
-            str(library),
-            "--migrate-records",
-            "--engine",
-            "12" * 16,
-            "--engine-state",
-            str(tmp_path / "engine"),
-            "--environment",
-            "example",
-        ],
-        env=dict(os.environ, DINKSTER_HOME=str(tmp_path / "account")),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    assert not (library / "provenance.json").exists()
-    with LibraryClient(library) as helper:
-        assert ProvenanceStore(helper).sources(identity) == (source,)
-    plan = cast(dict, plan_project_requirements(tmp_path, variant="linux-cpu")["plan"])
-    assert plan["errors"] == []
-    assert [(asset["digest"], asset["sources"]) for asset in plan["assets"]] == [
-        (identity, [source])
-    ]
 
 
 def test_project_apply_does_not_publish_after_registered_workflow_changes(tmp_path: Path) -> None:

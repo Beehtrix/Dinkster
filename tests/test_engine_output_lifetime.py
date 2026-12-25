@@ -24,7 +24,7 @@ from dinkster_protocol import (
     LocalOutputRef,
     NodeError,
 )
-from dinkster_schema import InputSpec, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Input, NodeSchema, Output, TypeExpr
 from dinkster_values import (
     RESOURCE_ID_META_KEY,
     ResourcePins,
@@ -40,24 +40,22 @@ INT = TypeExpr.concrete("INT")
 SCHEMAS = {
     "step": NodeSchema(
         node_type="step",
-        inputs=(InputSpec("a", INT, default=0), InputSpec("b", INT, default=0)),
-        outputs=(OutputSpec("out", INT),),
+        body=(Input("a", INT, default=0), Input("b", INT, default=0), Output("out", INT)),
         io_bound=True,
     ),
     "lazy": NodeSchema(
         node_type="lazy",
-        inputs=(
-            InputSpec("a", INT),
-            InputSpec("b", INT, lazy=True),
-            InputSpec("demand", TypeExpr.concrete("BOOLEAN")),
+        body=(
+            Input("a", INT),
+            Input("b", INT, lazy=True),
+            Input("demand", TypeExpr.concrete("BOOLEAN")),
+            Output("out", INT),
         ),
-        outputs=(OutputSpec("out", INT),),
         io_bound=True,
     ),
     "condition": NodeSchema(
         node_type="condition",
-        inputs=(InputSpec("a", INT),),
-        outputs=(OutputSpec("out", TypeExpr.concrete("BOOLEAN")),),
+        body=(Input("a", INT), Output("out", TypeExpr.concrete("BOOLEAN"))),
     ),
 }
 
@@ -213,21 +211,83 @@ def test_lazy_possible_consumers_keep_shared_ancestor_until_decision(demand, cac
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("kind", ["map", "fold"])
-def test_regions_release_intermediates_but_keep_exports_and_state(kind) -> None:
+@pytest.mark.parametrize("demand", [False, True])
+def test_partial_producer_keeps_inputs_only_until_consumers_finish(demand) -> None:
+    async def scenario() -> None:
+        async def inspect(invocation) -> None:
+            if invocation.node_id == "tail":
+                assert worker.refs["source"]() is None
+                assert worker.refs["partial"]() is None
+
+        class PartialWorker(LifetimeWorker):
+            async def invoke(self, invocation, on_event=None) -> InvocationResult:
+                if invocation.node_id != "partial":
+                    return await super().invoke(invocation, on_event)
+                self.calls.append(invocation.node_id)
+                assert invocation.inputs["a"] is self.refs["source"]()
+                value = cast(int, invocation.inputs["a"].resolve())
+                outputs = {
+                    name: self.registry.wrap("INT", value + offset)
+                    for name, offset in (("out", 1), ("extra", 20))
+                    if invocation.needed_outputs is None or name in invocation.needed_outputs
+                }
+                self.refs["partial"] = weakref.ref(outputs["out"])
+                return InvocationResult(outputs=outputs)
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = PartialWorker(registry, inspect)
+        engine = Engine(
+            schemas={
+                **SCHEMAS,
+                "partial": NodeSchema(
+                    node_type="partial",
+                    body=(Input("a", INT), Output("out", INT), Output("extra", INT)),
+                ),
+            },
+            registry=registry,
+            worker=worker,
+            cache=NoCache(),
+        )
+        result = await engine.run(
+            Graph(
+                nodes={
+                    "source": GraphNode("step", {"a": 10}),
+                    "partial": GraphNode("partial", {"a": Link("source", "out")}),
+                    "choose": GraphNode(
+                        "lazy",
+                        {
+                            "a": Link("partial", "out"),
+                            "b": Link("partial", "extra"),
+                            "demand": demand,
+                        },
+                    ),
+                    "tail": GraphNode("step", {"a": Link("choose", "out")}),
+                }
+            ),
+            ["tail"],
+        )
+        assert result.outputs["tail"]["out"].resolve() == (45 if demand else 14)
+        assert worker.calls.count("source") == 1
+        assert worker.calls.count("partial") == (2 if demand else 1)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("state", [False, True])
+def test_regions_release_intermediates_but_keep_exports_and_state(state: bool) -> None:
     async def scenario() -> None:
         async def inspect(invocation) -> None:
             if invocation.node_id.endswith("/export"):
                 prefix = invocation.node_id.removesuffix("export")
                 assert worker.refs[prefix + "source"]() is None
-            if invocation.node_id == "region[2]/source" and kind == "fold":
+            if invocation.node_id == "region[2]/source" and state:
                 # The previous iteration's ports must not retain superseded state.
                 assert worker.refs["region[0]/export"]() is None
 
         engine, worker, _ = make_engine(inspect)
-        state = kind == "fold"
         region = RegionNode(
-            kind=kind,
+            kind="repeat",
             ports={"item": INT, **({"total": INT} if state else {})},
             inputs={"item": [1, 2, 3], **({"total": 0} if state else {})},
             element_ports=("item",),

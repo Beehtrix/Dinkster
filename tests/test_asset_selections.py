@@ -83,6 +83,119 @@ def test_hidden_vae_picker_and_worker_refuse_only_selected_project(
         assert ref.read_bytes() == b"hidden VAE"
 
 
+def test_indexed_embedding_names_follow_directory_grants_and_containment(tmp_path: Path) -> None:
+    from dinkster_assets import MountDef, MountTable
+    from dinkster_assets.integrity import digest_file_with_record
+    from dinkster_assets.model import model_visibility_ids
+    from dinkster_assets.mounts import ModelFileSelection
+    from dinkster_values.asset_folders import AssetFolderContext, use_asset_folders
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    inside = seed(first, "nested/a.pt", b"inside")
+    seed(first, "same.safetensors", b"first")
+    seed(second, "b.bin", b"second")
+    seed(second, "same.safetensors", b"duplicate name")
+    seed(first, "readme.txt")
+    other = seed(tmp_path / "other", "not-an-embedding.pt")
+    outside = seed(tmp_path, "outside.pt", b"outside")
+    symlink_or_skip(first / "escape.pt", outside)
+    symlink_or_skip(first / "internal.pt", inside)
+    snapshot = tmp_path / "mounts.json"
+    table = MountTable(snapshot, index_root=tmp_path / "indexes")
+    for mount_id, root, kind, priority in (
+        ("first", first, "model/embedding", 5),
+        ("second", second, "model/embedding", 0),
+        ("other", other.parent, "model/checkpoint", 0),
+    ):
+        table.add(MountDef(mount_id, root, kind=kind, priority=priority))
+        table.scan(mount_id)
+    digest, verification = digest_file_with_record(outside)
+    assert verification is not None
+    table.set_model_file_selections(
+        (
+            ModelFileSelection(
+                "first",
+                first,
+                "model/embedding",
+                tmp_path,
+                "outside.pt",
+                AssetRef(
+                    digest,
+                    "alias-only.pt",
+                    outside.stat().st_size,
+                    virtual_path="model-files/first/outside.pt",
+                ),
+                verification,
+                ("another-alias.pt",),
+            ),
+        )
+    )
+    env = {"DINKSTER_MOUNTS_SNAPSHOT": str(snapshot)}
+    assert asset_selection_names("model/embedding", env=env) == (
+        "b.bin",
+        "same.safetensors",
+        "internal.pt",
+        "nested/a.pt",
+    )
+    with use_asset_folders(AssetFolderContext(("first", "second"))):
+        assert asset_selection_names("model/embedding", env=env) == (
+            "internal.pt",
+            "nested/a.pt",
+            "same.safetensors",
+            "b.bin",
+        )
+    with use_asset_folders(AssetFolderContext(("first",))):
+        assert asset_selection_names("model/embedding", env=env) == (
+            "internal.pt",
+            "nested/a.pt",
+            "same.safetensors",
+        )
+    ref = table.ref("mounts/first/nested/a.pt")
+    with use_asset_folders(
+        AssetFolderContext(
+            ("first",),
+            hidden_models=model_visibility_ids(inside, ref.digest),
+        )
+    ):
+        assert asset_selection_names("model/embedding", env=env) == ("same.safetensors",)
+    inside.unlink()
+    inside.symlink_to(outside)
+    with use_asset_folders(AssetFolderContext(("first",))):
+        assert asset_selection_names("model/embedding", env=env) == ("same.safetensors",)
+    table.remove("first")
+    with use_asset_folders(AssetFolderContext(("first",))):
+        assert asset_selection_names("model/embedding", env=env) == ()
+
+
+def test_cold_embedding_names_read_only_the_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dinkster_assets import MountDef, MountTable, integrity
+
+    root = tmp_path / "embeddings"
+    seed(root, "nested/known.pt")
+    snapshot = tmp_path / "mounts.json"
+    table = MountTable(snapshot, index_root=tmp_path / "indexes")
+    table.add(MountDef("embeddings", root, kind="model/embedding"))
+    table.scan("embeddings")
+    seed(root, "not-indexed.pt")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("cold completion read walked directories or hashed file contents")
+
+    monkeypatch.setattr(Path, "rglob", forbidden)
+    monkeypatch.setattr(os, "walk", forbidden)
+    monkeypatch.setattr(os, "scandir", forbidden)
+    monkeypatch.setattr(integrity, "new_hasher", forbidden)
+    env = {"DINKSTER_MOUNTS_SNAPSHOT": str(snapshot)}
+    assert asset_selection_names("model/embedding", env=env) == ("nested/known.pt",)
+    assert asset_selection_names("model/embedding", env={}) == ()
+    data = json.loads(snapshot.read_text())
+    Path(data["mounts"][0]["index"]).unlink()
+    assert asset_selection_names("model/embedding", env=env) == ()
+
+
 def grants(tmp_path: Path, *rows: tuple[str, Path]) -> dict[str, str]:
     snapshot = tmp_path / "mounts.json"
     snapshot.write_text(

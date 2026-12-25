@@ -137,11 +137,20 @@ def asset_selection_names(kind: str, *, env: Mapping[str, str] | None = None) ->
     VAE includes the file-free pixel_space literal even without grants. Other
     choices require a directory grant or a verified exact-file selection; a
     library, vault or guessed path never supplies authority. Pair members must
-    coexist in one vae-approx root.
+    coexist in one vae-approx root. Embedding names use directory indexes only:
+    tokenizers receive directory roots, not exact-file aliases.
     """
     environment = os.environ if env is None else env
     snapshot = environment.get(MOUNTS_ENV)
     resolver = MountSnapshotResolver(snapshot) if snapshot else None
+    if kind == "model/embedding":
+        if resolver is None:
+            return ()
+        return tuple(
+            name
+            for name in resolver.indexed_names_for_kind(kind)
+            if Path(name).suffix.lower() in (".safetensors", ".pt", ".bin")
+        )
     names = dict.fromkeys(
         name
         for name, choice in _choices(kind, env).items()

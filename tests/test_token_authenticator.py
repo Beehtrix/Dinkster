@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_server import (
+    CAPABILITIES,
     CompositeAuthenticator,
     Principal,
     StaticBearerAuthenticator,
@@ -18,6 +19,7 @@ from dinkster_server import (
     create_app,
     principal_for,
 )
+from dinkster_store.http_endpoints import Routes, install_routes
 from joserfc import jwt
 from joserfc.jwk import OctKey, OKPKey
 from test_server import SCHEMAS, make_engine
@@ -200,7 +202,9 @@ def test_identity_bearer_reaches_protected_endpoint_with_verified_principal() ->
                 }
             )
 
-        app.router.add_get("/api/history/whoami", whoami)
+        routes = Routes("test")
+        routes.get("/api/history/whoami", audience={"external"}, capability="history:read")(whoami)
+        install_routes(app, routes)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -224,13 +228,11 @@ def test_identity_bearer_reaches_protected_endpoint_with_verified_principal() ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
 def test_helper_outage_preserves_human_authentication_and_federated_error_contract(
-    tmp_path: Path, failure: str
+    tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_server.auth import DelegationStore, PrincipalPermissionStore, install_auth
-    from dinkster_server.federated_assets_v1 import decode_error_response
 
     async def scenario() -> None:
         key = OKPKey.generate_key("Ed25519")
@@ -257,6 +259,7 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                     authenticator,
                     permission_store=permissions,
                     federated_asset_paths=frozenset({"/api/assets/probe"}),
+                    route_capabilities={("GET", "/api/history/probe"): "history:read"},
                 )
 
                 async def probe(request: web.Request) -> web.Response:
@@ -272,10 +275,7 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                             "/api/assets/probe", headers={"Authorization": f"Bearer {token}"}
                         )
                         assert response.status == 200
-                    if failure == "disconnected":
-                        helper.close()
-                    else:
-                        (tmp_path / "library" / "principals.sqlite").write_bytes(b"legacy")
+                    helper.close()
                     for token in (signed, "human"):
                         for path in ("/api/history/probe", "/api/assets/probe"):
                             response = await client.get(
@@ -287,19 +287,19 @@ def test_helper_outage_preserves_human_authentication_and_federated_error_contra
                         "/api/assets/probe", headers={"Authorization": "Bearer invalid"}
                     )
                     assert response.status == 401
-                    assert (
-                        decode_error_response(await response.json(), status=401).error.code
-                        == "authentication-required"
-                    )
+                    assert await response.json() == {
+                        "error": "authentication-required",
+                        "message": "a valid Bearer credential is required",
+                    }
                     for token in ("agent", delegated["token"]):
                         response = await client.get(
                             "/api/assets/probe", headers={"Authorization": f"Bearer {token}"}
                         )
                         assert response.status == 503
-                        assert (
-                            decode_error_response(await response.json(), status=503).error.code
-                            == "service-unavailable"
-                        )
+                        assert await response.json() == {
+                            "error": "service-unavailable",
+                            "message": "the service is temporarily unavailable",
+                        }
                         response = await client.get(
                             "/api/history/probe", headers={"Authorization": f"Bearer {token}"}
                         )
@@ -342,5 +342,74 @@ def test_static_principal_management_survives_composition() -> None:
             assert [entry["principalId"] for entry in await response.json()] == ["operator"]
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
+    # Identity gives every account the project admin set on its own projects.
+    admin = sorted(CAPABILITIES - {"secrets:use"})
+    owner_scope = "project:01900000-0000-7000-8000-00000000000a"
+    other_scope = "project:01900000-0000-7000-8000-00000000000b"
+
+    async def scenario() -> None:
+        key = OKPKey.generate_key("Ed25519")
+        service = _JwksService(key)
+        url = await service.start()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE, owner_scope=owner_scope),
+        )
+        owner = {"Authorization": "Bearer " + _sign(key, _claims(grants={owner_scope: admin}))}
+        other = {
+            "Authorization": "Bearer "
+            + _sign(key, _claims(sub=f"u_{UUID(int=9)}", grants={other_scope: admin}))
+        }
+        try:
+            async with TestClient(TestServer(app)) as client:
+                deployment = {"value": "other-value", "scope": "deployment"}
+                response = await client.put("/api/secrets/api-key", json=deployment, headers=other)
+                assert response.status == 403
+                response = await client.put("/api/settings/jobs", json={}, headers=other)
+                assert (await response.json())["error"] == "capability-required"
+
+                response = await client.put(
+                    "/api/secrets/api-key",
+                    json={"value": "owner-value", "scope": "deployment"},
+                    headers=owner,
+                )
+                assert response.status == 200
+                assert (await response.json())["canManageDeployment"] is True
+                response = await client.put("/api/settings/jobs", json={}, headers=owner)
+                assert (await response.json())["error"] != "capability-required"
+
+                response = await client.get("/api/secrets/api-key", headers=other)
+                assert await response.json() == {
+                    "name": "api-key",
+                    "set": False,
+                    "source": None,
+                    "fallback": False,
+                    "canManageDeployment": False,
+                }
+                response = await client.put(
+                    "/api/secrets/api-key", json={"value": "own-value"}, headers=other
+                )
+                assert (await response.json())["source"] == "account"
+                response = await client.put("/api/secrets/api-key", json={}, headers=other)
+                assert response.status == 400
+                assert (await response.json())["error"] == "invalid-request"
+                assert response.headers["Cache-Control"] == "no-store"
+                response = await client.get("/api/secrets/api-key", headers=other)
+                assert (await response.json())["source"] == "account"
+                response = await client.put(
+                    "/api/secrets/api-key", json={"value": None}, headers=other
+                )
+                assert response.status == 200
+                assert (await response.json())["set"] is False
+                response = await client.post("/api/jobs", json={}, headers=other)
+                assert response.status == 400
+        finally:
+            await service.close()
 
     run_scenario(scenario())

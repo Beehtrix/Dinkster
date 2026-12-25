@@ -521,10 +521,9 @@ multi-GPU modes:
 - H3 sequence parallelism keeps pack/unpack and the solver on rank 0 while the
   H3 model adapter distributes attention sequence rows and heads.
 
-Workgroup payload and shard recipe identity include the ordered topology and
-layout digest. No multi-GPU mode calls a private H3 sampler. Brownian batch
-sharding remains disabled until its full-batch noise authority is proven, as
-specified by the multi-GPU design.
+Shard identity must include the ordered topology and layout digest. Multi-GPU
+execution must use the same sampler as single-device execution. Brownian batch
+sharding requires a single source for full-batch noise.
 
 ### Scheduled convolution LoRA PR #92
 

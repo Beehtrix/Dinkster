@@ -17,6 +17,7 @@ from aiohttp import web
 from dinkster_assets import AssetError, AssetVault, LibraryStore, open_verified
 from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_assets.scratch import (
+    ProducedScratchLease,
     ProducedScratchState,
     claim_inactive_produced_job,
     claim_inactive_produced_scratch,
@@ -27,9 +28,9 @@ from dinkster_assets.scratch import (
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_protocol import CacheStore
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE, TypeRegistry
 
-from .auth import principal_for
 from .history import HistoryStore
 from .library import run_owned_thread
 
@@ -271,7 +272,9 @@ async def maintain_cleanup_policy(app: web.Application) -> None:
         app[POLICY_KEY].update(result)
 
 
-def _scratch_roots(scratch: Path) -> Generator[tuple[Path, Path]]:
+def _scratch_roots(
+    scratch: Path, *, owner: tuple[str, int] | None = None
+) -> Generator[tuple[Path, Path]]:
     def present_directory(path: Path) -> bool:
         try:
             mode = path.stat(follow_symlinks=False).st_mode
@@ -289,15 +292,22 @@ def _scratch_roots(scratch: Path) -> Generator[tuple[Path, Path]]:
         if not present_directory(folder):
             continue
         for pack in folder.iterdir():
+            selected = produced_job_scratch_root(pack, *owner) if owner is not None else None
+            if selected is not None and not selected.exists() and not is_link_or_junction(selected):
+                continue
             if is_link_or_junction(pack) or not pack.is_dir():
                 raise AssetError("scratch pack accounting is unavailable")
             produced = pack / "produced-assets"
             jobs = produced / "jobs"
             if not present_directory(produced):
                 continue
-            if any(path.name != "jobs" for path in produced.iterdir()):
+            if selected is None and any(path.name != "jobs" for path in produced.iterdir()):
                 raise AssetError("unscoped scratch accounting is unavailable")
             if not present_directory(jobs):
+                continue
+            if selected is not None:
+                if present_directory(selected):
+                    yield pack, selected
                 continue
             for root in jobs.iterdir():
                 if root.name == ".leases":
@@ -334,6 +344,28 @@ def _hold_scratch_job(
         finally:
             if held_jobs is not None and not already_held:
                 held_jobs.remove(job)
+
+
+def grant_produced_publications(
+    scratch: Path, store: LibraryStore, *, job: str, attempt: int, scope: str
+) -> None:
+    """Grant a job's offered writer publications without claiming its readers are idle."""
+    for _pack, root in _scratch_roots(scratch, owner=(job, attempt)):
+        with closing(ProducedScratchLease(root)):
+            state = ProducedScratchState(root)
+            if state.owner() != (job, attempt):
+                raise AssetError("scratch job changed during publication")
+            vault = AssetVault(root)
+            for digest, size, offered in state.publications():
+                if not offered or store.has_asset_grant(scope, digest):
+                    continue
+                path = vault.resolve(digest)
+                if path is None:
+                    raise AssetError("offered publication has no scratch bytes")
+                with open_verified(path, digest) as handle:
+                    if os.fstat(handle.fileno()).st_size != size:
+                        raise AssetError("publication size disagrees with its journal")
+                    store.grant_asset(scope, digest, path)
 
 
 def recover_produced_publications(
@@ -440,7 +472,7 @@ def _recover_publication(vault: AssetVault, scratch: Path, digest: str, size: in
         raise AssetError("publication recovery requires a regular source file")
     # The exclusive scratch claim already owns this descriptor's lifetime.
     # Acquiring a second managed-read lease here would conflict with that claim.
-    with source.open("rb") as handle:
+    with open_read(source, "rb") as handle:
         if os.fstat(handle.fileno()).st_size != size:
             raise AssetError("recoverable publication size disagrees with its journal")
         inventory.pending(digest, size)
@@ -455,23 +487,3 @@ def _recover_publication(vault: AssetVault, scratch: Path, digest: str, size: in
                 raise AssetError("recoverable publication is truncated")
             writer.commit()
             inventory.adopted(digest, size)
-
-
-async def handle_cleanup_status(request: web.Request) -> web.Response:
-    from .library import LIBRARY_KEY
-
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup accounting requires an operator")
-    if request.query:
-        raise web.HTTPBadRequest(text="cleanup accounting accepts no filesystem targets")
-    library = request.app[LIBRARY_KEY]
-    status = inspect_engine_temporary(request.app)
-    status["lastPublicationRecovery"] = request.app.get(RECOVERY_KEY)
-    status["lastPolicyCollection"] = request.app[POLICY_KEY] or None
-    try:
-        status["limitBytes"] = await run_owned_thread(library.storage_policy.cleanup_limit)
-        status["policyAvailable"] = True
-    except (AssetError, sqlite3.Error, LibraryError):
-        status["limitBytes"] = None
-        status["policyAvailable"] = False
-    return web.json_response(status, headers={"Cache-Control": "no-store"})

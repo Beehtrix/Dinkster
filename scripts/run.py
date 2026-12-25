@@ -21,10 +21,6 @@ def run(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
-def output(*args: str, cwd: Path = ROOT) -> str:
-    return subprocess.check_output(args, cwd=cwd, text=True).strip()
-
-
 def open_browser_when_ready(url: str) -> None:
     for _attempt in range(600):
         try:
@@ -45,35 +41,8 @@ def main() -> int:
     if not 1 <= args.port <= 65535:
         parser.error("--port must be in 1..65535")
 
-    for name in ("uv", "git", "node", "npm"):
-        if not shutil.which(name):
-            raise RuntimeError(f"{name} is required; install it and restart your terminal")
-    node_version = tuple(
-        int(part) for part in output("node", "--version").lstrip("v").split(".")[:2]
-    )
-    if not (26, 12) <= node_version < (27, 0):
-        raise RuntimeError("Node.js 26.12 or newer within 26.x is required: https://nodejs.org/")
-
-    npm = shutil.which("npm")
-    assert npm is not None
-    pnpm = (npm, "exec", "--yes", "--package=pnpm@11.28.8", "--", "pnpm")
-    pin = json.loads((ROOT / "scripts/release_sources.json").read_text())
-    frontend = ROOT / ".run/frontend"
-    frontend.parent.mkdir(exist_ok=True)
-    if not frontend.exists():
-        run("git", "clone", "https://github.com/Kosinkadink/Dinkster-Frontend.git", str(frontend))
-    if output("git", "status", "--porcelain", cwd=frontend):
-        raise RuntimeError(".run/frontend has local changes; preserve them before rerunning")
-    if output("git", "rev-parse", "HEAD", cwd=frontend) != pin["commit"]:
-        run("git", "fetch", "origin", pin["commit"], cwd=frontend)
-        run("git", "checkout", "--detach", pin["commit"], cwd=frontend)
-    stamp = ROOT / ".run/frontend-build"
-    if not (frontend / "packages/app/dist/index.html").is_file() or (
-        not stamp.is_file() or stamp.read_text() != pin["commit"]
-    ):
-        run(*pnpm, "install", "--frozen-lockfile", cwd=frontend)
-        run(*pnpm, "--filter", "@dinkster/app", "build", cwd=frontend)
-        stamp.write_text(pin["commit"])
+    if not shutil.which("uv"):
+        raise RuntimeError("uv is required; install it and restart your terminal")
 
     home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
     environment = dict(os.environ)
@@ -85,8 +54,6 @@ def main() -> int:
         "setup",
         "--port",
         str(args.port),
-        "--frontend-root",
-        str(frontend / "packages/app/dist"),
         "--yes",
         env=environment,
     )

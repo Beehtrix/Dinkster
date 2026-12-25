@@ -28,7 +28,7 @@ from dinkster_inference_wire import (
     GenerationTerminalEvent,
     GenerationTokenEvent,
 )
-from dinkster_server import create_app
+from dinkster_server import Principal, StaticBearerAuthenticator, create_app
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 
@@ -283,6 +283,32 @@ def test_native_generation_sessions_are_principal_owned_and_lifecycle_managed() 
         finally:
             await client.close()
         assert made[-1].closed is True
+
+    run_scenario(scenario())
+
+
+def test_an_owner_closes_the_session_its_agent_opened() -> None:
+    async def scenario() -> None:
+        client, _service, provider, _made = await _client()
+        agent = {"X-Dinkster-Actor-Kind": "agent"}
+        try:
+            opened = await client.post(
+                "/api/generation",
+                headers=agent,
+                json={"model": MODEL, "prompt": "Hi", "maxNewTokens": 2, "openSession": True},
+            )
+            session_id = (await opened.json())["sessionId"]
+            # The agent that opened the session is the one that continues it ...
+            borrowed = await client.post(
+                "/api/generation", json={"model": MODEL, "prompt": "Mine", "sessionId": session_id}
+            )
+            assert borrowed.status == 404
+            # ... and its owner may stop it without revoking the agent.
+            closed = await client.delete(f"/api/generation/sessions/{session_id}")
+            assert closed.status == 204
+            assert provider.closed_sessions == ["00000000000000000000000000000001"]
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 
@@ -573,9 +599,53 @@ def test_generation_adapters_refuse_malformed_or_unsupported_requests() -> None:
                 json={"model": "missing", "prompt": "x"},
             )
             assert unknown.status == 404
+            assert (await unknown.json())["error"] == {
+                "message": "unknown generation model: 'missing'",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "generation_request_failed",
+            }
             assert provider.requests == []
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_openai_authentication_and_capability_refusals_use_declared_envelope() -> None:
+    async def scenario() -> None:
+        service = GenerationService((GenerationModel(MODEL, PROVIDER_ID, _Provider),))
+        app = create_app(
+            _make_engine,
+            {},
+            authenticator=StaticBearerAuthenticator({"reader": Principal("reader", {})}),
+        )
+        add_generation_routes(app, service)
+        async with TestClient(TestServer(app)) as client:
+            missing = await client.post("/v1/completions", data="not JSON")
+            assert missing.status == 401
+            assert missing.headers["WWW-Authenticate"] == "Bearer"
+            assert await missing.json() == {
+                "error": {
+                    "message": "a valid Bearer credential is required",
+                    "type": "authentication_error",
+                    "param": None,
+                    "code": "authentication_required",
+                }
+            }
+            forbidden = await client.post(
+                "/v1/completions", data="not JSON", headers={"Authorization": "Bearer reader"}
+            )
+            assert forbidden.status == 403
+            assert await forbidden.json() == {
+                "error": {
+                    "message": "this route requires jobs:submit",
+                    "type": "permission_error",
+                    "param": None,
+                    "code": "capability_required",
+                    "capability": "jobs:submit",
+                }
+            }
 
     run_scenario(scenario())
 
@@ -611,6 +681,12 @@ def test_openai_streams_emit_typed_failures_after_headers() -> None:
             failed = frames[-1][1]["response"]
             assert failed["status"] == "failed"  # type: ignore[index]
             assert failed["error"]["message"] == "provider stream failed"  # type: ignore[index]
+            assert failed["error"] == {  # type: ignore[index]
+                "message": "provider stream failed",
+                "code": "server_error",
+                "type": "server_error",
+                "param": None,
+            }
             async with asyncio.timeout(2.0):
                 while provider.closed_streams != 2:
                     await asyncio.sleep(0.01)

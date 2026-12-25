@@ -12,7 +12,7 @@ import av
 import numpy as np
 import pytest
 from dinkster_api.v1 import annotate_image, image_input
-from dinkster_values import edit_video, video_from_source
+from dinkster_values import audio_from_source, edit_video, video_from_source
 from dinkster_video_runtime import (
     DITHERS,
     FRAME_FORMATS,
@@ -22,7 +22,8 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
-from PIL import Image
+from dinkster_video_runtime.renditions import render_preview
+from PIL import Image, ImageSequence
 
 METADATA = {
     "workflow": {"nodes": [{"id": 1}]},
@@ -30,6 +31,61 @@ METADATA = {
     "custom": [1, None],
     "comment": "a=b;#\\\n",
 }
+
+
+@pytest.mark.parametrize("count", [1, 2, 5])
+@pytest.mark.parametrize("source_file", [False, True])
+@pytest.mark.parametrize("ping_pong,loop_count", [(True, 0), (False, 2), (True, 2)])
+def test_repetition_writes_complete_passes_and_audio_only_once(
+    count: int, source_file: bool, ping_pong: bool, loop_count: int
+) -> None:
+    colors = np.array([[19, 53, 101], [157, 37, 83], [61, 179, 29], [211, 73, 41], [97, 13, 233]])
+    pictures = np.broadcast_to(colors[:count, None, None, :], (count, 16, 24, 3)).astype(np.uint8)
+    sound = np.sin(np.arange(count * 1600, dtype=np.float32) * 0.17)[None, None] * 0.2
+    value = assemble_video(pictures, fps=5, audio={"waveform": sound, "sample_rate": 8000})
+    if source_file:
+        source = io.BytesIO()
+        save_video_stream(value, source, container="mkv", codec="ffv1")
+        value = video_from_source(source.getvalue())
+    output = io.BytesIO()
+    save_video_stream(
+        value, output, container="mkv", codec="ffv1", ping_pong=ping_pong, loop_count=loop_count
+    )
+    pass_indexes = list(range(count)) + (list(range(count - 2, 0, -1)) if ping_pong else [])
+    expected = pass_indexes * (loop_count + 1)
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
+        frames = list(decoded.decode(video=0))
+        np.testing.assert_array_equal(
+            np.stack([frame.to_ndarray(format="rgb24") for frame in frames]), pictures[expected]
+        )
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
+            Fraction(index, 5) for index in range(len(expected))
+        ]
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
+        frames = list(decoded.decode(audio=0))
+        assert sum(frame.samples for frame in frames) == sound.shape[-1]
+        assert max(
+            cast(int, frame.pts) * cast(Fraction, frame.time_base) + Fraction(frame.samples, 8000)
+            for frame in frames
+        ) == Fraction(count, 5)
+        np.testing.assert_allclose(
+            np.concatenate([frame.to_ndarray() for frame in frames], axis=-1) / 32768,
+            sound[0],
+            atol=1 / 32767,
+        )
+    if not loop_count:
+        output = io.BytesIO()
+        save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
+        with Image.open(io.BytesIO(output.getvalue())) as animation:
+            np.testing.assert_array_equal(
+                np.stack(
+                    [
+                        np.asarray(frame.convert("RGB"))
+                        for frame in ImageSequence.Iterator(animation)
+                    ]
+                ),
+                pictures[expected],
+            )
 
 
 def pixels(alpha: bool = False) -> np.ndarray:
@@ -148,15 +204,21 @@ def test_independent_alpha_gradient(codec: str, container: str, depth: int) -> N
 
 
 @pytest.mark.parametrize("codec,container", [("ffv1", "mkv"), ("prores", "mov")])
+@pytest.mark.parametrize("reverse", [False, True])
 def test_stream_encoder_converts_premultiplied_components_to_straight_alpha(
-    codec: str, container: str
+    codec: str, container: str, reverse: bool
 ) -> None:
     expected = np.full((2, 64, 64, 4), 0.5, np.float32)
+    expected[1, ..., :3] = 0.75
     premultiplied = expected.copy()
     premultiplied[..., :3] *= premultiplied[..., 3:]
+    value = assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10)
+    if reverse:
+        value = edit_video(value, {"reverse": {"audio": "drop"}})
+        expected = expected[::-1]
     output = io.BytesIO()
     save_video_stream(
-        assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10),
+        value,
         output,
         codec=codec,
         container=container,
@@ -425,7 +487,6 @@ def test_declared_surround_and_explicit_downmix(
     "codec,container,alpha,depth,effective",
     [
         ("h264", "mp4", True, 8, "ffv1"),
-        ("av1", "webm", True, 8, "ffv1"),
         ("vp9", "webm", True, 10, "ffv1"),
         ("unknown", "unknown", True, 10, "ffv1"),
     ],
@@ -453,6 +514,98 @@ def test_preserving_defaults_report_requested_and_actual(
     np.testing.assert_allclose(
         cast(np.ndarray, image_input(disassemble_video(value)["images"])), expected, atol=0.025
     )
+
+
+@pytest.mark.parametrize(
+    "codec,container,profile,depth",
+    [
+        ("prores", "mov", "lt", "auto"),
+        ("prores", "mov", "standard", "auto"),
+        ("prores", "mov", "hq", "auto"),
+        ("hevc", "mp4", "auto", "8"),
+        ("hevc", "mp4", "auto", "10"),
+        ("av1", "webm", "auto", "8"),
+        ("av1", "webm", "auto", "10"),
+    ],
+)
+@pytest.mark.parametrize("translucent", [False, True])
+@pytest.mark.parametrize("source", ["straight", "premultiplied", "file"])
+@pytest.mark.parametrize("ping_pong,loop_count", [(False, 0), (False, 1), (True, 0)])
+def test_chosen_format_composites_transparency_over_black(
+    codec: str,
+    container: str,
+    profile: str,
+    depth: str,
+    translucent: bool,
+    source: str,
+    ping_pong: bool,
+    loop_count: int,
+) -> None:
+    rgba = pixels(True)
+    rgba[..., 3] = 1
+    if translucent:
+        rgba[1:, ..., 3] = np.linspace(0, 1, 64, dtype=np.float32)
+    expected = rgba[..., :3] * rgba[..., 3:]
+    order = [0, 1, 2, 1] if ping_pong else [0, 1, 2]
+    expected = expected[order * (loop_count + 1)]
+    if source == "premultiplied":
+        rgba[..., :3] *= rgba[..., 3:]
+        rgba = annotate_image(rgba, alpha="premultiplied")
+    original = assemble_video(rgba, fps=10)
+    if source == "file":
+        encoded_source = io.BytesIO()
+        save_video_stream(original, encoded_source, codec="ffv1", container="mkv")
+        original = video_from_source(encoded_source.getvalue())
+    diagnostics: list[Mapping[str, object]] = []
+    output = io.BytesIO()
+    save_video_stream(
+        original,
+        output,
+        codec=codec,
+        container=container,
+        profile=profile,
+        bit_depth=depth,
+        crf=0 if codec == "av1" else None,
+        ping_pong=ping_pong,
+        loop_count=loop_count,
+        on_diagnostic=diagnostics.append,
+    )
+    value = video_from_source(output.getvalue())
+    probe = cast(dict[str, Any], value["probe"])
+    assert probe["video_codec"] == codec
+    assert probe["alpha"] is False
+    if depth != "auto":
+        assert probe["bit_depth"] == int(depth)
+    with av.open(io.BytesIO(output.getvalue())) as opened:
+        if codec == "prores":
+            assert (
+                opened.streams.video[0].codec_context.profile
+                == {"lt": "LT", "standard": "Standard", "hq": "HQ"}[profile]
+            )
+    assert [d["code"] for d in diagnostics] == (["transparency_over_black"] if translucent else [])
+    actual = cast(np.ndarray, image_input(disassemble_video(value)["images"]))
+    np.testing.assert_allclose(actual, expected, atol=0.025)
+
+
+def test_transparency_note_requires_a_successful_black_composite() -> None:
+    diagnostics: list[Mapping[str, object]] = []
+    original = assemble_video(pixels(True), fps=10)
+    with pytest.raises(ValueError, match="bit_depth must be 8 or 10"):
+        save_video_stream(
+            original, io.BytesIO(), codec="av1", bit_depth="16", on_diagnostic=diagnostics.append
+        )
+    assert diagnostics == []
+    output = io.BytesIO()
+    save_video_stream(
+        assemble_video(pixels(True)[:, :32, :32], fps=10),
+        output,
+        codec="av1",
+        container="webm",
+        on_diagnostic=diagnostics.append,
+    )
+    assert [notice["code"] for notice in diagnostics] == ["media_format_fallback"]
+    probe = cast(Mapping[str, object], video_from_source(output.getvalue())["probe"])
+    assert probe["video_codec"] == "ffv1" and probe["alpha"] is True
 
 
 @pytest.mark.parametrize("format", ["gif_pillow", "gif_ffmpeg", "webp"])
@@ -562,6 +715,70 @@ def test_native_encoded_audio_endpoint_still_trims_video() -> None:
         assert len(list(opened.decode(video=0))) == 1
     with av.open(io.BytesIO(output.getvalue()), "r") as opened:
         assert sum(frame.samples for frame in opened.decode(audio=0)) == 4800
+
+
+@pytest.mark.parametrize("components", [False, True])
+@pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("ffv1", "mkv"), ("preview", "mp4")])
+def test_unnamed_pair_is_written_as_ordered_stereo(
+    components: bool, codec: str, container: str
+) -> None:
+    rate = 8000
+    time = np.arange(3200, dtype=np.float32) / rate
+    expected = np.stack(
+        (0.3 * np.sin(2 * np.pi * 317 * time), 0.15 * np.cos(2 * np.pi * 911 * time))
+    )
+    original = io.BytesIO()
+    with av.open(original, "w", format="matroska") as mux:
+        video = mux.add_stream("ffv1", rate=Fraction(15, 2))
+        video.width, video.height, video.pix_fmt = 64, 64, "bgr0"
+        audio = mux.add_stream("pcm_f32le", rate=rate)
+        audio.layout = "2 channels"
+        for picture in pixels():
+            frame = av.VideoFrame.from_ndarray((picture * 255).astype(np.uint8), format="rgb24")
+            mux.mux(video.encode(frame))
+        mux.mux(video.encode())
+        sound = av.AudioFrame.from_ndarray(
+            expected.T.reshape(1, -1), format="flt", layout="2 channels"
+        )
+        sound.sample_rate = rate
+        mux.mux(audio.encode(sound))
+        mux.mux(audio.encode())
+    source = original.getvalue()
+    value = video_from_source(source)
+    assert cast(Any, value["probe"])["audio"][0]["layout"] == "2 channels"
+    if components:
+        value = assemble_video(pixels(), audio=audio_from_source(source), fps=Fraction(15, 2))
+    output = io.BytesIO()
+    if codec == "preview":
+        output.write(render_preview(value))
+        suffix, mime = ".mp4", "video/mp4"
+    else:
+        suffix, mime = save_video_stream(value, output, codec=codec, container=container)
+    assert (suffix, mime) == (
+        "." + container,
+        "video/mp4" if container == "mp4" else "video/x-matroska",
+    )
+    with av.open(io.BytesIO(output.getvalue()), "r") as decoded:
+        stream = decoded.streams.audio[0]
+        assert stream.layout.name == "stereo"
+        assert stream.codec_context.name == ("aac" if container == "mp4" else "flac")
+        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=rate)
+        actual = np.concatenate(
+            [
+                f.to_ndarray()
+                for frame in decoded.decode(audio=0)
+                for f in resampler.resample(frame)
+            ],
+            axis=1,
+        )[:, : expected.shape[1]]
+    for channel in range(2):
+        own = np.mean((actual[channel] - expected[channel]) ** 2)
+        silence = np.mean(expected[channel] ** 2)
+        swapped = np.mean((actual[channel] - expected[1 - channel]) ** 2)
+        mixed = np.mean((actual[channel] - expected.mean(axis=0)) ** 2)
+        assert own < min(silence, swapped, mixed) / 10
+    assert original.getvalue() == source
+    assert cast(Any, video_from_source(source)["probe"])["audio"][0]["layout"] == "2 channels"
 
 
 @pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("vp9", "webm"), ("ffv1", "mkv")])

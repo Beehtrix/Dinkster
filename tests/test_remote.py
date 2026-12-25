@@ -10,25 +10,57 @@ daemon outlives its clients: disconnecting is not shutdown."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
+import ssl
 import sys
+import time
+from collections.abc import Mapping
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import psutil
 import pytest
+from aiohttp import web
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from dinkster_caches import MemoryLRUCache
-from dinkster_engine import Engine, EngineEvent, ExecutionError, GraphValidationError
+from dinkster_engine import (
+    Engine,
+    EngineEvent,
+    ExecutionError,
+    ExecutionRuntime,
+    GraphValidationError,
+)
 from dinkster_graph import Graph, GraphNode, Link
-from dinkster_memory import MemoryGovernor
+from dinkster_memory import (
+    GovernorReservationService,
+    MemoryGovernor,
+    PressureSignal,
+    ReservationRequest,
+)
+from dinkster_protocol import AccountSecretResolver
+from dinkster_server import Principal
+from dinkster_server.machines import MachineTrustStore
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import (
     BoundaryDiagnostic,
     RemoteWorker,
 )
+from dinkster_workers.boundary import read_frame, write_frame
+from dinkster_workers.host_memory import HostAdmission, HostMemoryClient
 from dinkster_workers.service import READY_LINE_PREFIX
+from dinkster_workers.transport import BoundaryListener
 from test_isolated import DEV_MANIFEST, core_registry, image_graph
-from test_relay import eventually
+from test_relay import eventually, load_graph, write_manifest
 
+from dinkster.account import AccountSession
+from dinkster.machine_identity import IdentityMachineIssuer
+from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 
 TESTS_DIR = Path(__file__).parent
@@ -48,6 +80,7 @@ async def start_service(
     *extra_args: str,
     pythonpath: tuple[Path, ...] = (),
     port: int = 0,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[asyncio.subprocess.Process, str, int]:
     """Launch the daemon on an ephemeral port (or ``port``, for a restart
     that must reuse an endpoint) and read the announced endpoint from its
@@ -67,7 +100,7 @@ async def start_service(
         str(token_file),
         *extra_args,
         stdout=asyncio.subprocess.PIPE,
-        env={**os.environ, "PYTHONPATH": search_path},
+        env={**os.environ, **(env or {}), "PYTHONPATH": search_path},
     )
     assert proc.stdout is not None
     try:
@@ -214,6 +247,7 @@ def test_remote_graph_matches_local_fingerprints_and_never_shm(
             registry = core_registry()
             worker = remote_worker(host, port, registry, on_diagnostic=diagnostics.append)
             await worker.start()
+            assert worker.machine_id is None
             try:
                 engine = make_engine(registry, worker)
                 small = await engine.run(image_graph(), ["s", "b"])
@@ -409,6 +443,228 @@ def test_daemon_outlives_clients_and_refuses_concurrent_ones(tmp_path: Path) -> 
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(("local", "host"), [("ram", "ram"), ("vram:cuda:0", "vram:cuda:1")])
+def test_host_cancel_and_resident_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: str, host: str
+) -> None:
+    inventory = iter([("GPU-a", "GPU-b"), ("GPU-b",)])
+    monkeypatch.setattr("dinkster_workers.host_memory.cuda_device_uuids", lambda: next(inventory))
+
+    class Scratch:
+        held = 0
+
+        def footprint(self, device: str) -> int:
+            return self.held if device == local else 0
+
+        async def shed(self, pressure: PressureSignal) -> int:
+            assert pressure.device == local
+            trimming.set()
+            await resume.wait()
+            self.held -= 50
+            return pressure.bytes_needed
+
+    trimming = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def scenario() -> None:
+        governor = MemoryGovernor({"vram:cuda:0": 1, host: 750})
+        available: list[int | None] = []
+        governor.subscribe_reserved(
+            lambda device, total: available.append(governor.available(device))
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        authority = HostAdmission(governor)
+        listener = await BoundaryListener.create(tmp_path, transport="tcp")
+        try:
+            for name, value in listener.child_env.items():
+                monkeypatch.setenv(name, value)
+            client = await HostMemoryClient.connect(
+                listener.endpoint, lambda: pytest.fail("unexpected host loss")
+            )
+            reader, writer = await listener.connected
+            serving = asyncio.create_task(authority.serve(reader, writer, proc))
+            try:
+                scratch = Scratch()
+                await client.bind({"model": scratch, "alias": scratch})
+                batch = [ReservationRequest(local, 500)]
+                first, granted = await client.reserve(batch, wait=True)
+                assert granted == {local: 500}
+                assert governor.reserved(host) == 500
+                assert governor.reserved("vram:cuda:0") == 0
+                waiting = asyncio.create_task(client.reserve(batch, wait=True))
+                await asyncio.sleep(0)
+                with pytest.raises(RuntimeError, match="could not reserve"):
+                    await client.reserve(batch, wait=False)
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                scratch.held = 300
+                await client.report({"model": {"footprints": {local: 300}}}, release=first)
+                exact, granted = await client.reserve(
+                    [ReservationRequest(local, 600, minimum_bytes=440)], wait=False
+                )
+                assert granted == {local: 450}
+                assert available == [250, 450, 0]
+                await client.release(exact)
+                trim = asyncio.create_task(governor.shed(host, 100))
+                await asyncio.wait_for(trimming.wait(), 5)
+                grant, _ = await asyncio.wait_for(
+                    client.reserve([ReservationRequest(local, 1)], wait=False), 5
+                )
+                await client.release(grant)
+                resume.set()
+                assert await trim == 50
+                assert governor.footprint(host) == 250
+            finally:
+                await client.close()
+                await serving
+            assert governor.available(host) == 750
+            assert proc.returncode is not None
+        finally:
+            await listener.close()
+            if proc.returncode is None:
+                await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+def test_execution_host_limits_services_and_stops_them_on_loss(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_load"\n')
+        config = tmp_path / "memory.toml"
+        config.write_text("[budgets]\nram = 499\n")
+        args = ("--listen", "127.0.0.1:0", "--manifest", str(manifest))
+        host = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "dinkster_workers.execution_host",
+            str(config),
+            "--",
+            *args,
+            "--",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "PYTHONPATH": str(TESTS_DIR), "DINKSTER_REMOTE_TOKEN": TOKEN},
+        )
+        assert host.stdout is not None
+        workers: list[RemoteWorker] = []
+        try:
+            for cap in (620, 460):
+                line = (await asyncio.wait_for(host.stdout.readline(), 30)).decode()
+                assert line.startswith(READY_LINE_PREFIX)
+                registry = core_registry()
+                controller = MemoryGovernor({"ram@box1": cap})
+                worker = remote_worker(
+                    "127.0.0.1",
+                    int(line.rsplit(":", 1)[1]),
+                    registry,
+                    reservations=GovernorReservationService(controller),
+                )
+                workers.append(worker)
+                await worker.start()
+                graph = Graph({"hold": GraphNode("mem.hold", {"milliseconds": 0})})
+                result = await make_engine(registry, worker).run(graph, ["hold"])
+                assert result.outputs["hold"]["grant"].resolve() == min(cap, 499)
+                controller.set_budget("ram@box1", 700)
+                with pytest.raises(ExecutionError, match="499-byte budget"):
+                    await make_engine(registry, worker).run(load_graph(), ["load"])
+            host.kill()
+            await asyncio.wait_for(host.wait(), 10)
+            assert await eventually(lambda: all(not worker.alive for worker in workers))
+        finally:
+            for worker in workers:
+                await worker.close()
+            if host.returncode is None:
+                await stop_service(host)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("kill", [False, True])
+def test_services_share_execution_host_budget(tmp_path: Path, kill: bool) -> None:
+    async def scenario() -> None:
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_load"\n')
+        governor = MemoryGovernor({"ram": 750})
+        authority = HostAdmission(governor)
+        services: list[asyncio.subprocess.Process] = []
+        workers: list[RemoteWorker] = []
+        engines: list[Engine] = []
+        controllers = [MemoryGovernor({"ram@box1": 750}) for _ in range(2)]
+        entered = tmp_path / "entered"
+        finish = tmp_path / "finish"
+        async with asyncio.TaskGroup() as group:
+            try:
+                for controller in controllers:
+                    listener = await BoundaryListener.create(tmp_path, transport="tcp")
+                    try:
+                        proc, host, port = await start_service(
+                            manifest,
+                            tmp_path,
+                            env={
+                                **listener.child_env,
+                                "DINKSTER_HOST_MEMORY_ENDPOINT": listener.endpoint,
+                            },
+                        )
+                        services.append(proc)
+                        reader, writer = await asyncio.wait_for(listener.connected, 5)
+                        group.create_task(authority.serve(reader, writer, proc))
+                    finally:
+                        group.create_task(listener.close())
+                    registry = core_registry()
+                    worker = remote_worker(
+                        host,
+                        port,
+                        registry,
+                        governor=controller,
+                        reservations=GovernorReservationService(controller),
+                    )
+                    workers.append(worker)
+                    await worker.start()
+                    engines.append(make_engine(registry, worker))
+                graph = Graph(
+                    {
+                        "hold": GraphNode(
+                            "mem.thread_hold", {"entered": str(entered), "finish": str(finish)}
+                        )
+                    }
+                )
+                first = asyncio.create_task(engines[0].run(graph, ["hold"]))
+                assert await eventually(entered.exists)
+                assert governor.reserved("ram") == 500
+                second = asyncio.create_task(engines[1].run(load_graph(vram=0), ["load"]))
+                assert await eventually(lambda: controllers[1].reserved("ram@box1") == 500)
+                assert not await eventually(second.done, timeout=0.2)
+                if kill:
+                    services[0].kill()
+                    await services[0].wait()
+                else:
+                    finish.touch()
+                    await first
+                assert (await asyncio.wait_for(second, 8)).outputs["load"]
+                assert await eventually(lambda: governor.available("ram") == 450)
+                await workers[1].close()
+                assert await governor.shed("ram", 300) == 0
+                assert governor.footprint("ram") == 300
+                if kill:
+                    first.cancel()
+                    await asyncio.gather(first, return_exceptions=True)
+            finally:
+                finish.touch()
+                for worker in workers:
+                    await worker.close()
+                for proc in services:
+                    await stop_service(proc)
+            assert await eventually(lambda: governor.available("ram") == 750)
+
+    run_scenario(scenario())
+
+
 def test_daemon_waits_for_detached_sync_invocation_before_handover(tmp_path: Path) -> None:
     """A disconnected engine's synchronous node keeps the conversation slot
     until its thread exits. The next engine cannot overlap it, and the warm
@@ -484,7 +740,7 @@ def test_daemon_waits_for_detached_sync_invocation_before_handover(tmp_path: Pat
             assert not finish.exists()
 
             finish.touch()
-            with pytest.raises(ExecutionError, match="remote worker 'memorypack' is not running"):
+            with pytest.raises(ExecutionError, match="remote worker 'box1' is not running"):
                 await blocked_run
 
             second_registry = core_registry()
@@ -558,7 +814,7 @@ def test_service_death_fails_pending_invocations(tmp_path: Path) -> None:
                 await asyncio.wait_for(entered.wait(), 5)
                 proc.kill()
                 await proc.wait()
-                with pytest.raises(Exception, match="remote worker 'isopack'"):
+                with pytest.raises(ExecutionError, match="remote worker 'box1' is not running"):
                     await asyncio.wait_for(run, 30.0)
             finally:
                 await worker.close()
@@ -586,7 +842,8 @@ def test_remote_relay_qualifies_devices_and_collapses_on_death(
         )
         vram_remote = "vram:cuda:0@box1"
         ram_remote = "ram@box1"
-        governor = MemoryGovernor({vram_remote: 1000, ram_remote: 1000})
+        # The worker can discover a device before the operator sets a cap.
+        governor = MemoryGovernor({vram_remote: 1000})
         proc, host, port = await start_service(manifest, tmp_path)
         try:
             registry = core_registry()
@@ -615,6 +872,7 @@ def test_remote_relay_qualifies_devices_and_collapses_on_death(
 
                 assert await eventually(lambda: footprint(vram_remote) == 400)
                 assert footprint(ram_remote) == 300
+                assert governor.status()[ram_remote]["budgetBytes"] is None
                 # Nothing unqualified: the remote's bytes never land on
                 # local-namespace lanes.
                 assert footprint("vram:cuda:0") == 0
@@ -662,16 +920,543 @@ def test_tls_round_trip_executes(tmp_path: Path) -> None:
         proc, host, port = await start_service(DEV_MANIFEST, tmp_path, *TLS_ARGS)
         try:
             registry = core_registry()
+            # An engine that judges account proofs still serves a peer that
+            # offers none; that peer is simply unproven.
+            worker = remote_worker(
+                host,
+                port,
+                registry,
+                tls_ca_file=TLS_CERT,
+                machine_issuer=IdentityMachineIssuer("http://127.0.0.1:9"),
+            )
+            assert worker.machine_id is None
+            await worker.start()
+            try:
+                # Fingerprint independently recorded with openssl x509 -sha256.
+                assert worker.machine_id == (
+                    "tls-sha256:1c87c4e3861e3eb02f4717cd71810fdc00836a8b31377c2f44e5e1aefafb94c3"
+                )
+                engine = make_engine(registry, worker)
+                result = await engine.run(image_graph(), ["s", "b"])
+                assert result.outputs["s"], "TLS round trip must produce outputs"
+                assert await worker.approve_machine() is None
+            finally:
+                await worker.close()
+            assert worker.machine_id is None
+        finally:
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+def secret_manifest(tmp_path: Path) -> Path:
+    manifest = tmp_path / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname = "secretpack"\npublisher = "dinkster"\n\n'
+        '[pack.entry]\nnodes = "secretpack_nodes:NODES"\n'
+    )
+    return manifest
+
+
+def test_tls_worker_receives_a_secret_only_while_its_account_trusts_that_machine(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        manifest = secret_manifest(tmp_path)
+        proc, host, port = await start_service(manifest, tmp_path, *TLS_ARGS)
+        trusted: set[str | None] = set()
+        resolver = AccountSecretResolver(
+            lambda name: (
+                ("synthetic-credential", "account") if name == "image-host" else (None, None)
+            ),
+            lambda owner, machine, approved: machine in trusted,
+        )
+        graph = Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})})
+        try:
+            registry = core_registry()
             worker = remote_worker(host, port, registry, tls_ca_file=TLS_CERT)
             await worker.start()
             try:
                 engine = make_engine(registry, worker)
-                result = await engine.run(image_graph(), ["s", "b"])
-                assert result.outputs["s"], "TLS round trip must produce outputs"
+                execution = ExecutionRuntime(
+                    worker, resolve_secret=resolver, secret_account_id="alice"
+                )
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
+                trusted.add(worker.machine_id)
+                result = await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
+                assert result.outputs["n"]["length"].resolve() == len("synthetic-credential")
+                # A resolver without its account's machine trust never leaves this engine.
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(
+                        graph,
+                        ["n"],
+                        execution=replace(execution, resolve_secret=lambda name: resolver(name)),
+                        cache_enabled=False,
+                    )
+                trusted.clear()
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
             finally:
                 await worker.close()
         finally:
             await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+def test_a_resumed_connection_gets_no_secret_for_an_invocation_admitted_before_it(
+    tmp_path: Path,
+) -> None:
+    """The daemon's secret request for an invocation admitted on the old stream
+    arrives only after the connection is cut and resumed; the resumed stream
+    carries no secret authority of its own, so the value is never sent."""
+
+    async def scenario() -> None:
+        proc, host, port = await start_service(secret_manifest(tmp_path), tmp_path, *TLS_ARGS)
+        held: list[tuple[dict[str, Any], list[bytes]]] = []
+        answers: list[tuple[dict[str, Any], list[bytes]]] = []
+        request_held = asyncio.Event()
+        streams: list[tuple[asyncio.StreamWriter, asyncio.StreamWriter, asyncio.Lock]] = []
+        upstream_tls = ssl.create_default_context(cafile=str(TLS_CERT))
+        downstream_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        downstream_tls.load_cert_chain(TLS_CERT, TLS_KEY)
+
+        async def relay(
+            engine_reader: asyncio.StreamReader, engine_writer: asyncio.StreamWriter
+        ) -> None:
+            first = not streams
+            service_reader, service_writer = await asyncio.open_connection(
+                host, port, ssl=upstream_tls
+            )
+            to_engine_lock = asyncio.Lock()
+            streams.append((engine_writer, service_writer, to_engine_lock))
+
+            async def to_service() -> None:
+                service_writer.write(await engine_reader.readexactly(len(TOKEN)))
+                while (frame := await read_frame(engine_reader)) is not None:
+                    if frame[0].get("type") == "secretResult":
+                        answers.append(frame)
+                    await write_frame(service_writer, *frame)
+
+            async def to_engine() -> None:
+                while (frame := await read_frame(service_reader)) is not None:
+                    if first and frame[0].get("type") == "resolveSecret":
+                        # Delivered only once the connection has been resumed.
+                        held.append(frame)
+                        request_held.set()
+                        continue
+                    async with to_engine_lock:
+                        await write_frame(engine_writer, *frame)
+
+            try:
+                await asyncio.wait(
+                    (asyncio.create_task(to_service()), asyncio.create_task(to_engine())),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except (ConnectionError, asyncio.IncompleteReadError, ssl.SSLError):
+                pass
+            finally:
+                service_writer.close()
+                engine_writer.close()
+
+        trusted: set[str | None] = set()
+        resolver = AccountSecretResolver(
+            lambda name: ("synthetic-credential", "account"),
+            lambda owner, machine, approved: machine in trusted,
+        )
+        server = await asyncio.start_server(relay, "127.0.0.1", 0, ssl=downstream_tls)
+        relay_port = server.sockets[0].getsockname()[1]
+        registry = core_registry()
+        worker = remote_worker(
+            "127.0.0.1",
+            relay_port,
+            registry,
+            tls_ca_file=TLS_CERT,
+            engine_instance_id="resumed-secret-engine",
+        )
+        resumed: RemoteWorker | None = None
+        try:
+            await worker.start()
+            trusted.add(worker.machine_id)
+            engine = make_engine(registry, worker)
+            run = asyncio.create_task(
+                engine.run(
+                    Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})}),
+                    ["n"],
+                    execution=ExecutionRuntime(
+                        worker, resolve_secret=resolver, secret_account_id="alice"
+                    ),
+                    cache_enabled=False,
+                )
+            )
+            await asyncio.wait_for(request_held.wait(), 10)
+            engine_writer, service_writer, _ = streams[0]
+            engine_writer.transport.abort()
+            service_writer.transport.abort()
+            assert await eventually(lambda: not worker.alive, timeout=10.0)
+            resumed = remote_worker(
+                "127.0.0.1",
+                relay_port,
+                registry,
+                tls_ca_file=TLS_CERT,
+                engine_instance_id="resumed-secret-engine",
+                resume_from=worker,
+            )
+            await resumed.start()
+            # The same daemon and certificate: only the stream changed.
+            assert worker.machine_id in trusted
+            engine_writer, _, lock = streams[-1]
+            async with lock:
+                await write_frame(engine_writer, *held[0])
+            with pytest.raises(ExecutionError, match="Secret execution failed"):
+                await asyncio.wait_for(run, 30)
+            ((answer, payloads),) = answers
+            assert answer["requestId"] == held[0][0]["requestId"]
+            assert (answer["available"], payloads) == (False, [])
+        finally:
+            if resumed is not None:
+                await resumed.close()
+            await worker.close()
+            server.close()
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+ACCESS_TOKEN = "synthetic-access-token"
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _unb64(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+class FakeIssuer:
+    """A local identity issuer with a test key: JWKS, machine enrollment and status.
+
+    Switches make it issue the proofs an engine must refuse.
+    """
+
+    def __init__(self) -> None:
+        self.key = Ed25519PrivateKey.generate()
+        self.signer = self.key
+        self.subject = "u_alice"
+        self.machine_class = "account"
+        self.certificate: str | None = None
+        self.issued_at_offset = 0
+        self.active = True
+        self.issued = 0
+        self.base = ""
+        self._challenges: dict[str, tuple[str, str, bytes]] = {}
+
+    async def start(self) -> web.AppRunner:
+        app = web.Application()
+        app.router.add_get("/.well-known/jwks.json", self._jwks)
+        app.router.add_post("/machines/challenges", self._challenge)
+        app.router.add_post("/machines/assertions", self._assertion)
+        app.router.add_post("/machines/status", self._status)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        self.base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        return runner
+
+    async def _jwks(self, request: web.Request) -> web.Response:
+        public = _b64(self.key.public_key().public_bytes_raw())
+        jwk = {"kty": "OKP", "crv": "Ed25519", "x": public, "kid": "test", "alg": "Ed25519"}
+        return web.json_response({"keys": [jwk]})
+
+    async def _challenge(self, request: web.Request) -> web.Response:
+        if request.headers.get("Authorization") != f"Bearer {ACCESS_TOKEN}":
+            raise web.HTTPUnauthorized()
+        body = await request.json()
+        challenge_id = str(uuid4())
+        key, certificate = body["public_key"]["x"], body["certificate_sha256"]
+        message = "dinkster-machine-enrollment-v1\n" + json.dumps(
+            {"public_key": key, "certificate_sha256": certificate, "nonce": challenge_id},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        self._challenges[challenge_id] = (key, certificate, message.encode("ascii"))
+        return web.json_response({"challenge_id": challenge_id, "message": message})
+
+    async def _assertion(self, request: web.Request) -> web.Response:
+        if request.headers.get("Authorization") != f"Bearer {ACCESS_TOKEN}":
+            raise web.HTTPUnauthorized()
+        body = await request.json()
+        key, certificate, message = self._challenges.pop(body["challenge_id"])
+        Ed25519PublicKey.from_public_bytes(_unb64(key)).verify(_unb64(body["signature"]), message)
+        now = int(time.time()) + self.issued_at_offset
+        claims = {
+            "iss": self.base,
+            "aud": "dinkster-machine",
+            "token_use": "machine_identity",
+            "sub": self.subject,
+            "client_id": "machine-client",
+            "sid": "synthetic-family",
+            "machine_id": "synthetic-enrollment",
+            "generation": str(uuid4()),
+            "jwk": {"kty": "OKP", "crv": "Ed25519", "x": key},
+            "certificate_sha256": self.certificate or certificate,
+            "class": self.machine_class,
+            "iat": now,
+            "exp": now + 300,
+            "jti": str(uuid4()),
+        }
+        signed = (
+            _b64(json.dumps({"alg": "Ed25519", "kid": "test", "typ": "JWT"}).encode())
+            + "."
+            + _b64(json.dumps(claims).encode())
+        )
+        token = signed + "." + _b64(self.signer.sign(signed.encode("ascii")))
+        self.issued += 1
+        return web.json_response({"assertion": token, "enrollment_id": "synthetic-enrollment"})
+
+    async def _status(self, request: web.Request) -> web.Response:
+        return web.json_response({"active": self.active})
+
+
+def signed_in_install(tmp_path: Path, issuer: str) -> dict[str, str]:
+    """A synthetic machine sign-in for the service's install; returns the service environment."""
+    home = tmp_path / "account-home"
+    gateway = "https://gateway.invalid"
+    account = AccountSession(
+        resolve_services(identity_base=issuer, catalog_base="", gateway_base=gateway),
+        home=home,
+        install_root=tmp_path / "install",
+    )
+    account.state_path.parent.mkdir(parents=True)
+    account.state_path.write_text(
+        json.dumps(
+            {
+                "format": "dinkster.account/1",
+                "client_id": "machine-client",
+                "session_id": "synthetic-session",
+                "access_token": ACCESS_TOKEN,
+                "refresh_token": "synthetic-refresh-token",
+                "expires_at": time.time() + 3600,
+                "scope": "openid profile email projects:gateway offline_access machines:manage",
+            }
+        )
+    )
+    account.machine_key_path.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return {
+        "DINKSTER_HOME": str(home),
+        "DINKSTER_ACCOUNT_IDENTITY_BASE": issuer,
+        "DINKSTER_REMOTE_CATALOG_BASE": "",
+        "DINKSTER_REMOTE_GATEWAY_BASE": gateway,
+    }
+
+
+def account_resolver(
+    trust: MachineTrustStore, account: str, issuer: str, owner: str = "account"
+) -> AccountSecretResolver:
+    principal = Principal(account, {}, issuer=issuer)
+    return AccountSecretResolver(
+        lambda name: ("synthetic-credential", owner) if name == "image-host" else (None, None),
+        lambda owner, machine, approved: trust.trusted(principal, machine, approved, owner=owner),
+    )
+
+
+@pytest.mark.parametrize(
+    "proof", ["account", "service", "other-certificate", "other-issuer-key", "expired"]
+)
+def test_tls_worker_signed_in_to_an_account_receives_its_secrets_without_a_mark(
+    tmp_path: Path, proof: str
+) -> None:
+    async def scenario() -> None:
+        issuer = FakeIssuer()
+        runner = await issuer.start()
+        if proof == "service":
+            issuer.machine_class, issuer.subject = "service", "u_dinkster_service"
+        elif proof == "other-certificate":
+            issuer.certificate = "0" * 64
+        elif proof == "other-issuer-key":
+            issuer.signer = Ed25519PrivateKey.generate()
+        elif proof == "expired":
+            issuer.issued_at_offset = -400
+        trust = MachineTrustStore()
+        graph = Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})})
+        try:
+            proc, host, port = await start_service(
+                secret_manifest(tmp_path),
+                tmp_path,
+                *TLS_ARGS,
+                "--account-root",
+                str(tmp_path / "install"),
+                env=signed_in_install(tmp_path, issuer.base),
+            )
+            try:
+                assert await eventually(lambda: issuer.issued > 0, timeout=30.0)
+                registry = core_registry()
+                worker = remote_worker(
+                    host,
+                    port,
+                    registry,
+                    tls_ca_file=TLS_CERT,
+                    machine_issuer=IdentityMachineIssuer(issuer.base),
+                )
+                await worker.start()
+                engine = make_engine(registry, worker)
+
+                async def run(account: str, owner: str = "account") -> object:
+                    execution = ExecutionRuntime(
+                        worker,
+                        resolve_secret=account_resolver(trust, account, issuer.base, owner),
+                        secret_account_id=account,
+                    )
+                    result = await engine.run(
+                        graph, ["n"], execution=execution, cache_enabled=False
+                    )
+                    return result.outputs["n"]["length"].resolve()
+
+                refused = partial(
+                    pytest.raises, ExecutionError, match="box1 is not trusted to use this secret"
+                )
+                try:
+                    if proof == "account":
+                        assert await run("u_alice") == len("synthetic-credential")
+                        with refused():
+                            await run("u_bob")
+                        # A deployment value never follows one account's own machine.
+                        with refused():
+                            await run("u_alice", "deployment")
+                        # Revoked at the issuer: the very next invocation refuses.
+                        issuer.active = False
+                        with refused():
+                            await run("u_alice")
+                    elif proof == "service":
+                        assert await run("u_bob") == len("synthetic-credential")
+                        assert await run("u_bob", "deployment") == len("synthetic-credential")
+                    else:
+                        with refused():
+                            await run("u_alice")
+                finally:
+                    await worker.close()
+            finally:
+                await stop_service(proc)
+        finally:
+            await runner.cleanup()
+
+    run_scenario(scenario())
+
+
+def test_a_machine_proof_replayed_on_another_connection_proves_nothing(tmp_path: Path) -> None:
+    """A peer holding the service's TLS key replays a valid proof it relayed
+    on an earlier connection; the fresh nonce makes it worthless."""
+
+    async def scenario() -> None:
+        issuer = FakeIssuer()
+        runner = await issuer.start()
+        trust = MachineTrustStore()
+        graph = Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})})
+        recorded: list[dict[str, Any]] = []
+        connections = 0
+        upstream_tls = ssl.create_default_context(cafile=str(TLS_CERT))
+        downstream_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        downstream_tls.load_cert_chain(TLS_CERT, TLS_KEY)
+
+        async def relay(
+            engine_reader: asyncio.StreamReader, engine_writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal connections
+            connections += 1
+            replaying = connections > 1
+            service_reader, service_writer = await asyncio.open_connection(
+                host, port, ssl=upstream_tls
+            )
+
+            async def to_service() -> None:
+                service_writer.write(await engine_reader.readexactly(len(TOKEN)))
+                while (frame := await read_frame(engine_reader)) is not None:
+                    await write_frame(service_writer, *frame)
+
+            async def to_engine() -> None:
+                while (frame := await read_frame(service_reader)) is not None:
+                    header, blobs = frame
+                    if header.get("type") == "machineProofResult" and "assertion" in header:
+                        if replaying:
+                            header = {**header, **recorded[-1]}
+                        else:
+                            recorded.append(
+                                {"assertion": header["assertion"], "signature": header["signature"]}
+                            )
+                    await write_frame(engine_writer, header, blobs)
+
+            try:
+                await asyncio.wait(
+                    (asyncio.create_task(to_service()), asyncio.create_task(to_engine())),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                service_writer.close()
+                engine_writer.close()
+
+        try:
+            proc, host, port = await start_service(
+                secret_manifest(tmp_path),
+                tmp_path,
+                *TLS_ARGS,
+                "--account-root",
+                str(tmp_path / "install"),
+                env=signed_in_install(tmp_path, issuer.base),
+            )
+            proxy = await asyncio.start_server(relay, "127.0.0.1", 0, ssl=downstream_tls)
+            proxy_port = proxy.sockets[0].getsockname()[1]
+            try:
+                assert await eventually(lambda: issuer.issued > 0, timeout=30.0)
+                registry = core_registry()
+                for replayed in (False, True):
+                    worker = remote_worker(
+                        "127.0.0.1",
+                        proxy_port,
+                        registry,
+                        tls_ca_file=TLS_CERT,
+                        machine_issuer=IdentityMachineIssuer(issuer.base),
+                        engine_instance_id="synthetic-engine",
+                    )
+                    await worker.start()
+                    try:
+                        engine = make_engine(registry, worker)
+                        execution = ExecutionRuntime(
+                            worker,
+                            resolve_secret=account_resolver(trust, "u_alice", issuer.base),
+                            secret_account_id="u_alice",
+                        )
+                        if replayed:
+                            assert recorded
+                            with pytest.raises(
+                                ExecutionError, match="box1 is not trusted to use this secret"
+                            ):
+                                await engine.run(
+                                    graph, ["n"], execution=execution, cache_enabled=False
+                                )
+                        else:
+                            result = await engine.run(
+                                graph, ["n"], execution=execution, cache_enabled=False
+                            )
+                            assert result.outputs["n"]["length"].resolve() == len(
+                                "synthetic-credential"
+                            )
+                    finally:
+                        await worker.close()
+            finally:
+                proxy.close()
+                await proxy.wait_closed()
+                await stop_service(proc)
+        finally:
+            await runner.cleanup()
 
     run_scenario(scenario())
 

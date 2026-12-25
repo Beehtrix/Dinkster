@@ -12,7 +12,7 @@ own argparse.
 from __future__ import annotations
 
 import json
-import tomllib
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -21,9 +21,8 @@ from dinkster import __version__
 from dinkster.cli import main
 
 
-def test_runtime_version_matches_checkout_project_for_registry_preparation() -> None:
-    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert __version__ == tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
+def test_runtime_and_pack_resolver_use_the_same_engine_version() -> None:
+    assert __version__ == version("dinkster-api") == version("dinkster-engine")
 
 
 HEALTHY_MANIFEST = """\
@@ -37,7 +36,7 @@ nodes = "healthy:NODES"
 """
 
 HEALTHY_NODES = """\
-from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr
 
 
 class Doubler(Node):
@@ -45,8 +44,8 @@ class Doubler(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="healthy.doubler",
-            inputs=(InputSpec("value", TypeExpr.concrete("INT")),),
-            outputs=(OutputSpec("doubled", TypeExpr.concrete("INT")),),
+            body=(Input("value", TypeExpr.concrete("INT")),
+            Output("doubled", TypeExpr.concrete("INT")),),
         )
 
     @classmethod

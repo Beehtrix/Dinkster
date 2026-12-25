@@ -152,16 +152,24 @@ class _ProducedVault(AssetVault):
         self._job = job
         if root not in job.leases:
             job.leases[root] = ProducedScratchLease(root)
-        super().__init__(root)
         if managed_scratch and root not in job.states:
             state = ProducedScratchState(root)
-            state.bind(*job.identity)
+            state.bind_managed(*job.identity)
             job.states[root] = state
+        super().__init__(root)
 
     def writer(self, expected_digest: str) -> VaultWriter:
         with self._job.publication():
             path = self._path(expected_digest)
             return _ProducedWriter(self.root, path, expected_digest, self._job)
+
+    def publish_generated(self, chunks: Iterable[bytes]) -> str:
+        # Keep the job's root lease until the digest and publication are recorded.
+        with self._job.publication():
+            digest = super().publish_generated(chunks)
+            if state := self._job.states.get(self.root):
+                state.published(digest, self._path(digest).stat().st_size)
+            return digest
 
 
 @contextmanager

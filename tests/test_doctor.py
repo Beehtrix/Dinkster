@@ -43,10 +43,10 @@ HEALTHY_NODES = """\
 import json
 
 from dinkster_api.v1 import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     TypeRegistry,
 )
@@ -57,8 +57,8 @@ class Doubler(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="healthy.doubler",
-            inputs=(InputSpec("value", TypeExpr.concrete("INT")),),
-            outputs=(OutputSpec("doubled", TypeExpr.concrete("INT")),),
+            body=(Input("value", TypeExpr.concrete("INT")),
+            Output("doubled", TypeExpr.concrete("INT")),),
         )
 
     @classmethod
@@ -71,8 +71,8 @@ class Tagger(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="healthy.tagger",
-            inputs=(InputSpec("text", TypeExpr.concrete("STRING")),),
-            outputs=(OutputSpec("tag", TypeExpr.concrete("healthy.tag")),),
+            body=(Input("text", TypeExpr.concrete("STRING")),
+            Output("tag", TypeExpr.concrete("healthy.tag")),),
         )
 
     @classmethod
@@ -173,6 +173,39 @@ def test_healthy_pack_is_healthy(tmp_path: Path) -> None:
     assert codes(report) <= {"import.slow"}, render_text(report)
 
 
+def test_external_pack_can_use_engine_latents_without_claiming_them(tmp_path: Path) -> None:
+    from dinkster_values import LATENT_TYPE
+    from dinkster_workers.host import load_pack
+
+    manifest = write_pack(
+        tmp_path,
+        '[pack]\nname = "edit"\npublisher = "example"\n[pack.entry]\nnodes = "edit_nodes:NODES"\n',
+        "edit_nodes",
+        """
+from dinkster_api.v1 import Input, LATENT_TYPE, Node, NodeSchema, Output, TypeExpr
+
+class Edit(Node):
+    @classmethod
+    def define_schema(cls):
+        latent = TypeExpr.concrete(LATENT_TYPE)
+        body = (Input("source", latent), Output("copy", latent))
+        return NodeSchema(node_type="edit.copy", body=body)
+
+    @classmethod
+    def execute(cls, *, source):
+        return cls.outputs(copy=source)
+
+NODES = [Edit]
+""",
+    )
+    report = diagnose(manifest)
+    assert report.node_types == ("edit.copy",), render_text(report)
+    assert "types.unregistered" not in codes(report), render_text(report)
+    _, registry, _, _ = load_pack(load_manifest(manifest), import_from_pack_root=True)
+    assert LATENT_TYPE in registry
+    assert registry.owner_of(LATENT_TYPE) == "core"
+
+
 def test_pack_nested_in_distribution_does_not_add_undeclared_source_root(tmp_path: Path) -> None:
     distribution = tmp_path / "distribution"
     manifest = distribution / "healthy_pack" / "dinkster-pack.toml"
@@ -249,6 +282,42 @@ def test_invalid_asset_is_a_publish_gate_error(tmp_path: Path) -> None:
     report = diagnose_static(manifest_path.parent, load_manifest(manifest_path))
     assert any(f.severity == "error" for f in report.findings)
     assert "assets.duplicate-id" in codes(report)
+
+
+def test_malformed_removed_node_entries_drop_at_load_and_fail_doctor(tmp_path: Path) -> None:
+    from dinkster.packs import pack_info_from_manifest
+
+    manifest = HEALTHY_MANIFEST + (
+        '\n[[pack.removed]]\nfrom = "PerpNeg"\nnote = "Use the CFG guider."\n'
+        '\n[[pack.removed]]\nfrom = "healthy.old"\nnote = "Use healthy.doubler."\n'
+        '\n[[pack.removed]]\nfrom = "NoNote"\n'
+        '\n[[pack.removed]]\nfrom = "WithCases"\nnote = "n"\ncases = []\n'
+        '\n[[pack.removed]]\nfrom = "PerpNeg"\nnote = "Again."\n'
+    )
+    manifest_path = write_pack(tmp_path / "removedpack", manifest, "healthy_nodes", HEALTHY_NODES)
+    locales = manifest_path.parent / "locales"
+    locales.mkdir()
+    (locales / "de.json").write_text('{"removed": {"PerpNeg": "Perp-Neg ist entfernt."}}')
+    (locales / "fr.json").write_text('{"removed": {"NoNote": "Retire."}}')
+    loaded = load_manifest(manifest_path)
+    assert [catalog.locale for catalog in loaded.locale_catalogs] == ["de"]
+    assert any("'NoNote'" in problem for problem in loaded.locale_catalog_problems)
+    assert [(rule.from_type, rule.note, rule.cases) for rule in loaded.removed] == [
+        ("PerpNeg", "Use the CFG guider.", ()),
+        ("healthy.old", "Use healthy.doubler.", ()),
+    ]
+    assert pack_info_from_manifest(loaded).removed == loaded.removed
+    findings = [
+        f
+        for f in diagnose_static(manifest_path.parent, loaded).findings
+        if f.code == "removed.invalid"
+    ]
+    assert all(f.severity == "error" for f in findings)
+    messages = [f.message for f in findings]
+    assert len(messages) == 3
+    assert "'NoNote'" in messages[0] and "note" in messages[0]
+    assert "cases" in messages[1] and "successor" in messages[1]
+    assert "repeats 'PerpNeg'" in messages[2]
 
 
 def test_uncovered_node_type_is_an_error(tmp_path: Path) -> None:
@@ -449,6 +518,159 @@ def test_schema_problems_and_duplicates_are_errors(tmp_path: Path) -> None:
     assert "entry.not-node-classes" in found
 
 
+@pytest.mark.parametrize(
+    ("body", "derived", "cycle"),
+    [
+        (
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula("amount - 1"))),',
+            "{}",
+            ("amount", "amount"),
+        ),
+        (
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula("cap"))),'
+            'Input("cap", INT, pin=False, default=0, automatic=Formula("middle - 1")),'
+            'Input("middle", INT, pin=False, default=0, automatic=Formula("bound")),',
+            '{"bound": Formula("amount + 2")}',
+            ("amount", "cap", "middle", "amount"),
+        ),
+        (
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula("cap"))),'
+            'Input("cap", INT, pin=False, default=0, automatic=Formula("other + 3")),'
+            'Input("other", INT, pin=False),',
+            "{}",
+            (),
+        ),
+        (
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula('
+            "'8 if linked(amount) else 10'))),",
+            "{}",
+            (),
+        ),
+        (
+            'Group("rows", keys=Numbered("m"), member=('
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula("cap"))),'
+            'Input("cap", INT, pin=False, default=0, automatic=Formula("amount - 1")),)),',
+            "{}",
+            ("rows.<member>.amount", "rows.<member>.cap", "rows.<member>.amount"),
+        ),
+        (
+            'Input("amount", INT, pin=False, widget=NumberWidget(max=Formula("cap"))),'
+            'Input("cap", INT, pin=False),'
+            'Group("rows", keys=Numbered("m"), member=(Input("amount", INT, pin=False, default=0,'
+            'automatic=Formula("cap - 1")),)),',
+            "{}",
+            (),
+        ),
+        (
+            'Input("amount", INT, pin=False, '
+            'widget=NumberWidget(max=Lookup(limit, args=("cap",)))),'
+            'Input("cap", INT, pin=False, default=0, automatic=Formula("amount - 1")),',
+            "{}",
+            ("amount", "cap", "amount"),
+        ),
+        (
+            'Choice("mode", shared=(Input("amount", INT, pin=False),), options=('
+            'Option("on", rows=(Use("amount", widget=NumberWidget(max=Formula("cap"))),'
+            'Input("cap", INT, pin=False, default=0, automatic=Formula("amount - 1")))),)),',
+            "{}",
+            ("mode.amount", "mode.cap", "mode.amount"),
+        ),
+        (
+            'Choice("mode", shared=(Input("amount", INT, pin=False),), options=('
+            'Option("on", rows=(Use("amount", widget=NumberWidget(max=Formula("cap"))),)), '
+            'Option("off", rows=(Input("cap", INT, pin=False, default=0, '
+            'automatic=Formula("amount - 1")),)))),',
+            "{}",
+            (),
+        ),
+        (
+            'Choice("mode", shared=(Input("amount", INT, pin=False),'
+            'Input("cap", INT, pin=False)), options=('
+            'Option("on", rows=(Use("amount", widget=NumberWidget(max=Formula("cap"))),)), '
+            'Option("off", rows=(Use("cap", widget=NumberWidget(max=Formula("amount"))),)))),',
+            "{}",
+            (),
+        ),
+        (
+            'Choice("mode", shared=(Input("amount", INT, pin=False, '
+            'widget=NumberWidget(max=Formula("amount - 1"))),), options=('
+            'Option("on", rows=(Use("amount", widget=NumberWidget(max=20)),)),)),',
+            "{}",
+            (),
+        ),
+        (
+            'Choice("outer", shared=(Choice("inner", shared=(Input("amount", INT, '
+            'pin=False, widget=NumberWidget(max=Formula("amount - 1"))),), options=('
+            'Option("on", rows=(Use("amount"),)),)),), options=('
+            'Option("on", rows=(Use("inner", inside=(Use("amount", '
+            "widget=NumberWidget(max=20)),)),)),)),",
+            "{}",
+            (),
+        ),
+        (
+            'Choice("outer", shared=(Choice("inner", shared=(Input("amount", INT, '
+            'pin=False),), options=(Option("on", rows=(Use("amount"),)),)),), options=('
+            'Option("on", rows=(Use("inner", inside=(Use("amount", '
+            'widget=NumberWidget(max=Formula("inner.amount - 1"))),)),)),)),',
+            "{}",
+            ("outer.inner.amount", "outer.inner.amount"),
+        ),
+    ],
+    ids=[
+        "direct",
+        "automatic-derived-chain",
+        "acyclic",
+        "link-fact",
+        "member",
+        "shadow",
+        "lookup",
+        "use",
+        "exclusive-fields",
+        "exclusive-overrides",
+        "replaced-widget",
+        "nested-replaced-widget",
+        "nested-circular-override",
+    ],
+)
+def test_circular_numeric_limits_are_advisory(
+    tmp_path: Path, body: str, derived: str, cycle: tuple[str, ...]
+) -> None:
+    source = f"""
+from dinkster_api.v1 import (
+    Choice, Formula, Group, Input, Lookup, Node, NodeSchema, Numbered,
+    NumberWidget, Option, TypeExpr, Use, lookup,
+)
+INT = TypeExpr.concrete("INT")
+@lookup
+def limit(value: int) -> int:
+    return value
+class Limited(Node):
+    @classmethod
+    def define_schema(cls):
+        return NodeSchema(node_type="healthy.limited", body=({body}), derived={derived})
+NODES = [Limited]
+"""
+    manifest = write_pack(
+        tmp_path / "limits",
+        HEALTHY_MANIFEST.replace('types = "healthy_nodes:register_types"\n', ""),
+        "healthy_nodes",
+        source,
+    )
+    report = diagnose(manifest)
+    assert report.ok, render_text(report)
+    assert report.node_types == ("healthy.limited",)
+    findings = [item for item in report.findings if item.code == "schema.circular-numeric-limit"]
+    if cycle:
+        assert len(findings) == 1, render_text(report)
+        assert findings[0].severity == "warning"
+        assert "healthy.limited" in findings[0].message
+        assert "max depends on the value it limits" in findings[0].message
+        assert " -> ".join(cycle) in findings[0].message
+        assert findings[0].fix
+    else:
+        assert not findings, render_text(report)
+
+
 def test_schema_exception_detail_is_bounded_and_redacts_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -544,6 +766,7 @@ def test_cli_pack_sandbox_readiness_without_importing_a_pack(
     from dinkster_workers.sandbox import BubblewrapCapability
 
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Linux")
     monkeypatch.setattr(
         "dinkster_workers.doctor.detect_bubblewrap",
         lambda: BubblewrapCapability(
@@ -568,6 +791,7 @@ def test_cli_native_windows_sandbox_readiness(
     from dinkster_workers.windows_sandbox import WindowsSandboxCapability
 
     monkeypatch.setattr("dinkster_workers.doctor.sys.platform", "win32")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Windows")
     monkeypatch.setattr(
         "dinkster_workers.windows_sandbox.check_windows_sandbox",
         lambda: WindowsSandboxCapability(available, None, "Windows isolation prerequisite detail"),
@@ -578,6 +802,9 @@ def test_cli_native_windows_sandbox_readiness(
         "format": "dinkster.sandbox-readiness/1",
         "available": available,
         "detail": "Windows isolation prerequisite detail",
+        "platform": "windows",
+        "mechanism": "windows-process-container",
+        "status": "ok",
     }
 
 
@@ -617,6 +844,7 @@ def test_cli_macos_sandbox_readiness(
     from dinkster_workers.seatbelt import SeatbeltCapability
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Darwin")
     monkeypatch.setattr(
         "dinkster_workers.seatbelt.detect_seatbelt",
         lambda: SeatbeltCapability(available, executable, detail),
@@ -627,6 +855,9 @@ def test_cli_macos_sandbox_readiness(
         "format": "dinkster.sandbox-readiness/1",
         "available": expected,
         "detail": "Pack sandboxing is available" if expected else detail,
+        "platform": "macos",
+        "mechanism": "seatbelt",
+        "status": "ok",
     }
     assert main(["--sandbox-readiness"]) == 0
     assert capsys.readouterr().out.strip() == report["detail"]

@@ -12,6 +12,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_sqlite, read_bytes, read_text
 from filelock import FileLock
 
 from .environment_progress import PreparationCancelled, observe_preparation, preparation_progress
@@ -28,7 +29,13 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
-from .environment_stores import registered_stores, registry_path, store_projects
+from .environment_stores import (
+    installation_name,
+    registered_stores,
+    registry_path,
+    store_projects,
+    unregister_project,
+)
 from .home_context import installation_context
 
 
@@ -99,20 +106,16 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
         (root / "engine-state").resolve(),
         (Path.home() / "Dinkster/Models").resolve(),
     ]
-    for directory, names in (
-        (dinkster_home(), ("model-settings.json",)),
-        (library, ("mounts.toml", "project-folders.json", "settings.json")),
-    ):
-        for name in names:
-            path = directory / name
-            if path.exists():
-                _unlinked(path)
-                value = (
-                    tomllib.loads(path.read_text(encoding="utf-8"))
-                    if path.suffix == ".toml"
-                    else read_document(path)
-                )
-                result.extend(_paths(value, root))
+    for name in ("mounts.toml", "project-folders.json", "settings.json"):
+        path = library / name
+        if path.exists():
+            _unlinked(path)
+            value = (
+                tomllib.loads(read_text(path, encoding="utf-8"))
+                if path.suffix == ".toml"
+                else read_document(path)
+            )
+            result.extend(_paths(value, root))
     for path, query in (
         (dinkster_home() / "model-settings.sqlite", "SELECT document FROM preferences"),
         (library / "records.sqlite", "SELECT document FROM settings_records"),
@@ -123,20 +126,20 @@ def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
             # on the original can create WAL and shared-memory files beside it.
             wal = path.with_name(path.name + "-wal")
             _unlinked(wal)
-            snapshot = {path: path.read_bytes()}
+            snapshot = {path: read_bytes(path)}
             if wal.exists():
-                snapshot[wal] = wal.read_bytes()
+                snapshot[wal] = read_bytes(wal)
             with tempfile.TemporaryDirectory(prefix="dinkster-removal-preview-") as temporary:
                 copied = Path(temporary) / path.name
                 for source, data in snapshot.items():
                     (Path(temporary) / source.name).write_bytes(data)
-                if any(source.read_bytes() != data for source, data in snapshot.items()) or (
+                if any(read_bytes(source) != data for source, data in snapshot.items()) or (
                     wal.exists() != (wal in snapshot)
                 ):
                     raise RemovalRefused(
                         "plan-changed", "Folder preferences changed during preview."
                     )
-                with closing(sqlite3.connect(copied)) as db:
+                with closing(open_sqlite(copied)) as db:
                     documents = list(db.execute(query))
                 for (document,) in documents:
                     result.extend(_paths(json.loads(document), root))
@@ -306,7 +309,7 @@ def removal_facts(root: Path) -> dict[str, object]:
         users = _user_paths(root)
         pointer = root / "store"
         _unlinked(pointer)
-        store = Path(pointer.read_text(encoding="utf-8").strip())
+        store = Path(read_text(pointer, encoding="utf-8").strip())
         if not store.is_absolute() or ".." in store.parts:
             raise RemovalRefused("invalid-record", "The store path must be absolute.")
         _unlinked(store)
@@ -331,13 +334,13 @@ def removal_facts(root: Path) -> dict[str, object]:
             try:
                 _unlinked(peer)
                 _unlinked(peer / "environment.json")
-                settings = read_document(peer / "environment.json")
+                read_document(peer / "environment.json")
                 _unlinked(peer / "store")
-                if (peer / "store").read_text(encoding="utf-8").strip() != str(peer_store):
+                if read_text(peer / "store", encoding="utf-8").strip() != str(peer_store):
                     raise EnvironmentError("peer store reference disagrees")
                 _generations(peer)
                 users.extend(_user_paths(peer, include_sources=False))
-                identity = {"root": name, "name": str(settings.get("name") or peer.name)}
+                identity = {"root": name, "name": installation_name(peer) or peer.name}
                 for reference in _software_references(peer):
                     for tree in trees:
                         if any(
@@ -493,7 +496,7 @@ def remove_installation(
             if database.exists():
                 _unlinked(database)
                 connection = locks.enter_context(
-                    closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=3))
+                    closing(open_sqlite(database, mode="rw", timeout=3))
                 )
                 connection.execute("BEGIN IMMEDIATE")
         # Engines may save preferences while stopping; recheck after their confirmed exit.
@@ -546,7 +549,7 @@ def remove_installation(
                 shutil.rmtree(parked)
         if quarantine.exists():
             quarantine.rmdir()
-        store = Path((root / "store").read_text(encoding="utf-8").strip())
+        store = Path(read_text(root / "store", encoding="utf-8").strip())
         record["stage"] = "complete"
         write_document(journal, record)
         result: dict[str, object] = {
@@ -556,11 +559,5 @@ def remove_installation(
                 for path in sorted(root.iterdir())
             ],
         }
-        write_document(
-            store / "projects.json",
-            {
-                "format": "dinkster.store/1",
-                "projects": [name for name in store_projects(store) if name != str(root)],
-            },
-        )
+        unregister_project(root, store)
         return result

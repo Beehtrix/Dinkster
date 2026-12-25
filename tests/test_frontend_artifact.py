@@ -8,12 +8,16 @@ import json
 import shutil
 import subprocess
 import zipfile
+from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.response import addinfourl
 
 import pytest
 
 from scripts.build_release import versioned_sources
-from scripts.download_frontend import REPOSITORY, verify_and_extract
+from scripts.download_frontend import REPOSITORY, download, verify_and_extract
 
 
 def artifact(*, entry: str = "assets/app.js", **overrides: object) -> tuple[bytes, dict]:
@@ -43,9 +47,38 @@ def artifact(*, entry: str = "assets/app.js", **overrides: object) -> tuple[byte
     return data, pin
 
 
+def test_staging_identifies_downloader_and_refuses_redirects(tmp_path: Path) -> None:
+    version = "0.1.0.dev7"
+    payload, pin = artifact(version=version)
+    url = (
+        f"https://releases.dinkster.org/dev/v1/objects/{pin['sha256']}/"
+        f"dinkster_frontend-{version}-py3-none-any.whl"
+    )
+    pin.update(version=version, url=url)
+    output = tmp_path / "editor.whl"
+    headers = Message()
+    headers["Location"] = "https://example.org/other.whl"
+
+    class Response(addinfourl):
+        msg: str
+
+    with patch("urllib.request.HTTPSHandler.https_open") as send:
+        send.return_value = Response(io.BytesIO(), headers, url, 302)
+        send.return_value.msg = "Found"
+        with pytest.raises(HTTPError, match="302"):
+            download(pin, output, staged=True)
+        send.assert_called_once()
+        assert send.call_args.args[0].get_header("User-agent") == "dinkster-frontend"
+        assert not output.exists()
+        send.return_value = Response(io.BytesIO(payload), Message(), url, 200)
+        send.return_value.msg = "OK"
+        download(pin, output, staged=True)
+        assert output.read_bytes() == payload
+
+
 @pytest.mark.parametrize("version", ["0.0.2", "0.0.2.dev123+g" + "a" * 40])
 def test_wheel_preserves_the_published_bundle_and_manifest(tmp_path: Path, version: str) -> None:
-    payload, pin = artifact()
+    payload, pin = artifact(workflowVersion="0.1.0")
     published = tmp_path / "frontend.zip"
     published.write_bytes(payload)
     uv = shutil.which("uv")
@@ -59,6 +92,8 @@ def test_wheel_preserves_the_published_bundle_and_manifest(tmp_path: Path, versi
         )
     [wheel] = tmp_path.glob("*.whl")
     with zipfile.ZipFile(wheel) as installed, zipfile.ZipFile(io.BytesIO(payload)) as released:
+        metadata = installed.read(f"dinkster-{version}.dist-info/METADATA").decode()
+        assert "Requires-Dist: dinkster-workflow==0.1.0" in metadata.splitlines()
         assert {
             name.removeprefix("dinkster/frontend_bundle/static/"): installed.read(name)
             for name in installed.namelist()

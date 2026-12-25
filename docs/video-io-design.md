@@ -41,9 +41,17 @@ not a second media atom. The source-backed runtime form is:
 {
   source: AssetRef | bytes,
   probe: VideoProbe,
-  edits: [VideoEditOperation, ...]
+  edits: [VideoEditOperation, ...],
+  complete_audio?: AUDIO,
+  complete_audio_start?: integer
 }
 ```
+
+An optional complete soundtrack starts in presentation time after the first
+`complete_audio_start` edits. Later edits transform it with the pictures. The
+index is in `[0, len(edits)]`; older records without the index attach after all
+recorded edits. Audio selection against VFR pictures resolves the actual frame
+timestamps during execution, not the source's average rate.
 
 The deferred alternative replaces `source` with:
 
@@ -120,8 +128,9 @@ same CFR corpus and separately identify VFR/container-duration differences.
 ## Ordered lazy edits and VIDEO_EDIT
 
 `edits` is the sole execution-authoritative ordered list. Each entry has
-exactly one of `trim`, `crop`, `scale`, or `concat`; a trim entry also carries
-`strict_duration`. This makes crop-before-scale distinct from
+exactly one of `trim`, `crop`, `scale`, `resize`, `concat`, `frames`, `flip`, `rotate_90`,
+`select_range`, `reverse`, `repeat`, `resample_fps`, or `reinterpret_fps`;
+a trim entry also carries `strict_duration`. This makes crop-before-scale distinct from
 scale-before-crop and avoids a second output-affecting summary of the list.
 Empty lists are legal. Append and compose without mutating prior values.
 
@@ -200,6 +209,15 @@ arithmetic must also serve frame materialization; there is no editor-only
 resize interpretation. Extending the existing image resize node is separate
 from defining and executing this VIDEO operation.
 
+### Shared image resize
+
+`{"resize":{"width":int,"height":int,"method":"lanczos","fit":"crop"}}`
+uses the shared IMAGE resize contract, including its kernel, smoothing and
+alignment parameters. Unlike `scale`, it permits odd dimensions and uses the
+same crop-before-resize pixels as IMAGE. The original source probe remains
+unchanged; effective dimensions reflect the resize. Immediate frames,
+deferred IMAGE extraction and saving execute the same operation.
+
 ### Concat
 
 `{"concat":[VIDEO, ...]}` appends clips to the current value in list order.
@@ -265,6 +283,8 @@ Metadata is bounded JSON data, not executable workflow instructions. Saving
 uses existing mount authorization, streamed atomic publication, and the
 1 GiB encoded-output bound. Failure or cancellation closes the spool and
 publishes nothing. Audio tracks remain ordered and preserved during remux;
+new files declare two unnamed channels as left and right in source order,
+without mixing. Other unnamed channel counts retain their preserving behavior;
 transcode uses supported explicit layouts, not silent stereo downmix.
 
 ### Precision and color

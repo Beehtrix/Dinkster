@@ -44,15 +44,23 @@ a concurrent request gets 409 rather than interleaving two reconciliations.
 from __future__ import annotations
 
 import asyncio
-import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, ServerState
+from dinkster_server.routes.packs import (
+    ACTIVATION_KEY,
+    ActivationBody,
+    ActivationControls,
+    activation_routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
-from .compose import CompositionError, PackSpec, ServingComposer, resolve_manifest_path
+from .compose import Composition, CompositionError, PackSpec, ServingComposer, resolve_manifest_path
 from .installer import Installer
 
 __all__ = ["ActivationPlan", "add_activation_routes", "compute_plan"]
@@ -125,6 +133,55 @@ def compute_plan(
         ),
         new_specs,
     )
+
+
+async def _publish_generation(state: ServerState, composition: Composition) -> int:
+    validation = await state.prepare_generation(
+        composition.schemas, composition.packs, composition.node_packs
+    )
+    return state.publish_generation(
+        composition.schemas,
+        composition.packs,
+        composition.node_packs,
+        execution_arms=composition.execution_arms,
+        choices=composition.choices,
+        lazy_choices=composition.lazy_choices,
+        schema_owners=composition.schema_owners,
+        choice_owners=composition.choice_owners,
+        compat_skips=composition.compat_skips,
+        _validation=validation,
+    )
+
+
+@asynccontextmanager
+async def startup_generation(
+    state: ServerState, composer: ServingComposer, report_keys: dict[str, str], *, strict: bool
+) -> AsyncIterator[ServingComposer]:
+    """Queue live edits behind startup. No await separates publication from completion."""
+    async with composer.stage_startup() as staged:
+        yield staged
+        staged.prepare_startup_topology()
+        while incomplete := staged.incomplete_generation_removals():
+            missing = sorted(node for nodes in incomplete.values() for node in nodes)
+            reason = "schema-only nodes have no execution provider: " + ", ".join(missing)
+            if strict:
+                raise CompositionError(reason)
+            for pack, node_types in incomplete.items():
+                await staged.remove_pack(pack)
+                detail = (
+                    "schema-only nodes have no execution provider: " + ", ".join(sorted(node_types))
+                    if node_types
+                    else f"required pack was retracted because {reason}"
+                )
+                state.mark_pack_failed(report_keys.pop(pack), detail)
+                _log.error("pack %s retracted: %s", pack, detail)
+        surface = await staged.finish_startup()
+        epoch = await _publish_generation(state, surface)
+        old = composer.adopt(staged)
+        for key in report_keys.values():
+            state.mark_pack_announced(key, epoch)
+        state.complete_composition()
+        await old.close()
 
 
 async def apply_activation(
@@ -227,27 +284,9 @@ async def apply_activation(
                     },
                 }
 
-            composition = staged.composition
-
             async def publish() -> int:
                 nonlocal adopted
-                validation = await state.prepare_generation(
-                    composition.schemas,
-                    composition.packs,
-                    composition.node_packs,
-                )
-                epoch = state.publish_generation(
-                    composition.schemas,
-                    composition.packs,
-                    composition.node_packs,
-                    execution_arms=composition.execution_arms,
-                    choices=composition.choices,
-                    lazy_choices=composition.lazy_choices,
-                    schema_owners=composition.schema_owners,
-                    choice_owners=composition.choice_owners,
-                    compat_skips=composition.compat_skips,
-                    _validation=validation,
-                )
+                epoch = await _publish_generation(state, staged.composition)
                 old = composer.adopt(staged)
                 adopted = True
                 for name in plan.remove:
@@ -295,48 +334,6 @@ async def apply_activation(
     }
 
 
-def _conflict(error: str, detail: str) -> web.HTTPConflict:
-    return web.HTTPConflict(
-        text=json.dumps({"error": error, "detail": detail}),
-        content_type="application/json",
-    )
-
-
-async def _read_pinned_generation(request: web.Request) -> int | None:
-    """The optional {"generation": N} pin from the POST body. An empty
-    body is the unpinned delivery-hook flow; anything else must be a JSON
-    object whose generation, if present, is an integer."""
-    raw = await request.read()
-    if not raw:
-        return None
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "bad-request", "detail": "body must be JSON"}),
-            content_type="application/json",
-        ) from None
-    if not isinstance(body, dict):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "bad-request", "detail": "body must be a JSON object"}),
-            content_type="application/json",
-        )
-    pinned = body.get("generation")
-    if pinned is None:
-        return None
-    if not isinstance(pinned, int) or isinstance(pinned, bool):
-        raise web.HTTPBadRequest(
-            text=json.dumps(
-                {
-                    "error": "bad-request",
-                    "detail": "generation must be an integer",
-                }
-            ),
-            content_type="application/json",
-        )
-    return pinned
-
-
 def add_activation_routes(
     app: web.Application,
     composer: ServingComposer,
@@ -350,10 +347,11 @@ def add_activation_routes(
         plan, _ = compute_plan(composer, installer)
         return web.json_response(plan.to_wire())
 
-    async def handle_activate(request: web.Request) -> web.Response:
-        pinned = await _read_pinned_generation(request)
+    async def handle_activate(request: web.Request, body: ActivationBody) -> web.Response:
+        pinned = body.generation
         if busy.locked():
-            raise _conflict(
+            raise EndpointError(
+                409,
                 "activation-in-progress",
                 "another activation is being applied; retry when it finishes",
             )
@@ -365,13 +363,15 @@ def add_activation_routes(
                 # duplicate-compose failures. The surface converges to
                 # the current generation on its own; activation only
                 # makes sense once it has settled.
-                raise _conflict(
+                raise EndpointError(
+                    409,
                     "composition-in-progress",
                     "startup composition has not finished; retry after composition_complete",
                 )
             current = installer.current_number()
             if pinned is not None and pinned != current:
-                raise _conflict(
+                raise EndpointError(
+                    409,
                     "generation-changed",
                     f"planned against snapshot {pinned} but "
                     f"{current} is current; re-fetch the plan",
@@ -379,5 +379,5 @@ def add_activation_routes(
             payload = await apply_activation(state, composer, installer)
         return web.json_response(payload)
 
-    app.router.add_get("/api/install/activation", handle_plan)
-    app.router.add_post("/api/install/activation", handle_activate)
+    app[ACTIVATION_KEY] = ActivationControls(handle_plan, handle_activate)
+    install_routes(app, activation_routes)

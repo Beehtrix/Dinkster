@@ -17,8 +17,13 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from dinkster_store.library_paths import resolved_library_root
+from dinkster_store.primitives import read_text
+
+from .development_version import development_version
 from .environment_state import EnvironmentError, content_digest
 
+ENGINE_PROJECTS = (".", "packages/dinkster-api", "packages/dinkster-engine")
 DEVELOPMENT_DESCRIPTION = (
     "development: built from explicitly selected sources, not reviewed by the registry; "
     "dependency ranges resolved at build time, not reproducible from ranges; "
@@ -84,8 +89,12 @@ def frontend_development_url(value: str, *, allow_remote: bool = False) -> str:
     return value.rstrip("/")
 
 
-def _ignored(name: str) -> bool:
-    return name in _EXCLUDED or name.endswith((".egg-info", ".pyc", ".pyo"))
+def _ignored(path: Path, library: Path | None) -> bool:
+    return (
+        path == library
+        or path.name in _EXCLUDED
+        or path.name.endswith((".egg-info", ".pyc", ".pyo"))
+    )
 
 
 def source_files(root: Path) -> dict[str, str]:
@@ -97,12 +106,14 @@ def source_files(root: Path) -> dict[str, str]:
         return {root.name: content_digest(root)}
     if not root.is_dir():
         raise EnvironmentError(f"development source folder is missing: {root}")
+    root = root.resolve()
+    library = resolved_library_root(root)
     files: dict[str, str] = {}
     for directory, folders, names in os.walk(root, followlinks=False):
         parent = Path(directory)
-        folders[:] = sorted(name for name in folders if not _ignored(name))
+        folders[:] = sorted(name for name in folders if not _ignored(parent / name, library))
         for name in (*folders, *sorted(names)):
-            if _ignored(name):
+            if _ignored(parent / name, library):
                 continue
             path = parent / name
             if path.is_symlink():
@@ -170,7 +181,7 @@ def acquired_development_sources(args: Any) -> Generator[Any]:
                 raise EnvironmentError("--frontend-source requires a public HTTPS Git source")
         if args.inference and "://" in args.inference:
             inference = acquire(args.inference)
-            project = tomllib.loads((inference / "pyproject.toml").read_text())["project"]
+            project = tomllib.loads(read_text(inference / "pyproject.toml"))["project"]
             if project.get("name", "").replace("_", "-").lower() != "dinkster-inference":
                 raise EnvironmentError("--inference git source must build dinkster-inference")
             selected.library_source.append(inference)
@@ -264,12 +275,7 @@ def development_selection(
                             ],
                         ]
                         if contributor
-                        else [
-                            ".",
-                            "packages/dinkster-api",
-                            "packages/dinkster-engine",
-                            "packages/dinkster-supervisor",
-                        ]
+                        else [*ENGINE_PROJECTS, "packages/dinkster-supervisor"]
                     )
                     if kind == "engine"
                     else ["."],
@@ -293,10 +299,10 @@ def development_selection(
         from .environment_frontend_sources import frontend_ci_artifact
 
         try:
-            api = json.loads((frontend / "frontend-release.json").read_text())["engineApi"]
+            api = json.loads(read_text(frontend / "frontend-release.json"))["engineApi"]
         except (KeyError, TypeError, ValueError) as exc:
             raise EnvironmentError(f"invalid Git frontend metadata: {exc}") from exc
-        wire = (source / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
+        wire = read_text(source / "packages/dinkster-schema/src/dinkster_schema/wire.py")
         schema = re.search(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)
         if (
             not isinstance(api, dict)
@@ -313,11 +319,38 @@ def development_selection(
             if artifact is not None
             else None
         )
-    return {
+    selection: dict[str, Any] = {
         "format": "dinkster.development-sources/1",
         "sources": rows,
         "contributor": contributor,
     }
+    # Only the engine's own history counts, never a containing repository.
+    engine = rows[0]
+    if "git" not in engine and (source / ".git").exists() and engine["commit"]:
+        from .environment_local import run_local_command
+
+        if run_local_command(["git", "rev-parse", "--is-shallow-repository"], cwd=source) == "true":
+            raise EnvironmentError(
+                "development versions require full history; git fetch --unshallow"
+            )
+        project = tomllib.loads(read_text(source / "pyproject.toml"))["project"]
+        selection["engineVersion"] = development_version(
+            source, project["version"], engine["commit"]
+        )
+    return selection
+
+
+def stamp_engine_projects(capture: Path, version: str, live: Path | None) -> None:
+    """Stamp the private copy after locked export, including exact companion requirements."""
+    for relative in ENGINE_PROJECTS:
+        project = capture / relative / "pyproject.toml"
+        text = read_text(project)
+        text = re.sub(r'(?m)^version = "[^"]+"$', f'version = "{version}"', text, count=1)
+        text = re.sub(r'"(dinkster-api|dinkster-engine)==[^"]+"', rf'"\1=={version}"', text)
+        if live is not None:
+            hook = "[tool.hatch.build.targets.wheel.hooks.custom]"
+            text = text.replace(hook, f"{hook}\nlive-root = {json.dumps(str(live / relative))}")
+        project.write_text(text, encoding="utf-8")
 
 
 def verify_development_sources(selection: dict[str, Any]) -> None:
@@ -345,18 +378,21 @@ def captured_development_sources(
         work = Path(directory)
         roots: dict[str, list[Path]] = {"engine": [], "pack": [], "library": [], "frontend": []}
         for number, row in enumerate(selection["sources"]):
-            source = Path(row["path"])
+            source = Path(row["path"]).resolve()
             target = work / str(number)
             if source.is_file():
                 target.mkdir()
                 target /= source.name
                 shutil.copyfile(source, target)
             else:
+                library = resolved_library_root(source)
                 shutil.copytree(
                     source,
                     target,
                     symlinks=True,
-                    ignore=lambda _directory, names: [name for name in names if _ignored(name)],
+                    ignore=lambda directory, names, library=library: [
+                        name for name in names if _ignored(Path(directory) / name, library)
+                    ],
                 )
             if source_identity(source_files(target)) != row["contentDigest"]:
                 raise EnvironmentError(f"development source changed during capture: {source}")
@@ -406,7 +442,7 @@ def live_source_status(selection: dict[str, Any]) -> list[dict[str, Any]]:
         root = Path(row["path"])
         observed = {"kind": row["kind"], "path": str(root), **_git_state(root)}
         if row["kind"] != "pack":
-            project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+            project = tomllib.loads(read_text(root / "pyproject.toml", encoding="utf-8"))
             observed.update(
                 name=project["project"]["name"], version=project["project"].get("version")
             )
@@ -414,17 +450,22 @@ def live_source_status(selection: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def install_live_sources(generation: Path, selection: dict[str, Any]) -> None:
+def install_live_sources(
+    generation: Path, selection: dict[str, Any], captured_engine: Path | None = None
+) -> None:
     """Replace only explicitly marked distributions; never re-resolve dependencies."""
     from .environment_local import run_local_command
     from .environment_state import interpreter
 
-    paths = [
-        Path(row["path"]) / relative
-        for row in selection["sources"]
-        if row.get("live") and row["kind"] != "pack"
-        for relative in row["packageRoots"]
-    ]
+    paths: list[Path] = []
+    for row in selection["sources"]:
+        if not row.get("live") or row["kind"] == "pack":
+            continue
+        for relative in row["packageRoots"]:
+            root = Path(row["path"])
+            if captured_engine and row["kind"] == "engine" and relative in ENGINE_PROJECTS:
+                root = captured_engine
+            paths.append(root / relative)
     if paths:
         suffix = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         interpreters = [interpreter(generation)]
@@ -459,6 +500,7 @@ def prepare_development_packs(
     store: Path,
     release: str,
     selection: dict[str, Any],
+    captured_engine: Path | None = None,
     in_process: tuple[str, ...] = (),
 ) -> None:
     """Use the ordinary pack provisioner with captured, generation-built inputs."""
@@ -471,7 +513,7 @@ def prepare_development_packs(
     for row in selection["development"]["sources"]:
         if row["kind"] == "pack" and row.get("live"):
             manifest = tomllib.loads(
-                (Path(row["path"]) / "dinkster-pack.toml").read_text(encoding="utf-8")
+                read_text(Path(row["path"]) / "dinkster-pack.toml", encoding="utf-8")
             )
             if manifest["pack"]["name"] in in_process:
                 raise EnvironmentError(
@@ -533,5 +575,9 @@ def prepare_development_packs(
         generation / "development-sources.json",
         {**selection["development"], "builtWheels": result["builtWheels"]},
     )
-    install_live_sources(generation, selection["development"])
+    install_live_sources(
+        generation,
+        selection["development"],
+        captured_engine if "engineVersion" in selection["development"] else None,
+    )
     prepare_pack_catalogs(generation, in_process)

@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -127,16 +128,16 @@ def release_version(root: Path, tag: str) -> str:
 def development_version(root: Path, project: str | None = None) -> str:
     path = root / "pyproject.toml" if project is None else workspace_projects(root)[project]
     _, version = project_metadata(path)
-    major, minor, patch = (int(part) for part in version.split("."))
-    # Main only advances by descendants; tags must not reset its version counter.
-    count = subprocess.check_output(
-        ["git", "-C", str(root), "rev-list", "--count", "HEAD"], text=True
-    ).strip()
-    return f"{major}.{minor}.{patch + 1}.dev{count}"
+    # The release builder runs without the supervisor's runtime dependencies.
+    supervisor = Path(__file__).resolve().parents[1] / "packages/dinkster-supervisor/src"
+    stamp = runpy.run_path(str(supervisor / "dinkster_supervisor/development_version.py"))
+    return stamp["development_version"](root, version)
 
 
 @contextmanager
-def versioned_sources(root: Path, version: str) -> Iterator[Path]:
+def versioned_sources(
+    root: Path, version: str, *, supervisor_version: str | None = None
+) -> Iterator[Path]:
     """Build exact workspace dependencies without changing the checkout or lock."""
     from packaging.version import Version
 
@@ -154,7 +155,9 @@ def versioned_sources(root: Path, version: str) -> Iterator[Path]:
             for name, path in projects.items()
         }
         if Version(version).is_devrelease:
-            versions["dinkster-supervisor"] = development_version(root, "dinkster-supervisor")
+            versions["dinkster-supervisor"] = supervisor_version or development_version(
+                root, "dinkster-supervisor"
+            )
         for name, path in projects.items():
             text = path.read_text(encoding="utf-8")
             text += (
@@ -173,17 +176,6 @@ def versioned_sources(root: Path, version: str) -> Iterator[Path]:
                 if match is not None and match[1] in projects:
                     pinned = f"{match[1]}{match[2] or ''}=={versions[match[1]]}{match[3] or ''}"
                     text = text.replace(json.dumps(dependency), json.dumps(pinned))
-            if path == staged / "pyproject.toml":
-                module = staged / "src/dinkster/__init__.py"
-                module.write_text(
-                    re.sub(
-                        r'(?m)^__version__ = "[^"]+"$',
-                        f'__version__ = "{version}"',
-                        module.read_text(encoding="utf-8"),
-                        count=1,
-                    ),
-                    encoding="utf-8",
-                )
             path.write_text(text, encoding="utf-8")
         yield staged
 
@@ -387,8 +379,11 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
         owned = set(manifest["replaces"])
         selected = {
             wheel["name"]: {
-                key: wheel[key]
-                for key in ("name", "version", "filename", "size", "sha256", "index", "url")
+                **{
+                    key: wheel[key]
+                    for key in ("name", "version", "filename", "size", "sha256", "index", "url")
+                },
+                **({"source": wheel["source"]} if "source" in wheel else {}),
             }
             for wheel in manifest["wheels"]
         }
@@ -523,11 +518,19 @@ def read_base_manifest(path: Path) -> dict:
 
 
 def build_supervisor_wheel(
-    root: Path, output: Path, tag: str | None = None, uv: str = "uv"
+    root: Path,
+    output: Path,
+    tag: str | None = None,
+    uv: str = "uv",
+    *,
+    preview_tag: str | None = None,
 ) -> Path:
     """Use identical supervisor bytes in engine and independent tools publications."""
+    if tag and preview_tag:
+        raise ValueError("stable and preview tags are mutually exclusive")
+    supervisor_version = tools_preview_version(root, preview_tag) if preview_tag else None
     version = release_version(root, tag) if tag else development_version(root)
-    with versioned_sources(root, version) as staged:
+    with versioned_sources(root, version, supervisor_version=supervisor_version) as staged:
         subprocess.run(
             [uv, "build", "--package", "dinkster-supervisor", "--wheel", "--out-dir", str(output)],
             cwd=staged,
@@ -546,6 +549,16 @@ def build_supervisor_wheel(
         encoding="ascii",
     )
     return wheel
+
+
+def tools_preview_version(root: Path, tag: str) -> str:
+    """Keep feature tools distinct from main even when commit counts coincide."""
+    version = (
+        development_version(root, "dinkster-supervisor") + "+node.declaration." + git_head(root)
+    )
+    if tag != f"tools-node-declaration-preview-{version}":
+        raise ValueError(f"preview tag must be tools-node-declaration-preview-{version}")
+    return version
 
 
 def build(
@@ -570,6 +583,16 @@ def build(
         frontend = verify_and_extract(
             frontend_artifact.read_bytes(), sources, staged / "src/dinkster/frontend_bundle/static"
         )
+        if "workflowVersion" in frontend:
+            # Managed snapshots install the lock's selected wheels without resolving pip metadata.
+            groups = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+                "dependency-groups"
+            ]
+            requirement = f"dinkster-workflow=={frontend['version']}"
+            if requirement not in groups["engine-base"]:
+                raise ValueError(
+                    f"Pin the managed compiler with uv add --group engine-base {requirement}"
+                )
         schema = (root / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
         schema_api = re.search(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", schema)
         if schema_api is None:
@@ -598,6 +621,14 @@ def build(
     source = build_source_archive(root, version, output)
     artifacts = sorted([*wheels, constraints, source], key=lambda path: path.name)
     stage_payloads(output, artifacts, payload_artifacts or [])
+    manifest = engine_manifest(root, version, api, sources, wheels, dependencies)
+    write_manifest(output, manifest, artifacts)
+    return manifest
+
+
+def engine_manifest(
+    root: Path, version: str, api: int, sources: dict, wheels: list[Path], dependencies: dict
+) -> dict[str, object]:
     boundary = (root / "packages/dinkster-workers/src/dinkster_workers/boundary.py").read_text()
     protocol = re.search(r"(?m)^PROTOCOL_VERSION = ([0-9]+)$", boundary)
     if protocol is None:
@@ -611,6 +642,10 @@ def build(
         "commit": git_head(root),
         "version": version,
         "workerProtocol": int(protocol[1]),
+        "baseWorkerProtocols": tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        .get("tool", {})
+        .get("dinkster", {})
+        .get("base-worker-protocols", [int(protocol[1])]),
         "libraryApi": tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
         .get("tool", {})
         .get("dinkster", {})
@@ -631,7 +666,6 @@ def build(
             (root / "src/dinkster/default-packs.toml").read_text(encoding="utf-8")
         )["packs"],
     }
-    write_manifest(output, manifest, artifacts)
     return manifest
 
 
@@ -792,6 +826,7 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true", help="Check finalized contents and size")
     parser.add_argument("--bind-pypi", action="store_true", help="Verify and bind published wheels")
     parser.add_argument("--supervisor-only", action="store_true")
+    parser.add_argument("--tools-preview-tag")
     parser.add_argument("--max-bytes", type=int, default=100_000_000)
     parser.add_argument(
         "--extend", action="store_true", help="Verify and extend an existing release"
@@ -805,7 +840,11 @@ if __name__ == "__main__":
         check_release(args.output.resolve(), args.max_bytes)
     elif args.supervisor_only:
         build_supervisor_wheel(
-            Path(__file__).resolve().parents[1], args.output.resolve(), args.tag, args.uv
+            Path(__file__).resolve().parents[1],
+            args.output.resolve(),
+            args.tag,
+            args.uv,
+            preview_tag=args.tools_preview_tag,
         )
     elif args.bind_pypi:
         bind_pypi_wheels(args.output.resolve())

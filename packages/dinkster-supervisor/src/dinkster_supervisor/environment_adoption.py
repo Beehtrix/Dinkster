@@ -12,6 +12,7 @@ from typing import cast
 
 from blake3 import blake3
 from dinkster_store import object_path, pack_archive_path
+from dinkster_store.primitives import open_read, read_bytes
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
@@ -71,7 +72,7 @@ def _installed_dependencies(venv: Path, content: Path) -> dict[str, object]:
                 raise EnvironmentError(
                     f"adoption requires intact distribution metadata: {metadata}"
                 )
-            raw = metadata.read_bytes()
+            raw = read_bytes(metadata)
             digests[str(metadata.relative_to(content))] = (
                 "sha256:" + hashlib.sha256(raw).hexdigest()
             )
@@ -106,7 +107,7 @@ def standalone_inputs(source: Path, target: Path, store: Path) -> dict[str, obje
     def software(path: Path) -> bytes:
         if _linked(path) or not path.is_file():
             raise EnvironmentError(f"adoption requires an intact software file: {path}")
-        return path.read_bytes()
+        return read_bytes(path)
 
     current = software(source / "current").decode("utf-8").strip()
     if not current.isdecimal() or int(current) < 1:
@@ -179,7 +180,7 @@ def standalone_inputs(source: Path, target: Path, store: Path) -> dict[str, obje
                 f"standalone pack archive is missing: {row['pack']} ({identity})"
             )
         actual = blake3()
-        with path.open("rb") as stream:
+        with open_read(path, "rb") as stream:
             while chunk := stream.read(ENVIRONMENT_STREAM_CHUNK_BYTES):
                 actual.update(chunk)
         if "blake3:" + actual.hexdigest() != identity:
@@ -246,7 +247,7 @@ def dependency_comparison(
     comparisons: list[dict[str, object]] = []
     installed = cast("dict[str, dict[str, object]]", adoption["installedDependencies"])
     for path in locks:
-        lock = parse_metadata(path.read_bytes())
+        lock = parse_metadata(read_bytes(path))
         name = cast("str", lock["pack"])
         packages = lock.get("packages")
         if not isinstance(packages, list):

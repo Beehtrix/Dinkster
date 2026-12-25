@@ -32,11 +32,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import json
+import logging
 import os
 import threading
-import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -44,27 +43,30 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 from dinkster_assets import AssetError
-from dinkster_values import GIBIBYTE
+from dinkster_protocol import CachedResult, CacheKey, is_transient_cache_write
+from dinkster_store.primitives import lock_file, read_text, replace_file
+from dinkster_values import (
+    GIBIBYTE,
+    EncodedPayload,
+    TypeRegistry,
+    UnresolvablePayload,
+    Value,
+    iter_value_tree,
+    stable_hash,
+    value_resource_ids,
+)
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
-from dinkster_protocol import CachedResult, CacheKey
-from dinkster_values import TypeRegistry, Value, stable_hash
-
-from .cas import DiskCAS
+from .cas import DiskCAS, StagedBlob
 from .wire import (
-    EncodedEntry,
     encode_entry,
-    entry_from_wire,
+    entry_from_wire_sync,
     entry_to_wire,
     iter_manifest_payloads,
     manifest_asset_references,
 )
 
 DEFAULT_DISK_CACHE_BYTES = 10 * GIBIBYTE
+_log = logging.getLogger("dinkster.caches.disk")
 DEFAULT_MAX_BYTES = DEFAULT_DISK_CACHE_BYTES
 
 _ROOT_LOCKS_GUARD = threading.Lock()
@@ -78,37 +80,11 @@ def _root_thread_lock(root: Path) -> threading.RLock:
         return _ROOT_LOCKS.setdefault(key, threading.RLock())
 
 
-@contextmanager
-def _exclusive_file_lock(path: Path) -> Generator[None, None, None]:
-    """Cross-platform advisory lock for one cache root."""
-    with path.open("a+b") as handle:
-        if handle.seek(0, os.SEEK_END) == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError as exc:
-                    if (
-                        exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
-                        and getattr(exc, "winerror", None) != 33
-                    ):
-                        raise
-                    time.sleep(0.05)
-                else:
-                    break
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+def clear_disk_cache(store: DiskCacheStore) -> None:
+    """Remove everything ``store`` holds and log how much that was."""
+    removed = store.used_bytes()
+    store.clear()
+    _log.info("removed %d bytes of execution cache from %s", removed, store.root)
 
 
 class DiskCacheStore:
@@ -132,6 +108,9 @@ class DiskCacheStore:
         self._lock_path = root / ".lock"
         self._pending_writes: dict[CacheKey, object] = {}
         self._invalidate_asset_references: Callable[[], None] | None = None
+        # Bytes on disk as of the last write or removal; every write trims
+        # and every removal collects blobs, and both measure the directory.
+        self._used = 0
         self.hits = 0
         self.misses = 0
         self._with_lock(self._recover)
@@ -147,6 +126,22 @@ class DiskCacheStore:
     def root(self) -> Path:
         return self._entries_dir.parent
 
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change the budget; a lower budget evicts down to it at once."""
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
+        self._max_bytes = max_bytes
+        self._with_lock(self._trim)
+
+    def used_bytes(self) -> int:
+        """Bytes the store's entries and payloads occupied after its last
+        write or removal."""
+        return self._used
+
     def _entry_path(self, key: CacheKey) -> Path:
         return self._entries_dir / (stable_hash([key.encode("utf-8")]) + ".json")
 
@@ -161,23 +156,65 @@ class DiskCacheStore:
         return entry
 
     async def put(self, key: CacheKey, outputs: Mapping[str, Value]) -> None:
-        encoded = encode_entry(outputs, self._registry)
-        if encoded is None:
-            return  # structurally unpersistable (stubs / no bytes); not an error
+        if is_transient_cache_write():
+            return
+        if any(value_resource_ids(value) for value in outputs.values()):
+            return  # references live process state; never persisted
+        # Values still resident in a worker are read for this write only: the
+        # handle stays live and no copy is kept, so the owning process keeps
+        # receiving the value by handle.
+        resident: dict[int, bytes] = {}
+        try:
+            for top in outputs.values():
+                for child in iter_value_tree(top):
+                    payload = child.payload
+                    if isinstance(payload, EncodedPayload) and payload.is_deferred_unmaterialized:
+                        resident[id(payload)] = await payload.read_resident_async()
+        except (UnresolvablePayload, OSError, RuntimeError):
+            return
         token = object()
         self._pending_writes[key] = token
         try:
-            await asyncio.to_thread(self._with_lock, self._put_pending, key, encoded, token)
+            await asyncio.to_thread(self._encode_and_put_pending, key, outputs, token, resident)
         finally:
             if self._pending_writes.get(key) is token:
                 del self._pending_writes[key]
 
-    def _put_pending(self, key: CacheKey, encoded: EncodedEntry, token: object) -> None:
+    def _encode_and_put_pending(
+        self,
+        key: CacheKey,
+        outputs: Mapping[str, Value],
+        token: object,
+        resident: Mapping[int, bytes],
+    ) -> None:
+        if self._pending_writes.get(key) is not token:
+            return
+        encoded = encode_entry(outputs, self._registry, resident)
+        if encoded is None:
+            return  # structurally unpersistable (stubs / no bytes); not an error
+        # Payload bytes are written before taking the store lock, so lookups
+        # and other publications wait only for the renames and the manifest.
+        staged: list[StagedBlob] = []
+
+        def stage(data: bytes) -> str:
+            staged.append(blob := self._cas.stage(data))
+            return blob.digest
+
+        try:
+            manifest = entry_to_wire(key, encoded, stage)
+            self._with_lock(self._put_pending, key, manifest, staged, token)
+        finally:
+            for blob in staged:
+                blob.discard()
+
+    def _put_pending(
+        self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob], token: object
+    ) -> None:
         # This store's invalidation can precede a queued writer taking the lock.
         if self._pending_writes.get(key) is token:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
-            self._put(key, encoded)
+            self._put(key, manifest, staged)
 
     # -- invalidation (ReleaseGuard contract) -----------------------------
 
@@ -203,7 +240,7 @@ class DiskCacheStore:
         This is not a deletion grant: queued publishers and other reference
         owners still require the asset collector's common barrier.
         """
-        with self._thread_lock, _exclusive_file_lock(self._lock_path):
+        with self._thread_lock, lock_file(self._lock_path):
             try:
                 if self._entries_dir.is_symlink():
                     raise AssetError("cache reference directory must not be a symlink")
@@ -238,7 +275,7 @@ class DiskCacheStore:
     # -- blocking internals (called via to_thread) -------------------------
 
     def _with_lock(self, operation: Callable[..., _T], *args: Any) -> _T:
-        with self._thread_lock, _exclusive_file_lock(self._lock_path):
+        with self._thread_lock, lock_file(self._lock_path):
             return operation(*args)
 
     def _get(self, key: CacheKey) -> CachedResult | None:
@@ -247,14 +284,14 @@ class DiskCacheStore:
         if wire is None or wire.get("key") != key:
             return None
 
-        async def fetch_blob(digest: str, size: int) -> bytes | None:
+        def fetch_blob(digest: str, size: int) -> bytes | None:
             del size
             try:
                 return self._cas.get(digest)
             except ValueError:
                 return None
 
-        entry = asyncio.run(entry_from_wire(wire, fetch_blob, self._registry))
+        entry = entry_from_wire_sync(wire, fetch_blob, self._registry)
         if entry is None:
             # The lock prevents a same-key replacement from landing between
             # this read and removal of its unservable manifest.
@@ -265,9 +302,11 @@ class DiskCacheStore:
             os.utime(path)  # LRU clock
         return entry
 
-    def _put(self, key: CacheKey, encoded: EncodedEntry) -> None:
+    def _put(self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob]) -> None:
         try:
-            self._write_entry(key, encoded)
+            for blob in staged:
+                self._cas.publish(blob)
+            self._write_entry(key, manifest)
         except BaseException:
             self._gc_blobs()
             raise
@@ -285,7 +324,7 @@ class DiskCacheStore:
     @staticmethod
     def _read_manifest(path: Path) -> dict[str, Any] | None:
         try:
-            raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+            raw = cast(object, json.loads(read_text(path, encoding="utf-8")))
         except (OSError, ValueError):
             return None
         if not isinstance(raw, dict):
@@ -297,13 +336,12 @@ class DiskCacheStore:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
 
-    def _write_entry(self, key: CacheKey, encoded: EncodedEntry) -> None:
-        manifest = entry_to_wire(key, encoded, self._cas.put)
+    def _write_entry(self, key: CacheKey, manifest: dict[str, Any]) -> None:
         path = self._entry_path(key)
         tmp = self._entries_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
         try:
             tmp.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, path)
+            replace_file(tmp, path, durable=False)
         finally:
             with contextlib.suppress(OSError):
                 tmp.unlink()
@@ -312,25 +350,65 @@ class DiskCacheStore:
         return [p for p in self._entries_dir.iterdir() if p.suffix == ".json"]
 
     def _trim(self) -> None:
-        """Evict LRU manifests until under budget, then GC orphaned blobs."""
+        """Evict LRU manifests until under budget, then GC orphaned blobs in O(M + B)."""
         manifests = self._manifests()
-        total = self._disk_usage(manifests)
+        total = self._used = self._disk_usage(manifests)
         if total <= self._max_bytes:
             return
-        # Replacing an existing key can leave old payloads unreferenced. Reclaim
-        # those before evicting a live entry to satisfy the budget.
-        self._gc_blobs()
-        manifests = self._manifests()
-        total = self._disk_usage(manifests)
-        for path in sorted(manifests, key=lambda p: p.stat().st_mtime):
+        manifest_info: list[tuple[float, int, Path, tuple[str, ...]]] = []
+        refcounts: dict[str, int] = {}
+        manifest_bytes = 0
+        for path in manifests:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            manifest = self._read_manifest(path)
+            if manifest is None:
+                self._remove_entry(path)
+                continue
+            digests = tuple(
+                {
+                    digest
+                    for payload in iter_manifest_payloads(manifest)
+                    if isinstance((digest := payload.get("digest")), str)
+                }
+            )
+            for digest in digests:
+                refcounts[digest] = refcounts.get(digest, 0) + 1
+            manifest_bytes += st.st_size
+            manifest_info.append((st.st_mtime, st.st_size, path, digests))
+
+        blob_sizes: dict[str, int] = {}
+        cas_bytes = 0
+        for digest in self._cas.digests():
+            if refcounts.get(digest, 0) == 0:
+                self._cas.delete(digest)
+                continue
+            resolved = self._cas.resolve(digest)
+            size = 0
+            if resolved is not None:
+                with contextlib.suppress(OSError):
+                    size = resolved.stat().st_size
+            blob_sizes[digest] = size
+            cas_bytes += size
+
+        total = self._used = manifest_bytes + cas_bytes
+        manifest_info.sort(key=lambda item: item[0])
+        for _mtime, entry_size, path, digests in manifest_info:
             if total <= self._max_bytes:
                 break
             self._remove_entry(path)
-            self._gc_blobs()
-            # A manifest's declared payload sizes are not eviction credit:
-            # another manifest may still reference those blobs. GC first,
-            # then measure what is actually left on disk.
-            total = self._disk_usage(self._manifests())
+            total -= entry_size
+            for digest in digests:
+                remaining = refcounts.get(digest, 0) - 1
+                if remaining <= 0:
+                    refcounts.pop(digest, None)
+                    self._cas.delete(digest)
+                    total -= blob_sizes.pop(digest, 0)
+                else:
+                    refcounts[digest] = remaining
+        self._used = total
 
     def _recover(self) -> None:
         """Remove interrupted publications and enforce the current budget."""
@@ -367,3 +445,4 @@ class DiskCacheStore:
         for digest in self._cas.digests():
             if digest not in referenced:
                 self._cas.delete(digest)
+        self._used = self._disk_usage(self._manifests())

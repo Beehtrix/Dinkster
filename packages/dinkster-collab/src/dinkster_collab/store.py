@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from typing import Any, cast
 
+from dinkster_store.primitives import open_sqlite
+
 from .sessions import DocumentSession, SessionOp
 
 
@@ -16,7 +18,7 @@ class SessionStore:
 
     def __init__(self, path: str | Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = open_sqlite(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._conn:
@@ -30,7 +32,8 @@ class SessionStore:
                     document_kind TEXT NOT NULL DEFAULT 'workflow',
                     snapshot TEXT NOT NULL,
                     snapshot_revision INTEGER NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    held TEXT NOT NULL DEFAULT '{}'
                 )
                 """
             )
@@ -41,6 +44,10 @@ class SessionStore:
             if "document_kind" not in columns:
                 self._conn.execute(
                     "ALTER TABLE sessions ADD COLUMN document_kind TEXT NOT NULL DEFAULT 'workflow'"
+                )
+            if "held" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN held TEXT NOT NULL DEFAULT '{}'"
                 )
             if "title" not in columns:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
@@ -83,6 +90,10 @@ class SessionStore:
                 self._conn.execute(
                     "ALTER TABLE ops ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'human'"
                 )
+            if "numeric_corrections" not in op_columns:
+                self._conn.execute(
+                    "ALTER TABLE ops ADD COLUMN numeric_corrections TEXT NOT NULL DEFAULT '[]'"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_acl (
@@ -111,8 +122,8 @@ class SessionStore:
             self._conn.execute(
                 "INSERT INTO sessions"
                 " (session_id, scope, document_id, document_kind, snapshot,"
-                " snapshot_revision, created_at, title)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                " snapshot_revision, created_at, held, title)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session.session_id,
                     session.scope,
@@ -121,6 +132,7 @@ class SessionStore:
                     json.dumps(session.snapshot),
                     session.snapshot_revision,
                     session.created_at,
+                    _held_json(session.held),
                     session.title,
                 ),
             )
@@ -154,7 +166,17 @@ class SessionStore:
                 (default_role, session_id),
             )
 
-    def append_op(self, session_id: str, op: SessionOp, principal_id: str) -> None:
+    def append_op(
+        self,
+        session_id: str,
+        op: SessionOp,
+        principal_id: str,
+        *,
+        fold: tuple[str, int, dict[str, set[str]]] | None = None,
+    ) -> None:
+        """Store one op; with ``fold`` (snapshot JSON, its revision, held
+        values), replace the snapshot and drop the ops it covers in the same
+        transaction."""
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO actors (session_id, actor_id, principal_id) VALUES (?, ?, ?)"
@@ -164,8 +186,8 @@ class SessionStore:
             self._conn.execute(
                 "INSERT INTO ops"
                 " (session_id, revision, op_id, actor_id, base_revision, patch, timestamp,"
-                " principal_id, actor_kind)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " principal_id, actor_kind, numeric_corrections)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     op.revision,
@@ -176,25 +198,26 @@ class SessionStore:
                     op.timestamp,
                     principal_id,
                     op.actor_kind,
+                    json.dumps(op.numeric_corrections),
                 ),
             )
+            if fold is not None:
+                snapshot, revision, held = fold
+                self._conn.execute(
+                    "UPDATE sessions SET snapshot = ?, snapshot_revision = ?, held = ?"
+                    " WHERE session_id = ?",
+                    (snapshot, revision, _held_json(held), session_id),
+                )
+                self._conn.execute(
+                    "DELETE FROM ops WHERE session_id = ? AND revision <= ?",
+                    (session_id, revision),
+                )
 
     def put_actor(self, session_id: str, actor_id: str, principal_id: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO actors (session_id, actor_id, principal_id) VALUES (?, ?, ?)",
                 (session_id, actor_id, principal_id),
-            )
-
-    def checkpoint(self, session_id: str, snapshot_json_text: str, snapshot_revision: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE sessions SET snapshot = ?, snapshot_revision = ? WHERE session_id = ?",
-                (snapshot_json_text, snapshot_revision, session_id),
-            )
-            self._conn.execute(
-                "DELETE FROM ops WHERE session_id = ? AND revision <= ?",
-                (session_id, snapshot_revision),
             )
 
     def delete_session(self, session_id: str) -> None:
@@ -217,6 +240,7 @@ class SessionStore:
                     sessions.snapshot,
                     sessions.snapshot_revision,
                     sessions.created_at,
+                    sessions.held,
                     sessions.title,
                     ops.revision,
                     ops.op_id,
@@ -225,7 +249,8 @@ class SessionStore:
                     ops.patch,
                     ops.timestamp,
                     ops.principal_id,
-                    ops.actor_kind
+                    ops.actor_kind,
+                    ops.numeric_corrections
                 FROM sessions
                 LEFT JOIN ops ON ops.session_id = sessions.session_id
                 ORDER BY sessions.session_id, ops.revision
@@ -254,6 +279,12 @@ class SessionStore:
                     document_kind=cast(str, row["document_kind"]),
                     snapshot_revision=cast(int, row["snapshot_revision"]),
                     created_at=cast(float, row["created_at"]),
+                    held={
+                        path: set(values)
+                        for path, values in cast(
+                            dict[str, list[str]], json.loads(cast(str, row["held"]))
+                        ).items()
+                    },
                     title=cast(str | None, row["title"]),
                 )
                 sessions[session_id] = session
@@ -269,6 +300,7 @@ class SessionStore:
                 timestamp=cast(float, row["timestamp"]),
                 principal_id=cast(str, row["principal_id"]),
                 actor_kind=cast(str, row["actor_kind"]),
+                numeric_corrections=tuple(json.loads(cast(str, row["numeric_corrections"]))),
             )
             session.ops.append(op)
             session.ops_by_id[op.op_id] = op
@@ -282,3 +314,7 @@ class SessionStore:
             session = sessions[cast(str, row["session_id"])]
             session.acl[cast(str, row["principal_id"])] = cast(str, row["role"])
         return list(sessions.values())
+
+
+def _held_json(held: dict[str, set[str]]) -> str:
+    return json.dumps({path: sorted(values) for path, values in held.items()})

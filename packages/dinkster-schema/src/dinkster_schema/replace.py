@@ -8,8 +8,8 @@ are testable against golden corpora, and are safe on a wire.
 
 Shape: one rule migrates one source node type (``ReplacementRule.from_type``,
 ``"from"`` on the wire). Its cases are evaluated top-down against the source
-node's document state; the FIRST matching case wins and the last case must be
-unconditional (the required fallback). Each case names its own target ``to``,
+node's document state; the FIRST matching case wins. If no case matches, the
+source node stays unchanged. Each case names its own target ``to``,
 so one predecessor can fan out to different successors under guards - a rule
 carried on a successor's schema is deliberately NOT constrained to target
 that schema.
@@ -18,9 +18,9 @@ Ordinary mappings reference schema interface ids, including paths materialized
 by literal target ``slotVariants`` selections. The additive ``inputFamilies`` and
 ``outputFamilies`` vocabularies map top-level families without spelling member
 paths; input families may address helpers, and the planner preserves source
-suffixes and authored order. A same-type ``migration`` rule declares source input
-or dynamic-choice paths retired from the current schema so stored nodes can
-migrate once into a new shape. Cross-schema reference
+suffixes and authored order. A rule's ``migration`` names its historical
+inputs: source inputs that no installed schema declares, such as paths a node
+type retired or the inputs of a foreign node it replaces. Cross-schema reference
 checks belong to tooling that can see both schemas (``dinkster doctor``); this
 module enforces the closed vocabulary itself.
 
@@ -34,22 +34,35 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
+    from .body import BodyRow
     from .model import NodeSchema
 
 PredicateKind = Literal[
-    "always", "inputConnected", "valuePresent", "valueEquals", "not", "all", "any"
+    "always",
+    "inputConnected",
+    "inputControlled",
+    "inputTypeNotIn",
+    "indexedInputUnconnected",
+    "outputConnected",
+    "valuePresent",
+    "valueEquals",
+    "not",
+    "all",
+    "any",
 ]
-TransformKind = Literal["enumRename", "scale"]
+TransformKind = Literal["enumRename", "scale", "field", "prefix"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
-InputFamilyMappingKind = Literal["copy", "members"]
+InputFamilyMappingKind = Literal["copy", "members", "spread", "indexed"]
 OutputFamilyMappingKind = Literal["copy", "members"]
 
-_INPUT_PREDICATES = frozenset({"inputConnected", "valuePresent", "valueEquals"})
+_INPUT_PREDICATES = frozenset(
+    {"inputConnected", "inputControlled", "inputTypeNotIn", "valuePresent", "valueEquals"}
+)
 _COMPOSITE_PREDICATES = frozenset({"not", "all", "any"})
 _STRUCTURAL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -72,13 +85,68 @@ class ReplacementPredicate:
     input: str = ""
     value: object = None  # valueEquals only; arbitrary JSON (null included)
     of: tuple[ReplacementPredicate, ...] = ()
+    output: str = ""
+    types: tuple[str, ...] = ()
+    prefix: str = ""
+    first: int = 0
+    count_input: str = ""
+    max: int = 0
+    default_count: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind != "indexedInputUnconnected" and (
+            self.prefix
+            or self.first != 0
+            or self.count_input
+            or self.max != 0
+            or self.default_count is not None
+        ):
+            raise ValueError(f"{self.kind} predicate carries no indexed-input fields")
+        if self.kind == "inputTypeNotIn":
+            if not self.types or not all(
+                isinstance(type_id, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+                and type_id
+                and not any(char.isspace() or char in "*," for char in type_id)
+                for type_id in self.types
+            ):
+                raise ValueError("inputTypeNotIn requires one or more concrete type ids")
+        elif self.types:
+            raise ValueError(f"{self.kind} predicate carries no types")
+        if self.kind != "outputConnected" and self.output:
+            raise ValueError(f"{self.kind} predicate carries no output id")
         if self.kind in _INPUT_PREDICATES:
             if not self.input:
                 raise ValueError(f"{self.kind} predicate requires an input id")
             if self.of:
                 raise ValueError(f"{self.kind} predicate carries no children")
+        elif self.kind == "indexedInputUnconnected":
+            if self.input or self.of:
+                raise ValueError(
+                    "indexedInputUnconnected predicate carries no input id or children"
+                )
+            if (
+                not isinstance(cast(object, self.prefix), str)
+                or _STRUCTURAL_ID.fullmatch(self.prefix) is None
+            ):
+                raise ValueError("indexedInputUnconnected requires a structural prefix")
+            if not isinstance(cast(object, self.count_input), str) or not self.count_input:
+                raise ValueError("indexedInputUnconnected requires a countInput id")
+            if (
+                type(self.first) is not int
+                or self.first < 1
+                or type(self.max) is not int
+                or self.max < self.first
+                or self.max > 10000
+                or (self.default_count is not None and type(self.default_count) is not int)
+            ):
+                raise ValueError(
+                    "indexedInputUnconnected requires integer bounds 1 <= first <= max <= 10000"
+                )
+        elif self.kind == "outputConnected":
+            if not self.output:
+                raise ValueError("outputConnected predicate requires an output id")
+            if self.input or self.of:
+                raise ValueError("outputConnected predicate carries no input id or children")
         elif self.kind in _COMPOSITE_PREDICATES:
             if self.input:
                 raise ValueError(f"{self.kind} predicate carries no input id")
@@ -103,6 +171,24 @@ class ReplacementPredicate:
         return cls(kind="inputConnected", input=input_id)
 
     @classmethod
+    def input_controlled(cls, input_id: str) -> ReplacementPredicate:
+        """Match a document controller on this source input."""
+        return cls(kind="inputControlled", input=input_id)
+
+    @classmethod
+    def input_type_not_in(cls, input_id: str, *types: str) -> ReplacementPredicate:
+        """Match a saved incoming source-output type outside ``types``.
+
+        Missing, wildcard or ambiguous saved types do not match. Installed
+        schemas and runtime values never supply a missing saved type.
+        """
+        return cls(kind="inputTypeNotIn", input=input_id, types=types)
+
+    @classmethod
+    def output_connected(cls, output_id: str) -> ReplacementPredicate:
+        return cls(kind="outputConnected", output=output_id)
+
+    @classmethod
     def value_present(cls, input_id: str) -> ReplacementPredicate:
         return cls(kind="valuePresent", input=input_id)
 
@@ -122,29 +208,71 @@ class ReplacementPredicate:
     def any_of(cls, *children: ReplacementPredicate) -> ReplacementPredicate:
         return cls(kind="any", of=children)
 
+    @classmethod
+    def indexed_input_unconnected(
+        cls,
+        *,
+        prefix: str,
+        first: int,
+        count_input: str,
+        max: int,
+        default_count: int | None = None,
+    ) -> ReplacementPredicate:
+        return cls(
+            kind="indexedInputUnconnected",
+            prefix=prefix,
+            first=first,
+            count_input=count_input,
+            max=max,
+            default_count=default_count,
+        )
+
 
 @dataclass(frozen=True)
 class ValueTransform:
     """Closed value-transform vocabulary. ``enumRename``: a source value
     missing from the map is an ERROR (the frontend's semantics - never a
     silent pass-through). ``scale``: ``value * factor + offset``; a
-    non-number source is an ERROR."""
+    non-number source is an ERROR. ``field``: the member at ``path`` inside a
+    stored object, such as one number of a box; a path the value does not
+    hold leaves the target at its default. ``prefix``: fixed text before a
+    stored string; a non-string source is an ERROR."""
 
     kind: TransformKind
-    map: tuple[tuple[str, str], ...] = ()
+    map: tuple[tuple[str, str | bool], ...] = ()
     factor: float = 1.0
     offset: float = 0.0
+    path: tuple[str, ...] = ()
+    text: str = ""
 
     def __post_init__(self) -> None:
-        if self.kind == "enumRename":
+        if self.kind != "prefix" and self.text:
+            raise ValueError(f"{self.kind} carries no text")
+        if self.kind != "field" and self.path:
+            raise ValueError(f"{self.kind} carries no path")
+        if self.kind == "prefix":
+            if self.map or self.factor != 1.0 or self.offset != 0.0:
+                raise ValueError("prefix carries only text")
+            if not isinstance(self.text, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("prefix text must be a string")
+        elif self.kind == "field":
+            if self.map or self.factor != 1.0 or self.offset != 0.0:
+                raise ValueError("field carries only a path")
+            # Author data may arrive untyped despite the annotations.
+            if not self.path or not all(
+                isinstance(key, str) and key  # pyright: ignore[reportUnnecessaryIsInstance]
+                for key in self.path
+            ):
+                raise ValueError("field path is one or more non-empty keys")
+        elif self.kind == "enumRename":
             if self.factor != 1.0 or self.offset != 0.0:
                 raise ValueError("enumRename carries no factor/offset")
             for source, target in self.map:
                 # Author data may arrive untyped despite the annotations.
                 if not isinstance(source, str) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
-                    target, str
+                    target, str | bool
                 ):
-                    raise ValueError("enumRename map entries must be strings")
+                    raise ValueError("enumRename maps strings to strings or booleans")
         elif self.kind == "scale":
             if self.map:
                 raise ValueError("scale carries no map")
@@ -163,20 +291,40 @@ class ValueTransform:
             raise ValueError(f"unknown transform kind: {self.kind!r}")
 
     @classmethod
-    def enum_rename(cls, mapping: Mapping[str, str]) -> ValueTransform:
+    def enum_rename(cls, mapping: Mapping[str, str | bool]) -> ValueTransform:
         return cls(kind="enumRename", map=tuple(mapping.items()))
 
     @classmethod
     def scale(cls, factor: float, offset: float = 0.0) -> ValueTransform:
         return cls(kind="scale", factor=factor, offset=offset)
 
+    @classmethod
+    def field(cls, *path: str) -> ValueTransform:
+        return cls(kind="field", path=path)
+
+    @classmethod
+    def prefix(cls, text: str) -> ValueTransform:
+        return cls(kind="prefix", text=text)
+
+    def pick(self, value: object) -> tuple[bool, object]:
+        """The member at ``path``, and whether the value holds it."""
+        for key in self.path:
+            if not isinstance(value, Mapping) or key not in value:
+                return False, None
+            value = cast("Mapping[str, object]", value)[key]
+        return True, value
+
 
 @dataclass(frozen=True)
 class MappingSource:
-    """What feeds one TARGET input. ``copy`` moves the incoming connection
+    """What feeds one target input or stored State row. ``copy`` moves the incoming connection
     AND copies the stored value (the workhorse); ``value`` copies only the
     stored value (optionally transformed, never moves links); ``link`` moves
-    only the connection; ``constant`` writes a literal."""
+    only the connection; ``constant`` writes a literal. State rows accept values,
+    never connections; a connected ``copy`` is rejected by the planner.
+    Explicit ``copy`` mappings may retain declared inactive non-family inputs
+    in saved documents without selecting their branch. Executable graphs omit
+    those inactive inputs and their seed policies."""
 
     kind: MappingSourceKind
     input: str = ""
@@ -226,8 +374,6 @@ class InputFamilyMember:
         if _STRUCTURAL_ID.fullmatch(self.suffix) is None:
             raise ValueError(f"invalid input family member suffix: {self.suffix!r}")
         input_ids = [input_id for input_id, _ in self.inputs]
-        if not input_ids:
-            raise ValueError(f"input family member {self.suffix!r} requires input mappings")
         if len(set(input_ids)) != len(input_ids):
             raise ValueError(f"input family member {self.suffix!r} has duplicate input mappings")
         for input_id in input_ids:
@@ -246,6 +392,11 @@ class InputFamilyMapping:
     ``copy`` preserves source-family suffixes by default. ``targetPositions``
     maps authored order to target naming positions. ``members`` creates an
     explicit ordered target member list from ordinary static source inputs.
+    ``spread`` makes one member per item of the list stored in
+    ``source_input``, in list order; ``member_input`` names the template input
+    that takes the item in a group of records and is empty in a group of
+    values. Items are stored as given; only the target group's member limit
+    drops any.
     """
 
     kind: InputFamilyMappingKind
@@ -253,13 +404,83 @@ class InputFamilyMapping:
     inputs: tuple[tuple[str, MappingSource], ...] = ()
     members: tuple[InputFamilyMember, ...] = ()
     source_template: tuple[str, ...] = ()
-    source_member_port: str = ""
     member_ids: Literal["targetPositions"] | None = None
+    source_input: str = ""
+    member_input: str = ""
+    member_prefix: str = ""
+    member_first: int = 0
+    source_prefix: str = ""
+    source_first: int = 0
+    count: int = 0
 
     def __post_init__(self) -> None:
         if self.member_ids is not None and self.member_ids != "targetPositions":
             raise ValueError("input family member ids must be targetPositions or omitted")
-        if self.kind == "copy":
+        if self.kind != "spread" and self.source_input:
+            raise ValueError(f"{self.kind} input family mapping carries no spread input")
+        if self.kind not in ("spread", "indexed") and self.member_input:
+            raise ValueError(f"{self.kind} input family mapping carries no member input")
+        if self.kind != "indexed" and (
+            self.member_prefix
+            or self.member_first != 0
+            or self.source_prefix
+            or self.source_first != 0
+            or self.count != 0
+        ):
+            raise ValueError(f"{self.kind} input family mapping carries no indexed fields")
+        if self.kind == "spread":
+            if (
+                self.source_family
+                or self.inputs
+                or self.members
+                or self.source_template
+                or self.member_ids is not None
+            ):
+                raise ValueError("spread input family mapping carries only its inputs")
+            if _STRUCTURAL_ID.fullmatch(self.source_input) is None:
+                raise ValueError("spread input family mapping requires a source input id")
+            if self.member_input and _STRUCTURAL_ID.fullmatch(self.member_input) is None:
+                raise ValueError(f"invalid spread member input id: {self.member_input!r}")
+        elif self.kind == "indexed":
+            if (
+                self.source_family
+                or self.inputs
+                or self.members
+                or self.source_template
+                or self.member_ids is not None
+                or self.source_input
+            ):
+                raise ValueError("indexed input family mapping carries only indexed fields")
+            if not isinstance(cast(object, self.member_prefix), str) or (
+                self.member_prefix and _STRUCTURAL_ID.fullmatch(self.member_prefix) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural memberPrefix")
+            if (
+                not isinstance(cast(object, self.member_input), str)
+                or _STRUCTURAL_ID.fullmatch(self.member_input) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural memberInput")
+            if (
+                not isinstance(cast(object, self.source_prefix), str)
+                or _STRUCTURAL_ID.fullmatch(self.source_prefix) is None
+            ):
+                raise ValueError("indexed input family mapping requires a structural sourcePrefix")
+            if (
+                type(self.member_first) is not int
+                or self.member_first < 0
+                or type(self.source_first) is not int
+                or self.source_first < 0
+                or type(self.count) is not int
+                or not 1 <= self.count <= 10000
+            ):
+                raise ValueError(
+                    "indexed input family mapping requires non-negative starts and count 1..10000"
+                )
+            if _STRUCTURAL_ID.fullmatch(f"{self.member_prefix}{self.member_first}") is None:
+                raise ValueError(
+                    "indexed input family mapping member suffix must be a structural id"
+                )
+        elif self.kind == "copy":
             if _STRUCTURAL_ID.fullmatch(self.source_family) is None:
                 raise ValueError("copy input family mapping requires a source family id")
             if not self.inputs:
@@ -271,7 +492,6 @@ class InputFamilyMapping:
                 self.source_family
                 or self.inputs
                 or self.source_template
-                or self.source_member_port
                 or self.member_ids is not None
             ):
                 raise ValueError("members input family mapping carries only explicit members")
@@ -295,20 +515,10 @@ class InputFamilyMapping:
                 raise ValueError("source template requires structural input ids")
         if len(set(self.source_template)) != len(self.source_template):
             raise ValueError("source template has duplicate input ids")
-        if not isinstance(self.source_member_port, str):  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ValueError("source member port must be a path string")
         if self.source_template:
             for _, mapping in self.inputs:
                 if mapping.kind != "constant" and mapping.input not in self.source_template:
                     raise ValueError("mapping input is not declared in source template")
-        if self.source_member_port:
-            if len(self.source_template) != 1 or any(
-                _STRUCTURAL_ID.fullmatch(part) is None
-                for part in self.source_member_port.split(".")
-            ):
-                raise ValueError(
-                    "source member port requires a single-input source template and path"
-                )
 
     @classmethod
     def copy(
@@ -317,7 +527,6 @@ class InputFamilyMapping:
         *,
         inputs: Mapping[str, MappingSource],
         source_template: Sequence[str] = (),
-        source_member_port: str = "",
         member_ids: Literal["targetPositions"] | None = None,
     ) -> InputFamilyMapping:
         if isinstance(source_template, str):
@@ -327,13 +536,55 @@ class InputFamilyMapping:
             source_family=source_family,
             inputs=tuple(inputs.items()),
             source_template=tuple(source_template),
-            source_member_port=source_member_port,
             member_ids=member_ids,
         )
 
     @classmethod
     def from_members(cls, *members: InputFamilyMember) -> InputFamilyMapping:
         return cls(kind="members", members=members)
+
+    @classmethod
+    def spread(cls, source_input: str, *, member_input: str = "") -> InputFamilyMapping:
+        return cls(kind="spread", source_input=source_input, member_input=member_input)
+
+    @classmethod
+    def indexed(
+        cls,
+        *,
+        member_prefix: str,
+        member_first: int,
+        member_input: str,
+        source_prefix: str,
+        source_first: int,
+        count: int,
+    ) -> InputFamilyMapping:
+        return cls(
+            kind="indexed",
+            member_prefix=member_prefix,
+            member_first=member_first,
+            member_input=member_input,
+            source_prefix=source_prefix,
+            source_first=source_first,
+            count=count,
+        )
+
+    def expand_members(self) -> tuple[InputFamilyMember, ...]:
+        if self.kind == "members":
+            return self.members
+        if self.kind != "indexed":
+            raise ValueError(f"{self.kind} input family mapping has no explicit member list")
+        return tuple(
+            InputFamilyMember(
+                suffix=f"{self.member_prefix}{self.member_first + index}",
+                inputs=(
+                    (
+                        self.member_input,
+                        MappingSource.copy(f"{self.source_prefix}{self.source_first + index}"),
+                    ),
+                ),
+            )
+            for index in range(self.count)
+        )
 
 
 @dataclass(frozen=True)
@@ -464,6 +715,102 @@ def _address_local_id(address: str, local_ids: frozenset[str], helpers_enabled: 
 
 
 @dataclass(frozen=True)
+class ReplacementJoin:
+    """A source output that forwards its named source input unchanged."""
+
+    input: str
+    output: str
+
+    def __post_init__(self) -> None:
+        for value in (self.input, self.output):
+            if not isinstance(cast(object, value), str) or not value:
+                raise ValueError("replacement joins need non-empty input and output ids")
+
+
+@dataclass(frozen=True)
+class IndexedInputChain:
+    """Fold source inputs prefix_1..prefix_N through bounded target groups."""
+
+    count_input: str
+    min_count: int
+    max_count: int
+    source_prefix: str
+    target_family: str
+    target_member: str
+    member_prefix: str
+    capacity: int
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.count_input,
+            self.source_prefix,
+            self.target_family,
+            self.target_member,
+            self.member_prefix,
+        ):
+            if not isinstance(cast(object, value), str) or _STRUCTURAL_ID.fullmatch(value) is None:
+                raise ValueError("indexed input chain requires structural ids")
+        if (
+            type(self.min_count) is not int
+            or type(self.max_count) is not int
+            or not 2 <= self.min_count <= self.max_count <= 1000
+            or type(self.capacity) is not int
+            or not 2 <= self.capacity <= 512
+        ):
+            raise ValueError("indexed input chain requires counts 2..1000 and capacity 2..512")
+
+
+@dataclass(frozen=True)
+class ReplacementNotice:
+    """Conditional loss notice attached to a replacement case."""
+
+    when: ReplacementPredicate
+    text: str
+    inputs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(cast(object, self.when), ReplacementPredicate):
+            raise ValueError("replacement notice when must be a ReplacementPredicate")
+        if not isinstance(cast(object, self.text), str) or not self.text:
+            raise ValueError("replacement notice text must be a non-empty string")
+        if not isinstance(cast(object, self.inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str)
+            or any(_STRUCTURAL_ID.fullmatch(part) is None for part in input_id.split("."))
+            for input_id in self.inputs
+        ):
+            raise ValueError("replacement notice inputs must be structural input ids")
+        if len(set(self.inputs)) != len(self.inputs):
+            raise ValueError("replacement notice inputs must be unique")
+
+
+@dataclass(frozen=True)
+class DiscardInputRange:
+    """Inclusive indexed range ``prefix + first`` .. ``prefix + last`` of discarded inputs."""
+
+    prefix: str
+    first: int
+    last: int
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(cast(object, self.prefix), str)
+            or _STRUCTURAL_ID.fullmatch(self.prefix) is None
+        ):
+            raise ValueError("discard input range requires a structural prefix")
+        if (
+            type(self.first) is not int
+            or self.first < 0
+            or type(self.last) is not int
+            or self.last < self.first
+            or self.last - self.first > 10000
+        ):
+            raise ValueError("discard input range requires integer bounds 0 <= first <= last")
+
+    def expand(self) -> tuple[str, ...]:
+        return tuple(f"{self.prefix}{index}" for index in range(self.first, self.last + 1))
+
+
+@dataclass(frozen=True)
 class ReplacementCase:
     """One guarded migration target. The primary ``to`` node keeps the source
     document id; optional ``nodes`` are helpers addressed as ``localId:port``.
@@ -474,6 +821,9 @@ class ReplacementCase:
     internally, and ``outputs`` maps
     target output addresses to SOURCE output ids. Unmapped primary/helper
     inputs get declared defaults written explicitly by the frontend planner.
+    ``discard_inputs`` names source connections deliberately ignored by a case.
+    ``warning_inputs`` names only the discarded inputs explained by ``warning``;
+    omitted coverage leaves every discarded wire's generic notice intact.
     A source output referenced by two entries is an error here (fan-in would
     duplicate links); a source output whose live links no entry consumes is
     the frontend's review-forcing warning, not ours to detect (it needs
@@ -488,10 +838,84 @@ class ReplacementCase:
     links: tuple[ReplacementLink, ...] = ()
     outputs: tuple[tuple[str, str], ...] = ()
     slot_variants: tuple[tuple[str, str], ...] = ()
+    warning: str = ""
+    discard_inputs: tuple[str, ...] = ()
+    discard_input_ranges: tuple[DiscardInputRange, ...] = ()
+    warning_inputs: tuple[str, ...] = ()
+    notices: tuple[ReplacementNotice, ...] = ()
+    joins: tuple[ReplacementJoin, ...] = ()
+    indexed_inputs: IndexedInputChain | None = None
+
+    @property
+    def all_discard_inputs(self) -> tuple[str, ...]:
+        if not self.discard_input_ranges:
+            return self.discard_inputs
+        expanded: list[str] = list(self.discard_inputs)
+        for item in self.discard_input_ranges:
+            expanded.extend(item.expand())
+        return tuple(expanded)
 
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
+        if self.indexed_inputs is not None:
+            if not isinstance(cast(object, self.indexed_inputs), IndexedInputChain):
+                raise ValueError("indexed_inputs must be an IndexedInputChain")
+            if (
+                self.nodes is not None
+                or self.links
+                or self.input_families
+                or self.output_families
+                or self.joins
+                or len(self.outputs) != 1
+                or _STRUCTURAL_ID.fullmatch(self.outputs[0][0]) is None
+            ):
+                raise ValueError("indexed input chain requires one output and no explicit topology")
+        if not isinstance(cast("object", self.warning), str):
+            raise ValueError("replacement case warning must be a string")
+        if not isinstance(cast(object, self.discard_inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str)
+            or any(_STRUCTURAL_ID.fullmatch(part) is None for part in input_id.split("."))
+            for input_id in self.discard_inputs
+        ):
+            raise ValueError("replacement discarded inputs must be structural input ids")
+        if not isinstance(cast(object, self.discard_input_ranges), tuple) or any(
+            not isinstance(cast(object, item), DiscardInputRange)
+            for item in self.discard_input_ranges
+        ):
+            raise ValueError(
+                "replacement discard_input_ranges must contain DiscardInputRange items"
+            )
+        all_discarded = self.all_discard_inputs
+        if len(set(all_discarded)) != len(all_discarded):
+            raise ValueError("replacement discarded inputs must be unique")
+        discarded_set = frozenset(all_discarded)
+        if not isinstance(cast(object, self.warning_inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str) or input_id not in discarded_set
+            for input_id in self.warning_inputs
+        ):
+            raise ValueError("replacement warning inputs must name discarded inputs")
+        if len(set(self.warning_inputs)) != len(self.warning_inputs):
+            raise ValueError("replacement warning inputs must be unique")
+        if not isinstance(cast(object, self.notices), tuple) or any(
+            not isinstance(cast(object, notice), ReplacementNotice) for notice in self.notices
+        ):
+            raise ValueError("replacement notices must contain ReplacementNotice items")
+        if any(
+            input_id not in discarded_set for notice in self.notices for input_id in notice.inputs
+        ):
+            raise ValueError("replacement notice inputs must name discarded inputs")
+        if any(
+            mapping.kind in ("copy", "link") and mapping.input in discarded_set
+            for _, mapping in self.inputs
+        ) or any(
+            mapping.kind in ("copy", "link") and mapping.input in discarded_set
+            for _, family_mapping in self.input_families
+            if family_mapping.kind in ("members", "indexed")
+            for member in family_mapping.expand_members()
+            for _, mapping in member.inputs
+        ):
+            raise ValueError("replacement cannot both map and discard an input connection")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
         if len(set(local_id_list)) != len(local_id_list):
             raise ValueError(f"case -> {self.to}: duplicate helper local id")
@@ -549,6 +973,7 @@ class ReplacementCase:
             if mapping.kind == "members"
             for member in mapping.members
         )
+        source_outputs.extend(join.output for join in self.joins)
         if len(set(source_outputs)) != len(source_outputs):
             raise ValueError(
                 f"case -> {self.to}: a source output feeds two target outputs "
@@ -567,22 +992,20 @@ class ReplacementCase:
             source = _address_local_id(link.from_address, local_ids, helpers_enabled) or ""
             target = _address_local_id(link.to, local_ids, helpers_enabled) or ""
             edges.setdefault(source, set()).add(target)
-        visiting: set[str] = set()
-        visited: set[str] = set()
-
-        def cyclic(node: str) -> bool:
-            if node in visiting:
-                return True
-            if node in visited:
-                return False
-            visiting.add(node)
-            if any(cyclic(target) for target in edges.get(node, ())):
-                return True
-            visiting.remove(node)
-            visited.add(node)
-            return False
-
-        if any(cyclic(node) for node in ("", *local_ids)):
+        incoming = dict.fromkeys(("", *local_ids), 0)
+        for targets in edges.values():
+            for target in targets:
+                incoming[target] += 1
+        ready = [node for node, count in incoming.items() if count == 0]
+        visited = 0
+        while ready:
+            node = ready.pop()
+            visited += 1
+            for target in edges.get(node, ()):
+                incoming[target] -= 1
+                if incoming[target] == 0:
+                    ready.append(target)
+        if visited != len(incoming):
             raise ValueError(f"case -> {self.to}: internal links must be acyclic")
 
     @classmethod
@@ -598,6 +1021,13 @@ class ReplacementCase:
         output_families: Mapping[str, OutputFamilyMapping] | None = None,
         links: Sequence[ReplacementLink] = (),
         outputs: Mapping[str, str] | None = None,
+        warning: str = "",
+        discard_inputs: Sequence[str] = (),
+        discard_input_ranges: Sequence[DiscardInputRange] = (),
+        warning_inputs: Sequence[str] = (),
+        notices: Sequence[ReplacementNotice] = (),
+        joins: Sequence[ReplacementJoin] = (),
+        indexed_inputs: IndexedInputChain | None = None,
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -610,6 +1040,74 @@ class ReplacementCase:
             output_families=tuple((output_families or {}).items()),
             links=tuple(links),
             outputs=tuple((outputs or {}).items()),
+            warning=warning,
+            discard_inputs=tuple(discard_inputs),
+            discard_input_ranges=tuple(discard_input_ranges),
+            warning_inputs=tuple(warning_inputs),
+            notices=tuple(notices),
+            joins=tuple(joins),
+            indexed_inputs=indexed_inputs,
+        )
+
+    def expand_indexed_inputs(self, count: object) -> ReplacementCase:
+        """Materialize only the saved count, never the declared count range."""
+        chain = self.indexed_inputs
+        if chain is None:
+            return self
+        if type(count) is not int or not chain.min_count <= count <= chain.max_count:
+            raise ValueError("indexed input count is outside its declared integer range")
+        output, source_output = self.outputs[0]
+        families: dict[str, InputFamilyMapping] = {}
+        nodes: dict[str, ReplacementNode] = {}
+        links: list[ReplacementLink] = []
+        variants: dict[str, str] = {}
+        inputs: dict[str, MappingSource] = {}
+        previous = ""
+        start = 1
+        while start <= count:
+            helper = "" if start == 1 else f"batch{start}"
+            prefix = f"{helper}:" if helper else ""
+            offset = int(bool(helper))
+            if helper:
+                nodes[helper] = ReplacementNode.build(self.to)
+                links.append(
+                    ReplacementLink(
+                        f"{previous}{output}",
+                        f"{prefix}{chain.target_family}.{chain.member_prefix}0",
+                    )
+                )
+            end = min(count + 1, start + chain.capacity - offset)
+            families[f"{prefix}{chain.target_family}"] = InputFamilyMapping.from_members(
+                *(
+                    (InputFamilyMember.build(f"{chain.member_prefix}0", inputs={}),)
+                    if helper
+                    else ()
+                ),
+                *(
+                    InputFamilyMember.build(
+                        f"{chain.member_prefix}{index - start + offset}",
+                        inputs={
+                            chain.target_member: MappingSource.copy(
+                                f"{chain.source_prefix}_{index}"
+                            )
+                        },
+                    )
+                    for index in range(start, end)
+                ),
+            )
+            variants.update((f"{prefix}{key}", value) for key, value in self.slot_variants)
+            inputs.update((f"{prefix}{key}", value) for key, value in self.inputs)
+            previous = prefix
+            start = end
+        return replace(
+            self,
+            indexed_inputs=None,
+            nodes=tuple(nodes.items()),
+            links=tuple(links),
+            input_families=tuple(families.items()),
+            slot_variants=tuple(variants.items()),
+            inputs=tuple(inputs.items()),
+            outputs=((f"{previous}{output}", source_output),),
         )
 
     @property
@@ -619,7 +1117,7 @@ class ReplacementCase:
 
 @dataclass(frozen=True)
 class ReplacementMigration:
-    """Source input or dynamic-choice paths from a retired node shape."""
+    """Historical inputs: source inputs that no installed schema declares."""
 
     historical_inputs: tuple[str, ...]
 
@@ -643,8 +1141,7 @@ class ReplacementMigration:
 @dataclass(frozen=True)
 class ReplacementRule:
     """One rule migrates one source node type. Cases evaluate top-down,
-    first match wins, and the last case must be unconditional so every node
-    receives a deterministic migration target."""
+    first match wins, and a node with no matching case stays unchanged."""
 
     from_type: str  # "from" on the wire (Python keyword)
     cases: tuple[ReplacementCase, ...] = ()
@@ -652,31 +1149,52 @@ class ReplacementRule:
     migration: ReplacementMigration | None = None
     from_signature: str = ""
     from_version: str = ""
+    source_body: tuple[BodyRow, ...] | None = None
+    preset_name: str = ""
+    preset_category: str = ""
+    preset_search_terms: tuple[str, ...] = ()
+    preset_searchable: bool = True
 
     def __post_init__(self) -> None:
         for field_name, value in (
             ("from_signature", self.from_signature),
             ("from_version", self.from_version),
+            ("preset_name", self.preset_name),
+            ("preset_category", self.preset_category),
         ):
             if not isinstance(value, str):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError(f"replacement rule {field_name} must be a string")
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
-        if not self.cases:
-            raise ValueError(f"rule for {self.from_type}: at least one case required")
+        if not isinstance(cast(object, self.preset_searchable), bool):
+            raise ValueError("preset searchable must be a boolean")
+        if not isinstance(cast(object, self.preset_search_terms), tuple) or any(
+            not isinstance(cast(object, term), str) or not term for term in self.preset_search_terms
+        ):
+            raise ValueError("preset search terms must be non-empty strings")
+        if self.preset_name and (
+            self.source_body is None
+            or len(self.cases) != 1
+            or not self.cases[0].unconditional
+            or self.cases[0].nodes is not None
+            or self.cases[0].links
+            or self.cases[0].joins
+            or self.cases[0].indexed_inputs is not None
+        ):
+            raise ValueError("a preset requires a source body and one unconditional operation")
+        if self.source_body is not None:
+            from .model import ImportSourceSchema
+
+            if not isinstance(self.source_body, tuple):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("replacement rule source_body must be a tuple of schema rows")
+            ImportSourceSchema(self.from_type, body=self.source_body)
+        if not self.cases and not self.note.strip():
+            # A rule without cases migrates nothing; its note is what it says.
+            raise ValueError(f"rule for {self.from_type}: a rule without cases needs a note")
         if self.migration is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
             self.migration, ReplacementMigration
         ):
             raise ValueError("replacement rule migration must be ReplacementMigration")
-        if not self.cases[-1].unconditional:
-            raise ValueError(
-                f"rule for {self.from_type}: the last case must be unconditional "
-                "(the required fallback)"
-            )
-        if self.migration is not None and any(case.to != self.from_type for case in self.cases):
-            raise ValueError(
-                f"migration rule for {self.from_type}: every case must preserve the node type"
-            )
 
 
 # -- wire encoding (exact field names of replace/model.ts) --------------------
@@ -686,6 +1204,17 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
     wire: dict[str, object] = {"kind": predicate.kind}
     if predicate.kind in _INPUT_PREDICATES:
         wire["input"] = predicate.input
+    if predicate.kind == "inputTypeNotIn":
+        wire["types"] = list(predicate.types)
+    if predicate.kind == "outputConnected":
+        wire["output"] = predicate.output
+    if predicate.kind == "indexedInputUnconnected":
+        wire["prefix"] = predicate.prefix
+        wire["first"] = predicate.first
+        wire["countInput"] = predicate.count_input
+        wire["max"] = predicate.max
+        if predicate.default_count is not None:
+            wire["defaultCount"] = predicate.default_count
     if predicate.kind == "valueEquals":
         wire["value"] = predicate.value
     if predicate.kind == "not":
@@ -696,8 +1225,12 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
 
 
 def transform_to_wire(transform: ValueTransform) -> dict[str, object]:
+    if transform.kind == "prefix":
+        return {"kind": "prefix", "text": transform.text}
     if transform.kind == "enumRename":
         return {"kind": "enumRename", "map": dict(transform.map)}
+    if transform.kind == "field":
+        return {"kind": "field", "path": list(transform.path)}
     wire: dict[str, object] = {"kind": "scale", "factor": transform.factor}
     if transform.offset != 0.0:
         wire["offset"] = transform.offset
@@ -730,13 +1263,25 @@ def input_family_mapping_to_wire(mapping: InputFamilyMapping) -> dict[str, objec
             "inputs": {target: mapping_source_to_wire(source) for target, source in mapping.inputs},
         }
         if mapping.source_template:
-            template: dict[str, object] = {"inputs": list(mapping.source_template)}
-            if mapping.source_member_port:
-                template["memberPort"] = mapping.source_member_port
-            wire["sourceTemplate"] = template
+            wire["sourceTemplate"] = {"inputs": list(mapping.source_template)}
         if mapping.member_ids is not None:
             wire["memberIds"] = mapping.member_ids
         return wire
+    if mapping.kind == "spread":
+        spread: dict[str, object] = {"kind": "spread", "input": mapping.source_input}
+        if mapping.member_input:
+            spread["member"] = mapping.member_input
+        return spread
+    if mapping.kind == "indexed":
+        return {
+            "kind": "indexed",
+            "memberPrefix": mapping.member_prefix,
+            "memberFirst": mapping.member_first,
+            "memberInput": mapping.member_input,
+            "sourcePrefix": mapping.source_prefix,
+            "sourceFirst": mapping.source_first,
+            "count": mapping.count,
+        }
     return {
         "kind": "members",
         "members": [input_family_member_to_wire(member) for member in mapping.members],
@@ -765,8 +1310,56 @@ def link_to_wire(link: ReplacementLink) -> dict[str, object]:
     return {"from": link.from_address, "to": link.to}
 
 
+def joins_from_wire(value: object) -> tuple[ReplacementJoin, ...]:
+    if not isinstance(value, list):
+        raise ValueError("replacement joins must be an array")
+    joins: list[ReplacementJoin] = []
+    for entry in cast("list[object]", value):
+        if not isinstance(entry, dict):
+            raise ValueError("replacement join must name input and output")
+        data = cast("dict[str, Any]", entry)
+        if set(data) != {"input", "output"}:
+            raise ValueError("replacement join must name input and output only")
+        joins.append(ReplacementJoin(data["input"], data["output"]))
+    if len({join.output for join in joins}) != len(joins):
+        raise ValueError("replacement joins must name each output at most once")
+    return tuple(joins)
+
+
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
+    if case.indexed_inputs is not None:
+        chain = case.indexed_inputs
+        wire["indexedInputs"] = {
+            "countInput": chain.count_input,
+            "minCount": chain.min_count,
+            "maxCount": chain.max_count,
+            "sourcePrefix": chain.source_prefix,
+            "targetFamily": chain.target_family,
+            "targetMember": chain.target_member,
+            "memberPrefix": chain.member_prefix,
+            "capacity": chain.capacity,
+        }
+    if case.warning:
+        wire["warning"] = case.warning
+    if case.discard_inputs:
+        wire["discardInputs"] = list(case.discard_inputs)
+    if case.discard_input_ranges:
+        wire["discardInputRanges"] = [
+            {"prefix": item.prefix, "first": item.first, "last": item.last}
+            for item in case.discard_input_ranges
+        ]
+    if case.warning_inputs:
+        wire["warningInputs"] = list(case.warning_inputs)
+    if case.notices:
+        wire["notices"] = [
+            {
+                "when": predicate_to_wire(notice.when),
+                "text": notice.text,
+                **({"inputs": list(notice.inputs)} if notice.inputs else {}),
+            }
+            for notice in case.notices
+        ]
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -788,11 +1381,20 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
         wire["links"] = [link_to_wire(link) for link in case.links]
     if case.outputs:
         wire["outputs"] = dict(case.outputs)
+    if case.joins:
+        wire["joins"] = [{"input": join.input, "output": join.output} for join in case.joins]
     return wire
 
 
 def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
     wire: dict[str, object] = {"from": rule.from_type}
+    if rule.preset_name:
+        wire["preset"] = {
+            "name": rule.preset_name,
+            "category": rule.preset_category,
+            "searchTerms": list(rule.preset_search_terms),
+            **({} if rule.preset_searchable else {"searchable": False}),
+        }
     if rule.note:
         wire["note"] = rule.note
     if rule.from_signature:
@@ -801,12 +1403,40 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
         wire["fromVersion"] = rule.from_version
     if rule.migration is not None:
         wire["migration"] = {"historicalInputs": list(rule.migration.historical_inputs)}
+    if rule.source_body is not None:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_to_wire
+
+        wire["sourceBody"] = [
+            body_row_to_wire(row, SCHEMA_WIRE_VERSION) for row in rule.source_body
+        ]
     wire["cases"] = [case_to_wire(case) for case in rule.cases]
     return wire
 
 
 def predicate_from_wire(wire: Any) -> ReplacementPredicate:
     kind = str(wire["kind"])
+    if kind == "inputTypeNotIn":
+        types = wire.get("types")
+        if not isinstance(types, list):
+            raise ValueError("inputTypeNotIn types must be a list")
+        return ReplacementPredicate.input_type_not_in(wire["input"], *cast("list[str]", types))
+    if kind == "outputConnected":
+        return ReplacementPredicate.output_connected(str(wire["output"]))
+    if kind == "indexedInputUnconnected":
+        expected_keys = {"kind", "prefix", "first", "countInput", "max"}
+        if "defaultCount" in wire:
+            expected_keys.add("defaultCount")
+        if set(wire) != expected_keys:
+            raise ValueError("indexedInputUnconnected contains unexpected or missing fields")
+        if not isinstance(wire["prefix"], str) or not isinstance(wire["countInput"], str):
+            raise ValueError("indexedInputUnconnected prefix and countInput must be strings")
+        return ReplacementPredicate.indexed_input_unconnected(
+            prefix=wire["prefix"],
+            first=wire["first"],
+            count_input=wire["countInput"],
+            max=wire["max"],
+            default_count=wire.get("defaultCount"),
+        )
     if kind == "not":
         return ReplacementPredicate(kind="not", of=(predicate_from_wire(wire["of"]),))
     if kind in ("all", "any"):
@@ -824,10 +1454,17 @@ def predicate_from_wire(wire: Any) -> ReplacementPredicate:
 
 def transform_from_wire(wire: Any) -> ValueTransform:
     kind = str(wire["kind"])
+    if kind == "prefix":
+        return ValueTransform.prefix(wire.get("text"))
     if kind == "enumRename":
-        return ValueTransform.enum_rename({str(k): str(v) for k, v in wire["map"].items()})
+        return ValueTransform.enum_rename(wire["map"])
     if kind == "scale":
         return ValueTransform(kind="scale", factor=wire["factor"], offset=wire.get("offset", 0.0))
+    if kind == "field":
+        path = wire["path"]
+        if not isinstance(path, list):
+            raise ValueError("field transform path must be a list")
+        return ValueTransform.field(*cast("list[str]", path))
     raise ValueError(f"unknown transform kind: {kind!r}")
 
 
@@ -868,8 +1505,16 @@ def input_family_member_from_wire(wire: Any) -> InputFamilyMember:
 
 def input_family_mapping_from_wire(wire: Any) -> InputFamilyMapping:
     kind = str(wire["kind"])
+    if kind == "spread":
+        if not set(wire) <= {"kind", "input", "member"} or "input" not in wire:
+            raise ValueError("spread input family mapping carries kind, input and member only")
+        source_input, member_input = wire["input"], wire.get("member", "")
+        if not isinstance(source_input, str) or not isinstance(member_input, str):
+            raise ValueError("spread input family mapping ids must be strings")
+        if "member" in wire and not member_input:
+            raise ValueError("spread member must name a template input")
+        return InputFamilyMapping.spread(source_input, member_input=member_input)
     source_template: tuple[str, ...] = ()
-    source_member_port = ""
     member_ids: Literal["targetPositions"] | None = None
     if "memberIds" in wire:
         if kind != "copy" or wire["memberIds"] != "targetPositions":
@@ -880,8 +1525,8 @@ def input_family_mapping_from_wire(wire: Any) -> InputFamilyMapping:
         if kind != "copy" or not isinstance(template, Mapping):
             raise ValueError("sourceTemplate requires a copy mapping and an object")
         template = cast("Mapping[str, Any]", template)
-        if set(template) - {"inputs", "memberPort"} or "inputs" not in template:
-            raise ValueError("sourceTemplate requires inputs and optional memberPort")
+        if set(template) != {"inputs"}:
+            raise ValueError("sourceTemplate carries exactly inputs")
         raw_inputs = template["inputs"]
         if (
             not isinstance(raw_inputs, list)
@@ -890,10 +1535,6 @@ def input_family_mapping_from_wire(wire: Any) -> InputFamilyMapping:
         ):
             raise ValueError("sourceTemplate inputs must be a nonempty string array")
         source_template = tuple(cast("list[str]", raw_inputs))
-        if "memberPort" in template:
-            source_member_port = template["memberPort"]
-            if not isinstance(source_member_port, str) or not source_member_port:
-                raise ValueError("sourceTemplate memberPort must be a nonempty path")
     if kind == "copy":
         return InputFamilyMapping(
             kind="copy",
@@ -903,13 +1544,37 @@ def input_family_mapping_from_wire(wire: Any) -> InputFamilyMapping:
                 for target, source in wire["inputs"].items()
             ),
             source_template=source_template,
-            source_member_port=source_member_port,
             member_ids=member_ids,
         )
     if kind == "members":
         return InputFamilyMapping(
             kind="members",
             members=tuple(input_family_member_from_wire(member) for member in wire["members"]),
+        )
+    if kind == "indexed":
+        if set(wire) != {
+            "kind",
+            "memberPrefix",
+            "memberFirst",
+            "memberInput",
+            "sourcePrefix",
+            "sourceFirst",
+            "count",
+        }:
+            raise ValueError("indexed input family mapping contains unexpected or missing fields")
+        if (
+            not isinstance(wire["memberPrefix"], str)
+            or not isinstance(wire["memberInput"], str)
+            or not isinstance(wire["sourcePrefix"], str)
+        ):
+            raise ValueError("indexed input family mapping string fields must be strings")
+        return InputFamilyMapping.indexed(
+            member_prefix=wire["memberPrefix"],
+            member_first=wire["memberFirst"],
+            member_input=wire["memberInput"],
+            source_prefix=wire["sourcePrefix"],
+            source_first=wire["sourceFirst"],
+            count=wire["count"],
         )
     raise ValueError(f"unknown input family mapping kind: {kind!r}")
 
@@ -967,6 +1632,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     expected = {
         "to",
         "when",
+        "warning",
         "nodes",
         "slotVariants",
         "inputs",
@@ -974,6 +1640,12 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "outputFamilies",
         "links",
         "outputs",
+        "discardInputs",
+        "discardInputRanges",
+        "warningInputs",
+        "notices",
+        "joins",
+        "indexedInputs",
     }
     unknown = set(wire) - expected
     if unknown:
@@ -991,8 +1663,85 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         raise ValueError(
             "replacement case slotVariants must map string addresses to string choices"
         )
+    discarded = wire.get("discardInputs", [])
+    if not isinstance(discarded, list):
+        raise ValueError("replacement case discardInputs must be an array")
+    discard_ranges_wire = wire.get("discardInputRanges", [])
+    if not isinstance(discard_ranges_wire, list):
+        raise ValueError("replacement case discardInputRanges must be an array")
+    discard_ranges: list[DiscardInputRange] = []
+    for raw_range in cast("list[object]", discard_ranges_wire):
+        if not isinstance(raw_range, Mapping):
+            raise ValueError("discardInputRanges items must be objects")
+        range_data = cast("Mapping[str, Any]", raw_range)
+        if set(range_data) != {"prefix", "first", "last"}:
+            raise ValueError("discardInputRanges item must carry prefix, first and last only")
+        discard_ranges.append(
+            DiscardInputRange(
+                prefix=range_data["prefix"],
+                first=range_data["first"],
+                last=range_data["last"],
+            )
+        )
+    warning_inputs = wire.get("warningInputs", [])
+    if not isinstance(warning_inputs, list):
+        raise ValueError("replacement case warningInputs must be an array")
+    notices_wire = wire.get("notices", [])
+    if not isinstance(notices_wire, list):
+        raise ValueError("replacement case notices must be an array")
+    notices: list[ReplacementNotice] = []
+    for raw_notice in cast("list[object]", notices_wire):
+        if not isinstance(raw_notice, Mapping):
+            raise ValueError("replacement case notices items must be objects")
+        notice_data = cast("Mapping[str, Any]", raw_notice)
+        if not {"when", "text"} <= set(notice_data) <= {"when", "text", "inputs"}:
+            raise ValueError("replacement notice must carry when, text and optional inputs only")
+        notice_inputs = notice_data.get("inputs", [])
+        if not isinstance(notice_inputs, list):
+            raise ValueError("replacement notice inputs must be an array")
+        notices.append(
+            ReplacementNotice(
+                when=predicate_from_wire(notice_data["when"]),
+                text=notice_data["text"],
+                inputs=tuple(cast("list[str]", notice_inputs)),
+            )
+        )
+    chain = wire.get("indexedInputs")
+    indexed = None
+    if "indexedInputs" in wire:
+        if not isinstance(chain, dict):
+            raise ValueError("indexedInputs must be an object")
+        chain = cast("dict[str, Any]", chain)
+        if set(chain) != {
+            "countInput",
+            "minCount",
+            "maxCount",
+            "sourcePrefix",
+            "targetFamily",
+            "targetMember",
+            "memberPrefix",
+            "capacity",
+        }:
+            raise ValueError("invalid indexed input chain fields")
+        indexed = IndexedInputChain(
+            count_input=chain["countInput"],
+            min_count=chain["minCount"],
+            max_count=chain["maxCount"],
+            source_prefix=chain["sourcePrefix"],
+            target_family=chain["targetFamily"],
+            target_member=chain["targetMember"],
+            member_prefix=chain["memberPrefix"],
+            capacity=chain["capacity"],
+        )
     return ReplacementCase(
         to=str(wire["to"]),
+        indexed_inputs=indexed,
+        warning=wire.get("warning", ""),
+        discard_inputs=tuple(cast("list[str]", discarded)),
+        discard_input_ranges=tuple(discard_ranges),
+        warning_inputs=tuple(cast("list[str]", warning_inputs)),
+        notices=tuple(notices),
+        joins=joins_from_wire(wire.get("joins", [])),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
@@ -1022,6 +1771,29 @@ def case_from_wire(wire: Any) -> ReplacementCase:
 
 
 def rule_from_wire(wire: Any) -> ReplacementRule:
+    source_body = None
+    preset_wire: object = wire.get("preset", {})
+    if not isinstance(preset_wire, dict):
+        raise ValueError("replacement preset must be an object")
+    preset = cast("dict[str, Any]", preset_wire)
+    if set(preset) - {"name", "category", "searchTerms", "searchable"}:
+        raise ValueError("replacement preset contains unknown fields")
+    if preset and (not isinstance(preset.get("name"), str) or not preset["name"]):
+        raise ValueError("replacement preset requires a name")
+    if "searchTerms" in preset and not isinstance(preset["searchTerms"], list):
+        raise ValueError("replacement preset searchTerms must be an array")
+    if "sourceBody" in wire:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
+
+        rows = wire["sourceBody"]
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) for row in cast("list[object]", rows)
+        ):
+            raise ValueError("replacement rule sourceBody must be an array of schema rows")
+        source_body = tuple(
+            cast("BodyRow", body_row_from_wire(row, SCHEMA_WIRE_VERSION))
+            for row in cast("list[dict[str, Any]]", rows)
+        )
     for name in ("fromSignature", "fromVersion"):
         if name in wire and (not isinstance(wire[name], str) or not wire[name]):
             raise ValueError(f"replacement rule {name} must be a non-empty string")
@@ -1046,7 +1818,48 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         migration=migration,
         from_signature=wire.get("fromSignature", ""),
         from_version=wire.get("fromVersion", ""),
+        source_body=source_body,
+        preset_name=preset.get("name", ""),
+        preset_category=preset.get("category", ""),
+        preset_search_terms=tuple(preset.get("searchTerms", ())),
+        preset_searchable=preset.get("searchable", True),
     )
+
+
+def removed_node_rules(
+    removed: Mapping[str, Sequence[ReplacementRule]],
+    served: Mapping[str, str],
+    carried: Mapping[str, Sequence[ReplacementRule]],
+) -> tuple[dict[str, tuple[ReplacementRule, ...]], tuple[str, ...]]:
+    """Each pack's removed-node rules whose source name nothing else claims.
+
+    ``removed`` maps a pack id to its ``[[pack.removed]]`` rules, ``served``
+    maps every served node type to its pack, and ``carried`` maps a successor
+    node type to the rules its schema carries. A removed name that a pack
+    serves, that a carried rule migrates, or that a pack sorting earlier
+    already lists is dropped with a problem naming both sides."""
+    claims = {
+        rule.from_type: f"the rule on {successor!r} already migrates it"
+        for successor, rules in carried.items()
+        for rule in rules
+    }
+    claims |= {node_type: f"pack {pack_id!r} serves it" for node_type, pack_id in served.items()}
+    kept: dict[str, tuple[ReplacementRule, ...]] = {}
+    problems: list[str] = []
+    for pack_id in sorted(removed):
+        rules: list[ReplacementRule] = []
+        for rule in removed[pack_id]:
+            if (claim := claims.get(rule.from_type)) is not None:
+                problems.append(
+                    f"pack {pack_id!r} lists {rule.from_type!r} as removed, but {claim}; "
+                    "ignoring the entry"
+                )
+                continue
+            claims[rule.from_type] = f"pack {pack_id!r} already lists it"
+            rules.append(rule)
+        if rules:
+            kept[pack_id] = tuple(rules)
+    return kept, tuple(problems)
 
 
 # -- cross-schema reference checks (tooling: dinkster doctor) ---------------------
@@ -1085,12 +1898,19 @@ def problem_to_wire(problem: ReplacementProblem) -> dict[str, object]:
     }
 
 
-def _predicate_input_refs(predicate: ReplacementPredicate) -> tuple[str, ...]:
-    if predicate.kind in _INPUT_PREDICATES:
+def _predicate_refs(predicate: ReplacementPredicate, direction: str) -> tuple[str, ...]:
+    if direction == "input" and predicate.kind in _INPUT_PREDICATES:
         return (predicate.input,)
+    if direction == "input" and predicate.kind == "indexedInputUnconnected":
+        return (
+            predicate.count_input,
+            *(f"{predicate.prefix}{k}" for k in range(predicate.first, predicate.max + 1)),
+        )
+    if direction == "output" and predicate.kind == "outputConnected":
+        return (predicate.output,)
     refs: list[str] = []
     for child in predicate.of:
-        refs.extend(_predicate_input_refs(child))
+        refs.extend(_predicate_refs(child, direction))
     return tuple(refs)
 
 
@@ -1111,92 +1931,197 @@ def _check_static_id(
     return f"'{ref}' is not a static {role} id of {schema_type}"
 
 
-def _static_family_template_ids(family: object) -> frozenset[str] | None:
-    from .model import InputFamilySpec, InputSpec
+@dataclass(frozen=True)
+class _Family:
+    """A group of a body's own scope, as the rule checks read it."""
 
-    assert isinstance(family, InputFamilySpec)
-    if not all(isinstance(entry, InputSpec) for entry in family.template):
-        return None
-    return frozenset(entry.id for entry in family.template)
+    id: str
+    template_ids: frozenset[str] | None
+    """The member's input ids, or ``None`` when a member holds nested entries."""
+    records: bool
+    """Whether a member's input id is part of its flattened id."""
+    min_members: int
+    max_members: int | None
+    member_names: tuple[str, ...] | None
+    position: Callable[[int], str]
+    keys: object
+    """The group's naming rule, ``Numbered`` or ``Named``."""
+    counted: bool
+    """Whether a count formula decides the members, so a key is a position."""
+
+
+def _input_families(schema: NodeSchema) -> dict[str, _Family]:
+    from .body import Count, Group, Named, scope_rows
+    from .model import Input, Output
+
+    found: dict[str, _Family] = {}
+    for row in scope_rows(schema.body):
+        if not isinstance(row, Group) or isinstance(row.value, Output):
+            continue
+        member = (row.value,) if row.value is not None else tuple(row.member or ())
+        flat = list(scope_rows(member))
+        keys = row.keys
+        assert keys is not None
+        found[row.id] = _Family(
+            row.id,
+            frozenset(item.id for item in flat if isinstance(item, Input))
+            if all(isinstance(item, (Input, Output)) for item in flat)
+            else None,
+            row.value is None,
+            row.min_members,
+            row.max_members,
+            keys.names if isinstance(keys, Named) else None,
+            keys.key if not isinstance(keys, Named) else keys.names.__getitem__,
+            keys,
+            isinstance(row.grows, Count),
+        )
+    return found
+
+
+def _output_families(schema: NodeSchema) -> dict[str, _Family]:
+    from .body import Count, Group, Named, scope_rows
+    from .model import Output
+
+    found: dict[str, _Family] = {}
+    for row in scope_rows(schema.body):
+        if isinstance(row, Group) and isinstance(row.value, Output):
+            keys = row.keys
+            assert keys is not None
+            found[row.id] = _Family(
+                row.id,
+                None,
+                False,
+                row.min_members,
+                row.max_members,
+                keys.names if isinstance(keys, Named) else None,
+                keys.key if not isinstance(keys, Named) else keys.names.__getitem__,
+                keys,
+                isinstance(row.grows, Count),
+            )
+    return found
+
+
+def _naming_differs(
+    kind: str, target: _Family, target_type: str, source: _Family, source_type: str
+) -> str:
+    moved = "value would land on" if kind == "input" else "wire would reach"
+    fix = "give the two groups the same naming"
+    if kind == "input":
+        fix += ', or copy by position with member_ids="targetPositions"'
+    return (
+        f"{kind} group '{target.id}' of {target_type} names its members differently from "
+        f"{kind} group '{source.id}' of {source_type}, so a copied {moved} another member; "
+        f"{fix}"
+    )
+
+
+def _body_scope(rows: Sequence[object]) -> list[object]:
+    from .body import scope_rows
+
+    return list(scope_rows(cast("Any", tuple(rows))))
+
+
+def _body_inner(row: object) -> list[tuple[str, list[object]]]:
+    """The scopes below a choice or a type choice: (option or variant key, rows)."""
+    from .body import Choice, TypeChoice, choice_scope_rows
+
+    if isinstance(row, Choice):
+        rows = _body_scope(choice_scope_rows(row))
+        return [(option.key, rows) for option in row.options]
+    if isinstance(row, TypeChoice):
+        own = _body_scope(row.rows)
+        if row.variants is None:
+            return [("", own)]
+        return [(variant.key, [*own, *_body_scope(variant.rows)]) for variant in row.variants]
+    return []
+
+
+def _body_has_choice(rows: Sequence[object]) -> bool:
+    from .body import Choice, Group, TypeChoice
+
+    for row in _body_scope(rows):
+        if isinstance(row, (Choice, TypeChoice)):
+            return True
+        if isinstance(row, Group):
+            member = (row.value,) if row.value is not None else tuple(row.member or ())
+            if _body_has_choice(member):
+                return True
+    return False
 
 
 def _has_dynamic_constructs(schema: NodeSchema) -> bool:
-    from .model import DynamicComboSpec, DynamicEntry, DynamicSlotSpec, InputFamilySpec
-
-    def contains(entries: Sequence[DynamicEntry]) -> bool:
-        return any(
-            isinstance(entry, (DynamicComboSpec, DynamicSlotSpec))
-            or (isinstance(entry, InputFamilySpec) and contains(entry.template))
-            for entry in entries
-        )
-
-    return contains((*schema.input_families, *schema.combos, *schema.slots))
+    return _body_has_choice(schema.body)
 
 
 def _dynamic_construct_info(schema: NodeSchema, path: str) -> tuple[frozenset[str], frozenset[str]]:
-    from .model import DynamicComboSpec, DynamicEntry, DynamicSlotSpec
-
     kinds: set[str] = set()
     choices: set[str] = set()
 
-    def walk(entries: Sequence[DynamicEntry], parts: Sequence[str]) -> None:
-        if not parts:
-            return
-        for entry in entries:
-            if entry.id != parts[0]:
-                continue
-            if isinstance(entry, DynamicComboSpec):
-                if len(parts) == 1:
-                    kinds.add("combo")
-                    choices.update(option.key for option in entry.options)
-                else:
-                    for option in entry.options:
-                        walk(option.inputs, parts[1:])
-            elif isinstance(entry, DynamicSlotSpec):
-                if len(parts) == 1:
-                    if entry.variants is not None:
-                        kinds.add("slot")
-                        for variant in entry.variants:
-                            choices.add(variant.key)
-                else:
-                    walk(entry.inputs, parts[1:])
-                    for variant in entry.variants or ():
-                        walk(variant.inputs, parts[1:])
+    def walk_body(rows: Sequence[object], parts: Sequence[str]) -> None:
+        from .body import Choice, TypeChoice
 
-    walk((*schema.input_families, *schema.combos, *schema.slots), path.split("."))
+        for row in _body_scope(rows):
+            if getattr(row, "id", None) != parts[0]:
+                continue
+            if len(parts) == 1:
+                if isinstance(row, Choice):
+                    kinds.add("combo")
+                    choices.update(option.key for option in row.options)
+                elif isinstance(row, TypeChoice) and row.variants is not None:
+                    kinds.add("slot")
+                    choices.update(variant.key for variant in row.variants)
+            else:
+                for _, inner in _body_inner(row):
+                    walk_body(inner, parts[1:])
+
+    walk_body(schema.body, path.split("."))
     return frozenset(kinds), frozenset(choices)
 
 
-def _is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
-    from .model import DynamicComboSpec, DynamicEntry, DynamicSlotSpec, InputSpec
+def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
+    from .model import Input
 
     if any(spec.id == path for spec in schema.inputs):
         return True
 
-    def matches(entries: Sequence[DynamicEntry], parts: Sequence[str]) -> bool:
-        if not parts:
-            return False
-        for entry in entries:
-            if entry.id != parts[0]:
+    def matches_body(rows: Sequence[object], parts: Sequence[str]) -> bool:
+        from .body import State, TypeChoice
+
+        for row in _body_scope(rows):
+            if getattr(row, "id", None) != parts[0]:
                 continue
-            if isinstance(entry, InputSpec):
+            if isinstance(row, (Input, State)):
                 return len(parts) == 1
-            if isinstance(entry, DynamicComboSpec):
-                if any(matches(option.inputs, parts[1:]) for option in entry.options):
-                    return True
-            elif isinstance(entry, DynamicSlotSpec):
-                if len(parts) == 1:
-                    return True
-                if matches(entry.inputs, parts[1:]) or any(
-                    matches(variant.inputs, parts[1:]) for variant in entry.variants or ()
-                ):
-                    return True
+            if isinstance(row, TypeChoice) and len(parts) == 1:
+                return True
+            if len(parts) > 1 and any(
+                matches_body(inner, parts[1:]) for _, inner in _body_inner(row)
+            ):
+                return True
         return False
 
-    return matches(
-        (*schema.input_families, *schema.combos, *schema.slots),
-        path.split("."),
-    )
+    return matches_body(schema.body, path.split("."))
+
+
+def _is_non_family_port_path(
+    rows: Sequence[object], path: str, kind: Literal["input", "output"] = "output"
+) -> bool:
+    from .body import TypeChoice
+    from .model import Input, Output
+
+    head, _, tail = path.partition(".")
+    for row in _body_scope(rows):
+        if getattr(row, "id", None) != head:
+            continue
+        if kind == "input" and isinstance(row, TypeChoice) and not tail:
+            return True
+        if isinstance(row, Input if kind == "input" else Output):
+            return not tail
+        if tail and any(
+            _is_non_family_port_path(inner, tail, kind) for _, inner in _body_inner(row)
+        ):
+            return True
+    return False
 
 
 def validate_replacement_references(
@@ -1207,23 +2132,35 @@ def validate_replacement_references(
     that is not in the mapping is simply unchecked (rules legitimately
     migrate nodes from never-installed packs). Source input references name
     static ids, materializable paths or combo selectors declared in any branch,
-    plus a same-type migration's declared historical inputs. Active source
-    branches and values are the importer's responsibility. Source output
-    references name static ids.
+    plus the rule's declared historical inputs. Active source
+    branches and values are the importer's responsibility. For an installed
+    predecessor, source_body describes its historical interface instead of today's schema.
+    Source output references name static ids or declared non-family choice paths.
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
     source outputs, and target member bounds. A case with ``slotVariants`` is
-    elaborated before its target input paths are checked. Returns structured
-    problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
+    elaborated before checking target paths. Output mappings may also name
+    fields of records explicitly created by the case's input families.
+    Returns structured problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
     means clean. Doctor surfaces these as errors (code
     ``schema.replacement-invalid``)."""
-    from .elaborate import MAX_FAMILY_MEMBERS, ElaborationError, elaborate
+    from .body import MAX_MEMBERS, State, scope_rows
+    from .elaborate import ElaborationError, elaborate
+    from .model import ImportSourceSchema
 
     problems: list[ReplacementProblem] = []
+    interfaces: dict[
+        tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]],
+        tuple[frozenset[str], frozenset[str]],
+    ] = {}
     for carrier_type, carrier in schemas.items():
         for rule in carrier.replacements:
             source: NodeSchema | None = schemas.get(rule.from_type)
+            if source is not None and rule.source_body is not None:
+                source = ImportSourceSchema(rule.from_type, body=rule.source_body)
             for index, case in enumerate(rule.cases):
+                if case.indexed_inputs is not None:
+                    case = case.expand_indexed_inputs(case.indexed_inputs.max_count)
                 where = f"{carrier_type}: rule from {rule.from_type}, case {index} -> {case.to}"
 
                 def add(
@@ -1255,8 +2192,8 @@ def validate_replacement_references(
                         connection_consumers.setdefault(mapping.input, []).append(target)
                 family_connection_consumers: dict[tuple[str, str], list[str]] = {}
                 for target_family, family_mapping in case.input_families:
-                    if family_mapping.kind == "members":
-                        for member in family_mapping.members:
+                    if family_mapping.kind in ("members", "indexed"):
+                        for member in family_mapping.expand_members():
                             for target, mapping in member.inputs:
                                 if mapping.kind in ("copy", "link"):
                                     connection_consumers.setdefault(mapping.input, []).append(
@@ -1293,23 +2230,27 @@ def validate_replacement_references(
                     if rule.migration is not None:
                         src_inputs = src_inputs.union(rule.migration.historical_inputs)
                     src_outputs = frozenset(spec.id for spec in source.outputs)
-                    src_in_fams = frozenset(f.id for f in source.input_families)
-                    src_out_fams = frozenset(f.id for f in source.output_families)
-                    refs: list[str] = []
+                    src_in_fams = frozenset(_input_families(source))
+                    src_out_fams = frozenset(_output_families(source))
+                    refs: list[str] = list(case.all_discard_inputs)
                     if case.when is not None:
-                        refs.extend(_predicate_input_refs(case.when))
+                        refs.extend(_predicate_refs(case.when, "input"))
+                    for notice in case.notices:
+                        refs.extend(_predicate_refs(notice.when, "input"))
                     for _, mapping in case.inputs:
                         if mapping.kind != "constant":
                             refs.append(mapping.input)
                     for _, family_mapping in case.input_families:
-                        if family_mapping.kind != "members":
+                        if family_mapping.kind == "spread":
+                            refs.append(family_mapping.source_input)
+                        if family_mapping.kind not in ("members", "indexed"):
                             continue
-                        for member in family_mapping.members:
+                        for member in family_mapping.expand_members():
                             for _, mapping in member.inputs:
                                 if mapping.kind != "constant":
                                     refs.append(mapping.input)
                     for ref in refs:
-                        if _is_materializable_input_path(source, ref) or (
+                        if is_materializable_input_path(source, ref) or (
                             "combo" in _dynamic_construct_info(source, ref)[0]
                         ):
                             continue
@@ -1318,11 +2259,11 @@ def validate_replacement_references(
                         )
                         if detail is not None:
                             add(ref, "input", rule.from_type, detail)
-                    source_families = {family.id: family for family in source.input_families}
+                    source_families = _input_families(source)
                     for _, family_mapping in case.input_families:
                         if family_mapping.kind != "copy":
                             continue
-                        # A same-type rule describes a retired shape, not the current schema.
+                        # A historical template describes a retired shape, not the current schema.
                         if rule.migration is not None and family_mapping.source_template:
                             continue
                         family = source_families.get(family_mapping.source_family)
@@ -1335,7 +2276,7 @@ def validate_replacement_references(
                                 f"of {rule.from_type}",
                             )
                             continue
-                        template_ids = _static_family_template_ids(family)
+                        template_ids = family.template_ids
                         if template_ids is None:
                             add(
                                 family_mapping.source_family,
@@ -1366,7 +2307,14 @@ def validate_replacement_references(
                                     f"'{mapping.input}' is not a template input id of family "
                                     f"'{family_mapping.source_family}' in {rule.from_type}",
                                 )
-                    for _, source_output in case.outputs:
+                    output_refs = [source_output for _, source_output in case.outputs]
+                    if case.when is not None:
+                        output_refs.extend(_predicate_refs(case.when, "output"))
+                    for notice in case.notices:
+                        output_refs.extend(_predicate_refs(notice.when, "output"))
+                    for source_output in output_refs:
+                        if _is_non_family_port_path(source.body, source_output):
+                            continue
                         detail = _check_static_id(
                             source_output,
                             src_outputs,
@@ -1376,9 +2324,7 @@ def validate_replacement_references(
                         )
                         if detail is not None:
                             add(source_output, "output", rule.from_type, detail)
-                    source_output_families = {
-                        family.id: family for family in source.output_families
-                    }
+                    source_output_families = _output_families(source)
                     for _, family_mapping in case.output_families:
                         if family_mapping.kind == "copy":
                             if family_mapping.source_family not in source_output_families:
@@ -1402,6 +2348,7 @@ def validate_replacement_references(
                                 add(member.output, "output", rule.from_type, detail)
                 helper_types = {local_id: node.type for local_id, node in case.nodes or ()}
                 effective_input_ids: dict[str, frozenset[str] | None] = {}
+                effective_output_ids: dict[str, frozenset[str]] = {}
 
                 def split_target_address(
                     address: str, *, _helpers_enabled: bool = case.nodes is not None
@@ -1424,6 +2371,7 @@ def validate_replacement_references(
                     split_target_address(address)[0] for address, _ in case.input_families
                 )
                 family_owned_inputs: dict[str, set[str]] = {}
+                explicit_records: set[tuple[str, str]] = set()
                 for address, choice in case.slot_variants:
                     local_id, ref = split_target_address(address)
                     dynamic_locals.add(local_id)
@@ -1464,30 +2412,25 @@ def validate_replacement_references(
                         evidence_by_local.setdefault(local_id, []).extend(
                             ref for ref, _value in node.values
                         )
-                    source_families = (
-                        {}
-                        if source is None
-                        else {family.id: family for family in source.input_families}
-                    )
+                    source_families = {} if source is None else _input_families(source)
                     for target_family_address, family_mapping in case.input_families:
                         local_id, target_family = split_target_address(target_family_address)
                         target_schema = schemas.get(schema_types_by_local[local_id])
                         family = (
                             None
                             if target_schema is None
-                            else next(
-                                (
-                                    candidate
-                                    for candidate in target_schema.input_families
-                                    if candidate.id == target_family
-                                ),
-                                None,
-                            )
+                            else _input_families(target_schema).get(target_family)
                         )
                         if family is None:
                             continue
-                        if family_mapping.kind == "members":
-                            suffixes = tuple(member.suffix for member in family_mapping.members)
+                        if family_mapping.kind in ("members", "indexed"):
+                            suffixes = tuple(
+                                member.suffix for member in family_mapping.expand_members()
+                            )
+                            if family.records and family.template_ids:
+                                explicit_records.update(
+                                    (local_id, f"{target_family}.{suffix}") for suffix in suffixes
+                                )
                         else:
                             source_family = source_families.get(family_mapping.source_family)
                             member_count = (
@@ -1500,8 +2443,7 @@ def validate_replacement_references(
                                     family.member_names[:member_count]
                                     if family.member_names is not None
                                     else tuple(
-                                        f"{family.member_prefix}{index}"
-                                        for index in range(member_count)
+                                        family.position(index) for index in range(member_count)
                                     )
                                 )
                             else:
@@ -1515,17 +2457,17 @@ def validate_replacement_references(
                                     family.member_names[:member_count]
                                     if family.member_names is not None
                                     else tuple(
-                                        f"{family.member_prefix or ''}{member_index}"
+                                        family.position(member_index)
                                         for member_index in range(member_count)
                                     )
                                 )
                         evidence_by_local.setdefault(local_id, []).extend(
                             f"{target_family}.{suffix}" for suffix in suffixes
                         )
-                        template_ids = _static_family_template_ids(family)
+                        template_ids = family.template_ids
                         if template_ids is not None:
                             owned = family_owned_inputs.setdefault(local_id, set())
-                            if len(template_ids) == 1:
+                            if not family.records:
                                 owned.update(f"{target_family}.{suffix}" for suffix in suffixes)
                             else:
                                 owned.update(
@@ -1545,9 +2487,14 @@ def validate_replacement_references(
                             continue
                         choices = choices_by_local.get(local_id, {})
                         evidence = list(evidence_by_local.get(local_id, ()))
+                        key = (schema_type, tuple(evidence), tuple(sorted(choices.items())))
+                        cached = interfaces.get(key)
+                        if cached is not None:
+                            effective_input_ids[local_id], effective_output_ids[local_id] = cached
+                            continue
                         try:
                             effective = elaborate(
-                                replace(schema, output_families=()),
+                                schema,
                                 evidence,
                                 slot_variants=choices,
                             )
@@ -1561,19 +2508,25 @@ def validate_replacement_references(
                             )
                             add(problem_ref, "input", schema_type, detail)
                         else:
-                            effective_input_ids[local_id] = frozenset(
-                                spec.id for spec in effective.inputs
-                            )
+                            input_ids = frozenset(spec.id for spec in effective.inputs)
+                            output_ids = frozenset(spec.id for spec in effective.outputs)
+                            effective_input_ids[local_id] = input_ids
+                            effective_output_ids[local_id] = output_ids
+                            interfaces[key] = (input_ids, output_ids)
 
                 def check_target_ref(
                     address: str,
                     ref_kind: Literal["input", "output"],
                     *,
                     allow_family_member: bool = False,
+                    allow_state: bool = False,
+                    allow_dormant_copy: bool = False,
                     _helpers_enabled: bool = case.nodes is not None,
                     _helper_types: Mapping[str, str] = helper_types,
                     _effective_input_ids: Mapping[str, frozenset[str] | None] = effective_input_ids,
+                    _effective_output_ids: Mapping[str, frozenset[str]] = effective_output_ids,
                     _family_owned_inputs: Mapping[str, set[str]] = family_owned_inputs,
+                    _records: set[tuple[str, str]] = explicit_records,
                     _primary_type: str = case.to,
                 ) -> None:
                     if _helpers_enabled and ":" in address:
@@ -1587,10 +2540,15 @@ def validate_replacement_references(
                     if schema is None:
                         return
                     if ref_kind == "input":
+                        if allow_state and any(
+                            isinstance(row, State) and row.id == ref
+                            for row in scope_rows(schema.body)
+                        ):
+                            return
                         if local_id in _effective_input_ids:
                             selected_inputs = _effective_input_ids[local_id]
                             if selected_inputs is None:
-                                if not _is_materializable_input_path(schema, ref):
+                                if not is_materializable_input_path(schema, ref):
                                     add(
                                         ref,
                                         "input",
@@ -1600,6 +2558,10 @@ def validate_replacement_references(
                                     )
                                 return
                             if ref not in selected_inputs:
+                                if allow_dormant_copy and _is_non_family_port_path(
+                                    schema.body, ref, "input"
+                                ):
+                                    return
                                 add(
                                     ref,
                                     "input",
@@ -1619,18 +2581,29 @@ def validate_replacement_references(
                                 )
                             return
                         static_ids = frozenset(spec.id for spec in schema.inputs)
-                        family_ids = frozenset(f.id for f in schema.input_families)
+                        family_ids = frozenset(_input_families(schema))
                         role = "input"
                     else:
-                        static_ids = frozenset(spec.id for spec in schema.outputs)
-                        family_ids = frozenset(f.id for f in schema.output_families)
+                        static_ids = _effective_output_ids.get(
+                            local_id, frozenset(spec.id for spec in schema.outputs)
+                        )
+                        if not _is_non_family_port_path(schema.body, ref) and not (
+                            allow_family_member and (local_id, ref.rpartition(".")[0]) in _records
+                        ):
+                            static_ids = frozenset[str]()
+                        family_ids = frozenset(_output_families(schema))
                         role = "output"
                     detail = _check_static_id(ref, static_ids, family_ids, schema_type, role)
                     if detail is not None:
                         add(ref, ref_kind, schema_type, detail)
 
-                for target_input, _ in case.inputs:
-                    check_target_ref(target_input, "input")
+                for target_input, mapping in case.inputs:
+                    check_target_ref(
+                        target_input,
+                        "input",
+                        allow_state=mapping.kind != "link",
+                        allow_dormant_copy=mapping.kind == "copy",
+                    )
                 target_schema = schemas.get(case.to)
                 if target_schema is not None:
                     for target_family_address, family_mapping in case.input_families:
@@ -1639,9 +2612,7 @@ def validate_replacement_references(
                         family_schema = schemas.get(family_schema_type)
                         if family_schema is None:
                             continue
-                        target_families = {
-                            family.id: family for family in family_schema.input_families
-                        }
+                        target_families = _input_families(family_schema)
                         family = target_families.get(target_family)
                         if family is None:
                             add(
@@ -1652,7 +2623,7 @@ def validate_replacement_references(
                                 f"{family_schema_type}",
                             )
                             continue
-                        template_ids = _static_family_template_ids(family)
+                        template_ids = family.template_ids
                         if template_ids is None:
                             add(
                                 target_family_address,
@@ -1666,7 +2637,9 @@ def validate_replacement_references(
                         mappings = (
                             (family_mapping.inputs,)
                             if family_mapping.kind == "copy"
-                            else tuple(member.inputs for member in family_mapping.members)
+                            else ()
+                            if family_mapping.kind == "spread"
+                            else tuple(member.inputs for member in family_mapping.expand_members())
                         )
                         for inputs in mappings:
                             for target_input, _ in inputs:
@@ -1678,16 +2651,48 @@ def validate_replacement_references(
                                         f"'{target_input}' is not a template input id of "
                                         f"family '{target_family}' in {family_schema_type}",
                                     )
+                        if family_mapping.kind == "spread":
+                            member_input = family_mapping.member_input
+                            if family.records and member_input not in template_ids:
+                                add(
+                                    member_input or target_family_address,
+                                    "input",
+                                    family_schema_type,
+                                    f"a spread into family '{target_family}' in "
+                                    f"{family_schema_type} names no template input of its "
+                                    "members to take each item",
+                                )
+                            elif not family.records and member_input:
+                                add(
+                                    member_input,
+                                    "input",
+                                    family_schema_type,
+                                    f"family '{target_family}' in {family_schema_type} is a "
+                                    "group of values; a spread into it names no member input",
+                                )
                         if family_mapping.kind == "copy" and source is not None:
-                            source_family = next(
-                                (
-                                    candidate
-                                    for candidate in source.input_families
-                                    if candidate.id == family_mapping.source_family
-                                ),
-                                None,
+                            source_family = _input_families(source).get(
+                                family_mapping.source_family
                             )
                             if source_family is not None:
+                                # Kept keys are positions in a counted group.
+                                if (
+                                    family.counted
+                                    and family_mapping.member_ids is None
+                                    and family.keys != source_family.keys
+                                ):
+                                    add(
+                                        target_family_address,
+                                        "input",
+                                        family_schema_type,
+                                        _naming_differs(
+                                            "input",
+                                            family,
+                                            family_schema_type,
+                                            source_family,
+                                            rule.from_type,
+                                        ),
+                                    )
                                 if family.min_members > source_family.min_members:
                                     add(
                                         target_family_address,
@@ -1723,8 +2728,11 @@ def validate_replacement_references(
                                         f"{family_schema_type} cannot admit "
                                         "every copied source-family suffix",
                                     )
-                        if family_mapping.kind == "members" and family.member_names is not None:
-                            for member in family_mapping.members:
+                        if (
+                            family_mapping.kind in ("members", "indexed")
+                            and family.member_names is not None
+                        ):
+                            for member in family_mapping.expand_members():
                                 if member.suffix not in family.member_names:
                                     add(
                                         member.suffix,
@@ -1733,8 +2741,8 @@ def validate_replacement_references(
                                         f"'{member.suffix}' is not an admitted member name of "
                                         f"family '{target_family}' in {family_schema_type}",
                                     )
-                        if family_mapping.kind == "members":
-                            member_count = len(family_mapping.members)
+                        if family_mapping.kind in ("members", "indexed"):
+                            member_count = len(family_mapping.expand_members())
                             if member_count < family.min_members or (
                                 family.max_members is not None and member_count > family.max_members
                             ):
@@ -1746,10 +2754,7 @@ def validate_replacement_references(
                                     f"{family_schema_type} does not admit "
                                     f"{member_count} explicit members",
                                 )
-                    target_output_families = {
-                        family.id: family for family in target_schema.output_families
-                    }
-                    mapped_target_inputs = dict(case.inputs)
+                    target_output_families = _output_families(target_schema)
                     for target_family, family_mapping in case.output_families:
                         family = target_output_families.get(target_family)
                         if family is None:
@@ -1761,15 +2766,19 @@ def validate_replacement_references(
                             )
                             continue
                         if family_mapping.kind == "copy" and source is not None:
-                            source_family = next(
-                                (
-                                    candidate
-                                    for candidate in source.output_families
-                                    if candidate.id == family_mapping.source_family
-                                ),
-                                None,
+                            source_family = _output_families(source).get(
+                                family_mapping.source_family
                             )
                             if source_family is not None:
+                                if family.keys != source_family.keys:
+                                    add(
+                                        target_family,
+                                        "output",
+                                        case.to,
+                                        _naming_differs(
+                                            "output", family, case.to, source_family, rule.from_type
+                                        ),
+                                    )
                                 if family.min_members > source_family.min_members:
                                     add(
                                         target_family,
@@ -1789,56 +2798,16 @@ def validate_replacement_references(
                                         f"family '{target_family}' in {case.to} cannot admit "
                                         "every copied source-family member count",
                                     )
-                                if family.count is not None and source_family.count is None:
-                                    add(
-                                        target_family,
-                                        "output",
-                                        case.to,
-                                        f"count-bound family '{target_family}' in {case.to} "
-                                        "cannot copy an unbound source family",
-                                    )
-                                if family.count is not None and source_family.count is not None:
-                                    count_mapping = mapped_target_inputs.get(family.count.input)
-                                    if not (
-                                        count_mapping is not None
-                                        and count_mapping.kind in ("copy", "value")
-                                        and count_mapping.input == source_family.count.input
-                                        and count_mapping.transform is None
-                                    ):
-                                        add(
-                                            family.count.input,
-                                            "input",
-                                            case.to,
-                                            f"count input '{family.count.input}' for output family "
-                                            f"'{target_family}' in {case.to} must preserve source "
-                                            f"count input '{source_family.count.input}'",
-                                        )
                         if family_mapping.kind == "members":
                             member_count = len(family_mapping.members)
-                            if member_count > MAX_FAMILY_MEMBERS:
+                            if member_count > MAX_MEMBERS:
                                 add(
                                     target_family,
                                     "output",
                                     case.to,
                                     f"family '{target_family}' in {case.to} exceeds the "
-                                    f"{MAX_FAMILY_MEMBERS} member budget",
+                                    f"{MAX_MEMBERS} member budget",
                                 )
-                            if family.count is not None:
-                                count_mapping = mapped_target_inputs.get(family.count.input)
-                                if not (
-                                    count_mapping is not None
-                                    and count_mapping.kind == "constant"
-                                    and type(count_mapping.value) is int
-                                    and count_mapping.value == member_count
-                                ):
-                                    add(
-                                        family.count.input,
-                                        "input",
-                                        case.to,
-                                        f"count input '{family.count.input}' for output family "
-                                        f"'{target_family}' in {case.to} must be the constant "
-                                        f"member count {member_count}",
-                                    )
                             if member_count < family.min_members or (
                                 family.max_members is not None and member_count > family.max_members
                             ):
@@ -1849,21 +2818,10 @@ def validate_replacement_references(
                                     f"family '{target_family}' in {case.to} does not admit "
                                     f"{member_count} explicit members",
                                 )
-                            suffixes = tuple(member.suffix for member in family_mapping.members)
-                            if family.count is not None and suffixes != tuple(
-                                str(member_index) for member_index in range(member_count)
-                            ):
-                                add(
-                                    target_family,
-                                    "output",
-                                    case.to,
-                                    f"count-bound family '{target_family}' in {case.to} requires "
-                                    "canonical zero-based explicit member suffixes",
-                                )
                 for target_output, _ in case.outputs:
-                    check_target_ref(target_output, "output")
+                    check_target_ref(target_output, "output", allow_family_member=True)
                 for link in case.links:
-                    check_target_ref(link.from_address, "output")
+                    check_target_ref(link.from_address, "output", allow_family_member=True)
                     check_target_ref(link.to, "input", allow_family_member=True)
                 for local_id, node in case.nodes or ():
                     for ref, _ in node.values:

@@ -216,9 +216,8 @@ def test_windows_fallback_retains_card_identity_without_inventing_driver_facts(
     ]
 
 
-@pytest.mark.parametrize("nvidia", [False, True])
 def test_missing_driver_tool_does_not_hide_an_nvidia_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvidia: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class PciPath(Path):
         @property
@@ -229,7 +228,7 @@ def test_missing_driver_tool_does_not_hide_an_nvidia_card(
     monkeypatch.setattr(hardware.sys, "platform", "linux")
     device = tmp_path / "0000_01_00.0"
     device.mkdir()
-    (device / "vendor").write_text("0x10de" if nvidia else "0x8086")
+    (device / "vendor").write_text("0x10de")
     (device / "class").write_text("0x030000\n")
 
     def missing(*args: object, **kwargs: object) -> None:
@@ -241,12 +240,12 @@ def test_missing_driver_tool_does_not_hide_an_nvidia_card(
         {
             "id": "0000:01:00.0",
             "name": "",
-            "vendor": "nvidia" if nvidia else "intel",
+            "vendor": "nvidia",
             "pciAddress": "0000:01:00.0",
             "driver": None,
             "computeCapability": None,
             "memoryMiB": None,
             "detectionError": "detection-tool-missing",
-            "detectionTool": "nvidia-smi" if nvidia else "xpu-smi",
+            "detectionTool": "nvidia-smi",
         }
     ]

@@ -362,7 +362,7 @@ def validate_smoke_report(report: object, *, accelerator: str) -> tuple[str, ...
     run decide that.
     """
     if accelerator not in ("rocm", "xpu"):
-        raise ValueError(f"unknown backend accelerator {accelerator!r}")
+        raise ValueError(f"unknown accelerator {accelerator!r}")
     fields = _as_mapping(report)
     if fields is None:
         return ("report is not a mapping",)
@@ -416,7 +416,7 @@ def format_smoke_receipt(report: object, *, accelerator: str) -> str:
     lines = (
         "DINKSTER ACCELERATOR SMOKE",
         f"status: {'PASS' if not problems else 'FAIL'}",
-        f"backend: {accelerator}",
+        f"accelerator: {accelerator}",
         f"device: {device_fields.get('name', 'unknown')}",
         f"architecture: {device_fields.get('architecture', 'unknown')}",
         f"driver: {fields.get('driver', 'unknown')}",
@@ -514,7 +514,7 @@ def validate_family_report(report: object, *, accelerator: str) -> tuple[str, ..
     all_ok), and an eager-mode report must not carry such a reference.
     """
     if accelerator not in ("rocm", "xpu"):
-        raise ValueError(f"unknown backend accelerator {accelerator!r}")
+        raise ValueError(f"unknown accelerator {accelerator!r}")
     fields = _as_mapping(report)
     if fields is None:
         return ("report is not a mapping",)

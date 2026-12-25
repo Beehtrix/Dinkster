@@ -29,7 +29,6 @@ from dinkster_assets import (
     LibraryStore,
     PackagedSource,
     PackAssetCatalog,
-    ProvenanceRecord,
     ProvenanceStore,
     RemoteSource,
     digest_bytes,
@@ -37,11 +36,12 @@ from dinkster_assets import (
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, TypedLiteral, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -332,8 +332,7 @@ class Lineart(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.lineart",
-            inputs=(InputSpec("x", INT),),
-            outputs=(OutputSpec("y", INT),),
+            body=(Input("x", INT), Output("y", INT)),
         )
 
     @classmethod
@@ -346,8 +345,7 @@ class Plain(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.plain",
-            inputs=(InputSpec("x", INT),),
-            outputs=(OutputSpec("y", INT),),
+            body=(Input("x", INT), Output("y", INT)),
         )
 
     @classmethod
@@ -360,11 +358,7 @@ class ProviderVision(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.provider_vision",
-            inputs=(
-                InputSpec("x", INT),
-                InputSpec("provider", TypeExpr.concrete("COMBO")),
-            ),
-            outputs=(OutputSpec("y", INT),),
+            body=(Input("x", INT), Input("provider", TypeExpr.concrete("COMBO")), Output("y", INT)),
         )
 
     @classmethod
@@ -379,10 +373,11 @@ SCHEMAS = build_schemas(NODES)
 async def make_client(
     tmp_path: Path, catalog: PackAssetCatalog
 ) -> tuple[TestClient, ServerLibrary]:
+    helper = LibraryClient(tmp_path / "library")
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "vault"),
         store=LibraryStore(tmp_path / "library.sqlite"),
-        provenance=ProvenanceStore(tmp_path / "provenance.json"),
+        provenance=ProvenanceStore(helper),
         pack_assets=catalog,
     )
 
@@ -398,6 +393,7 @@ async def make_client(
         )
 
     app = create_app(make_engine, SCHEMAS, library=library)
+    app.on_cleanup.append(lambda _: asyncio.to_thread(helper.close))
     client = TestClient(TestServer(app))
     await client.start_server()
     return client, library
@@ -616,7 +612,7 @@ def test_region_bodies_reach_node_declared_assets(tmp_path: Path) -> None:
             graph = Graph(
                 nodes={
                     "n": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=body_graph,
                         ports={"xs": INT},
                         inputs={"xs": [1, 2]},
@@ -680,61 +676,6 @@ def test_declared_leads_merge_with_submission_hints(tmp_path: Path) -> None:
                 "https://mirror.example/lineart.bin",
             ]
             assert entry["fetchable"] is True
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
-
-
-def test_sources_endpoint_merges_declared_leads(tmp_path: Path) -> None:
-    """GET /api/assets/{digest}/sources merges catalog-declared URLs at
-    READ time on top of the provenance record - so a removed pack's leads
-    disappear with it instead of fossilizing in provenance.json."""
-
-    async def scenario() -> None:
-        catalog = PackAssetCatalog()
-        entries = [
-            (
-                "aux",
-                None,
-                [
-                    declared(
-                        "lineart",
-                        MODEL_DIGEST,
-                        pack="aux",
-                        url="https://hub.example/lineart.bin",
-                    )
-                ],
-            )
-        ]
-        catalog.replace_all(entries)
-        client, library = await make_client(tmp_path, catalog)
-        try:
-            assert library.provenance is not None
-            library.provenance.add(
-                ProvenanceRecord(
-                    digest=MODEL_DIGEST,
-                    sources=("https://elsewhere.example/l.bin",),
-                )
-            )
-            record = await (await client.get(f"/api/assets/{MODEL_DIGEST}/sources")).json()
-            # Provenance first, declared leads appended (no duplicates).
-            assert record["sources"] == [
-                "https://elsewhere.example/l.bin",
-                "https://hub.example/lineart.bin",
-            ]
-
-            # The pack goes away -> its lead goes with it; provenance stays.
-            catalog.replace_all([])
-            record = await (await client.get(f"/api/assets/{MODEL_DIGEST}/sources")).json()
-            assert record["sources"] == ["https://elsewhere.example/l.bin"]
-
-            # A live pack's lead shows even with NO provenance record, and
-            # an undeclared, unrecorded digest stays an empty record.
-            catalog.replace_all(entries)
-            fresh = digest_bytes(b"nothing recorded for this")
-            record = await (await client.get(f"/api/assets/{fresh}/sources")).json()
-            assert record["sources"] == []
         finally:
             await client.close()
 

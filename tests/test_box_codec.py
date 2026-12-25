@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 from dinkster_api.v1 import (
-    BOUNDING_BOX_TYPE,
     COMFY_ARRAY_TYPE,
     TypeRegistry,
     register_box_types,
@@ -31,27 +30,6 @@ ELEMENT = {
 @pytest.mark.parametrize(
     "type_id,value",
     [
-        (BOUNDING_BOX_TYPE, BOX),
-        (BOUNDING_BOX_TYPE, []),
-        (BOUNDING_BOX_TYPE, [BOX]),
-        (BOUNDING_BOX_TYPE, [[], [BOX], []]),
-        (
-            BOUNDING_BOX_TYPE,
-            {
-                **BOX,
-                "label": "person",
-                "score": 0.75,
-                "metadata": {
-                    "name": "Subject",
-                    "desc": "First",
-                    "z_index": -2,
-                    "content_rect": [-1, 2.5, 0, 4],
-                    "type": "obj",
-                    "text": "",
-                    "palette": ["#FFFFFF"],
-                },
-            },
-        ),
         (COMFY_ARRAY_TYPE, []),
         (COMFY_ARRAY_TYPE, [ELEMENT, BOX]),
         (COMFY_ARRAY_TYPE, [[], [ELEMENT, BOX], []]),
@@ -97,8 +75,8 @@ class OpaqueBoxes:
         return _reconstruct, (str(self.marker),)
 
 
-@pytest.mark.parametrize("type_id", (BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE))
-def test_box_codec_refuses_pickle_at_real_boundary_admission(tmp_path: Path, type_id: str) -> None:
+def test_box_codec_refuses_pickle_at_real_boundary_admission(tmp_path: Path) -> None:
+    type_id = COMFY_ARRAY_TYPE
     registry = TypeRegistry()
     register_box_types(registry)
     spec = registry.spec(type_id)

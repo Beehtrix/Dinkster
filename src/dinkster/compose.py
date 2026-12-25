@@ -53,20 +53,21 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast
 
 from dinkster_assets import (
     ASSET_TYPE,
+    MOUNT_TYPE,
     SAVE_TARGET_TYPE,
     AssetVault,
     DeclaredAsset,
     PackAssetCatalog,
     register_asset_type,
     register_file3d_types,
-    register_load3d_type,
+    register_mount_type,
     register_save_target_type,
     register_video_value_type,
     resolver_from_env,
@@ -78,6 +79,7 @@ from dinkster_caches import (
     DiskCacheStore,
     LayeredCache,
     MemoryLRUCache,
+    clear_disk_cache,
 )
 from dinkster_engine import (
     Engine,
@@ -90,17 +92,26 @@ from dinkster_engine import (
     ProviderResolutionError,
     Worker,
 )
-from dinkster_graph import Graph, GraphNode, Link, RegionNode, TypedLiteral, top_level_node_id
+from dinkster_graph import (
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    TypedLiteral,
+    resolve_hierarchical_placement,
+    top_level_node_id,
+)
+from dinkster_graph.model import placement_nodes
 from dinkster_graph.residency import ResidentRoute, ResidentTopology
 from dinkster_image_document.compositor import register_compositor_type
 from dinkster_inference_wire import register_inference_types
 from dinkster_memory import (
     FullReleaseResult,
+    GovernorReservationService,
     MemoryGovernor,
     ModelTenantHandle,
     ModelTenantRegistry,
     ReportedTelemetry,
-    ReservationRequest,
     ReservationService,
     TenantRegistration,
     use_model_tenant_registry,
@@ -108,7 +119,6 @@ from dinkster_memory import (
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
-    WORKGROUP_DATA_PLANE_CAPABILITY,
     ActiveExtension,
     AttentionCapabilityEvidence,
     AttentionPolicyConfig,
@@ -117,37 +127,28 @@ from dinkster_protocol import (
     CompatGateDiagnostic,
     CompositionMode,
     ContributionSurfaceDescriptor,
-    DeviceResourceId,
     ExtensionDeclaration,
     ExtensionScope,
     ExtensionSnapshot,
     GraphCompilerRegistrySnapshot,
-    Invocation,
-    InvocationResult,
     KeyedContribution,
-    LazyStatusInvocation,
-    LazyStatusResult,
     NodeError,
-    OnInvocationEvent,
-    ReplicaId,
-    ReplicaRecipeId,
     SamplerRegistrySnapshot,
     SavedArtifact,
-    SemanticSlot,
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuExecution,
-    SingleJobMultiGpuMode,
-    WorkerInstanceId,
-    WorkGroupAttempt,
-    WorkGroupId,
-    WorkGroupLifecycle,
-    WorkGroupState,
-    WorkUnitId,
     attention_policy_config_to_wire,
     derive_attention_route_token,
     extension_behavior_hash,
+    resolve_role_policy,
 )
 from dinkster_protocol.frontend_modules import FrontendModule
+from dinkster_protocol.lookups import LOOKUP_TIME_LIMIT, LookupCallError
+from dinkster_protocol.pack_functions import (
+    FAILED_MESSAGE,
+    PackFunctionAnswer,
+    PackFunctionRefused,
+    PackFunctionRequest,
+    declared_call,
+)
 from dinkster_protocol.pack_surfaces import PACK_EVENTS_SURFACE, PACK_ROUTES_SURFACE, PackRoute
 from dinkster_registry import (
     ComposedPack,
@@ -180,6 +181,7 @@ from dinkster_schema import (
     schema_signature,
     validate_remote_choice_authority,
 )
+from dinkster_schema.body import LookupMark, replace_rows
 from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.documents import SecurityError
 from dinkster_security.host import SecurityHost
@@ -189,23 +191,20 @@ from dinkster_server import (
     ChoiceOwnerGone,
     LazyChoiceFetcher,
     PackInfo,
+    SecretWorker,
     WorkerInfo,
 )
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_values import (
-    AUDIO_RECORD_TYPE,
     COMPOSITOR_TYPE,
-    LOAD_3D_TYPE,
+    IMAGE_TYPE,
+    MASK_TYPE,
     MEBIBYTE,
-    RESOURCE_ID_META_KEY,
-    RESOURCES_META_KEY,
     VIDEO_TYPE,
-    ListPayload,
     Rendition,
     ResourcePins,
     TypeRegistry,
     Value,
-    ValueMeta,
-    list_children,
     process_instance_token,
     register_core_types,
 )
@@ -216,7 +215,6 @@ from dinkster_workers import (
     BoundaryDiagnostic,
     BubblewrapCapability,
     BubblewrapLauncher,
-    DeviceMap,
     DiagnosticListener,
     DispatchWorker,
     EdgeCost,
@@ -236,9 +234,6 @@ from dinkster_workers import (
     SeatbeltLauncher,
     ValueStore,
     VisionProvider,
-    WorkGroupCoordinator,
-    WorkGroupWorkerLane,
-    compose_workgroup_configuration,
     detect_bubblewrap,
     detect_seatbelt,
     egress_origin_from_url,
@@ -252,21 +247,27 @@ from dinkster_workers.catalog import (
     source_digest,
     worker_declarations_match_catalog,
 )
+from dinkster_workers.host import (
+    TYPE_PROVIDERS_ENV,
+    type_providers_from_env,
+    type_providers_to_env,
+)
 from dinkster_workers.host import load_pack as load_host_pack
 from dinkster_workers.manifest import add_pack_root_to_import_path, validate_registration_claims
 from dinkster_workers.preview_artifacts import PreviewArtifactPublisher
-from dinkster_workers.reservations import plan_reservations
-from dinkster_workers.resident_pool import default_pool
+from dinkster_workers.remote import MachineIssuer
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
 from dinkster_workers.session import WorkerDied
 from dinkster_workers.windows_sandbox import WindowsProcessLauncher
 from packaging.requirements import Requirement
 
+from dinkster.record_nodes import record_declarations, record_helpers
+
 from .composition_error import CompositionError
 from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
 from .native_policy import NativeDispatchPolicy, select_resident_producer
-from .pack_spec import PackSpec
+from .pack_spec import PackSpec, shared_process_refusal
 from .packs import first_party_pack_metadata, pack_info_from_manifest
 from .remotes import RemoteSpec
 
@@ -322,6 +323,20 @@ _CHECKOUT_PACKS_LOCK = Path(__file__).with_name("checkout-packs.lock")
 _MODEL_PACK_IDS: tuple[str, ...] = ()
 
 
+def _refuse_shared_host_roles(served: Iterable[tuple[str, NodeSchema]]) -> None:
+    """One served node holds each host role, as one pack declares each node type."""
+    holders: dict[str, tuple[str, str]] = {}
+    for pack, schema in served:
+        if schema.host_role is None:
+            continue
+        holder = holders.setdefault(schema.host_role.name, (schema.node_type, pack))
+        if holder[0] != schema.node_type:
+            raise CompositionError(
+                f"host role {schema.host_role.name!r} is declared by both "
+                f"{holder[0]!r} ({holder[1]}) and {schema.node_type!r} ({pack})"
+            )
+
+
 def _trusted_reserved_claims_can_overlap(first: str, second: str) -> bool:
     root = reserved_root(first)
     return root is not None and reserved_root(second) == root
@@ -329,578 +344,6 @@ def _trusted_reserved_claims_can_overlap(first: str, second: str) -> bool:
 
 class UnknownPackError(CompositionError):
     """A reload named a pack this composer never composed."""
-
-
-@dataclass(frozen=True)
-class _ReplicaLane:
-    cuda_index: int
-    worker: IsolatedWorker | LazyWorker
-
-
-class _ReplicaWorkerPool:
-    """One homogeneous pack worker process per parent-visible CUDA device."""
-
-    def __init__(self, lanes: Sequence[_ReplicaLane]) -> None:
-        self.lanes = tuple(lanes)
-        if len(self.lanes) < 2:
-            raise ValueError("a replica worker pool requires at least two lanes")
-
-    @property
-    def _first(self) -> IsolatedWorker | LazyWorker:
-        return self.lanes[0].worker
-
-    @property
-    def catalog(self) -> PackCatalog | None:
-        return self._first.catalog if isinstance(self._first, LazyWorker) else None
-
-    @property
-    def cold(self) -> bool:
-        return all(isinstance(lane.worker, LazyWorker) and lane.worker.cold for lane in self.lanes)
-
-    def validate_schema(self, node_type: str) -> None:
-        for lane in self.lanes:
-            if isinstance(lane.worker, LazyWorker):
-                lane.worker.validate_schema(node_type)
-
-    async def ensure_started(self) -> None:
-        await asyncio.gather(
-            *(
-                lane.worker.ensure_started()
-                for lane in self.lanes
-                if isinstance(lane.worker, LazyWorker)
-            )
-        )
-
-    @property
-    def alive(self) -> bool:
-        return all(lane.worker.alive for lane in self.lanes)
-
-    @property
-    def instance_token(self) -> str | None:
-        return self._first.instance_token
-
-    @property
-    def attention_route_token(self) -> AttentionRouteToken | None:
-        return cast("AttentionRouteToken | None", self._first.attention_route_token)
-
-    @property
-    def attention_capabilities(self) -> AttentionCapabilityEvidence | None:
-        return cast("AttentionCapabilityEvidence | None", self._first.attention_capabilities)
-
-    @property
-    def schemas(self) -> Mapping[str, NodeSchema]:
-        return self._first.schemas
-
-    @property
-    def combo_choices(self) -> Mapping[str, tuple[str, ...]]:
-        return self._first.combo_choices
-
-    @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        return self._first.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        return await self._first.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._first.call_pack_route(route, data)
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        return self._first.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        return self._first.body_arms
-
-    @property
-    def extension_contributions(self) -> object:
-        return self._first.extension_contributions
-
-    @property
-    def renditions(self) -> object:
-        return getattr(self._first, "renditions", ())
-
-    @property
-    def resident_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "resident_types", ()))
-
-    @property
-    def registered_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "registered_types", ()))
-
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._first.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._first.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._first.render_rendition(value, kind, parameters)
-
-    @property
-    def can_convert_legacy_checkpoint(self) -> bool:
-        return self._first.can_convert_legacy_checkpoint
-
-    async def start(self) -> None:
-        results = await asyncio.gather(
-            *(lane.worker.start() for lane in self.lanes), return_exceptions=True
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            await self._close_lanes()
-            raise failures[0]
-        first = self._first
-        for lane in self.lanes[1:]:
-            worker = lane.worker
-            if (
-                dict(worker.schemas) != dict(first.schemas)
-                or dict(worker.combo_choices) != dict(first.combo_choices)
-                or worker.lazy_choice_ids != first.lazy_choice_ids
-                or dict(worker.compat_skips) != dict(first.compat_skips)
-                or worker.body_arms != first.body_arms
-                or worker.extension_contributions != first.extension_contributions
-                or getattr(worker, "renditions", ()) != getattr(first, "renditions", ())
-                or worker.attention_capabilities != first.attention_capabilities
-                or worker.attention_route_token != first.attention_route_token
-            ):
-                await self._close_lanes()
-                raise RuntimeError("replica workers announced different pack surfaces")
-
-    async def _close_lanes(self) -> None:
-        await asyncio.gather(*(lane.worker.close() for lane in self.lanes), return_exceptions=True)
-
-    async def close(self) -> None:
-        await self._close_lanes()
-
-    async def convert_legacy_checkpoint(
-        self, path: Path, logical_name: str
-    ) -> tuple[str, str | None] | None:
-        return await self._first.convert_legacy_checkpoint(path, logical_name)
-
-
-class _SingleJobWorkerPool(_ReplicaWorkerPool):
-    """Fan one native invocation across fixed, process-isolated CUDA ranks."""
-
-    def __init__(
-        self,
-        lanes: Sequence[_ReplicaLane],
-        rendezvous_path: Path,
-        mode: str,
-        reservations: ReservationService | None = None,
-        lane_factory: Callable[[], Sequence[_ReplicaLane]] | None = None,
-        rendezvous_directory: Path | None = None,
-    ) -> None:
-        super().__init__(lanes)
-        self._rank_resources: dict[tuple[tuple[int, ...], str], tuple[Value, ...]] = {}
-        self._rendezvous_path = rendezvous_path
-        self._rendezvous_directory = rendezvous_directory
-        self._reservations = reservations
-        self._lane_factory = lane_factory
-        self._failed_lanes = False
-        self._permanently_closed = False
-        self._recovery_token = f"single-job-recovery-{uuid.uuid4().hex}"
-        self._invoke_lock = asyncio.Lock()
-        self.mode = mode
-
-    def resolve_config(
-        self, requested: SingleJobMultiGpuConfig | None
-    ) -> tuple[SingleJobMultiGpuConfig, tuple[_ReplicaLane, ...]]:
-        config = requested or SingleJobMultiGpuConfig(
-            tuple(lane.cuda_index for lane in self.lanes),
-            cast("SingleJobMultiGpuMode", self.mode),
-        )
-        available = {lane.cuda_index: lane for lane in self.lanes}
-        if any(index not in available for index in config.cuda_indices):
-            raise RuntimeError(
-                "single-job multi-GPU request names CUDA lanes outside the configured pool"
-            )
-        if config.mode in ("auto", "guidance") and len(config.cuda_indices) != 2:
-            raise RuntimeError(f"single-job {config.mode} mode requires exactly two CUDA lanes")
-        if config.mode == "sequence" and len(config.cuda_indices) not in (2, 4):
-            raise RuntimeError("single-job sequence mode requires two or four CUDA lanes")
-        return config, tuple(available[index] for index in config.cuda_indices)
-
-    @property
-    def alive(self) -> bool:
-        return not self._permanently_closed and (
-            super().alive or (self._failed_lanes and self._lane_factory is not None)
-        )
-
-    @property
-    def instance_token(self) -> str | None:
-        if super().alive:
-            return super().instance_token
-        if self.alive:
-            return self._recovery_token
-        return None
-
-    async def close(self) -> None:
-        self._permanently_closed = True
-        await super().close()
-        self._rendezvous_path.unlink(missing_ok=True)
-        if self._rendezvous_directory is not None:
-            shutil.rmtree(self._rendezvous_directory, ignore_errors=True)
-
-    async def _close_failed_lanes(self) -> None:
-        await self._close_lanes()
-        self._rendezvous_path.unlink(missing_ok=True)
-        self._failed_lanes = True
-
-    async def _replace_failed_lanes(self) -> None:
-        if self._lane_factory is None:
-            return
-        self.lanes = tuple(self._lane_factory())
-        self._rank_resources.clear()
-        await self.start()
-        self._failed_lanes = False
-
-    def _rank_value(self, value: Value, cuda_indices: tuple[int, ...], rank: int) -> Value:
-        children = list_children(value)
-        if children is not None:
-            replaced = tuple(self._rank_value(child, cuda_indices, rank) for child in children)
-            if replaced != children:
-                payload = value.payload
-                assert isinstance(payload, ListPayload)
-                value = replace(value, payload=replace(payload, children=replaced))
-        resource_id = value.meta.get(RESOURCE_ID_META_KEY)
-        if isinstance(resource_id, str):
-            values = self._rank_resources.get((cuda_indices, resource_id))
-            if values is not None:
-                return values[rank]
-        return value
-
-    async def prepare(self, node_types: Sequence[str]) -> None:
-        await asyncio.gather(*(lane.worker.prepare(node_types) for lane in self.lanes))
-
-    async def _invoke_ranks(
-        self,
-        lanes: tuple[_ReplicaLane, ...],
-        invocations: tuple[Invocation, ...],
-        on_event: OnInvocationEvent | None,
-        primary_failure: asyncio.Future[str] | None = None,
-    ) -> tuple[InvocationResult, ...]:
-        tasks = {
-            asyncio.create_task(
-                lane.worker.invoke(invocation, on_event=on_event if rank == 0 else None)
-            ): rank
-            for rank, (lane, invocation) in enumerate(zip(lanes, invocations, strict=True))
-        }
-        results: list[InvocationResult | None] = [None] * len(tasks)
-        try:
-            while tasks:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    rank = tasks.pop(task)
-                    result = task.result()
-                    results[rank] = result
-                    if result.error is not None:
-                        if primary_failure is not None and not primary_failure.done():
-                            primary_failure.set_result("rank")
-                        pending_tasks = tuple(tasks)
-                        for pending in pending_tasks:
-                            pending.cancel()
-                        await self._close_failed_lanes()
-                        await asyncio.gather(*pending_tasks, return_exceptions=True)
-                        return tuple(result if item is None else item for item in results)
-        except BaseException as exc:
-            if (
-                not isinstance(exc, asyncio.CancelledError)
-                and primary_failure is not None
-                and not primary_failure.done()
-            ):
-                primary_failure.set_result("rank")
-            pending_tasks = tuple(tasks)
-            for task in pending_tasks:
-                task.cancel()
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
-            await self._close_failed_lanes()
-            raise
-        return cast("tuple[InvocationResult, ...]", tuple(results))
-
-    @staticmethod
-    def _workgroup_conclusion_error(
-        lifecycle: WorkGroupLifecycle,
-        unexplained: str,
-    ) -> RuntimeError:
-        if lifecycle.failures:
-            reasons = "; ".join(f"{unit.value}: {reason}" for unit, reason in lifecycle.failures)
-            return RuntimeError(f"workgroup concluded with rank failures: {reasons}")
-        if lifecycle.refusals:
-            reasons = "; ".join(
-                f"{replica.value}: {reason}" for replica, reason in lifecycle.refusals
-            )
-            return RuntimeError(f"workgroup refused: {reasons}")
-        return RuntimeError(f"{unexplained} (state {lifecycle.state.value})")
-
-    async def _invoke_workgroup(
-        self,
-        lanes: tuple[_ReplicaLane, ...],
-        config: SingleJobMultiGpuConfig,
-        invocations: tuple[Invocation, ...],
-        on_event: OnInvocationEvent | None,
-    ) -> tuple[InvocationResult, ...]:
-        if self._reservations is None:
-            raise RuntimeError("single-job multi-GPU execution requires reservation service")
-        if any(
-            WORKGROUP_DATA_PLANE_CAPABILITY not in lane.worker.workgroup_capabilities
-            for lane in lanes
-        ):
-            raise RuntimeError("single-job rank did not negotiate the workgroup v2 capability")
-        group = WorkGroupId(f"single-{uuid.uuid4().hex}")
-        attempt = WorkGroupAttempt(1)
-        recipe = ReplicaRecipeId(
-            "sha256:"
-            + hashlib.sha256(f"single-job:{config.mode}:{len(lanes)}".encode()).hexdigest()
-        )
-        workgroup_lanes = tuple(
-            WorkGroupWorkerLane(
-                ReplicaId(f"rank-{rank}"),
-                WorkerInstanceId(cast("str", lane.worker.instance_token)),
-                DeviceResourceId(f"cuda-{lane.cuda_index}"),
-                recipe,
-                WorkUnitId(f"sample-{rank}"),
-                SemanticSlot.SINGLE,
-                lane.worker,
-            )
-            for rank, lane in enumerate(lanes)
-        )
-        definition, endpoints = compose_workgroup_configuration(
-            group,
-            attempt,
-            workgroup_lanes,
-        )
-        reservation_requests = self._reservation_requests(invocations)
-        started = asyncio.Event()
-        primary_failure: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-
-        def coordinator_failed() -> None:
-            if not primary_failure.done():
-                primary_failure.set_result("coordinator")
-
-        coordinator = asyncio.create_task(
-            WorkGroupCoordinator(self._reservations).execute(
-                definition,
-                endpoints,
-                reservation_requests,
-                started=started,
-                on_failure=coordinator_failed,
-            )
-        )
-        workgroup_start = asyncio.create_task(started.wait())
-        rank_invocations: asyncio.Task[tuple[InvocationResult, ...]] | None = None
-        try:
-            done, _ = await asyncio.wait(
-                (coordinator, workgroup_start),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if coordinator in done:
-                lifecycle = await coordinator
-                raise self._workgroup_conclusion_error(
-                    lifecycle, "workgroup ended before rank dispatch"
-                )
-            await workgroup_start
-            rank_invocations = asyncio.create_task(
-                self._invoke_ranks(
-                    lanes,
-                    invocations,
-                    on_event,
-                    primary_failure,
-                )
-            )
-            done, _ = await asyncio.wait(
-                (coordinator, rank_invocations, primary_failure),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if primary_failure in done and primary_failure.result() == "rank":
-                results = await rank_invocations
-                coordinator.cancel()
-                await asyncio.gather(coordinator, return_exceptions=True)
-                return results
-            if primary_failure in done:
-                try:
-                    lifecycle = await coordinator
-                finally:
-                    rank_invocations.cancel()
-                    await self._close_failed_lanes()
-                    await asyncio.gather(rank_invocations, return_exceptions=True)
-                raise self._workgroup_conclusion_error(
-                    lifecycle, "workgroup failed without coordinator error"
-                )
-            if rank_invocations not in done:
-                lifecycle = await coordinator
-                if lifecycle.state is not WorkGroupState.SUCCEEDED:
-                    raise self._workgroup_conclusion_error(
-                        lifecycle, "workgroup ended before rank invocations"
-                    )
-            results = await rank_invocations
-            if any(result.error is not None for result in results):
-                coordinator.cancel()
-                await asyncio.gather(coordinator, return_exceptions=True)
-                return results
-            await coordinator
-            return results
-        except BaseException:
-            coordinator.cancel()
-            if rank_invocations is not None:
-                rank_invocations.cancel()
-            await asyncio.gather(
-                coordinator,
-                *(task for task in (rank_invocations,) if task is not None),
-                return_exceptions=True,
-            )
-            if started.is_set():
-                await self._close_failed_lanes()
-            raise
-        finally:
-            primary_failure.cancel()
-            workgroup_start.cancel()
-            await asyncio.gather(workgroup_start, return_exceptions=True)
-            for lane, member in zip(lanes, definition.members, strict=True):
-                lane.worker.unbind_workgroup_endpoint(definition, member.replica)
-
-    @staticmethod
-    def _reservation_requests(
-        invocations: tuple[Invocation, ...],
-    ) -> tuple[ReservationRequest, ...]:
-        return tuple(
-            request for invocation in invocations for request in plan_reservations(invocation)
-        )
-
-    def _record_rank_values(self, cuda_indices: tuple[int, ...], values: tuple[Value, ...]) -> None:
-        children = tuple(list_children(value) for value in values)
-        if any(items is None for items in children) != all(items is None for items in children):
-            raise RuntimeError("single-job ranks returned different list value types")
-        if all(items is not None for items in children):
-            lengths = {len(cast("tuple[Value, ...]", items)) for items in children}
-            if len(lengths) != 1:
-                raise RuntimeError("single-job ranks returned different list value shapes")
-            for rank_children in zip(
-                *(cast("tuple[Value, ...]", items) for items in children), strict=True
-            ):
-                self._record_rank_values(cuda_indices, rank_children)
-        resource_id = values[0].meta.get(RESOURCE_ID_META_KEY)
-        if isinstance(resource_id, str):
-            if any(
-                not isinstance(value.meta.get(RESOURCE_ID_META_KEY), str) for value in values[1:]
-            ):
-                raise RuntimeError("single-job ranks returned different resource value types")
-            self._rank_resources[(cuda_indices, resource_id)] = values
-
-    @classmethod
-    def _parent_value(cls, values: tuple[Value, ...]) -> Value:
-        leader = values[0]
-        children = tuple(list_children(value) for value in values)
-        if all(items is not None for items in children):
-            leader_children = cast("tuple[Value, ...]", children[0])
-            merged_children = tuple(
-                cls._parent_value(
-                    tuple(cast("tuple[Value, ...]", items)[index] for items in children)
-                )
-                for index in range(len(leader_children))
-            )
-            if merged_children != leader_children:
-                payload = leader.payload
-                assert isinstance(payload, ListPayload)
-                leader = replace(leader, payload=replace(payload, children=merged_children))
-
-        resources: dict[str, list[str]] = {}
-        for value in values:
-            declared = value.meta.get(RESOURCES_META_KEY)
-            if not isinstance(declared, Mapping):
-                continue
-            for kind, instances in cast("Mapping[str, object]", declared).items():
-                if not isinstance(kind, str):
-                    continue
-                candidates = (
-                    (instances,)
-                    if isinstance(instances, str)
-                    else instances
-                    if isinstance(instances, (tuple, list))
-                    else ()
-                )
-                selected = resources.setdefault(kind, [])
-                for instance in candidates:
-                    if isinstance(instance, str) and instance not in selected:
-                        selected.append(instance)
-        resources = {kind: instances for kind, instances in resources.items() if instances}
-        if not resources:
-            return leader
-        entries = dict(leader.meta.entries)
-        entries[RESOURCES_META_KEY] = {
-            kind: instances[0] if len(instances) == 1 else tuple(instances)
-            for kind, instances in resources.items()
-        }
-        return replace(leader, meta=ValueMeta(entries))
-
-    async def invoke(
-        self,
-        invocation: Invocation,
-        on_event: OnInvocationEvent | None = None,
-    ) -> InvocationResult:
-        async with self._invoke_lock:
-            if self._failed_lanes:
-                await self._replace_failed_lanes()
-            config, lanes = self.resolve_config(invocation.single_job_multi_gpu)
-            invocations = tuple(
-                replace(
-                    invocation,
-                    single_job_multi_gpu=None,
-                    single_job_multi_gpu_execution=SingleJobMultiGpuExecution(
-                        rank, len(lanes), config.mode
-                    ),
-                    inputs={
-                        name: self._rank_value(value, config.cuda_indices, rank)
-                        for name, value in invocation.inputs.items()
-                    },
-                )
-                for rank in range(len(lanes))
-            )
-            try:
-                results = await self._invoke_workgroup(lanes, config, invocations, on_event)
-            except BaseException:
-                if self._failed_lanes:
-                    await self._replace_failed_lanes()
-                raise
-            for result in results:
-                if result.error is not None:
-                    await self._replace_failed_lanes()
-                    return result
-            outputs = results[0].outputs
-            if outputs is None:
-                return results[0]
-            if any(
-                result.outputs is None or result.outputs.keys() != outputs.keys()
-                for result in results
-            ):
-                raise RuntimeError("single-job ranks returned different output surfaces")
-            parent_outputs: dict[str, Value] = {}
-            for name in outputs:
-                values = tuple(
-                    cast("Mapping[str, Value]", result.outputs)[name] for result in results
-                )
-                self._record_rank_values(config.cuda_indices, values)
-                parent_outputs[name] = self._parent_value(values)
-            return replace(results[0], outputs=parent_outputs)
-
-    async def check_lazy_status(
-        self,
-        invocation: LazyStatusInvocation,
-        on_event: OnInvocationEvent | None = None,
-    ) -> LazyStatusResult:
-        return await self._first.check_lazy_status(invocation, on_event=on_event)
 
 
 def _format_edge_costs(label: str, costs: Sequence[EdgeCost]) -> str:
@@ -1034,7 +477,7 @@ def _default_pack_lock() -> Lockfile:
     ):
         return Lockfile.of([])
     try:
-        lock = Lockfile.from_record_json(_CHECKOUT_PACKS_LOCK.read_text(encoding="utf-8"))
+        lock = Lockfile.from_record_json(read_text(_CHECKOUT_PACKS_LOCK, encoding="utf-8"))
     except (InstallError, OSError) as exc:
         raise CompositionError(f"default pack catalog is invalid: {exc}") from exc
     if not lock.packs:
@@ -1066,7 +509,7 @@ def _installed_pack_digest(manifest: Path, module_root: Path | None) -> str:
     with tempfile.TemporaryDirectory(prefix="dinkster-default-pack-") as directory:
         output = Path(directory) / wheel_filename(load_manifest(manifest))
         build_pack_archive(manifest.parent, output)
-        return artifact_digest(output.read_bytes())
+        return artifact_digest(read_bytes(output))
 
 
 def _installed_pack_spec(
@@ -1172,7 +615,9 @@ def _installed_pack_spec(
         assets=manifest_record.assets,
         docs=manifest_info.docs,
         locale_catalogs=manifest_info.locale_catalogs,
+        blueprints=manifest_info.blueprints,
         templates=manifest_info.templates,
+        removed=manifest_info.removed,
         network_origins=manifest_info.network_origins,
     )
     return PackSpec(
@@ -1330,7 +775,9 @@ class Composition:
     _owner_alive: Callable[[str], bool]
     _pin_execution: Callable[[], ExecutionRuntime]
     cache_mode: ExecutionCacheMode = "memory"
+    """"layered" starts with the disk layer on; any cache directory gives one."""
     cache_memory_entries: int = 1024
+    cache_memory_bytes: int | None = None
     cache_dir: Path | None = None
     cache_disk_budget: int = DEFAULT_DISK_CACHE_BYTES
     generation: CompositionGeneration = field(
@@ -1338,6 +785,7 @@ class Composition:
     )
     """Canonical pack-set provenance. It never participates in native numerical identity."""
     _isolated: list[Any] = field(default_factory=list)
+    _in_process: list[InProcessWorker] = field(default_factory=list)
     _tenant_registries: list[Any] = field(default_factory=list)
     choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
     """Combo choice lists across the composed surface (choice-list id ->
@@ -1367,20 +815,17 @@ class Composition:
 
     def make_engine(self, on_event: EventListener) -> Engine:
         runtime = self._pin_execution()
-        memory = MemoryLRUCache(self.cache_memory_entries)
+        memory = MemoryLRUCache(self.cache_memory_entries, max_bytes=self.cache_memory_bytes)
         cache: MemoryLRUCache | LayeredCache = memory
-        if self.cache_mode == "layered":
-            assert self.cache_dir is not None
-            cache = LayeredCache(
-                memory,
-                DiskCacheStore(
-                    self.cache_dir,
-                    self._registry,
-                    max_bytes=self.cache_disk_budget,
-                ),
-            )
+        if self.cache_dir is not None:
+            # The disk layer is there to turn on at runtime; while it is off,
+            # nothing earlier engines left in it may be served or kept.
+            disk = DiskCacheStore(self.cache_dir, self._registry, max_bytes=self.cache_disk_budget)
+            if self.cache_mode != "layered":
+                clear_disk_cache(disk)
+            cache = LayeredCache(memory, disk, disk_enabled=self.cache_mode == "layered")
         pins = self._resource_pins
-        for pool in (default_pool(), *self._registry.resident_tables):
+        for pool in self._registry.resident_tables:
             if isinstance(pool, ResidentPool):
                 pool.register_invalidator(cache.drop_referencing)
                 pool.register_pins(pins)
@@ -1414,11 +859,21 @@ class Composition:
             await self._close_task
             raise cancelled
 
+    async def flush_caches(self) -> None:
+        """Wait for the disk cache writes its engines have admitted so far."""
+        await asyncio.gather(
+            *(cache.flush() for cache in self._engine_caches if isinstance(cache, LayeredCache)),
+            return_exceptions=True,
+        )
+
     async def _close(self) -> None:
         registries = tuple(self._tenant_registries)
-        workers = tuple(self._isolated)
+        workers = (*self._isolated, *self._in_process)
         self._tenant_registries.clear()
         self._isolated.clear()
+        self._in_process.clear()
+        # Pending cache writes read values that still live in the workers.
+        await self.flush_caches()
         lazy_results = await asyncio.gather(
             *(worker.close() for worker in workers if isinstance(worker, LazyWorker)),
             return_exceptions=True,
@@ -1445,15 +900,31 @@ class Composition:
 def _merge_pack_entry(
     packs: dict[str, PackInfo], pack_id: str, info: PackInfo, source: str
 ) -> None:
-    """Table entries may repeat across specs only when identical (two compat
-    workers both contributing the shared "comfy" entry); a conflicting
-    redefinition is misconfiguration."""
+    """Merge execution parts' storage choices under one pack identity.
+
+    Other pack metadata must agree, including for shared compat entries.
+    """
     if pack_id == CORE_PACK_ID:
         raise CompositionError(f"{source}: pack id {CORE_PACK_ID!r} is reserved")
     existing = packs.get(pack_id)
-    if existing is not None and existing != info:
-        raise CompositionError(
-            f"{source}: pack id {pack_id!r} already declared with different info"
+    if existing is not None:
+        storage = dict(existing.type_storage)
+        if replace(existing, type_storage=(), type_storage_choices=()) != replace(
+            info, type_storage=(), type_storage_choices=()
+        ) or any(
+            type_id in storage and storage[type_id] != provider
+            for type_id, provider in info.type_storage
+        ):
+            raise CompositionError(
+                f"{source}: pack id {pack_id!r} already declared with different info"
+            )
+        storage.update(info.type_storage)
+        info = replace(
+            info,
+            type_storage=tuple(sorted(storage.items())),
+            type_storage_choices=tuple(
+                sorted(set(existing.type_storage_choices) | set(info.type_storage_choices))
+            ),
         )
     packs[pack_id] = info
 
@@ -1692,6 +1163,7 @@ class _PackRecord:
     extension_contributions: tuple[tuple[ExtensionScope, ContributionSurfaceDescriptor], ...] = ()
     tenant_registrations: _PackTenantRegistry | None = None
     owns_tenant_registrations: bool = True
+    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 PackContractInput = tuple[PackManifest, PackSpec]
@@ -1965,6 +1437,7 @@ class _RemoteSurface:
     compat_skips: dict[str, dict[str, CompatGateDiagnostic]]
     vision_providers: tuple[VisionProvider, ...] | None
     generation_providers: tuple[GenerationProvider, ...] | None
+    record_makers: Mapping[str, type[Node]]
 
 
 @dataclass(frozen=True)
@@ -1989,6 +1462,7 @@ class _RemoteRecord:
     """The daemon's process-lifetime token at compose time. The session
     clears its own copy on death, so reattach compares against this record
     to tell a daemon restart from a transport-only reconnect."""
+    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 class _PackTenantRegistry(ModelTenantRegistry):
@@ -2209,9 +1683,11 @@ class ServingComposer:
         remote_asset_endpoint: str | None = None,
         remote_asset_token: str | None = None,
         remote_value_store: ValueStore | None = None,
+        machine_issuer: MachineIssuer | None = None,
         on_schema_reload: Callable[[str], None] | None = None,
         cache_mode: ExecutionCacheMode = "memory",
         cache_memory_entries: int = 1024,
+        cache_memory_bytes: int | None = None,
         cache_dir: Path | str | None = None,
         cache_disk_budget: int = DEFAULT_DISK_CACHE_BYTES,
         composition_mode: PackCompositionMode = "development",
@@ -2242,7 +1718,11 @@ class ServingComposer:
         self._headroom_mirror = (
             HeadroomMirror(governor, base_bytes=headroom_base) if governor is not None else None
         )
-        self._reservations = reservations
+        self._reservations = (
+            GovernorReservationService(governor)
+            if governor is not None and reservations is None
+            else reservations
+        )
         self._telemetry = telemetry
         self._engine_instance_id = uuid.uuid4().hex
         self._native_policy = native_policy
@@ -2322,6 +1802,9 @@ class ServingComposer:
         # boundary values land here once, so re-runs and reconnects send
         # digest references instead of bytes. One store, every remote.
         self._remote_value_store = remote_value_store
+        # The identity issuer that judges remote machines' account proofs;
+        # without one no remote machine is trusted automatically.
+        self._machine_issuer = machine_issuer
         self._on_schema_reload = on_schema_reload
         if cache_mode not in ("memory", "layered"):
             raise ValueError(f"invalid execution cache mode {cache_mode!r}")
@@ -2333,10 +1816,13 @@ class ServingComposer:
             raise ValueError("layered execution cache requires cache_dir")
         self._cache_mode: ExecutionCacheMode = cache_mode
         self._cache_memory_entries = cache_memory_entries
+        self._cache_memory_bytes = cache_memory_bytes
         self._cache_dir = Path(os.path.abspath(str(cache_dir))) if cache_dir is not None else None
         self._cache_disk_budget = cache_disk_budget
         self._private_staging = _private_staging
+        self._startup = False
         self._reusable_in_process = dict(_reusable_in_process or {})
+        self._planned_manifests: dict[str, PackManifest] = {}
         if composition_mode not in ("production", "development"):
             raise ValueError(f"invalid composition mode {composition_mode!r}")
         self._composition_mode: PackCompositionMode = composition_mode
@@ -2378,7 +1864,9 @@ class ServingComposer:
         self._publication = asyncio.Lock()
         # Always a RoutingWorker (even before any pack routes exist) so the
         # surface can grow behind the one Worker the engine already holds.
-        self._core_worker = InProcessWorker(build_node_types(core_nodes), registry)
+        self._core_worker = InProcessWorker(
+            build_node_types(core_nodes), registry, reservations=self._reservations
+        )
         self._core_domain = _ResidencyDomain(self._core_worker, "local")
         self._routing = RoutingWorker({}, default=self._core_worker)
 
@@ -2389,7 +1877,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             return await self._plan_execution(
                 node_type,
@@ -2397,7 +1884,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
             )
 
         empty_runtime = ExecutionRuntime(
@@ -2429,6 +1915,7 @@ class ServingComposer:
             _pin_execution=self._runtime_seat.pin,
             cache_mode=self._cache_mode,
             cache_memory_entries=self._cache_memory_entries,
+            cache_memory_bytes=self._cache_memory_bytes,
             cache_dir=self._cache_dir,
             cache_disk_budget=self._cache_disk_budget,
             generation=CompositionGeneration.of(composition_mode, []),
@@ -2457,6 +1944,11 @@ class ServingComposer:
         return ServingComposer(
             worker_env=worker_env,
             security=self._security,
+            saved_preview_vault=self._saved_preview_vault,
+            remote_asset_endpoint=self._remote_asset_endpoint,
+            remote_asset_token=self._remote_asset_token,
+            remote_value_store=self._remote_value_store,
+            machine_issuer=self._machine_issuer,
             saved_file_previews_enabled=self._saved_file_previews_enabled,
             excluded_node_types=self._excluded_node_types,
             runtime_offline=self._runtime_offline,
@@ -2483,6 +1975,7 @@ class ServingComposer:
             on_schema_reload=self._on_schema_reload,
             cache_mode=self._cache_mode,
             cache_memory_entries=self._cache_memory_entries,
+            cache_memory_bytes=self._cache_memory_bytes,
             cache_dir=self._cache_dir,
             cache_disk_budget=self._cache_disk_budget,
             composition_mode=selected_mode,
@@ -2492,6 +1985,63 @@ class ServingComposer:
                 for name, record in self._records.items()
                 if record.spec.in_process
             },
+        )
+
+    @asynccontextmanager
+    async def stage_startup(self) -> AsyncIterator[ServingComposer]:
+        """Keep the diagnostic host empty until the startup transaction commits."""
+        async with self.generation_transaction():
+            staged = self.spawn_empty()
+            staged._private_staging = False  # Initial imports, not live activation.
+            staged._startup = True
+            staged._planned_manifests = self._planned_manifests.copy()
+            # The empty host's engine and disk cache retain this registry by identity.
+            staged.composition._registry = self.composition._registry
+            staged._headroom_mirror = self._headroom_mirror
+            staged._security_workers = self._security_workers
+            staged._security_revoked = self._security_revoked
+            try:
+                yield staged
+            finally:
+                if self.composition is not staged.composition:
+                    self.composition._registry.replace_from(self._base_registry)
+                    await staged.close()
+
+    def prepare_startup_topology(self) -> None:
+        """A successful remote attachment already validated the combined topology."""
+        if not self._remotes:
+            self._topology = self._build_topology(self._records)
+
+    async def finish_startup(self) -> Composition:
+        self.validate_complete_generation()
+        topology = self._topology
+        (
+            snapshot,
+            samplers,
+            schedulers,
+            compilers,
+            transport,
+            unavailable,
+        ) = await self._build_extension_snapshot(self._records, topology)
+        choices = self._validated_derived_choices(samplers, schedulers, self._records, topology)
+        self._sync_execution_arms()
+        self._apply_derived_choices(choices)
+        self._apply_inference_unavailable(unavailable, self.composition.packs)
+        self._publish_runtime(topology, snapshot, samplers, compilers, transport)
+        self._startup = False
+        await self._commit_published_generation(snapshot, None)
+        # Keep optional schema-only declarations for future worker attachment,
+        # but never offer them as executable nodes without a dispatch arm.
+        hidden = {name for name, arms in topology.items() if not arms}
+        surface = self.composition
+        if not hidden:
+            return surface
+        return replace(
+            surface,
+            schemas={k: v for k, v in surface.schemas.items() if k not in hidden},
+            node_packs={k: v for k, v in surface.node_packs.items() if k not in hidden},
+            schema_owners={k: v for k, v in surface.schema_owners.items() if k not in hidden},
+            execution_arms={k: v for k, v in surface.execution_arms.items() if k not in hidden},
         )
 
     def _scratch_directory(
@@ -2541,6 +2091,141 @@ class ServingComposer:
                 ) from exc
         return scratch
 
+    def _pack_infos(self, spec: PackSpec, manifest: PackManifest) -> dict[str, PackInfo]:
+        infos = (
+            dict(spec.packs)
+            if spec.packs is not None
+            else {
+                manifest.name: replace(
+                    pack_info_from_manifest(
+                        load_manifest(manifest.path) if manifest.part is not None else manifest
+                    ),
+                    source=f"local:{manifest.root.resolve()}",
+                )
+            }
+        )
+        if manifest.uses_types and manifest.name in infos:
+            providers = self._type_providers((manifest,))
+            infos[manifest.name] = replace(
+                infos[manifest.name],
+                type_storage=tuple(
+                    (type_id, providers.get(type_id, manifest).name)
+                    for type_id in sorted(manifest.uses_types)
+                ),
+            )
+        return infos
+
+    @staticmethod
+    def _pack_storage_infos(
+        records: Mapping[str, _PackRecord], registry: TypeRegistry
+    ) -> dict[str, PackInfo]:
+        """Project the shared host's storing, including its cold type registrations.
+
+        Isolated workers retain their launch-time providers. Host workers
+        share one registry, and execution prepares every matching cold host
+        type registration before resolving values.
+        """
+        host_records = tuple(record for record in records.values() if record.spec.in_process)
+        candidates: dict[str, set[str]] = {}
+        owners: dict[str, str] = {}
+        for record in host_records:
+            for info in record.delta.packs.values():
+                for type_id, provider in info.type_storage:
+                    choices = candidates.setdefault(type_id, set())
+                    if getattr(record.worker, "cold", False):
+                        choices.add(provider)
+                    elif storing := registry.storing_pack(type_id):
+                        choices.add(storing.partition("~")[0])
+            for type_id in record.worker.registered_types:
+                owners[type_id] = record.manifest.name
+        providers: dict[str, str] = {}
+        for type_id, choices in candidates.items():
+            storing = registry.storing_pack(type_id) if type_id in registry else None
+            if storing is not None and storing == registry.owner_of(type_id):
+                providers[type_id] = storing.partition("~")[0]
+            elif type_id in owners:
+                providers[type_id] = owners[type_id]
+            else:
+                if storing is not None:
+                    choices.add(storing.partition("~")[0])
+                providers[type_id] = min(choices, key=lambda name: (canonical_name(name), name))
+        infos: dict[str, PackInfo] = {}
+        for record in records.values():
+            for pack_id, info in record.delta.packs.items():
+                _merge_pack_entry(
+                    infos,
+                    pack_id,
+                    replace(
+                        info,
+                        type_storage=tuple(
+                            (type_id, providers[type_id]) for type_id, _ in info.type_storage
+                        ),
+                    )
+                    if record.spec.in_process
+                    else info,
+                    record.manifest.execution_id,
+                )
+        borrowers: dict[str, set[str]] = {}
+        claims = tuple(
+            claim for record in records.values() for claim in record.manifest.type_namespaces
+        )
+        for record in records.values():
+            for type_id in record.manifest.uses_types:
+                borrowers.setdefault(type_id, set()).add(record.manifest.name)
+        contested = {
+            type_id
+            for type_id, names in borrowers.items()
+            if len(names) > 1
+            and not any(type_id == claim or claim_covers(claim, type_id) for claim in claims)
+        }
+        return {
+            pack_id: replace(
+                info,
+                type_storage_choices=tuple(
+                    type_id for type_id, _ in info.type_storage if type_id in contested
+                ),
+            )
+            for pack_id, info in infos.items()
+        }
+
+    def _type_providers(self, manifests: Sequence[PackManifest]) -> dict[str, PackManifest]:
+        """Choose the pack that stores each type these packs use.
+
+        The owner stores its type whenever it is in the composition;
+        otherwise the using pack whose name sorts first does. Candidates
+        include packs planned for this composition but not added yet, so
+        the choice does not depend on the order packs are added in."""
+        pool = {
+            canonical_name(manifest.execution_id): manifest
+            for manifest in (
+                *self._planned_manifests.values(),
+                *(record.manifest for record in self._records.values()),
+                *manifests,
+            )
+        }
+        local = {canonical_name(manifest.execution_id) for manifest in manifests}
+        providers: dict[str, PackManifest] = {}
+        used = {type_id for manifest in manifests for type_id in manifest.uses_types}
+        for type_id in sorted(used):
+            owner = next(
+                (
+                    name
+                    for name, manifest in sorted(pool.items())
+                    if any(
+                        type_id == claim or claim_covers(claim, type_id)
+                        for claim in manifest.type_namespaces
+                    )
+                ),
+                None,
+            )
+            provider = owner or min(
+                (name for name, manifest in pool.items() if type_id in manifest.uses_types),
+                key=lambda name: (canonical_name(pool[name].name), name),
+            )
+            if provider not in local:
+                providers[type_id] = pool[provider]
+        return providers
+
     def _worker_environment(
         self,
         spec: PackSpec,
@@ -2548,6 +2233,10 @@ class ServingComposer:
     ) -> dict[str, str]:
         environment = {**self._worker_env, **spec.env}
         environment.pop(_ATTENTION_POLICY_ENV, None)
+        if providers := self._type_providers(manifests):
+            environment[TYPE_PROVIDERS_ENV] = type_providers_to_env(providers)
+        else:
+            environment.pop(TYPE_PROVIDERS_ENV, None)
         if scratch := self._scratch_directory(spec, manifests):
             environment[_PACK_SCRATCH_ENV] = str(scratch)
         else:
@@ -2560,11 +2249,7 @@ class ServingComposer:
             "CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES", "")
         )
         return self._sandbox_policy.gpu or bool(
-            spec.replica_cuda_indices
-            or spec.single_job_cuda_indices
-            or spec.vram_budgets
-            or spec.aimdo != "off"
-            or visible_devices not in ("", "-1")
+            spec.vram_budgets or spec.aimdo != "off" or visible_devices not in ("", "-1")
         )
 
     def _policy_group_spec(self, spec: PackSpec) -> PackSpec:
@@ -2578,7 +2263,11 @@ class ServingComposer:
         allowed = tuple(
             manifest
             for manifest in manifests
-            if (
+            if shared_process_refusal(
+                spec, manifest, sandbox_packs=self._sandbox_policy is not None
+            )
+            is None
+            and (
                 gpu_granted
                 or not manifest.sandbox.gpu
                 or canonical_name(manifest.name) in self._sandbox_gpu_grants
@@ -2598,19 +2287,33 @@ class ServingComposer:
             raise CompositionError(
                 f"worker group {spec.worker_group!r} does not contain selected manifest {selected}"
             )
-        if selected not in {(manifest.path.resolve(), manifest.part) for manifest in allowed}:
-            return replace(spec, worker_group=None, group_manifests=(), group_parts=())
+        solo = selected not in {(manifest.path.resolve(), manifest.part) for manifest in allowed}
         allowed_roots: set[Path] = set()
         excluded_roots: set[Path] = set()
         for manifest in manifests:
             roots = [str(manifest.root)]
             add_pack_root_to_import_path(manifest, roots)
-            target = allowed_roots if manifest in allowed else excluded_roots
+            keep = (
+                (manifest.path.resolve(), manifest.part) == selected
+                if solo
+                else manifest in allowed
+            )
+            target = allowed_roots if keep else excluded_roots
             target.update(Path(root).resolve() for root in roots)
         excluded_roots.difference_update(allowed_roots)
         pythonpath = spec.env.get(
             "PYTHONPATH", self._worker_env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
         )
+        env = {
+            **spec.env,
+            "PYTHONPATH": os.pathsep.join(
+                path
+                for path in pythonpath.split(os.pathsep)
+                if not path or Path(path).resolve() not in excluded_roots
+            ),
+        }
+        if solo:
+            return replace(spec, env=env, worker_group=None, group_manifests=(), group_parts=())
         return replace(
             spec,
             worker_group=spec.worker_group
@@ -2618,14 +2321,7 @@ class ServingComposer:
             + hashlib.sha256(
                 "\0".join(manifest.execution_id for manifest in allowed).encode("utf-8")
             ).hexdigest()[:16],
-            env={
-                **spec.env,
-                "PYTHONPATH": os.pathsep.join(
-                    path
-                    for path in pythonpath.split(os.pathsep)
-                    if not path or Path(path).resolve() not in excluded_roots
-                ),
-            },
+            env=env,
             group_manifests=tuple(manifest.path for manifest in allowed),
             group_parts=tuple(manifest.part for manifest in allowed),
         )
@@ -2655,7 +2351,8 @@ class ServingComposer:
             rw_binds.append(str(scratch))
             protected_rw_exceptions.append(str(scratch))
         pack_import_roots: list[str] = []
-        for manifest in manifests:
+        type_providers = type_providers_from_env(effective_env.get(TYPE_PROVIDERS_ENV))
+        for manifest in (*manifests, *type_providers.values()):
             pack_import_roots.append(str(manifest.root))
             add_pack_root_to_import_path(manifest, pack_import_roots)
         ro_binds.extend(pack_import_roots)
@@ -2833,6 +2530,34 @@ class ServingComposer:
             self._sandbox_capability = detect_bubblewrap()
         return BubblewrapLauncher(policy, capability=self._sandbox_capability)
 
+    def _group_worker(self, spec: PackSpec) -> GroupIsolatedWorker:
+        assert spec.worker_group is not None
+        manifests = _group_manifests(spec)
+        env = self._worker_environment(spec, manifests)
+        return GroupIsolatedWorker(
+            spec.worker_group,
+            spec.group_manifests,
+            self.composition._registry,
+            parts=spec.group_parts,
+            python=spec.python,
+            extra_env=env,
+            scratch_root=self._worker_temporary_root,
+            saved_preview_vault=self._saved_preview_vault,
+            launcher=self._sandbox_launcher(spec, manifests, env),
+            aimdo_arm=spec.aimdo,
+            vram_budgets=spec.vram_budgets,
+            reserve_vram=spec.reserve_vram,
+            comfy_args=spec.comfy_args,
+            start_timeout=spec.start_timeout,
+            on_diagnostic=self._diagnostic_listener,
+            governor=self._governor,
+            release_guard=self._release_guard(),
+            reservations=self._reservations,
+            telemetry=self._telemetry,
+            headroom_mirror=self._headroom_mirror,
+            on_schema_reload=self._schema_reload_requested,
+        )
+
     def _catalog_group_worker(
         self,
         group_name: str,
@@ -2840,9 +2565,20 @@ class ServingComposer:
         manifest: PackManifest,
         catalog: PackCatalog,
     ) -> LazyWorker:
-        worker = owner.members[manifest.execution_id]
+        def current_owner() -> GroupIsolatedWorker:
+            # A replaced group is current only for members this composer still serves.
+            record = self._records.get(manifest.execution_id)
+            if record is not None and record.worker is lazy:
+                return self._group_owners.get(group_name, owner)
+            return owner
 
-        async def activate_group() -> None:
+        def check_replaceable(current: GroupIsolatedWorker) -> None:
+            if self.composition._close_task is not None or current._close_task is not None:
+                raise CompositionError(f"worker group {group_name!r} is closed")
+            if self._group_owners.get(group_name) is not current:
+                raise CompositionError(f"worker group {group_name!r} was replaced")
+
+        async def activate_group(current: GroupIsolatedWorker, replace_dead: bool) -> None:
             members = [
                 record
                 for record in self._records.values()
@@ -2851,25 +2587,47 @@ class ServingComposer:
             for member in members:
                 self._check_worker_execution(member.worker)
                 member.worker.validate_source()
+            # Group processes are single-use: a group that died after starting
+            # is replaced by a fresh one whose sessions every member adopts.
+            target = self._group_worker(members[0].spec) if replace_dead else current
             try:
-                await owner.start()
+                await target.start()
+                if replace_dead:
+                    check_replaceable(current)
                 for member in members:
-                    live = owner.members[member.manifest.execution_id]
+                    live = target.members[member.manifest.execution_id]
                     self._validate_body_arms(member.manifest, live)
                     member.worker.adopt(live)
             except BaseException:
-                await owner.close()
+                await target.close()
                 raise
+            if not replace_dead:
+                return
+            for member in members:
+                self._track_security_worker(member.spec, member.worker, target)
+            self._group_owners[group_name] = target
+            self.composition._isolated.append(target)
+            self.composition._isolated.remove(current)
+            self._group_activations[target] = self._group_activations.pop(current)
+            await current.close()
 
         async def start_execution() -> Any:
-            if not worker.alive:
-                if owner._close_task is not None:
+            current = current_owner()
+            worker = current.members[manifest.execution_id]
+            task = self._group_activations.get(current)
+            # A live session can precede adoption of the shared execution domain.
+            if not worker.alive or (task is not None and not task.done()):
+                if current._close_task is not None:
                     raise CompositionError(f"worker group {group_name!r} is closed")
-                task = self._group_activations.get(owner)
-                if task is None:
-                    task = asyncio.create_task(activate_group())
-                    self._group_activations[owner] = task
+                if task is None or task.done():
+                    # A finished activation means this group already started once.
+                    replace_dead = task is not None
+                    if replace_dead:
+                        check_replaceable(current)
+                    task = asyncio.create_task(activate_group(current, replace_dead))
+                    self._group_activations[current] = task
                 await asyncio.shield(task)
+                worker = current_owner().members[manifest.execution_id]
             self._validate_body_arms(manifest, worker)
             return worker
 
@@ -2886,22 +2644,38 @@ class ServingComposer:
         return lazy
 
     def _catalog_worker(
-        self, worker: Any, manifest: PackManifest, catalog: PackCatalog | None, spec: PackSpec
+        self,
+        make_worker: Callable[[], IsolatedWorker],
+        manifest: PackManifest,
+        catalog: PackCatalog | None,
+        spec: PackSpec,
     ) -> Any:
+        worker = make_worker()
         if catalog is None or (
             manifest.node_source == "remote-gateway-catalog" and not self._runtime_offline
         ):
             return worker
+        started = False
 
         async def activate() -> Any:
+            nonlocal worker, started
             if self._runtime_offline and manifest.node_source == "remote-gateway-catalog":
                 raise CompositionError(
                     "Partner execution is disabled by offline runtime policy; "
                     "stop the engine and select network online to enable it"
                 )
+            if started:
+                # Workers are single-use: replace the one whose process died.
+                await worker.close()
+                worker = make_worker()
+                self._track_security_worker(spec, lazy, worker)
+            started = True
             await worker.start()
             self._validate_body_arms(manifest, worker)
             return worker
+
+        async def close() -> None:
+            await worker.close()
 
         def declarations_changed() -> None:
             assert self._on_schema_reload is not None
@@ -2911,7 +2685,7 @@ class ServingComposer:
             manifest,
             catalog,
             activate,
-            worker.close,
+            close,
             declarations_changed
             if manifest.schema_reload_entry is not None and self._on_schema_reload is not None
             else None,
@@ -2961,100 +2735,24 @@ class ServingComposer:
             "headroom_mirror": self._headroom_mirror,
             "on_schema_reload": self._schema_reload_requested,
         }
-        selected_cuda_indices = (
-            () if offline_partner else spec.replica_cuda_indices or spec.single_job_cuda_indices
-        )
-        if not selected_cuda_indices:
-            worker_env = self._worker_environment(spec, (manifest,))
-            worker = IsolatedWorker(
-                manifest.path,
-                registry,
-                extra_env=worker_env,
-                launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
-                **worker_kwargs,
-            )
-            worker = self._catalog_worker(worker, manifest, catalog, spec)
-            self._track_security_worker(spec, worker)
-            return worker
-
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-        visible_devices = None if visible is None else tuple(visible.split(","))
-        rendezvous_directory: Path | None = None
-        rendezvous_path: Path | None = None
-        rank_environment: dict[str, str] = {}
-        if spec.single_job_cuda_indices:
-            rendezvous_directory = Path(tempfile.mkdtemp(prefix="dinkster-single-job-"))
-            rendezvous_path = rendezvous_directory / "rendezvous"
-            rank_environment = {
-                "DINKSTER_SINGLE_JOB_MULTI_GPU_MODE": spec.single_job_mode,
-                "DINKSTER_SINGLE_JOB_WORLD_SIZE": str(len(selected_cuda_indices)),
-                "DINKSTER_SINGLE_JOB_RENDEZVOUS": f"file://{rendezvous_path}",
-                "DINKSTER_SINGLE_JOB_TOKEN": uuid.uuid4().hex,
-            }
-
         worker_env = self._worker_environment(spec, (manifest,))
-
-        def make_lanes() -> tuple[_ReplicaLane, ...]:
-            lanes: list[_ReplicaLane] = []
-            for rank, cuda_index in enumerate(selected_cuda_indices):
-                if visible_devices is not None and cuda_index >= len(visible_devices):
-                    raise CompositionError(
-                        f"replica CUDA index {cuda_index} is outside CUDA_VISIBLE_DEVICES"
-                    )
-                child_device = (
-                    str(cuda_index) if visible_devices is None else visible_devices[cuda_index]
-                )
-                lane_env = {
-                    **worker_env,
-                    "CUDA_VISIBLE_DEVICES": child_device,
-                    **rank_environment,
-                }
-                if spec.single_job_cuda_indices:
-                    lane_env["DINKSTER_SINGLE_JOB_RANK"] = str(rank)
-                lane = IsolatedWorker(
-                    manifest.path,
-                    registry,
-                    extra_env=lane_env,
-                    device_map=DeviceMap({"cuda:0": f"cuda:{cuda_index}"}),
-                    launcher=self._sandbox_launcher(spec, (manifest,), lane_env),
-                    **worker_kwargs,
-                )
-                lanes.append(
-                    _ReplicaLane(cuda_index, self._catalog_worker(lane, manifest, catalog, spec))
-                )
-            return tuple(lanes)
-
-        try:
-            lanes = make_lanes()
-        except BaseException:
-            if rendezvous_directory is not None:
-                shutil.rmtree(rendezvous_directory, ignore_errors=True)
-            raise
-        if not spec.single_job_cuda_indices:
-            pool = _ReplicaWorkerPool(lanes)
-            self._track_security_worker(spec, pool)
-            return pool
-        pool = _SingleJobWorkerPool(
-            lanes,
-            cast("Path", rendezvous_path),
-            spec.single_job_mode,
-            self._reservations,
-            make_lanes,
-            rendezvous_directory,
+        make_worker = partial(
+            IsolatedWorker,
+            manifest.path,
+            registry,
+            extra_env=worker_env,
+            launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
+            **worker_kwargs,
         )
-        self._track_security_worker(spec, pool)
-        return pool
+        worker = self._catalog_worker(make_worker, manifest, catalog, spec)
+        self._track_security_worker(spec, worker)
+        return worker
 
     def _schema_reload_requested(self, pack: str, instance_token: str) -> None:
         record = self._records.get(pack)
         if record is None or self._on_schema_reload is None:
             return
-        worker = record.worker
-        if isinstance(worker, _ReplicaWorkerPool):
-            active = any(lane.worker.instance_token == instance_token for lane in worker.lanes)
-        else:
-            active = worker.instance_token == instance_token
-        if active:
+        if record.worker.instance_token == instance_token:
             self._on_schema_reload(pack)
 
     def validate_specs(self, entries: Sequence[PackSpec | Path | str]) -> None:
@@ -3124,9 +2822,6 @@ class ServingComposer:
         previous = self._security_workers.get(worker)
         owner = None if previous is None else previous[1]
         self._security_workers[worker] = (spec, owner if group is None else weakref.ref(group))
-        if isinstance(worker, _ReplicaWorkerPool):
-            for lane in worker.lanes:
-                self._security_workers[lane.worker] = (spec, weakref.ref(worker))
 
     async def enforce_security(self) -> bool:
         """Stop blocked sessions, including pinned ones; report a required host exit."""
@@ -3221,6 +2916,26 @@ class ServingComposer:
         order, receipts = _resolve_pack_contracts(entries)
         return order, _composition_generation(entries, receipts, self._composition_mode)
 
+    def plan_pack_entries(self, entries: Sequence[PackSpec | Path | str]) -> None:
+        """Name every pack about to be added, before any is.
+
+        Choosing which pack stores a type that several packs use counts
+        planned packs, so a worker started early already uses the storing
+        of a pack added after it. A planned pack leaves the plan when its
+        add starts, whether or not it succeeds."""
+        planned: dict[str, PackManifest] = {}
+        composed = {canonical_name(name) for name in self._records}
+        for entry in entries:
+            spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
+            try:
+                manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
+            except Exception:  # noqa: BLE001 - its add reports the failure
+                continue
+            name = canonical_name(manifest.execution_id)
+            if name not in composed:
+                planned[name] = manifest
+        self._planned_manifests = planned
+
     def order_pack_entries(self, entries: Sequence[PackSpec | Path | str]) -> tuple[PackSpec, ...]:
         """Resolve a complete candidate set and order providers before consumers."""
         specs = tuple(
@@ -3239,6 +2954,7 @@ class ServingComposer:
                 )
             candidates[name] = (manifest, spec)
             new[name] = spec
+        self.plan_pack_entries(specs)
         order, _generation = self._resolve_contract_inputs(candidates)
         return tuple(new[name] for name in order if name in new)
 
@@ -3387,7 +3103,6 @@ class ServingComposer:
             if (schema := schemas.get(node_type)) is not None
             and (provider_input := schema.input("provider")) is not None
             and provider_input.hidden
-            and not provider_input.advanced
         )
 
     def _resolve_providers(
@@ -3415,17 +3130,16 @@ class ServingComposer:
 
         def resolve(
             current: Graph,
-            inherited_worker: str | None = None,
             prefix: str = "",
         ) -> Graph:
             nodes: dict[str, GraphNode | RegionNode] = {}
             for node_id, node in current.nodes.items():
                 stable_node_id = f"{prefix}/{node_id}" if prefix else node_id
-                preferred_worker = inherited_worker or placement.get(top_level_node_id(node_id))
+                preferred_worker = resolve_hierarchical_placement(placement, stable_node_id)
                 if isinstance(node, RegionNode):
                     nodes[node_id] = replace(
                         node,
-                        body=resolve(node.body, preferred_worker, stable_node_id),
+                        body=resolve(node.body, stable_node_id),
                     )
                     continue
                 if node.node_type in generation_nodes:
@@ -3490,15 +3204,13 @@ class ServingComposer:
                 except ValueError as exc:
                     raise unavailable(stable_node_id, node.node_type) from exc
                 nodes[node_id] = replace(node, inputs={**node.inputs, "provider": provider})
-            return Graph(nodes=nodes)
+            return Graph(nodes=nodes, seed_fields=current.seed_fields)
 
         return resolve(graph)
 
-    async def _preflight_provider_assets(
+    def _remote_provider_asset_requirements(
         self,
         graph: Graph,
-        consented: frozenset[str],
-        hinted_sources: Mapping[str, Sequence[str]],
         *,
         topology: Topology,
         routes: Mapping[tuple[str, str], str],
@@ -3506,7 +3218,7 @@ class ServingComposer:
         provider_nodes: Collection[str],
         placement: Mapping[str, str],
         remote_names: Collection[str],
-    ) -> tuple[frozenset[str], list[dict[str, object]]]:
+    ) -> dict[str, tuple[RemoteWorker, set[str]]]:
         requirements: dict[str, tuple[RemoteWorker, set[str]]] = {}
 
         def add_arm(node_type: str, arm: ArmRecord) -> None:
@@ -3528,11 +3240,12 @@ class ServingComposer:
             entry = requirements.setdefault(arm.remote, (worker, set()))
             entry[1].update(declaration.artifacts)
 
-        def scan(current: Graph, inherited_worker: str | None = None) -> None:
+        def scan(current: Graph, prefix: str = "") -> None:
             for node_id, node in current.nodes.items():
-                preferred_worker = inherited_worker or placement.get(top_level_node_id(node_id))
+                path = prefix + node_id
+                preferred_worker = resolve_hierarchical_placement(placement, path)
                 if isinstance(node, RegionNode):
-                    scan(node.body, preferred_worker)
+                    scan(node.body, path + "/")
                     continue
                 if node.node_type not in provider_nodes:
                     continue
@@ -3576,6 +3289,74 @@ class ServingComposer:
                     add_arm(node.node_type, selected)
 
         scan(graph)
+        return requirements
+
+    def _remote_model_needs(
+        self,
+        graph: Graph,
+        *,
+        topology: Topology,
+        routes: Mapping[tuple[str, str], str],
+        models: Mapping[tuple[str, str], str | None],
+        provider_nodes: Collection[str],
+        placement: Mapping[str, str],
+        remote_names: Collection[str],
+    ) -> list[dict[str, object]]:
+        requirements = self._remote_provider_asset_requirements(
+            graph,
+            topology=topology,
+            routes=routes,
+            models=models,
+            provider_nodes=provider_nodes,
+            placement=placement,
+            remote_names=remote_names,
+        )
+
+        def intrinsic(current: Graph) -> None:
+            for node in current.nodes.values():
+                if isinstance(node, RegionNode):
+                    intrinsic(node.body)
+                    continue
+                # Dispatch preparation reaches every arm before per-node selection.
+                for arm in topology.get(node.node_type, ()):
+                    worker = arm.owner_worker
+                    if arm.remote is None or not isinstance(worker, RemoteWorker):
+                        continue
+                    for asset in worker.declared_assets:
+                        if node.node_type in asset.nodes and asset.need.kind.startswith("model/"):
+                            requirements.setdefault(arm.remote, (worker, set()))[1].add(asset.id)
+
+        intrinsic(graph)
+        return [
+            asset.need.to_wire()
+            for worker, asset_ids in requirements.values()
+            for asset in worker.declared_assets
+            if asset.id in asset_ids
+            and (not asset.need.kind or asset.need.kind.startswith("model/"))
+        ]
+
+    async def _preflight_provider_assets(
+        self,
+        graph: Graph,
+        consented: frozenset[str],
+        hinted_sources: Mapping[str, Sequence[str]],
+        *,
+        topology: Topology,
+        routes: Mapping[tuple[str, str], str],
+        models: Mapping[tuple[str, str], str | None],
+        provider_nodes: Collection[str],
+        placement: Mapping[str, str],
+        remote_names: Collection[str],
+    ) -> tuple[frozenset[str], list[dict[str, object]]]:
+        requirements = self._remote_provider_asset_requirements(
+            graph,
+            topology=topology,
+            routes=routes,
+            models=models,
+            provider_nodes=provider_nodes,
+            placement=placement,
+            remote_names=remote_names,
+        )
         plan: list[dict[str, object]] = []
         selected_digests: set[str] = set()
         for remote_name in sorted(requirements):
@@ -3599,7 +3380,6 @@ class ServingComposer:
         inputs: Mapping[str, Value],
         run_id: str | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         *,
         topology: Topology | None = None,
         extension_hash: str | None = None,
@@ -3610,6 +3390,7 @@ class ServingComposer:
         vision_provider_nodes: Collection[str] | None = None,
         generation_provider_routes: Mapping[tuple[str, str], str] | None = None,
         generation_provider_nodes: Collection[str] | None = None,
+        started: bool = False,
     ) -> ExecutionSelection | None:
         all_arms = (self._topology if topology is None else topology).get(node_type)
         if all_arms is None:
@@ -3633,7 +3414,7 @@ class ServingComposer:
         for arm in arms:
             fallback_reason: str | None = None
             execution_worker = arm.execution_worker
-            if isinstance(execution_worker, (LazyWorker, _SingleJobWorkerPool)):
+            if isinstance(execution_worker, LazyWorker):
                 arm = replace(
                     arm,
                     attention_capabilities=execution_worker.attention_capabilities,
@@ -3654,6 +3435,14 @@ class ServingComposer:
                             arm.attention_capabilities, default_attention_config
                         )
                     fallback_reason = f"requested route unavailable ({exc})"
+                else:
+                    for route in token.routes:
+                        requested_role = resolve_role_policy(
+                            token.requested_policy, token.requested_role_policies, route.role
+                        )
+                        if requested_role not in ("auto", route.primary):
+                            fallback_reason = "requested route unavailable"
+                            break
             else:
                 token = arm.attention_route_token
                 if effective_attention_config != default_attention_config:
@@ -3837,7 +3626,12 @@ class ServingComposer:
                 f"execution policy selected unknown arm {target!r} for {node_type!r}"
             )
         self._check_worker_execution(arm.execution_worker)
-        if arm.name in cold_arms:
+        live = isinstance(arm.domain.worker, GroupMemberWorker) or (
+            arm.domain.worker.alive and arm.instance_token() is not None
+        )
+        died = isinstance(arm.execution_worker, LazyWorker) and arm.execution_worker.died
+        if arm.name in cold_arms or (died and not live and not started):
+            # A worker whose process died starts again here, once per planning call.
             await arm.execution_worker.ensure_started()
             # Re-select with live capability evidence so policy cache identities
             # and fallback decisions never use a catalog as runtime authority.
@@ -3847,7 +3641,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
                 topology=topology,
                 extension_hash=extension_hash,
                 preferred_worker=preferred_worker,
@@ -3857,39 +3650,25 @@ class ServingComposer:
                 vision_provider_nodes=vision_provider_nodes,
                 generation_provider_routes=generation_provider_routes,
                 generation_provider_nodes=generation_provider_nodes,
+                started=True,
             )
-        if isinstance(arm.execution_worker, (LazyWorker, _ReplicaWorkerPool)):
+        if isinstance(arm.execution_worker, LazyWorker):
             arm.execution_worker.validate_schema(node_type)
-        if not isinstance(arm.domain.worker, GroupMemberWorker) and (
-            not arm.domain.worker.alive or arm.instance_token() is None
-        ):
+        if not live:
             raise RuntimeError(f"dispatch arm {arm.name!r} for {node_type!r} is not live")
-        resolved_single_job: SingleJobMultiGpuConfig | None = None
-        if isinstance(arm.execution_worker, _SingleJobWorkerPool):
-            resolved_single_job, _lanes = arm.execution_worker.resolve_config(single_job_multi_gpu)
-        single_job_cache_tag = (
-            ""
-            if resolved_single_job is None
-            else ":single-job:"
-            + resolved_single_job.mode
-            + ":"
-            + ",".join(str(index) for index in resolved_single_job.cuda_indices)
-        )
         if selected is not None:
             return replace(
                 selected,
-                cache_tag=selected.cache_tag + single_job_cache_tag,
                 worker=(arm.remote or "local"),
                 provider=selected_provider,
                 pack=arm.implementation_pack or arm.default_arm,
                 execution_arm=arm.execution_arm,
                 attention_diagnostic=attention_diagnostics.get(arm.name),
-                single_job_multi_gpu=resolved_single_job,
             )
         token = attention_routes[arm.name]
         return ExecutionSelection(
             target=arm.name,
-            cache_tag=arm.default_cache_tag + single_job_cache_tag,
+            cache_tag=arm.default_cache_tag,
             worker=(arm.remote or "local"),
             provider=selected_provider,
             pack=arm.implementation_pack or arm.default_arm,
@@ -3897,7 +3676,6 @@ class ServingComposer:
             attention_policy=("auto" if token is None else token.requested_policy),
             attention_route_token=token,
             attention_diagnostic=attention_diagnostics.get(arm.name),
-            single_job_multi_gpu=resolved_single_job,
         )
 
     def _publish_runtime(
@@ -3909,6 +3687,8 @@ class ServingComposer:
         graph_compile_transport: GraphCompileTransport | None,
     ) -> None:
         routes = self._dispatch_routes(topology, tuple(topology))
+        if self._startup:
+            self._routing.add_routes(routes)
         worker = RoutingWorker(routes, default=self._core_worker)
         behavior_hash = None if not snapshot.extensions else extension_behavior_hash(snapshot)
         _choices, vision_provider_routes = self._validated_vision_providers(self._records, topology)
@@ -3925,7 +3705,7 @@ class ServingComposer:
         remote_names = frozenset(self._remotes)
         runtime_schemas = MappingProxyType(dict(self.composition.schemas))
         host_type_workers = tuple(
-            record.worker
+            (record.worker, record.manifest.uses_types)
             for record in self._records.values()
             if record.spec.in_process
             and record.manifest.types_entry is not None
@@ -3939,8 +3719,8 @@ class ServingComposer:
         )
 
         async def prepare_host_types(atoms: set[str]) -> None:
-            for host_worker in host_type_workers:
-                if atoms.intersection(host_worker.catalog.types.atoms):
+            for host_worker, used_types in host_type_workers:
+                if atoms.intersection((*host_worker.catalog.types.atoms, *used_types)):
                     await host_worker.ensure_started()
 
         def resolve_providers(graph: Graph) -> Graph:
@@ -3980,7 +3760,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             return await self._plan_execution(
                 node_type,
@@ -3988,7 +3767,6 @@ class ServingComposer:
                 inputs,
                 run_id,
                 attention_config,
-                single_job_multi_gpu,
                 topology=topology,
                 extension_hash=behavior_hash,
                 vision_provider_routes=vision_provider_routes,
@@ -4079,6 +3857,15 @@ class ServingComposer:
                 plan_execution=plan_execution,
                 resolve_providers=resolve_providers,
                 preflight_provider_assets=preflight_provider_assets,
+                remote_model_needs=partial(
+                    self._remote_model_needs,
+                    topology=topology,
+                    routes=vision_provider_routes,
+                    models=vision_provider_models,
+                    provider_nodes=vision_provider_nodes,
+                    placement={},
+                    remote_names=remote_names,
+                ),
                 run_finished=getattr(self._native_policy, "release_run", None),
                 run_context=produced_job_context if self._pack_scratch_root is not None else None,
                 owner_alive=lambda token: token in self._live_token_owners(topology),
@@ -4097,16 +3884,36 @@ class ServingComposer:
 
     @staticmethod
     def _hinted_worker(hints: Mapping[str, str], node_id: str) -> str | None:
-        return hints.get(top_level_node_id(node_id))
+        return resolve_hierarchical_placement(hints, node_id)
 
     def place_execution(
         self,
         runtime: ExecutionRuntime,
         hints: Mapping[str, str],
+        graph: Graph | None = None,
     ) -> ExecutionRuntime:
         """Bind immutable submission hints to one already-pinned runtime."""
         copied = MappingProxyType(dict(hints))
-        topology = self._topology
+        topology = dict(self._topology)
+        worker = runtime.worker
+        if graph is not None:
+            # Preparation stages declared assets on every routed arm. Only prepare
+            # machines selected for this type, including distinct nested choices.
+            destinations: dict[str, set[str | None]] = {}
+            for path, node in placement_nodes(graph).items():
+                if isinstance(node, GraphNode):
+                    destinations.setdefault(node.node_type, set()).add(
+                        resolve_hierarchical_placement(copied, path)
+                    )
+            restricted: list[str] = []
+            for kind, names in destinations.items():
+                if None in names or kind not in topology:
+                    continue
+                topology[kind] = tuple(
+                    arm for arm in topology[kind] if (arm.remote or "local") in names
+                )
+                restricted.append(kind)
+            worker = RoutingWorker(self._dispatch_routes(topology, restricted), default=worker)
         remote_names = frozenset(self._remotes)
         base_planner = runtime.plan_execution
         _choices, vision_provider_routes = self._validated_vision_providers(self._records, topology)
@@ -4158,7 +3965,6 @@ class ServingComposer:
             inputs: Mapping[str, Value],
             run_id: str,
             attention_config: AttentionPolicyConfig | None,
-            single_job_multi_gpu: SingleJobMultiGpuConfig | None,
         ) -> ExecutionSelection | None:
             worker_name = self._hinted_worker(copied, node_id)
             if worker_name is None:
@@ -4172,7 +3978,6 @@ class ServingComposer:
                         inputs,
                         run_id,
                         attention_config,
-                        single_job_multi_gpu,
                     )
                 )
             hint_id = top_level_node_id(node_id)
@@ -4224,7 +4029,6 @@ class ServingComposer:
                     inputs,
                     run_id,
                     attention_config,
-                    single_job_multi_gpu,
                     topology=topology,
                     extension_hash=runtime.extension_behavior_hash,
                     preferred_worker=worker_name,
@@ -4250,9 +4054,19 @@ class ServingComposer:
 
         return replace(
             runtime,
+            worker=worker,
             plan_execution=plan_execution,
             resolve_providers=resolve_providers,
             preflight_provider_assets=preflight_provider_assets,
+            remote_model_needs=partial(
+                self._remote_model_needs,
+                topology=topology,
+                routes=vision_provider_routes,
+                models=vision_provider_models,
+                provider_nodes=vision_provider_nodes,
+                placement=copied,
+                remote_names=remote_names,
+            ),
             placement_worker=lambda node_id: self._hinted_worker(copied, node_id),
         )
 
@@ -4267,6 +4081,7 @@ class ServingComposer:
                 name="local",
                 status="connected",
                 node_types=tuple(sorted(local_types)),
+                machine_id="local",
             )
         ]
         for spec in configured:
@@ -4287,6 +4102,9 @@ class ServingComposer:
                         else tuple(sorted(spec.nodes or ()))
                     ),
                     device_qualifiers=(f"@{spec.name}",),
+                    machine_id=record.worker.machine_id if record is not None else None,
+                    last_machine_id=record.worker.last_machine_id if record is not None else None,
+                    approve=record.worker.approve_machine if record is not None else None,
                 )
             )
         return tuple(result)
@@ -4328,16 +4146,8 @@ class ServingComposer:
                 **({"error": cache_error} if cache_error is not None else {}),
             }
         )
-        pool_result = await default_pool().full_release()
-        local_consumers.append(
-            {
-                "consumer": "comfy-models",
-                "status": pool_result.status,
-                **({"error": pool_result.error} if pool_result.error is not None else {}),
-            }
-        )
         for index, table in enumerate(self.composition._registry.resident_tables):
-            if not isinstance(table, ResidentPool) or table is default_pool():
+            if not isinstance(table, ResidentPool):
                 continue
             outcome = await table.full_release()
             local_consumers.append(
@@ -4400,18 +4210,6 @@ class ServingComposer:
                 else:
                     result["status"] = "complete"
                 results.append(result)
-                continue
-            if isinstance(worker, _ReplicaWorkerPool):
-                for lane in worker.lanes:
-                    lane_worker = lane.worker
-                    if isinstance(lane_worker, LazyWorker) and lane_worker.cold:
-                        continue
-                    lane_name = f"{name}@cuda:{lane.cuda_index}"
-                    token = lane_worker.instance_token
-                    if lane_worker.alive and token is not None:
-                        targets.append((lane_name, lane_worker, token))
-                    else:
-                        record_missing_worker(lane_name, lane_worker)
                 continue
             token = worker.instance_token
             if worker.alive and token is not None:
@@ -4494,6 +4292,21 @@ class ServingComposer:
     def _owner_alive(self, token: str) -> bool:
         return token in self._live_token_owners(self._topology)
 
+    async def resident_png(
+        self, token: str, value: Value, version: str | None, parameters: Mapping[str, str]
+    ) -> Rendition | None:
+        # Return just the requested frame, not the entire float batch.
+        if value.type_id not in (IMAGE_TYPE, MASK_TYPE):
+            return None
+        domain = self._resolve_owner(self._topology, token)
+        if domain is None or not any(
+            item.type_id == value.type_id and item.kind == "png" and item.version == version
+            for item in domain.worker.renditions
+        ):
+            return None
+        self._check_worker_execution(domain.worker)
+        return await domain.worker.render_rendition(value, "png", parameters)
+
     def _resolve_owner(self, topology: Topology, token: str) -> _ResidencyDomain | None:
         return self._live_token_owners(topology).get(token)
 
@@ -4531,7 +4344,7 @@ class ServingComposer:
             ):
                 continue
             encoded = relative.as_posix().encode("utf-8")
-            content = path.read_bytes()
+            content = read_bytes(path)
             hasher.update(len(encoded).to_bytes(8, "big"))
             hasher.update(encoded)
             hasher.update(len(content).to_bytes(8, "big"))
@@ -4578,6 +4391,80 @@ class ServingComposer:
                 raise KeyError("pack route is no longer active")
             self._check_worker_execution(record.worker)
             return await record.worker.call_pack_route(route, data)
+
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        """Run a button's ``Call`` on the worker of the pack that owns its node type.
+
+        Only the lookup of the worker holds the composition lock: one slow
+        function must not hold up another call, a run or a reload."""
+        async with self._mutate:
+            pack = self._owners.get(request.node_type)
+            record = self._records.get(pack) if pack is not None else None
+            schema = record.worker.schemas.get(request.node_type) if record is not None else None
+            if record is None or declared_call(schema, request) is None:
+                raise PackFunctionRefused(
+                    "not-declared",
+                    FAILED_MESSAGE,
+                    f"{request.node_type} declares no Call of {request.function} with these writes",
+                )
+            self._check_worker_execution(record.worker)
+            worker = record.worker
+        return await worker.call_pack_function(request, on_progress)
+
+    def secret_workers(
+        self, node_type: str, preferred_worker: str | None = None
+    ) -> tuple[SecretWorker, ...]:
+        """Every execution arm that could run ``node_type``, with the machine it runs on."""
+        arms = _provider_arms(self._topology.get(node_type, ()), preferred_worker, self._remotes)
+        return tuple(
+            SecretWorker(
+                "local" if arm.remote is None else arm.remote,
+                "local"
+                if arm.remote is None
+                else getattr(arm.execution_worker, "machine_id", None),
+                getattr(arm.execution_worker, "secret_execution_available", None),
+                None
+                if arm.remote is None
+                else getattr(arm.execution_worker, "approve_machine", None),
+            )
+            for arm in arms
+        )
+
+    def _lookup_worker(self, node_type: str) -> Any:
+        owner = self._owners.get(node_type)
+        if owner is None:
+            return None
+        record = self._records.get(owner) or self._remotes.get(owner)
+        return None if record is None else record.worker
+
+    def lookup_marks(self, node_type: str) -> Mapping[str, LookupMark]:
+        """The marks of the lookups the pack that owns ``node_type`` declares."""
+        worker = self._lookup_worker(node_type)
+        return cast("Mapping[str, LookupMark]", getattr(worker, "lookup_marks", {}))
+
+    async def call_lookup(self, node_type: str, function: str, args: Sequence[object]) -> object:
+        """Call one declared lookup in the worker of the pack that owns ``node_type``.
+
+        The composition lock is held only to find the worker, so independent
+        calls never wait on each other or on a slow call. A sleeping worker is
+        started first; the time limit counts from when it can answer."""
+        async with self._mutate:
+            worker = self._lookup_worker(node_type)
+            if function not in getattr(worker, "lookup_marks", {}):
+                raise LookupCallError("lookup-unknown", f"{node_type} declares no {function}")
+            self._check_worker_execution(worker)
+        ensure_started = getattr(worker, "ensure_started", None)
+        if ensure_started is not None:
+            await ensure_started()
+        try:
+            async with asyncio.timeout(LOOKUP_TIME_LIMIT):
+                return await worker.call_lookup(function, args)
+        except TimeoutError:
+            raise LookupCallError("lookup-timeout") from None
+        except WorkerDied:
+            raise LookupCallError("lookup-failed", "the pack's worker stopped") from None
 
     async def read_frontend_module(self, pack: str, module: FrontendModule) -> bytes:
         async with self._mutate:
@@ -4750,6 +4637,90 @@ class ServingComposer:
     def _require_available_inference(self, inputs: Mapping[str, Value]) -> None:
         del inputs
 
+    def _add_record_makers(
+        self,
+        schemas: dict[str, NodeSchema],
+        node_packs: dict[str, str],
+        manifest: PackManifest,
+        spec: PackSpec,
+        packs: Mapping[str, PackInfo],
+        replacing: Collection[str] = (),
+    ) -> dict[str, type[Node]]:
+        try:
+            makers = record_helpers(schemas.values())
+        except ValueError as exc:
+            raise CompositionError(f"{manifest.name}: {exc}") from exc
+        makers = {
+            node_type: node
+            for node_type, node in makers.items()
+            if any(
+                claim_covers(claim, node_type.rsplit(".", 1)[0])
+                for claim in (*manifest.namespaces, *manifest.type_namespaces)
+            )
+        }
+        for node_type in makers:
+            owner = self._owners.get(node_type)
+            if node_type in schemas or (owner is not None and owner not in replacing):
+                raise CompositionError(
+                    f"{manifest.name}: generated record node {node_type!r} collides"
+                )
+        generated = build_schemas(makers.values())
+        self._validate_record_migrations(manifest.name, schemas, generated)
+        attributed = {
+            node_type: spec.attribute(node_type) if spec.attribute else manifest.name
+            for node_type in generated
+        }
+        for node_type, pack_id in attributed.items():
+            if pack_id not in packs:
+                raise CompositionError(
+                    f"{manifest.name}: generated record node {node_type!r} attributes to "
+                    f"{pack_id!r}, which is not among this spec's pack entries"
+                )
+        schemas.update(generated)
+        node_packs.update(attributed)
+        return makers
+
+    def _validate_record_migrations(
+        self,
+        pack: str,
+        schemas: Mapping[str, NodeSchema],
+        generated: Mapping[str, NodeSchema],
+    ) -> None:
+        for node_type, schema in generated.items():
+            if not node_type.endswith(".make"):
+                continue
+            rules = [
+                rule
+                for carrier in schemas.values()
+                for rule in carrier.replacements
+                if rule.from_type == node_type and all(case.to == node_type for case in rule.cases)
+            ]
+            if any(not rule.from_signature or not rule.note.strip() for rule in rules):
+                raise CompositionError(
+                    f"{pack}: {node_type} migration requires from_signature "
+                    "and a note explaining how saved Make nodes are updated"
+                )
+            previous = self.composition.schemas.get(node_type)
+            if previous is None:
+                continue
+            added_required = [
+                spec.label or spec.id
+                for spec in schema.inputs
+                if spec.required
+                and spec.default is None
+                and ((old := previous.input(spec.id)) is None or not old.required)
+            ]
+            if added_required and not any(
+                rule.from_signature == schema_signature(previous) and not rule.from_version
+                for rule in rules
+            ):
+                raise CompositionError(
+                    f"{pack}: {node_type} adds required fields {added_required!r}; "
+                    "declare a same-type replacement with "
+                    f"from_signature={schema_signature(previous)!r} and a note explaining "
+                    "how saved Make nodes are updated"
+                )
+
     def _build_topology(
         self,
         records: Mapping[str, _PackRecord],
@@ -4758,16 +4729,24 @@ class ServingComposer:
         arms_by_type: dict[str, list[ArmRecord]] = {}
         records_by_owned_type: dict[str, _PackRecord] = {}
         body_records_by_pack: dict[str, list[tuple[tuple[str, ...], ArmRecord]]] = {}
-        replica_domains: dict[int, _ResidencyDomain] = {}
-
-        def worker_domain(worker: Any, label: str) -> _ResidencyDomain:
-            if not isinstance(worker, (IsolatedWorker, LazyWorker)):
-                return _ResidencyDomain(worker, label)
-            return replica_domains.setdefault(id(worker), _ResidencyDomain(worker, label))
-
         schemas = dict(self._core_schemas)
         for record in records.values():
             schemas.update(record.delta.schemas)
+        _refuse_shared_host_roles(
+            (
+                *((CORE_PACK_ID, schema) for schema in self._core_schemas.values()),
+                *(
+                    (record.delta.pack, schema)
+                    for record in records.values()
+                    for schema in record.delta.schemas.values()
+                ),
+                *(
+                    (remote.delta.pack, schema)
+                    for remote in (self._remotes if remotes is None else remotes).values()
+                    for schema in remote.delta.schemas.values()
+                ),
+            )
+        )
         generation_nodes = self._generation_provider_nodes(records, schemas)
         vision_nodes = self._vision_provider_nodes(schemas, generation_nodes)
 
@@ -4807,32 +4786,9 @@ class ServingComposer:
                 return replace(arm, generation_provider=_BUILTIN_GENERATION_PROVIDER)
             return arm
 
-        def primary_worker(record: _PackRecord) -> tuple[Any, _ResidencyDomain]:
-            assert record.domain is not None
-            owner_worker = (
-                record.worker
-                if isinstance(record.worker, _SingleJobWorkerPool)
-                else record.worker.lanes[0].worker
-                if isinstance(record.worker, _ReplicaWorkerPool)
-                else record.worker
-            )
-            # A single-job pool is one owner session spanning all of its
-            # ranks: wrapping it in a fresh cuda-labeled domain here would
-            # put its pack-level and body arms in two live domains that
-            # share the pool's instance token.
-            owner_domain = (
-                worker_domain(
-                    owner_worker,
-                    f"{record.delta.pack}:cuda:{record.worker.lanes[0].cuda_index}",
-                )
-                if isinstance(record.worker, _ReplicaWorkerPool)
-                and not isinstance(record.worker, _SingleJobWorkerPool)
-                else record.domain
-            )
-            return owner_worker, owner_domain
-
         for record in records.values():
-            owner_worker, owner_domain = primary_worker(record)
+            assert record.domain is not None
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),
@@ -4852,63 +4808,64 @@ class ServingComposer:
                 ),
             )
             for node_type in record.delta.schemas:
+                if node_type in records_by_owned_type:
+                    other = records_by_owned_type[node_type].delta.pack
+                    raise CompositionError(
+                        f"node type {node_type!r} is declared by both "
+                        f"{other!r} and {record.delta.pack!r}"
+                    )
                 arms_by_type[node_type] = (
                     []
                     if node_type in record.schema_only
                     else [annotate_local(arm, record, node_type)]
                 )
                 records_by_owned_type[node_type] = record
+            if record.record_makers:
+                host = InProcessWorker(record.record_makers, self.composition._registry)
+                for node_type in record.record_makers:
+                    arms_by_type[node_type] = [
+                        ArmRecord(
+                            name=record.delta.pack,
+                            worker=ArmWorker(host, None),
+                            domain=self._core_domain,
+                            instance_token=lambda worker=host: worker.instance_token,
+                            default_cache_tag="record-maker:1",
+                            default_arm=record.delta.pack,
+                            owner_worker=host,
+                            implementation_pack=record.manifest.name,
+                        )
+                    ]
             body_records: list[tuple[tuple[str, ...], ArmRecord]] = []
             for local_arm, node_types in record.body_arms:
-                if isinstance(record.worker, _SingleJobWorkerPool):
-                    lanes = (_ReplicaLane(-1, cast("Any", record.worker)),)
-                elif isinstance(record.worker, _ReplicaWorkerPool):
-                    lanes = record.worker.lanes
-                else:
-                    lanes = (_ReplicaLane(-1, record.worker),)
-                for lane in lanes:
-                    lane_worker = lane.worker
-                    name = f"{record.delta.pack}@{local_arm}"
-                    if lane.cuda_index >= 0:
-                        name += f":cuda:{lane.cuda_index}"
-                    elif isinstance(record.worker, _SingleJobWorkerPool):
-                        name += f":single-job:{len(record.worker.lanes)}:{record.worker.mode}"
-                    selected = ArmRecord(
-                        name=name,
-                        worker=ArmWorker(lane_worker, local_arm, name),
-                        domain=(
-                            worker_domain(lane_worker, name)
-                            if lane.cuda_index >= 0
-                            else owner_domain
-                        ),
-                        instance_token=lambda worker=lane_worker: worker.instance_token,
-                        default_cache_tag=record.default_cache_tag,
-                        default_arm=(
-                            name if lane.cuda_index >= 0 else record.manifest.execution_id
-                        ),
-                        owner_worker=record.worker,
-                        execution_arm="native" if local_arm == "native" else "comfyui",
-                        attention_route_token=cast(
-                            "AttentionRouteToken | None", lane_worker.attention_route_token
-                        ),
-                        attention_capabilities=cast(
-                            "AttentionCapabilityEvidence | None", lane_worker.attention_capabilities
-                        ),
-                    )
-                    body_records.append((node_types, selected))
-                    for node_type in node_types:
-                        if node_type in record.delta.schemas:
-                            arms_by_type[node_type].append(
-                                annotate_local(selected, record, node_type)
-                            )
-                        elif node_type not in record.executes:
-                            raise RuntimeError(
-                                f"same-session arm {local_arm!r} lost node type {node_type!r}"
-                            )
+                name = f"{record.delta.pack}@{local_arm}"
+                selected = ArmRecord(
+                    name=name,
+                    worker=ArmWorker(owner_worker, local_arm, name),
+                    domain=owner_domain,
+                    instance_token=lambda worker=owner_worker: worker.instance_token,
+                    default_cache_tag=record.default_cache_tag,
+                    default_arm=record.manifest.execution_id,
+                    owner_worker=record.worker,
+                    execution_arm="native" if local_arm == "native" else "comfyui",
+                    attention_route_token=cast(
+                        "AttentionRouteToken | None", owner_worker.attention_route_token
+                    ),
+                    attention_capabilities=cast(
+                        "AttentionCapabilityEvidence | None", owner_worker.attention_capabilities
+                    ),
+                )
+                body_records.append((node_types, selected))
+                for node_type in node_types:
+                    if node_type in record.delta.schemas:
+                        arms_by_type[node_type].append(annotate_local(selected, record, node_type))
+                    elif node_type not in record.executes:
+                        raise RuntimeError(
+                            f"same-session arm {local_arm!r} lost node type {node_type!r}"
+                        )
             body_records_by_pack[record.manifest.execution_id] = body_records
         for record in records.values():
             assert record.domain is not None
-            owner_worker, owner_domain = primary_worker(record)
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),
@@ -5031,6 +4988,8 @@ class ServingComposer:
                 implementation_pack=remote.pack_name,
             )
             for node_type in remote.node_types:
+                if node_type in remote.record_makers:
+                    continue
                 appended = (
                     replace(remote_arm, execution_arm="native")
                     if compat_pack and node_type.startswith("dinkster.")
@@ -5068,6 +5027,21 @@ class ServingComposer:
                     arms_by_type[node_type] = [appended]
                 else:
                     arms.append(appended)
+            if remote.record_makers:
+                host = InProcessWorker(remote.record_makers, self.composition._registry)
+                for node_type in remote.record_makers:
+                    arms_by_type.setdefault(node_type, []).append(
+                        ArmRecord(
+                            name=remote.spec.name,
+                            worker=ArmWorker(host, None),
+                            domain=self._core_domain,
+                            instance_token=lambda worker=host: worker.instance_token,
+                            default_cache_tag="record-maker:1",
+                            default_arm=remote.spec.name,
+                            owner_worker=host,
+                            implementation_pack=remote.pack_name,
+                        )
+                    )
             for local_arm, node_types in remote.body_arms:
                 arm_name = f"{remote.spec.name}@{local_arm}"
                 selected = ArmRecord(
@@ -5126,10 +5100,16 @@ class ServingComposer:
 
     def _dispatch_routes(self, topology: Topology, node_types: Sequence[str]) -> dict[str, Worker]:
         routes: dict[str, Worker] = {}
+        # Nodes with the same ordered arms share affinity decisions only within
+        # this topology. Reload can keep an arm name but replace its domain.
+        affinity: dict[tuple[tuple[str, str, _ResidencyDomain], ...], dict[str, str]] = {}
         for node_type in node_types:
             arms = topology[node_type]
             if not arms:
                 continue
+            key = tuple((arm.name, arm.default_arm, arm.domain) for arm in arms)
+            if key not in affinity:
+                affinity[key] = self._producer_targets(topology, arms)
             # prepare() reaches every arm. Arm preparation must remain
             # side-effect-free and must never allocate runtime state such
             # as models or VRAM; a future native arm depends on this.
@@ -5138,7 +5118,7 @@ class ServingComposer:
                 resolve_owner=lambda token, snapshot=topology: self._resolve_owner(snapshot, token),
                 arm_domains={arm.name: arm.domain for arm in arms},
                 default_arms={arm.name: arm.default_arm for arm in arms},
-                producer_targets=self._producer_targets(topology, arms),
+                producer_targets=affinity[key],
                 check_arm=lambda name, candidates=arms: self._check_worker_execution(
                     next(arm.execution_worker for arm in candidates if arm.name == name)
                 ),
@@ -5218,7 +5198,9 @@ class ServingComposer:
                     continue
                 new_schema = schemas.get(node_type) if schemas is not None else None
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.worker.schemas[node_type]
+                    remote.record_makers[node_type].define_schema()
+                    if node_type in remote.record_makers
+                    else remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -5242,8 +5224,8 @@ class ServingComposer:
         Validates against everything composed SO FAR - the same rules
         whether packs arrive all at once or one at a time - and returns
         the delta for a live server to announce. The delta's packs map may
-        repeat an existing entry only when identical (two compat workers
-        both contributing the shared "comfy" entry)."""
+        repeat an existing entry when identical or when the shared host's
+        selected type storage changes."""
         async with self._mutate:
             return await self._add_pack_locked(entry)
 
@@ -5253,6 +5235,8 @@ class ServingComposer:
         self.validate_specs((spec,))
         spec = self._policy_group_spec(spec)
         manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
+        # From here the pack is either composed or not installed at all.
+        self._planned_manifests.pop(canonical_name(manifest.execution_id), None)
         offline_partner = self._runtime_offline and manifest.node_source == "remote-gateway-catalog"
         if offline_partner:
             spec = replace(spec, require_catalog=True)
@@ -5301,19 +5285,6 @@ class ServingComposer:
                 raise CompositionError(
                     f"in-process pack {manifest.name!r} may contribute nodes only; "
                     "sampler, extension, and model-registry contributions are refused"
-                )
-            needs_residency = (
-                manifest.reservations_entry is not None or manifest.consumers_entry is not None
-            )
-            if needs_residency and self._tenant_registry is None:
-                raise CompositionError(
-                    f"in-process pack {manifest.name!r} declares residency needs, but "
-                    "the engine provides no model tenant registry"
-                )
-            if needs_residency and not spec.runtime_pins:
-                raise CompositionError(
-                    f"in-process pack {manifest.name!r} has no exact torch/comfy-aimdo "
-                    "snapshot baseline"
                 )
             if spec.runtime_pins:
                 if set(spec.runtime_pins) != {"torch", "comfy-aimdo"}:
@@ -5383,18 +5354,7 @@ class ServingComposer:
         # nothing pinned them, and omission MEANS unpinned on the wire.
         # Specs that provide their own packs table (installer-managed,
         # compat workers) carry their own provenance untouched.
-        spec_packs = (
-            dict(spec.packs)
-            if spec.packs is not None
-            else {
-                manifest.name: replace(
-                    pack_info_from_manifest(
-                        load_manifest(manifest.path) if manifest.part is not None else manifest
-                    ),
-                    source=f"local:{manifest.root.resolve()}",
-                )
-            }
-        )
+        spec_packs = self._pack_infos(spec, manifest)
         # Validate against a STAGED copy; nothing below this line mutates
         # composed state until the commit point at the end. add_pack is
         # atomic: a pack that fails to start or validate leaves the
@@ -5421,6 +5381,7 @@ class ServingComposer:
                     yield
 
             loaded: list[Any] = []
+            type_providers = self._type_providers((manifest,))
 
             async def start_in_process() -> Any:
                 if offline_partner:
@@ -5436,6 +5397,8 @@ class ServingComposer:
                     import_from_pack_root=True,
                     registry=current_registry,
                     saved_preview_vault=self._saved_preview_vault,
+                    type_providers=type_providers,
+                    reservations=self._reservations,
                 )
                 loaded.append(loaded_worker)
                 self._validate_body_arms(manifest, loaded_worker)
@@ -5444,6 +5407,8 @@ class ServingComposer:
                     raise CompositionError(f"{manifest.name}: declarations changed; rerun doctor")
                 composition._registry.replace_from(current_registry)
                 loaded_worker.bind_registry(composition._registry)
+                if self._governor is not None:
+                    loaded_worker.bind_memory(self._governor, manifest.execution_id)
                 return loaded_worker
 
             async def close_in_process() -> None:
@@ -5466,6 +5431,8 @@ class ServingComposer:
                         import_from_pack_root=True,
                         registry=staged_registry,
                         saved_preview_vault=self._saved_preview_vault,
+                        type_providers=type_providers,
+                        reservations=self._reservations,
                     )
             except BaseException:
                 if tenant_proxy is not None:
@@ -5476,31 +5443,7 @@ class ServingComposer:
         if group_owner is not None:
             worker = group_owner.members[manifest.execution_id]
         elif spec.worker_group is not None:
-            group_manifests = _group_manifests(spec)
-            group_env = self._worker_environment(spec, group_manifests)
-            group_owner = GroupIsolatedWorker(
-                spec.worker_group,
-                spec.group_manifests,
-                composition._registry,
-                parts=spec.group_parts,
-                python=spec.python,
-                extra_env=group_env,
-                scratch_root=self._worker_temporary_root,
-                saved_preview_vault=self._saved_preview_vault,
-                launcher=self._sandbox_launcher(spec, group_manifests, group_env),
-                aimdo_arm=spec.aimdo,
-                vram_budgets=spec.vram_budgets,
-                reserve_vram=spec.reserve_vram,
-                comfy_args=spec.comfy_args,
-                start_timeout=spec.start_timeout,
-                on_diagnostic=self._diagnostic_listener,
-                governor=self._governor,
-                release_guard=self._release_guard(),
-                reservations=self._reservations,
-                telemetry=self._telemetry,
-                headroom_mirror=self._headroom_mirror,
-                on_schema_reload=self._schema_reload_requested,
-            )
+            group_owner = self._group_worker(spec)
             worker = group_owner.members[manifest.execution_id]
             group_new = True
             composition._isolated.append(group_owner)  # type: ignore[arg-type]
@@ -5547,6 +5490,9 @@ class ServingComposer:
                     )
                 delta_schemas[node_type] = schema
                 delta_node_packs[node_type] = pack_id
+            makers = self._add_record_makers(
+                delta_schemas, delta_node_packs, manifest, spec, spec_packs
+            )
             delta_choices: dict[str, tuple[str, ...]] = {}
             for choice_id, values in worker.combo_choices.items():
                 if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -5652,31 +5598,46 @@ class ServingComposer:
                 else tenant_proxy
             ),
             owns_tenant_registrations=reused_in_process is None,
+            record_makers=makers,
         )
         staged_records = {**self._records, manifest.execution_id: record}
-        snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
+        extensions = None
+        derived_choices = None
         try:
-            topology = self._build_topology(staged_records)
-            (
-                snapshot,
-                sampler_registry,
-                scheduler_registry,
-                graph_compiler_registry,
-                graph_compile_transport,
-                inference_unavailable,
-            ) = await self._build_extension_snapshot(staged_records, topology)
-            derived_choices = self._validated_derived_choices(
-                sampler_registry, scheduler_registry, staged_records, topology
-            )
+            # Validate cross-pack contributions at their owner, while a refusal
+            # can still discard just this worker. Ordinary declarations need
+            # no dispatch projection until the whole startup set is known.
+            if not self._startup or manifest.vision_providers or manifest.generation_providers:
+                topology = self._build_topology(staged_records)
+                extensions = await self._build_extension_snapshot(staged_records, topology)
+                derived_choices = self._validated_derived_choices(
+                    extensions[1], extensions[2], staged_records, topology
+                )
+            else:
+                if any(schema.host_role is not None for schema in delta_schemas.values()):
+                    _refuse_shared_host_roles(
+                        (name, schema)
+                        for name, item in staged_records.items()
+                        for schema in item.delta.schemas.values()
+                    )
+                if record.extension is not None or record.extension_contributions:
+                    await self._build_extension_snapshot(staged_records, self._topology)
             staged_registry.remove_relayed_renditions(manifest.execution_id)
             if not spec.in_process:
                 self._register_worker_renditions(staged_registry, manifest.execution_id, worker)
             if spec.host_types is not None:
                 spec.host_types(staged_registry)
+            host_packs = self._pack_storage_infos(staged_records, staged_registry)
+            changed_host_packs = {
+                pack_id: info
+                for pack_id, info in host_packs.items()
+                if staged_packs.get(pack_id) != info
+            }
+            staged_packs.update(changed_host_packs)
         except BaseException:
-            if snapshot is not None and topology is not None:
-                await self._rollback_unpublished_generation(snapshot, topology)
+            if extensions is not None and topology is not None:
+                await self._rollback_unpublished_generation(extensions[0], topology)
             if group_new:
                 assert group_owner is not None
                 composition._isolated.remove(group_owner)  # type: ignore[arg-type]
@@ -5687,13 +5648,16 @@ class ServingComposer:
             if tenant_proxy is not None:
                 await tenant_proxy.close()
             raise
-        old_derived_choices = self._current_derived_choices()
+        old_derived_choices = {} if self._startup else self._current_derived_choices()
         # Publish validated declarations and routes atomically.
         if isinstance(worker, LazyWorker) and (spec.in_process or spec.worker_group is not None):
             composition._isolated.append(worker)
         composition._registry.replace_from(staged_registry)
         if spec.in_process and not isinstance(worker, LazyWorker):
             cast("InProcessWorker", worker).bind_registry(composition._registry)
+            if self._governor is not None:
+                worker.bind_memory(self._governor, manifest.execution_id)
+                composition._in_process.append(worker)
         self._seen_names[canonical] = manifest.execution_id
         for claim in manifest.namespaces:
             self._claim_owners.setdefault(claim, manifest.execution_id)
@@ -5712,6 +5676,27 @@ class ServingComposer:
             composition.compat_skips.setdefault(pack_id, {}).update(skips)
             for node_id in skips:
                 self._compat_skip_owners[(pack_id, node_id)] = manifest.execution_id
+        self._records[manifest.execution_id] = record
+        composition.generation = staged_generation
+        if spec.in_process and self._in_process_domain is None:
+            self._in_process_domain = domain
+        if tenant_proxy is not None:
+            composition._tenant_registries.append(tenant_proxy)
+        if group_new:
+            assert group_owner is not None and spec.worker_group is not None
+            self._group_owners[spec.worker_group] = group_owner
+            self._group_contracts[spec.worker_group] = contract
+        if self._startup:
+            return delta
+        assert topology is not None and extensions is not None and derived_choices is not None
+        (
+            snapshot,
+            sampler_registry,
+            _,
+            graph_compiler_registry,
+            graph_compile_transport,
+            inference_unavailable,
+        ) = extensions
         changed_types = (*manifest.executes, *delta.schemas)
         published_types = tuple(
             node_type
@@ -5726,22 +5711,13 @@ class ServingComposer:
             routed_executes,
             self._dispatch_routes(topology, changed_types),
         )
-        self._records[manifest.execution_id] = record
-        composition.generation = staged_generation
-        if spec.in_process and self._in_process_domain is None:
-            self._in_process_domain = domain
-        if tenant_proxy is not None:
-            composition._tenant_registries.append(tenant_proxy)
-        if group_new:
-            assert group_owner is not None and spec.worker_group is not None
-            self._group_owners[spec.worker_group] = group_owner
-            self._group_contracts[spec.worker_group] = contract
         self._topology = topology
         self._sync_execution_arms()
         self._apply_derived_choices(derived_choices)
         changed_derived_choices = self._changed_derived_choices(old_derived_choices)
         delta = replace(
             delta,
+            packs={**delta.packs, **changed_host_packs},
             schemas={node_type: composition.schemas[node_type] for node_type in published_types},
             node_packs={
                 node_type: composition.node_packs[node_type] for node_type in published_types
@@ -5769,56 +5745,28 @@ class ServingComposer:
         self._rebuild_asset_catalog()
         return delta
 
-    async def add_remote(self, spec: RemoteSpec) -> PackDelta:
-        """Connect one configured remote worker daemon and merge its
-        announced surface into the composition.
-
-        The same atomicity contract as :meth:`add_pack`: any startup or
-        validation failure closes the connection (never the daemon) and
-        merges nothing, so a continue-on-failure host serves the survivors
-        from an unpolluted composition. The remote's facts come from the
-        daemon's hello - there is no manifest on this side."""
-        async with self._mutate:
-            return await self._add_remote_locked(spec)
-
-    async def _add_remote_locked(self, spec: RemoteSpec) -> PackDelta:
-        composition = self.composition
+    def _remote_worker(
+        self, spec: RemoteSpec, *, resume_from: RemoteWorker | None = None
+    ) -> RemoteWorker:
         source = f"remote:{spec.host}:{spec.port}"
-        if spec.name == CORE_PACK_ID or canonical_name(spec.name) == "local":
-            raise CompositionError(f"{source}: remote worker name {spec.name!r} is reserved")
-        canonical = canonical_name(spec.name)
-        other_spelling = self._seen_names.get(canonical)
-        if other_spelling is not None:
-            same = (
-                "duplicate pack name"
-                if other_spelling == spec.name
-                else f"remote worker name collides with {other_spelling!r} - "
-                f"separators '-', '_' and '.' are one identity"
-            )
-            raise CompositionError(f"{source}: {same} {spec.name!r}")
         try:
-            token = spec.token_file.read_text("utf-8").strip()
+            token = read_text(spec.token_file, "utf-8").strip()
         except OSError as exc:
             raise CompositionError(
                 f"{source}: cannot read token file {spec.token_file}: {exc}"
             ) from exc
         if spec.tls_ca_file is not None:
-            # Checked before dialing so a misconfigured path fails with the
-            # file named, not a handshake error.
             try:
-                spec.tls_ca_file.read_bytes()
+                read_bytes(spec.tls_ca_file)
             except OSError as exc:
                 raise CompositionError(
                     f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
                 ) from exc
-        # One pack-table entry per remote. No version/digest - omission
-        # means unpinned, which is honest for a remote surface this side
-        # never installed; the source field carries where it runs.
-        worker = RemoteWorker(
+        return RemoteWorker(
             spec.host,
             spec.port,
             token,
-            composition._registry,
+            self.composition._registry,
             name=spec.name,
             on_diagnostic=self._diagnostic_listener,
             governor=self._governor,
@@ -5828,14 +5776,67 @@ class ServingComposer:
             asset_endpoint=self._remote_asset_endpoint,
             asset_endpoint_token=self._remote_asset_token,
             value_store=self._remote_value_store,
+            soft_handles=True,
             tls_ca_file=spec.tls_ca_file,
             engine_instance_id=self._engine_instance_id,
+            resume_from=resume_from,
+            machine_issuer=self._machine_issuer,
         )
+
+    async def dial_remote(self, spec: RemoteSpec) -> RemoteWorker:
+        """Dial and handshake one RemoteWorker without holding the composition lock."""
+        worker = self._remote_worker(spec)
+        await worker.start()
+        # A sibling dial may still be pending when startup is cancelled.
+        # Own completed connections until add_remote takes responsibility.
+        if self._startup:
+            self.composition._isolated.append(worker)
+        return worker
+
+    async def add_remote(
+        self, spec: RemoteSpec, *, connected_worker: RemoteWorker | None = None
+    ) -> PackDelta:
+        """Connect one configured remote worker daemon and merge its
+        announced surface into the composition.
+
+        The same atomicity contract as :meth:`add_pack`: any startup or
+        validation failure closes the connection (never the daemon) and
+        merges nothing, so a continue-on-failure host serves the survivors
+        from an unpolluted composition. The remote's facts come from the
+        daemon's hello - there is no manifest on this side."""
+        async with self._mutate:
+            return await self._add_remote_locked(spec, connected_worker=connected_worker)
+
+    async def _add_remote_locked(
+        self, spec: RemoteSpec, *, connected_worker: RemoteWorker | None = None
+    ) -> PackDelta:
+        composition = self.composition
+        if self._startup and connected_worker is not None:
+            composition._isolated.remove(connected_worker)
+        source = f"remote:{spec.host}:{spec.port}"
+        if spec.name == CORE_PACK_ID or canonical_name(spec.name) == "local":
+            if connected_worker is not None:
+                await connected_worker.close()
+            raise CompositionError(f"{source}: remote worker name {spec.name!r} is reserved")
+        canonical = canonical_name(spec.name)
+        other_spelling = self._seen_names.get(canonical)
+        if other_spelling is not None:
+            if connected_worker is not None:
+                await connected_worker.close()
+            same = (
+                "duplicate pack name"
+                if other_spelling == spec.name
+                else f"remote worker name collides with {other_spelling!r} - "
+                f"separators '-', '_' and '.' are one identity"
+            )
+            raise CompositionError(f"{source}: {same} {spec.name!r}")
+        worker = connected_worker if connected_worker is not None else self._remote_worker(spec)
         composition._isolated.append(worker)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
-            await worker.start()
+            if connected_worker is None:
+                await worker.start()
             surface = self._validated_remote_surface(spec, worker)
             info = PackInfo(
                 display_name=spec.name,
@@ -5867,6 +5868,7 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
+                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -5896,7 +5898,7 @@ class ServingComposer:
             composition._isolated.remove(worker)
             await worker.close()
             raise
-        old_derived_choices = self._current_derived_choices()
+        old_derived_choices = {} if self._startup else self._current_derived_choices()
         # Commit point: every validation passed, the connection is up -
         # now merge everything at once (mirrors add_pack).
         self._seen_names[canonical] = spec.name
@@ -5916,6 +5918,10 @@ class ServingComposer:
             composition.compat_skips.setdefault(pack_id, {}).update(skips)
             for node_id in skips:
                 self._compat_skip_owners[(pack_id, node_id)] = spec.name
+        if self._startup:
+            self._remotes[spec.name] = record
+            self._topology = topology
+            return delta
         changed_types = record.node_types
         published_types = tuple(
             node_type
@@ -6034,7 +6040,6 @@ class ServingComposer:
                 or bool(provider_input.widget.options)
                 or provider_input.widget.remote_route != expected_route
                 or not provider_input.hidden
-                or provider_input.advanced
             ):
                 raise CompositionError(
                     f"remote worker {spec.name!r}: {kind} provider declaration does not match "
@@ -6071,7 +6076,7 @@ class ServingComposer:
                 model_options = (
                     {
                         option.value if isinstance(option, ComboOption) else option
-                        for option in model_input.widget.options
+                        for option in model_input.widget.static_options
                     }
                     if isinstance(model_input.widget, ComboWidget)
                     else set()
@@ -6106,9 +6111,57 @@ class ServingComposer:
             if generation_providers is None
             else tuple(provider for provider in generation_providers if provider.node in composed)
         )
-        # No namespace-claim check for remotes: the daemon side already
-        # enforced its own manifest claims, and engine-side claims do
-        # not cross the wire. Reserved roots still gate on host trust.
+        try:
+            selected = record_declarations(composed.values())
+            makers = {
+                node_type: node
+                for node_type, node in record_helpers(announced.values()).items()
+                if node_type.rsplit(".", 1)[0] in selected
+            }
+        except ValueError as exc:
+            raise CompositionError(f"remote worker {spec.name!r}: {exc}") from exc
+        if makers and worker.record_namespaces is None:
+            raise CompositionError(
+                f"remote worker {spec.name!r}: record declarations require recordNamespaces"
+            )
+        makers = {
+            node_type: node
+            for node_type, node in makers.items()
+            if any(
+                claim_covers(claim, node_type.rsplit(".", 1)[0])
+                for claim in worker.record_namespaces or ()
+            )
+        }
+        generated = build_schemas(makers.values())
+        self._validate_record_migrations(spec.name, announced, generated)
+        generated = {
+            node_type: replace(
+                schema,
+                replacements=tuple(
+                    rule
+                    for carrier in announced.values()
+                    for rule in carrier.replacements
+                    if rule.from_type == node_type
+                    and all(case.to == node_type for case in rule.cases)
+                ),
+            )
+            for node_type, schema in generated.items()
+        }
+        for node_type, schema in generated.items():
+            if node_type in announced:
+                raise CompositionError(
+                    f"remote worker {spec.name!r}: generated record node {node_type!r} collides"
+                )
+            owner = self._owners.get(node_type)
+            if owner is not None and owner != replacing:
+                if schema_signature(composition.schemas[node_type]) != schema_signature(schema):
+                    raise CompositionError(
+                        f"remote worker {spec.name!r}: generated record node {node_type!r} "
+                        f"does not match the schema signature served by {owner!r}"
+                    )
+        composed = {**composed, **generated}
+        # Authored node claims are enforced by the daemon. Generated helper
+        # claims arrive explicitly; reserved roots still require host trust.
         delta_schemas: dict[str, NodeSchema] = {}
         delta_node_packs: dict[str, str] = {}
         for node_type, schema in composed.items():
@@ -6178,6 +6231,7 @@ class ServingComposer:
             compat_skips=delta_compat_skips,
             vision_providers=vision_providers,
             generation_providers=generation_providers,
+            record_makers=makers,
         )
 
     def _remote_owner_blockers(
@@ -6202,7 +6256,9 @@ class ServingComposer:
                 if remote_name == name or node_type not in remote.node_types:
                     continue
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.worker.schemas[node_type]
+                    remote.record_makers[node_type].define_schema()
+                    if node_type in remote.record_makers
+                    else remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -6234,37 +6290,7 @@ class ServingComposer:
         record = self._remotes.get(spec.name)
         if record is None:
             raise UnknownPackError(f"no composed remote named {spec.name!r} to reattach")
-        try:
-            token = spec.token_file.read_text("utf-8").strip()
-        except OSError as exc:
-            raise CompositionError(
-                f"{source}: cannot read token file {spec.token_file}: {exc}"
-            ) from exc
-        if spec.tls_ca_file is not None:
-            try:
-                spec.tls_ca_file.read_bytes()
-            except OSError as exc:
-                raise CompositionError(
-                    f"{source}: cannot read TLS CA file {spec.tls_ca_file}: {exc}"
-                ) from exc
-        worker = RemoteWorker(
-            spec.host,
-            spec.port,
-            token,
-            composition._registry,
-            name=spec.name,
-            on_diagnostic=self._diagnostic_listener,
-            governor=self._governor,
-            release_guard=self._release_guard(),
-            reservations=self._reservations,
-            telemetry=self._telemetry,
-            asset_endpoint=self._remote_asset_endpoint,
-            asset_endpoint_token=self._remote_asset_token,
-            value_store=self._remote_value_store,
-            tls_ca_file=spec.tls_ca_file,
-            engine_instance_id=self._engine_instance_id,
-            resume_from=record.worker,
-        )
+        worker = self._remote_worker(spec, resume_from=record.worker)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
@@ -6309,6 +6335,7 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
+                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -6517,18 +6544,13 @@ class ServingComposer:
                         f"namespace {claim!r} claimed by {manifest.name!r} "
                         f"overlaps {held!r} claimed by {holder!r}"
                     )
-            spec_packs = (
-                dict(spec.packs)
-                if spec.packs is not None
-                else {
-                    manifest.name: replace(
-                        pack_info_from_manifest(
-                            load_manifest(manifest.path) if manifest.part is not None else manifest
-                        ),
-                        source=f"local:{manifest.root.resolve()}",
-                    )
-                }
+            promoted = (
+                isinstance(record.worker, LazyWorker)
+                and record.worker.declarations_changed
+                and spec == record.spec
+                and source_digest(manifest) == record.worker.catalog.source
             )
+            spec_packs = dict(record.delta.packs) if promoted else self._pack_infos(spec, manifest)
             # Stage the pack table as it would look after the swap: current
             # entries minus this pack's exclusive ids, then the new
             # declarations merged under the identical-or-new rule (a shared
@@ -6546,12 +6568,6 @@ class ServingComposer:
             }
             for pack_id, info in spec_packs.items():
                 _merge_pack_entry(staged_packs, pack_id, info, str(manifest.path))
-            promoted = (
-                isinstance(record.worker, LazyWorker)
-                and record.worker.declarations_changed
-                and spec == record.spec
-                and source_digest(manifest) == record.worker.catalog.source
-            )
             if promoted:
                 worker = await record.worker.ensure_started()
                 if not worker.alive:
@@ -6595,6 +6611,9 @@ class ServingComposer:
                         )
                     delta_schemas[node_type] = schema
                     delta_node_packs[node_type] = pack_id
+                makers = self._add_record_makers(
+                    delta_schemas, delta_node_packs, manifest, spec, spec_packs, (name,)
+                )
                 delta_choices: dict[str, tuple[str, ...]] = {}
                 for choice_id, values in worker.combo_choices.items():
                     if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -6685,6 +6704,7 @@ class ServingComposer:
                 asset_roots=_pack_asset_roots(spec, manifest, spec_packs),
                 extension=manifest.extension if manifest.extension_declared else None,
                 extension_contributions=worker.extension_contributions,
+                record_makers=makers,
             )
             staged_records = dict(self._records)
             del staged_records[name]
@@ -6816,7 +6836,6 @@ class ServingComposer:
             raise CompositionError(
                 f"worker group {group_name!r} members have incompatible launch contracts"
             )
-        manifest_paths = replacement.group_manifests
         manifests = _group_manifests(replacement)
         manifest_by_name = {manifest.execution_id: manifest for manifest in manifests}
         selected_ids = {manifest.execution_id for manifest in manifests}
@@ -6848,30 +6867,7 @@ class ServingComposer:
                         f"{manifest.name}: schema catalog is missing or stale; rerun doctor"
                     )
                 catalogs[manifest.execution_id] = catalog
-        group_env = self._worker_environment(replacement, manifests)
-        owner = GroupIsolatedWorker(
-            group_name,
-            manifest_paths,
-            self.composition._registry,
-            parts=replacement.group_parts,
-            python=replacement.python,
-            extra_env=group_env,
-            scratch_root=self._worker_temporary_root,
-            saved_preview_vault=self._saved_preview_vault,
-            launcher=self._sandbox_launcher(replacement, manifests, group_env),
-            aimdo_arm=replacement.aimdo,
-            vram_budgets=replacement.vram_budgets,
-            reserve_vram=replacement.reserve_vram,
-            comfy_args=replacement.comfy_args,
-            start_timeout=replacement.start_timeout,
-            on_diagnostic=self._diagnostic_listener,
-            governor=self._governor,
-            release_guard=self._release_guard(),
-            reservations=self._reservations,
-            telemetry=self._telemetry,
-            headroom_mirror=self._headroom_mirror,
-            on_schema_reload=self._schema_reload_requested,
-        )
+        owner = self._group_worker(replacement)
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None
         try:
@@ -6972,20 +6968,7 @@ class ServingComposer:
                             f"node type {node_type!r} is declared by both {prior!r} and {pack!r}"
                         )
                 member_spec = specs[pack]
-                spec_packs = (
-                    dict(member_spec.packs)
-                    if member_spec.packs is not None
-                    else {
-                        manifest.name: replace(
-                            pack_info_from_manifest(
-                                load_manifest(manifest.path)
-                                if manifest.part is not None
-                                else manifest
-                            ),
-                            source=f"local:{manifest.root.resolve()}",
-                        )
-                    }
-                )
+                spec_packs = self._pack_infos(member_spec, manifest)
                 for pack_id, info in spec_packs.items():
                     _merge_pack_entry(staged_pack_table, pack_id, info, str(manifest.path))
                 node_packs = {
@@ -7064,6 +7047,9 @@ class ServingComposer:
                             f"{prior!r} and {pack!r}"
                         )
                     compat_skips.setdefault(pack_id, {})[node_id] = diagnostic
+                makers = self._add_record_makers(
+                    announced, node_packs, manifest, member_spec, spec_packs, group_names
+                )
                 delta = replace(
                     old_record.delta,
                     schemas=announced,
@@ -7090,6 +7076,7 @@ class ServingComposer:
                     asset_roots=_pack_asset_roots(member_spec, manifest, spec_packs),
                     extension=manifest.extension if manifest.extension_declared else None,
                     extension_contributions=member.extension_contributions,
+                    record_makers=makers,
                 )
             staged_owners = {
                 node_type: pack
@@ -7180,6 +7167,8 @@ class ServingComposer:
         self.composition._registry.replace_from(staged_registry)
         self.composition.generation = staged_generation
         self._topology = topology
+        # Planning may have replaced a dead group while this reload started.
+        old_owner = self._group_owners[group_name]
         self._group_owners[group_name] = owner
         self._group_contracts[group_name] = next(iter(contract_values))
         self.composition._isolated.append(owner)
@@ -7197,7 +7186,8 @@ class ServingComposer:
         aggregate_skips: dict[str, dict[str, CompatGateDiagnostic]] = {}
         for pack in group_records:
             delta = staged_records[pack].delta
-            aggregate_packs.update(delta.packs)
+            for pack_id, info in delta.packs.items():
+                _merge_pack_entry(aggregate_packs, pack_id, info, pack)
             aggregate_choices.update(delta.choices)
             aggregate_lazy.update(delta.lazy_choices)
             for pack_id, skips in delta.compat_skips.items():
@@ -7326,6 +7316,7 @@ class ServingComposer:
             assert snapshot is not None
             old_derived_choices = self._current_derived_choices()
             old_choice_owners = dict(self._choice_owners)
+            old_packs = dict(composition.packs)
             staged_registry = composition._registry.copy()
             staged_registry.remove_pack_types(name)
             staged_registry.remove_relayed_renditions(name)
@@ -7342,7 +7333,10 @@ class ServingComposer:
                 if self._topology.get(node_type)
                 and (node_type in old_types or not topology.get(node_type))
             )
-            self._routing.swap_routes(removed_routes, self._dispatch_routes(topology, added_routes))
+            if not self._startup:
+                self._routing.swap_routes(
+                    removed_routes, self._dispatch_routes(topology, added_routes)
+                )
             del self._records[name]
             composition._registry.replace_from(staged_registry)
             composition.generation = staged_generation
@@ -7350,25 +7344,30 @@ class ServingComposer:
             self._rebuild_registries()
             self._apply_derived_choices(derived_choices)
             changed_derived_choices = self._changed_derived_choices(old_derived_choices)
-            changed_packs: dict[str, PackInfo] = {}
+            changed_packs = {
+                pack_id: info
+                for pack_id, info in composition.packs.items()
+                if old_packs.get(pack_id) != info
+            }
             self._apply_inference_unavailable(inference_unavailable, changed_packs)
-            self._publish_runtime(
-                topology,
-                snapshot,
-                sampler_registry,
-                graph_compiler_registry,
-                graph_compile_transport,
-            )
-            await self._commit_published_generation(snapshot, None)
+            if not self._startup:
+                self._publish_runtime(
+                    topology,
+                    snapshot,
+                    sampler_registry,
+                    graph_compiler_registry,
+                    graph_compile_transport,
+                )
+                await self._commit_published_generation(snapshot, None)
             old_worker = record.worker
             group_name = record.spec.worker_group
             if record.tenant_registrations is not None and record.owns_tenant_registrations:
                 await record.tenant_registrations.close()
                 if record.tenant_registrations in composition._tenant_registries:
                     composition._tenant_registries.remove(record.tenant_registrations)
-            if record.spec.in_process:
-                pass
-            elif group_name is None:
+            if group_name is None:
+                if old_worker in composition._in_process:
+                    composition._in_process.remove(old_worker)
                 if old_worker in composition._isolated:
                     composition._isolated.remove(old_worker)
                 await cast("Any", old_worker).close()
@@ -7520,7 +7519,6 @@ class ServingComposer:
                     or bool(provider_input.widget.options)
                     or provider_input.widget.remote_route != expected_route
                     or not provider_input.hidden
-                    or provider_input.advanced
                 ):
                     raise CompositionError(
                         f"{provider_kind} provider {provider_id!r} choice {provider.choice!r} "
@@ -7533,7 +7531,7 @@ class ServingComposer:
                         model_options = (
                             {
                                 option.value if isinstance(option, ComboOption) else option
-                                for option in model_input.widget.options
+                                for option in model_input.widget.static_options
                             }
                             if isinstance(model_input.widget, ComboWidget)
                             else set()
@@ -7717,12 +7715,16 @@ class ServingComposer:
                     remote_route="",
                 ),
             )
-            self.composition.schemas[node_type] = replace(
-                schema,
-                inputs=tuple(
-                    displayed_input if input_spec.id == "provider" else input_spec
-                    for input_spec in schema.inputs
-                ),
+            self.composition.schemas[node_type] = (
+                replace(schema, body=replace_rows(schema.body, {"provider": displayed_input}))
+                if schema.body
+                else replace(
+                    schema,
+                    inputs=tuple(
+                        displayed_input if input_spec.id == "provider" else input_spec
+                        for input_spec in schema.inputs
+                    ),
+                )
             )
 
     def _rebuild_registries(self) -> None:
@@ -7750,8 +7752,14 @@ class ServingComposer:
         self._choice_owners.clear()
         self._choice_owners.update(dict.fromkeys(self._core_choices, CORE_PACK_ID))
         self._compat_skip_owners = {}
+        host_packs = self._pack_storage_infos(self._records, composition._registry)
         for name, record in self._records.items():
-            self._merge_delta_registrations(name, record.canonical, record.delta)
+            delta = record.delta
+            delta = replace(
+                delta,
+                packs={pack_id: host_packs[pack_id] for pack_id in delta.packs},
+            )
+            self._merge_delta_registrations(name, record.canonical, delta)
             for claim in record.claims:
                 self._claim_owners.setdefault(claim, name)
         for name, remote in self._remotes.items():
@@ -7764,7 +7772,8 @@ class ServingComposer:
         cleared registries (packs and remotes share this shape)."""
         composition = self.composition
         composition.schemas.update(delta.schemas)
-        composition.packs.update(delta.packs)
+        for pack_id, info in delta.packs.items():
+            _merge_pack_entry(composition.packs, pack_id, info, name)
         composition.node_packs.update(delta.node_packs)
         composition.choices.update(delta.choices)
         composition.lazy_choices.update(delta.lazy_choices)
@@ -7816,14 +7825,10 @@ class ServingComposer:
             register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
         if ASSET_TYPE in type_ids and ASSET_TYPE not in registry:
             register_asset_type(registry, resolver_from_env())
-        if AUDIO_RECORD_TYPE in type_ids and AUDIO_RECORD_TYPE not in registry:
-            register_asset_type(registry, resolver_from_env(), type_id=AUDIO_RECORD_TYPE)
+        if MOUNT_TYPE in type_ids and MOUNT_TYPE not in registry:
+            register_mount_type(registry)
         if SAVE_TARGET_TYPE in type_ids and SAVE_TARGET_TYPE not in registry:
             register_save_target_type(registry)
-        if LOAD_3D_TYPE in type_ids and LOAD_3D_TYPE not in registry:
-            if ASSET_TYPE not in registry:
-                register_asset_type(registry, resolver_from_env())
-            register_load3d_type(registry)
         if any(type_id in FILE3D_FORMATS and type_id not in registry for type_id in type_ids):
             register_file3d_types(registry, resolver_from_env())
 
@@ -8044,7 +8049,27 @@ class ServingComposer:
             targets[name] = manifest_path.parent
         return targets
 
+    async def prewarm_worker_groups(self) -> None:
+        """Warm shared worker groups in the background after composition settles."""
+        seen_groups: set[str] = set()
+        targets: list[LazyWorker] = []
+        for record in tuple(self._records.values()):
+            group = record.spec.worker_group
+            if group is None or group in seen_groups:
+                continue
+            if isinstance(record.worker, LazyWorker) and record.worker.cold:
+                seen_groups.add(group)
+                targets.append(record.worker)
+        if targets:
+            await asyncio.gather(
+                *(worker.ensure_started() for worker in targets),
+                return_exceptions=True,
+            )
+
     async def close(self) -> None:
+        for task in tuple(self._group_activations.values()):
+            if not task.done():
+                task.cancel()
         for record in self._records.values():
             if record.tenant_registrations is not None and record.owns_tenant_registrations:
                 await record.tenant_registrations.close()

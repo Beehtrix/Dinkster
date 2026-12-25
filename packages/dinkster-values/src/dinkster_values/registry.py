@@ -32,17 +32,20 @@ from .builtin_types import (
     CORE_STRING,
     DICT_TYPE,
     HISTOGRAM_TYPE,
+    JSON_TYPE,
 )
-from .lists import make_list_value, parse_list_type_id, value_children
+from .lists import list_child_matches_type, make_list_value, parse_list_type_id, value_children
 from .model import (
     EncodedPayload,
     PyObjPayload,
     TypeId,
+    UnresolvablePayload,
     Value,
     ValueMeta,
     stable_hash,
 )
-from .names import claim_covers, claims_conflict
+from .names import canonical_name, claim_covers, claims_conflict
+from .records import RecordPayload
 from .streams import MediaStream, make_stream_value, parse_stream_type_id
 from .tuples import make_tuple_value, parse_tuple_type_id
 
@@ -55,7 +58,10 @@ FingerprintFn = Callable[[object], str]
 MetaFn = Callable[[object], Mapping[str, object]]
 CoerceFn = Callable[[object], object]
 InlineFn = Callable[[object], object]
-RenderFn = Callable[[object], bytes] | Callable[[object, Mapping[str, str]], bytes]
+RenderFn = (
+    Callable[[object], "bytes | Rendition"]
+    | Callable[[object, Mapping[str, str]], "bytes | Rendition"]
+)
 RenditionMimeFn = Callable[[Mapping[str, object]], str]
 RenditionNormalizeFn = Callable[[Mapping[str, str], Mapping[str, object]], Mapping[str, str]]
 RenditionResolveAsyncFn = Callable[
@@ -255,6 +261,8 @@ class Rendition:
     kind: str
     mime: str
     data: bytes
+    frame_index: int | None = None
+    frame_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +305,48 @@ class BatchMergeSpec:
     merge: Callable[[Sequence[object]], object]
 
 
+def _type_spec(
+    type_id: TypeId,
+    *,
+    encode: Encoder | None = None,
+    decode: Decoder | None = None,
+    prepare_buffer_encoding: PrepareBufferEncodingFn | None = None,
+    fingerprint: FingerprintFn | None = None,
+    meta: MetaFn | None = None,
+    coerce: CoerceFn | None = None,
+    input_convert: CoerceFn | None = None,
+    inline: InlineFn | None = None,
+    validate_encoded: ValidateEncodedFn | None = None,
+    validate_encoded_buffer: ValidateEncodedBufferFn | None = None,
+    asset_references_complete: bool = False,
+    may_hold_resident: bool = False,
+) -> TypeSpec:
+    if type(may_hold_resident) is not bool:
+        raise ValueError("resident capability must be a boolean")
+    if type(asset_references_complete) is not bool:
+        raise ValueError("asset reference completeness must be a boolean")
+    if (encode is None) != (decode is None):
+        raise ValueError(f"{type_id}: encode and decode must be declared together")
+    if prepare_buffer_encoding is not None and encode is None:
+        raise ValueError(f"{type_id}: buffer encoding requires a declared codec")
+    return TypeSpec(
+        type_id=type_id,
+        encode=encode if encode is not None else default_encode,
+        decode=decode if decode is not None else default_decode,
+        fingerprint=fingerprint,
+        meta=meta,
+        declared_codec=encode is not None,
+        prepare_buffer_encoding=prepare_buffer_encoding,
+        coerce=coerce,
+        input_convert=input_convert,
+        inline=inline,
+        validate_encoded=validate_encoded,
+        validate_encoded_buffer=validate_encoded_buffer,
+        asset_references_complete=asset_references_complete,
+        may_hold_resident=may_hold_resident,
+    )
+
+
 class TypeRegistry:
     def __init__(self) -> None:
         self._types: dict[TypeId, TypeSpec] = {}
@@ -307,7 +357,10 @@ class TypeRegistry:
         self._type_equivalences: dict[TypeId, tuple[TypeId, str]] = {}
         self._claims: dict[str, tuple[str, ...]] = {}
         self._owners: dict[TypeId, str] = dict.fromkeys(BUILTIN_TYPE_IDS, "core")
+        self._used: dict[TypeId, dict[str, TypeSpec]] = {}
+        self._used_storing: dict[TypeId, str] = {}
         self._registering_pack: str | None = None
+        self._registering_uses: tuple[TypeId, ...] = ()
         self._allow_bare = False
         self._resident_tables: list[ResidencyTable] = []
 
@@ -333,13 +386,17 @@ class TypeRegistry:
         copied._type_equivalences = dict(self._type_equivalences)
         copied._claims = dict(self._claims)
         copied._owners = dict(self._owners)
+        copied._used = {type_id: dict(specs) for type_id, specs in self._used.items()}
+        copied._used_storing = dict(self._used_storing)
         copied._resident_tables = list(self._resident_tables)
         return copied
 
     def inherit_types(self, other: TypeRegistry) -> None:
         """Use peer codecs without replacing local codecs or claiming their declarations."""
         for type_id, spec in other._types.items():
-            if type_id in self._types:
+            if type_id in other._used_storing or (
+                type_id in self._types and type_id not in self._used_storing
+            ):
                 continue
             owner = other.owner_of(type_id)
             if (held := self._conflicting_type_owner(type_id, owner)) is not None:
@@ -349,6 +406,11 @@ class TypeRegistry:
             self._types[type_id] = spec
             if owner is not None:
                 self._owners[type_id] = owner
+            self._used_storing.pop(type_id, None)
+        for type_id, specs in other._used.items():
+            for pack, spec in specs.items():
+                self._used.setdefault(type_id, {}).setdefault(pack, spec)
+            self._select_used(type_id)
         for table in other.resident_tables:
             self.register_resident_table(table)
 
@@ -364,6 +426,8 @@ class TypeRegistry:
         self._type_equivalences = dict(other._type_equivalences)
         self._claims = dict(other._claims)
         self._owners = dict(other._owners)
+        self._used = {type_id: dict(specs) for type_id, specs in other._used.items()}
+        self._used_storing = dict(other._used_storing)
         self._resident_tables = list(other._resident_tables)
 
     def claim_types(self, owner: str, claims: tuple[str, ...]) -> None:
@@ -389,19 +453,42 @@ class TypeRegistry:
 
     @contextmanager
     def registering_pack(
-        self, owner: str, claims: tuple[str, ...], *, allow_bare: bool = False
+        self,
+        owner: str,
+        claims: tuple[str, ...],
+        *,
+        allow_bare: bool = False,
+        uses: tuple[TypeId, ...] = (),
     ) -> Generator[None]:
-        """Attribute registrations and enforce the manifest's type claims."""
+        """Attribute registrations and enforce the manifest's type claims.
+
+        ``uses`` lists other packs' types the pack uses without requiring
+        their owner. The pack may register its own storing for them; a used
+        type it does not register gets the default codec. The owner's
+        registration always wins, and without the owner the using pack
+        whose name sorts first supplies the storing, so the choice does not
+        depend on load order. Using a type never claims it."""
+        for type_id in uses:
+            if type_id in BUILTIN_TYPE_IDS or any(
+                type_id == claim or claim_covers(claim, type_id) for claim in claims
+            ):
+                raise ValueError(f"{owner}: {type_id!r} is not another pack's type to use")
         self.claim_types(owner, claims)
         previous = self._registering_pack
         previous_bare = self._allow_bare
+        previous_uses = self._registering_uses
         self._registering_pack = owner
         self._allow_bare = allow_bare
+        self._registering_uses = uses
         try:
             yield
+            for type_id in uses:
+                if owner not in self._used.get(type_id, {}):
+                    self._add_used(owner, type_id, _type_spec(type_id))
         finally:
             self._registering_pack = previous
             self._allow_bare = previous_bare
+            self._registering_uses = previous_uses
 
     def owner_of(self, type_id: TypeId) -> str | None:
         """Return the owner even when a declared codec has not loaded yet."""
@@ -469,6 +556,9 @@ class TypeRegistry:
             self._types.pop(type_id, None)
             self._renditions.pop(type_id, None)
             self._batch_merges.pop(type_id, None)
+        for type_id in tuple(self._used):
+            if self._used[type_id].pop(owner, None) is not None or type_id in removed:
+                self._select_used(type_id)
         self._asset_decoders = {
             target: spec
             for target, spec in self._asset_decoders.items()
@@ -497,21 +587,33 @@ class TypeRegistry:
         asset_references_complete: bool = False,
         may_hold_resident: bool = False,
     ) -> TypeSpec:
-        if type(may_hold_resident) is not bool:
-            raise ValueError("resident capability must be a boolean")
-        if type(asset_references_complete) is not bool:
-            raise ValueError("asset reference completeness must be a boolean")
-        if (encode is None) != (decode is None):
-            raise ValueError(f"{type_id}: encode and decode must be declared together")
-        if prepare_buffer_encoding is not None and encode is None:
-            raise ValueError(f"{type_id}: buffer encoding requires a declared codec")
         if "<" in type_id or ">" in type_id:
             # The canonical type-id grammar is closed: name | "list<" id ">".
             # Angle brackets are constructor syntax, never part of an atom
             # name - list values are built structurally (wrap/make_list_value),
             # never registered as types.
             raise ValueError(f"type ids must not contain '<' or '>': {type_id}")
-        if type_id in self._types:
+        if self._registering_pack is not None and type_id in self._registering_uses:
+            if self._registering_pack in self._used.get(type_id, {}):
+                raise ValueError(f"type already registered: {type_id}")
+            spec = _type_spec(
+                type_id,
+                encode=encode,
+                decode=decode,
+                prepare_buffer_encoding=prepare_buffer_encoding,
+                fingerprint=fingerprint,
+                meta=meta,
+                coerce=coerce,
+                input_convert=input_convert,
+                inline=inline,
+                validate_encoded=validate_encoded,
+                validate_encoded_buffer=validate_encoded_buffer,
+                asset_references_complete=asset_references_complete,
+                may_hold_resident=may_hold_resident,
+            )
+            self._add_used(self._registering_pack, type_id, spec)
+            return spec
+        if type_id in self._types and type_id not in self._used_storing:
             raise ValueError(f"type already registered: {type_id}")
         owner = self._registering_pack or self.owner_of(type_id)
         builtin = type_id in BUILTIN_TYPE_IDS
@@ -532,14 +634,13 @@ class TypeRegistry:
         held_owner = self._conflicting_type_owner(type_id, owner)
         if held_owner is not None:
             raise ValueError(f"type {type_id!r} is owned by {held_owner!r}, not {owner!r}")
-        spec = TypeSpec(
-            type_id=type_id,
-            encode=encode if encode is not None else default_encode,
-            decode=decode if decode is not None else default_decode,
+        spec = _type_spec(
+            type_id,
+            encode=encode,
+            decode=decode,
+            prepare_buffer_encoding=prepare_buffer_encoding,
             fingerprint=fingerprint,
             meta=meta,
-            declared_codec=encode is not None,
-            prepare_buffer_encoding=prepare_buffer_encoding,
             coerce=coerce,
             input_convert=input_convert,
             inline=inline,
@@ -549,9 +650,66 @@ class TypeRegistry:
             may_hold_resident=may_hold_resident,
         )
         self._types[type_id] = spec
+        self._used_storing.pop(type_id, None)
         if owner is not None:
             self._owners[type_id] = owner
         return spec
+
+    def _add_used(self, pack: str, type_id: TypeId, spec: TypeSpec) -> None:
+        self._used.setdefault(type_id, {})[pack] = spec
+        self._select_used(type_id)
+
+    def _select_used(self, type_id: TypeId) -> None:
+        if type_id in self._types and type_id not in self._used_storing:
+            return
+        users = self._used.get(type_id)
+        if not users:
+            self._used.pop(type_id, None)
+            self._types.pop(type_id, None)
+            self._used_storing.pop(type_id, None)
+            return
+        pack = min(users, key=lambda name: (canonical_name(name.partition("~")[0]), name))
+        self._types[type_id] = users[pack]
+        self._used_storing[type_id] = pack
+
+    def storing_pack(self, type_id: TypeId) -> str | None:
+        """The pack whose storing this registry uses for a type."""
+        return self._used_storing.get(type_id) or self.owner_of(type_id)
+
+    def unreadable_value_message(self, type_id: TypeId, producer: object) -> str | None:
+        storing = self.storing_pack(type_id)
+        if not isinstance(producer, str) or storing in (None, "core"):
+            return None
+        assert storing is not None
+        label = type_id.rpartition(".")[2]
+        article = "an" if label[0].lower() in "aeiou" else "a"
+        return (
+            f"{producer.partition('~')[0]} made {article} {label} value that "
+            f"{storing.partition('~')[0]} cannot read"
+        )
+
+    def storing_mismatch(self, type_id: TypeId, storing: str | None) -> str | None:
+        """Explain why bytes written by ``storing``'s codec cannot be read here.
+
+        None when the writer is unknown, this registry holds no codec for
+        the type, or the same pack's codec is in force here."""
+        if storing is None or type_id not in self._types:
+            return None
+        local = self.storing_pack(type_id)
+        if local in (None, "core"):
+            return None
+        writer = storing.partition("~")[0]
+        reader = local.partition("~")[0]
+        if canonical_name(writer) == canonical_name(reader):
+            return None
+        return (
+            f"the value was stored by pack {writer!r}, but pack {reader!r} stores "
+            f"type {type_id!r} here, so it cannot be read"
+        )
+
+    def used_type_ids(self, pack: str) -> tuple[TypeId, ...]:
+        """Other packs' types this pack registered storing for."""
+        return tuple(type_id for type_id, specs in self._used.items() if pack in specs)
 
     def register_rendition(
         self,
@@ -868,12 +1026,16 @@ class TypeRegistry:
             if spec.parameters:
                 raise InvalidRenditionRequest(f"{spec.kind} rendition requires parameters")
             raise InvalidRenditionRequest(f"{spec.kind} rendition accepts no parameters")
-        renderer = cast(Callable[[object, Mapping[str, str]], bytes], spec.render)
+        renderer = cast(Callable[[object, Mapping[str, str]], bytes | Rendition], spec.render)
         data = (
             renderer(value.payload.load(), normalized)
             if spec.parameters
-            else cast(Callable[[object], bytes], spec.render)(value.payload.load())
+            else cast(Callable[[object], bytes | Rendition], spec.render)(value.payload.load())
         )
+        if isinstance(data, Rendition):
+            if data.kind != spec.kind or data.mime != spec.mime_for(value.meta.entries):
+                raise ValueError("rendered rendition does not match its declaration")
+            return data
         return Rendition(
             kind=spec.kind,
             mime=spec.mime_for(value.meta.entries),
@@ -901,6 +1063,8 @@ class TypeRegistry:
         Policy (DESIGN 3.5): only types with a declared inline fn, never
         lists (children inline individually through descriptor recursion),
         only JSON-native scalars out, strings capped at INLINE_STRING_CAP.
+        Integers outside JavaScript's safe range use exact decimal strings
+        without the text cap, so JSON clients never round recorded values.
         None always means "not inline" - absence has its own channel, and
         core types never produce None."""
         spec = self._types.get(value.type_id)
@@ -913,6 +1077,8 @@ class TypeRegistry:
             # serialization paths; a buggy pack inline fn must degrade to
             # "not inline", never fail the run or the wire encoding.
             return None
+        if type(scalar) is int and not -(2**53 - 1) <= scalar <= 2**53 - 1:
+            return str(scalar)
         if isinstance(scalar, bool | int | float):
             return scalar
         if isinstance(scalar, str) and len(scalar) <= INLINE_STRING_CAP:
@@ -971,7 +1137,7 @@ class TypeRegistry:
         except KeyError:
             raise KeyError(f"unregistered value type: {type_id}") from None
 
-    def input_object(self, type_id: TypeId, obj: object) -> object:
+    def input_object(self, type_id: TypeId, obj: object, *, producer: object = None) -> object:
         """Convert a resolved typed input, recursively through list storage.
 
         Asset references stay references until worker-side decoding supplies
@@ -980,28 +1146,59 @@ class TypeRegistry:
         if isinstance(obj, Value):
             if obj.type_id != type_id:
                 raise TypeError(f"{type_id} rejects envelope of type {obj.type_id}")
+            producer = obj.meta.get("producer.pack", producer)
             children = value_children(obj)
             if children is not None:
-                converted = [self.input_object(child.type_id, child) for child in children]
+                converted = [
+                    self.input_object(child.type_id, child, producer=producer) for child in children
+                ]
+                if isinstance(obj.payload, RecordPayload):
+                    return {
+                        name: item
+                        for (_, name), item in zip(obj.payload.fields, converted, strict=True)
+                    }
                 return tuple(converted) if parse_tuple_type_id(type_id) is not None else converted
-            obj = obj.resolve()
+            try:
+                obj = obj.resolve()
+            except Exception as exc:
+                message = self.unreadable_value_message(type_id, producer)
+                if message is None:
+                    raise
+                raise UnresolvablePayload(f"{message}: {exc}") from exc
         positions = parse_tuple_type_id(type_id)
         if positions is not None:
             return tuple(
-                self.input_object(position, item)
+                self.input_object(position, item, producer=producer)
                 for position, item in zip(positions, cast(Sequence[object], obj), strict=True)
             )
         element = parse_list_type_id(type_id)
         if element is not None:
-            return [self.input_object(element, item) for item in cast(Sequence[object], obj)]
+            return [
+                self.input_object(element, item, producer=producer)
+                for item in cast(Sequence[object], obj)
+            ]
         spec = self._types.get(type_id)
-        return (
-            spec.input_convert(obj) if spec is not None and spec.input_convert is not None else obj
-        )
+        try:
+            return (
+                spec.input_convert(obj)
+                if spec is not None and spec.input_convert is not None
+                else obj
+            )
+        except Exception as exc:
+            message = self.unreadable_value_message(type_id, producer)
+            if message is None:
+                raise
+            raise UnresolvablePayload(f"{message}: {exc}") from exc
 
-    def wrap(self, type_id: TypeId, obj: object) -> Value:
+    def wrap(
+        self, type_id: TypeId, obj: object, *, unchanged: Mapping[int, Value] | None = None
+    ) -> Value:
         """Build an envelope for a raw object. Worker shims call this; node
         authors never do (hazard H9).
+
+        ``unchanged`` holds values the caller handed out, keyed by the identity
+        of their object. An object that comes back under the same type keeps
+        its fingerprint without being hashed again.
 
         Stream type ids require a matching ``MediaStream``. List type ids
         (``list<element>``) wrap structurally: each element is
@@ -1019,7 +1216,7 @@ class TypeRegistry:
                 raise TypeError(f"{type_id} expects a tuple of {len(positions)} positions")
             return make_tuple_value(
                 tuple(
-                    self.wrap(position, item)
+                    self.wrap(position, item, unchanged=unchanged)
                     for position, item in zip(positions, cast(tuple[object, ...], obj), strict=True)
                 )
             )
@@ -1058,13 +1255,25 @@ class TypeRegistry:
                     raise TypeError("list<*> requires typed child envelopes")
                 return make_list_value(element_type, cast("Sequence[Value]", obj))
             children = tuple(
-                self.wrap(element_type, item) for item in cast("Sequence[object]", obj)
+                item
+                if isinstance(item, Value)
+                and list_child_matches_type(element_type, item.type_id, item.meta.entries)
+                else self.wrap(element_type, item, unchanged=unchanged)
+                for item in cast("Sequence[object]", obj)
             )
             return make_list_value(element_type, children)
         spec = self.spec(type_id)
         if spec.coerce is not None:
             obj = spec.coerce(obj)
-        if spec.fingerprint is not None:
+        source = unchanged.get(id(obj)) if unchanged else None
+        if (
+            source is not None
+            and source.type_id == type_id
+            and isinstance(source.payload, PyObjPayload)
+            and source.payload.obj is obj
+        ):
+            fp = source.fingerprint
+        elif spec.fingerprint is not None:
             fp = spec.fingerprint(obj)
         else:
             fp = stable_hash([type_id.encode("utf-8"), spec.encode(obj)])
@@ -1080,6 +1289,28 @@ def _coerce_combo(obj: object) -> str | bool | int | float:
     if type(obj) is float and not math.isfinite(obj):
         raise ValueError("COMBO expects a finite number")
     return cast("str | bool | int | float", obj)
+
+
+def _coerce_json(obj: object) -> object:
+    if obj is None or type(obj) in (str, bool):
+        return obj
+    if type(obj) is list:
+        for value in cast("list[object]", obj):
+            _coerce_json(value)
+    elif type(obj) is dict:
+        for key, value in cast("dict[object, object]", obj).items():
+            if type(key) is not str:
+                raise TypeError("json expects string object keys")
+            _coerce_json(value)
+    elif type(obj) is int:
+        if abs(obj) > 2**53 - 1:
+            raise ValueError("json expects a JSON-safe integer")
+    elif type(obj) is float:
+        if not math.isfinite(obj):
+            raise ValueError("json expects a finite number")
+    else:
+        raise TypeError(f"json does not accept {type(obj).__name__}")
+    return cast(object, obj)
 
 
 def _validate_primitive_encoded(
@@ -1098,6 +1329,35 @@ def _validate_primitive_encoded(
 
 def _validate_combo_encoded(data: bytes, metadata: Mapping[str, object]) -> None:
     _validate_primitive_encoded(data, metadata, type_id=CORE_COMBO, coerce=_coerce_combo)
+
+
+def _json_meta(obj: object) -> dict[str, object]:
+    from .video_codec import asset_reference
+
+    references: list[dict[str, object]] = []
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            mapping = cast("dict[str, object]", value)
+            try:
+                reference = asset_reference(mapping)
+            except (TypeError, ValueError):
+                for key in sorted(mapping):
+                    visit(mapping[key])
+            else:
+                references.append(reference)
+        elif isinstance(value, list):
+            for item in cast("list[object]", value):
+                visit(item)
+
+    visit(obj)
+    return {"asset_refs": references}
+
+
+def _validate_json_encoded(data: bytes, metadata: Mapping[str, object]) -> None:
+    _validate_primitive_encoded(data, metadata, type_id=JSON_TYPE, coerce=_coerce_json)
+    if dict(metadata) != _json_meta(default_decode(data)):
+        raise ValueError("json metadata does not match its content references")
 
 
 def _coerce_histogram(obj: object) -> list[int]:
@@ -1160,10 +1420,18 @@ def _coerce_absent(obj: object) -> None:
         raise TypeError("core.absent expects None")
 
 
+def _render_json(obj: object) -> bytes:
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise RenditionUnavailable("the value holds parts that are not JSON") from error
+
+
 def register_core_types(registry: TypeRegistry) -> None:
     """Primitives are envelope types like everything else (hazard H2)."""
     # Imported here because curve depends on this module's TypeRegistry.
     from .curve import register_curve_type
+    from .points import register_points_type
 
     # Core scalars inline as themselves (DESIGN 3.5): peeking an int or a
     # short string never needs a payload round trip. core.absent does NOT
@@ -1202,8 +1470,20 @@ def register_core_types(registry: TypeRegistry) -> None:
     )
     registry.register(DICT_TYPE)
     registry.register(ARRAY_TYPE)
+    registry.register(
+        JSON_TYPE,
+        coerce=_coerce_json,
+        inline=lambda obj: obj,
+        meta=_json_meta,
+        validate_encoded=_validate_json_encoded,
+    )
+    # Dictionaries, arrays and json values read as a JSON document in the
+    # browser.
+    for type_id in (DICT_TYPE, ARRAY_TYPE, JSON_TYPE):
+        registry.register_rendition(type_id, "json", mime="application/json", render=_render_json)
     register_histogram_type(registry)
     register_curve_type(registry)
+    register_points_type(registry)
     # core.absent registers with the default codec (payload is None, which
     # JSON-encodes) so absences cross boundaries and caches like any value.
     registry.register(

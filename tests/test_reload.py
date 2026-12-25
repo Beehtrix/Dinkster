@@ -24,10 +24,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, ExecutionError, GraphValidationError
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -36,6 +36,7 @@ from dinkster_server import STATE_KEY, create_app
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import GroupIsolatedWorker, InProcessWorker, IsolatedWorker
 
+from dinkster.activation import startup_generation
 from dinkster.compose import CompositionError, PackSpec, ServingComposer, UnknownPackError
 from dinkster.reload_api import add_reload_routes, apply_reload, apply_remove
 from tests.async_scenarios import run_scenario
@@ -47,7 +48,7 @@ MODULE_TEMPLATE = '''\
 
 from collections.abc import Mapping
 
-from dinkster_schema import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
 from dinkster_values import TypeRegistry
 
 STRING = TypeExpr.concrete("STRING")
@@ -63,8 +64,8 @@ class Echo(Node):
         return NodeSchema(
             node_type="rl.echo",
             display_name="Reload Echo",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING),
+            Output("out", STRING),),
         )
 
     @classmethod
@@ -78,8 +79,8 @@ class Extra(Node):
         return NodeSchema(
             node_type={extra_type!r},
             display_name="Reload Extra",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING),
+            Output("out", STRING),),
         )
 
     @classmethod
@@ -133,13 +134,13 @@ def write_group_pack(
     (directory / f"{module}.py").write_text(
         "import os\n"
         "from collections.abc import Mapping\n"
-        "from dinkster_schema import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr\n"
         "STRING = TypeExpr.concrete('STRING')\n"
         "class Echo(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls) -> NodeSchema:\n"
         f"        return NodeSchema(node_type='{name}.echo', display_name='Echo', "
-        "inputs=(InputSpec('text', STRING),), outputs=(OutputSpec('out', STRING),))\n"
+        "body=(Input('text', STRING), Output('out', STRING),))\n"
         "    @classmethod\n"
         "    async def execute(cls, *, text: str) -> Mapping[str, object]:\n"
         f"        return cls.outputs(out=text + '-{generation}')\n"
@@ -147,7 +148,7 @@ def write_group_pack(
         "    @classmethod\n"
         "    def define_schema(cls) -> NodeSchema:\n"
         f"        return NodeSchema(node_type='{name}.exit', display_name='Exit', "
-        "inputs=(), outputs=())\n"
+        " body=())\n"
         "    @classmethod\n"
         "    async def execute(cls) -> Mapping[str, object]:\n"
         "        os._exit(7)\n"
@@ -499,8 +500,7 @@ class Gate(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.gate",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING), Output("out", STRING)),
             idempotent=False,
         )
 
@@ -516,8 +516,7 @@ class Tail(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.tail",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING), Output("out", STRING)),
         )
 
     @classmethod
@@ -587,6 +586,84 @@ async def poll_job(client: TestClient, job_id: str) -> dict[str, object]:
             if status["state"] in ("completed", "failed"):
                 return status
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_reload_waits_for_startup_publication_or_discard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    async def scenario() -> None:
+        manifest = write_pack(tmp_path, "v1")
+        imports = tmp_path / "imports"
+        module = tmp_path / "rlpack_nodes.py"
+        module.write_text(
+            module.read_text() + f"\nwith open({str(imports)!r}, 'a') as log: log.write('v1\\n')\n"
+        )
+        composer = ServingComposer(worker_env=worker_env(tmp_path))
+        app = create_app(composer.composition.make_engine, {})
+        state = app[STATE_KEY]
+        ready = asyncio.Event()
+        proceed = asyncio.Event()
+        prepare = state.prepare_generation
+
+        async def pause(*args: Any, **kwargs: Any) -> Any:
+            ready.set()
+            await proceed.wait()
+            return await prepare(*args, **kwargs)
+
+        async def start() -> None:
+            first, duplicate = state.seed_composition(["rlpack", "rlpack"])
+            state.narrate_composition(0, 2)
+            async with startup_generation(
+                state, composer, {"rlpack": first}, strict=False
+            ) as staged:
+                await staged.add_pack(manifest)
+                with pytest.raises(CompositionError, match="duplicate pack name") as failure:
+                    await staged.add_pack(manifest)
+                state.mark_pack_failed(duplicate, str(failure.value))
+
+        monkeypatch.setattr(state, "prepare_generation", pause)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                ws = await client.ws_connect("/api/events?clientId=c1")
+                startup = asyncio.create_task(start())
+                await ready.wait()
+                assert not composer.pack_specs()
+                assert not (await (await client.get("/api/nodes")).json())["nodes"]
+                write_pack(tmp_path, "v2", extra_type="rl.extra")
+                reload_task = asyncio.create_task(apply_reload(state, composer, "rlpack"))
+                await asyncio.sleep(0)
+                assert not reload_task.done()
+                if cancel:
+                    startup.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await startup
+                    with pytest.raises(UnknownPackError):
+                        await reload_task
+                    assert state.schema_epoch == 1 and not state.schemas
+                    assert not composer.pack_specs()
+                else:
+                    proceed.set()
+                    await startup
+                    assert (await reload_task)["epoch"] == 3
+                    events = []
+                    async with asyncio.timeout(5):
+                        while len(events) < 3:
+                            event = await ws.receive_json()
+                            if event["type"] in {"schema_changed", "composition_complete"}:
+                                events.append(event)
+                    assert events == [
+                        {"type": "schema_changed", "epoch": 2},
+                        {"type": "composition_complete", "epoch": 2, "failed": ["rlpack#2"]},
+                        {"type": "schema_changed", "epoch": 3},
+                    ]
+                    assert await run_echo(state.engine) == "hi-v2"
+                assert imports.read_text().splitlines() == ["v1"]
+                await ws.close()
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
 
 
 def test_concurrent_reload_and_removal_publish_in_composer_order(
@@ -852,11 +929,11 @@ def test_reload_endpoint_failure_is_409_and_surface_intact(tmp_path: Path) -> No
             assert response.status == 409
             payload = await response.json()
             assert payload["error"] == "reload-failed"
-            assert "outside the pack" in payload["detail"]
+            assert "outside the pack" in payload["message"]
             # Failure bodies carry the traceback (redacted); absolute
             # filesystem paths never reach the wire.
             assert "traceback" in payload
-            assert str(tmp_path) not in payload["detail"]
+            assert str(tmp_path) not in payload["message"]
             assert str(tmp_path) not in payload["traceback"]
 
             data = await (await client.get("/api/nodes")).json()

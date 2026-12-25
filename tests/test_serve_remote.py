@@ -9,6 +9,7 @@ connection closed, the daemon free for the next client."""
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import socket
 from collections.abc import Mapping
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_assets import AssetVault, digest_bytes
+from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
 from dinkster_engine import EngineEvent, ExecutionError, ExecutionSelection
 from dinkster_graph import (
     PORTS_NODE_ID,
@@ -26,13 +27,15 @@ from dinkster_graph import (
     Link,
     RegionNode,
     RegionOutput,
+    graph_from_wire,
     graph_to_wire,
 )
 from dinkster_protocol import AttentionRouteToken
 from dinkster_schema import (
     TypeExpr,
+    schema_signature,
 )
-from dinkster_server import STATE_KEY, create_app
+from dinkster_server import STATE_KEY, ServerLibrary, create_app
 from dinkster_values import CORE_STRING, list_children, value_resource_provenance_refs
 from dinkster_workers import RemoteWorker, TransportError
 from test_choices import write_choice_manifest
@@ -45,6 +48,7 @@ from dinkster.compose import (
     PackSpec,
     ServingComposer,
 )
+from dinkster.model_licenses import LicenseSource, ModelLicenseRules
 from dinkster.remotes import RemoteSpec
 from tests.async_scenarios import run_scenario
 
@@ -183,6 +187,205 @@ def test_add_remote_composes_eager_choices_from_service(tmp_path: Path) -> None:
                 await composer.close()
         finally:
             await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("allowlist", [False, True])
+def test_remote_records_get_host_helpers_across_daemon_replacement(
+    tmp_path: Path, allowlist: bool
+) -> None:
+    def manifest(
+        version: str, field: str, *, collision: bool = False, migration_from: str | None = None
+    ) -> Path:
+        root = tmp_path / version
+        root.mkdir()
+        (root / "remote_records.py").write_text(
+            "from dinkster_schema import Input, Node, NodeSchema, Output, RecordField, TypeExpr\n"
+            "from dinkster_schema import MappingSource, ReplacementCase, ReplacementRule\n"
+            "INT = TypeExpr.concrete('INT')\n"
+            "INNER = TypeExpr.record_of('remoteowned.settings', "
+            f"RecordField('stable', {field!r}, INT))\n"
+            "COMPLETE = TypeExpr.record_of('remoteowned.settings', *INNER.fields, "
+            "RecordField('extra', 'guidance', INT, optional=True))\n"
+            + (
+                "COMPLETE = TypeExpr.record_of('remoteowned.settings', *COMPLETE.fields, "
+                "RecordField('added', 'iterations', INT))\n"
+                if version in ("required", "migrated")
+                else ""
+            )
+            + "OUTER = TypeExpr.record_of('remoteowned.outer', "
+            "RecordField('inner', 'settings', INNER))\n"
+            "BORROWED = TypeExpr.record_of('borrowed.settings', RecordField('s', 'seed', INT))\n"
+            "class Consume(Node):\n"
+            "    @classmethod\n"
+            "    def define_schema(cls):\n"
+            "        return NodeSchema('remotenodes.consume', body=(Input('value', OUTER), "
+            "Input('guidance_only', TypeExpr.record_of('remoteowned.settings', "
+            "COMPLETE.fields[1]), required=False), "
+            "Input('other', BORROWED, required=False), Output('answer', INT)))\n"
+            "    @classmethod\n"
+            "    def execute(cls, value):\n"
+            f"        return cls.outputs(answer=value['settings'][{field!r}]*3)\n"
+            "class Declare(Node):\n"
+            "    @classmethod\n"
+            "    def define_schema(cls):\n"
+            "        return NodeSchema('remotenodes.declare', body=(Output('record', COMPLETE),), "
+            "replacements=("
+            + (
+                "ReplacementRule(from_type='remoteowned.settings.make', "
+                f"from_signature={migration_from!r}, note='Set iterations on saved Make nodes.', "
+                "cases=(ReplacementCase.build('remoteowned.settings.make', inputs={"
+                "'field_737461626c65': MappingSource.copy('field_737461626c65'), "
+                "'field_6578747261': MappingSource.copy('field_6578747261'), "
+                "'field_6164646564': MappingSource.constant(23)}, "
+                "outputs={'record': 'record'}),)),"
+                if migration_from is not None
+                else ""
+            )
+            + "))\n"
+            "    @classmethod\n"
+            "    def execute(cls):\n"
+            f"        return cls.outputs(record={{{field!r}: 7, 'guidance': 11}} | "
+            f"({{'iterations': 23}} if {version in ('required', 'migrated')!r} else {{}}))\n"
+            + (
+                "class Collision(Consume):\n"
+                "    @classmethod\n"
+                "    def define_schema(cls):\n"
+                "        return NodeSchema('remoteowned.settings.make', "
+                "body=(Output('value', INT),))\n"
+                "NODES = (Consume, Declare, Collision)\n"
+                if collision
+                else "NODES = (Consume, Declare)\n"
+            ),
+            encoding="ascii",
+        )
+        path = root / "dinkster-pack.toml"
+        path.write_text(
+            '[pack]\nname="remote-records"\npublisher="dinkster"\n'
+            'namespaces=["remotenodes", "remoteowned"]\n'
+            'type-namespaces=["remoteowned"]\n'
+            '[pack.entry]\nnodes="remote_records:NODES"\n',
+            encoding="ascii",
+        )
+        return path
+
+    async def scenario() -> None:
+        first = manifest("first", "seed")
+        proc, host, port = await start_service(first, tmp_path, pythonpath=(first.parent,))
+        duplicate = None
+        composer = ServingComposer()
+        try:
+            spec = remote_spec(
+                host, port, tmp_path, nodes=("remotenodes.consume",) if allowlist else None
+            )
+            delta = await composer.add_remote(spec)
+            helpers = {
+                f"remoteowned.{record}.{operation}"
+                for record in ("settings", "outer")
+                for operation in ("make", "read", "change")
+            }
+            assert helpers <= delta.schemas.keys()
+            assert not any(name.startswith("borrowed.") for name in delta.schemas)
+            assert all(delta.node_packs[name] == "box1" for name in helpers)
+            old_signature = schema_signature(delta.schemas["remoteowned.settings.make"])
+            graph = Graph(
+                {
+                    "make": GraphNode(
+                        "remoteowned.settings.make",
+                        {"field_737461626c65": 29, "field_6578747261": 11},
+                        schema_signature=old_signature,
+                    ),
+                    "change": GraphNode(
+                        "remoteowned.settings.change",
+                        {"record": Link("make", "record"), "field": '["stable"]', "value": 41},
+                    ),
+                    "outer": GraphNode(
+                        "remoteowned.outer.make", {"field_696e6e6572": Link("change", "record")}
+                    ),
+                    "read": GraphNode(
+                        "remoteowned.outer.read",
+                        {"record": Link("outer", "record"), "field": '["inner", "stable"]'},
+                    ),
+                    "consume": GraphNode("remotenodes.consume", {"value": Link("outer", "record")}),
+                }
+            )
+            graph = graph_from_wire(json.loads(json.dumps(graph_to_wire(graph))))
+            engine = composer.composition.make_engine(lambda event: None)
+            result = await engine.run(graph, ["consume", "read"])
+            assert result.outputs["consume"]["answer"].resolve() == 123
+            assert result.outputs["read"]["value"].resolve() == 41
+            duplicate, other_host, other_port = await start_service(
+                first, tmp_path, pythonpath=(first.parent,)
+            )
+            shared = await composer.add_remote(
+                remote_spec(
+                    other_host,
+                    other_port,
+                    tmp_path,
+                    name="box2",
+                    nodes=("remotenodes.consume",) if allowlist else None,
+                )
+            )
+            assert not shared.schemas
+            engine = composer.composition.make_engine(lambda event: None)
+            shared_result = await engine.run(
+                graph,
+                ["consume", "read"],
+                execution=composer.place_execution(engine.pin_execution(), {"consume": "box2"}),
+            )
+            assert shared_result.outputs["consume"]["answer"].resolve() == 123
+            assert shared_result.outputs["read"]["value"].resolve() == 41
+            await stop_service(proc)
+            async with asyncio.timeout(10):
+                while composer.remote_connected("box1"):
+                    await asyncio.sleep(0.01)
+            bad = manifest("collision", "seed", collision=True)
+            proc, _, _ = await start_service(bad, tmp_path, pythonpath=(bad.parent,), port=port)
+            before = composition_snapshot(composer)
+            with pytest.raises(CompositionError, match="generated record node.*collides"):
+                await composer.reattach_remote(spec)
+            assert composition_snapshot(composer) == before
+            await stop_service(proc)
+            required = manifest("required", "seed")
+            proc, _, _ = await start_service(
+                required, tmp_path, pythonpath=(required.parent,), port=port
+            )
+            with pytest.raises(CompositionError, match="adds required fields.*iterations"):
+                await composer.reattach_remote(spec)
+            assert composition_snapshot(composer) == before
+            await stop_service(proc)
+            second = manifest("second", "noise")
+            proc, _, _ = await start_service(
+                second, tmp_path, pythonpath=(second.parent,), port=port
+            )
+            replacement = await composer.reattach_remote(spec)
+            assert helpers <= replacement.result.delta.schemas.keys()
+            engine = composer.composition.make_engine(lambda event: None)
+            renamed = await engine.run(graph, ["consume", "read", "change"])
+            assert renamed.outputs["consume"]["answer"].resolve() == 123
+            assert renamed.outputs["read"]["value"].resolve() == 41
+            assert renamed.outputs["change"]["record"].resolve() == {"noise": 41, "guidance": 11}
+            await composer.close()
+            await stop_service(proc)
+            migrated = manifest("migrated", "noise", migration_from=old_signature)
+            proc, _, _ = await start_service(
+                migrated, tmp_path, pythonpath=(migrated.parent,), port=port
+            )
+            composer = ServingComposer()
+            await composer.add_remote(spec)
+            engine = composer.composition.make_engine(lambda event: None)
+            upgraded = await engine.run(graph, ["make"])
+            assert upgraded.outputs["make"]["record"].resolve() == {
+                "noise": 29,
+                "guidance": 11,
+                "iterations": 23,
+            }
+        finally:
+            await composer.close()
+            await stop_service(proc)
+            if duplicate is not None:
+                await stop_service(duplicate)
 
     run_scenario(scenario())
 
@@ -342,6 +545,45 @@ def test_submission_hint_splits_workers_and_separates_worker_cache_identity(
                 assert app[STATE_KEY].run_cache_key(local_job.run_id, "cached") != (
                     app[STATE_KEY].run_cache_key(remote_job.run_id, "cached")
                 )
+
+                region = RegionNode(
+                    kind="repeat",
+                    body=Graph(
+                        nodes={
+                            "first": GraphNode(
+                                "iso.chatty", {"value": Link(PORTS_NODE_ID, "item")}
+                            ),
+                            "second": GraphNode("iso.chatty", {"value": Link("first", "value")}),
+                        }
+                    ),
+                    ports={"item": TypeExpr.concrete(CORE_STRING)},
+                    inputs={"item": ["alpha", "beta"]},
+                    element_ports=("item",),
+                    outputs={"values": RegionOutput(Link("second", "value"))},
+                )
+                nested = {
+                    "clientId": "nested",
+                    "jobId": "two",
+                    "graph": graph_to_wire(Graph(nodes={"loop": region})),
+                    "targets": ["loop"],
+                    "placement": {"loop": "local", "loop/second": "box1"},
+                }
+                assert (await client.post("/api/jobs", json=nested)).status == 202
+                assert (await wait_for_job(client, "nested", "two"))["state"] == "completed"
+                mixed = app[STATE_KEY].queue.get("nested", "two")
+                assert mixed is not None
+                for iteration in range(2):
+                    assert mixed.node_receipts[f"loop[{iteration}]/first"]["worker"] == "local"
+                    assert mixed.node_receipts[f"loop[{iteration}]/second"]["worker"] == "box1"
+
+                await composer._remotes["box1"].worker.close()
+                refused = await client.post("/api/jobs", json={**nested, "jobId": "offline"})
+                assert (
+                    refused.status == 400 and "not connected" in (await refused.json())["message"]
+                )
+                local_only = {**nested, "jobId": "here", "placement": {"loop": "local"}}
+                assert (await client.post("/api/jobs", json=local_only)).status == 202
+                assert (await wait_for_job(client, "nested", "here"))["state"] == "completed"
             finally:
                 if client is not None:
                     await client.close()
@@ -354,7 +596,10 @@ def test_submission_hint_splits_workers_and_separates_worker_cache_identity(
 
 def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execution(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+
     async def scenario() -> None:
         model_bytes = b"provider-model"
         model_digest = digest_bytes(model_bytes)
@@ -363,23 +608,40 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
         async def serve_model(_request: web.Request) -> web.Response:
             nonlocal source_requests
             source_requests += 1
+            if _request.path == "/model.bin":
+                raise web.HTTPNotFound()
             return web.Response(body=model_bytes)
 
         source_app = web.Application()
         source_app.router.add_get("/model.bin", serve_model)
+        source_app.router.add_get("/alternate.bin", serve_model)
         source = TestServer(source_app)
         await source.start_server()
         owner_manifest, provider_manifest = _write_vision_provider_packs(tmp_path / "packs")
+        preview_bytes = b"provider-preview"
+        (provider_manifest.parent / "assets" / "preview.bin").write_bytes(preview_bytes)
         provider_manifest.write_text(
-            provider_manifest.read_text(encoding="utf-8").replace(
+            provider_manifest.read_text(encoding="utf-8")
+            .replace(
                 'file = "assets/model.bin"',
                 f'urls = ["{source.make_url("/model.bin")}"]',
-            ),
+            )
+            .replace('artifacts = ["model"]', 'artifacts = ["model", "preview"]')
+            + f'''\n[[pack.assets]]
+id = "preview"
+name = "Provider preview"
+kind = "media/image"
+digest = "{digest_bytes(preview_bytes)}"
+file = "assets/preview.bin"
+''',
             encoding="utf-8",
         )
         daemon_root = tmp_path / "daemon"
         daemon_root.mkdir()
         daemon_vault = daemon_root / "vault"
+        with AssetVault(daemon_vault).writer(digest_bytes(preview_bytes)) as writer:
+            writer.write(preview_bytes)
+            writer.commit()
         proc, host, port = await start_service(
             provider_manifest,
             daemon_root,
@@ -396,16 +658,40 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 await composer.add_remote(spec)
                 remote = composer._remotes["box1"].worker
                 assert remote.vision_providers is not None
-                assert remote.vision_providers[0].artifacts == ("model",)
+                assert remote.vision_providers[0].artifacts == ("model", "preview")
                 assert remote.generation_providers == ()
 
                 composition = composer.composition
+                vault = AssetVault(tmp_path / "host-vault")
+                with vault.writer(model_digest) as writer:
+                    writer.write(model_bytes)
+                    writer.commit()
+                rules = ModelLicenseRules()
+                local_path = vault.resolve(model_digest)
+                assert local_path is not None
+                rules.bind(
+                    local_path,
+                    LicenseSource("huggingface", "publisher/local", "a" * 40, "model.bin", "mit"),
+                )
+                assert rules.inspect(
+                    AssetRef(model_digest, "model.bin", len(model_bytes), resolver=vault), "local"
+                )["permitted"]
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 0
+                )
                 app = create_app(
                     composition.make_engine,
                     composition.schemas,
                     choices=composition.choices,
                     workers=lambda: composer.workers((spec,)),
                     place_execution=composer.place_execution,
+                    library=ServerLibrary(
+                        vault,
+                        LibraryStore(tmp_path / "library.sqlite"),
+                        resolver=vault,
+                        pack_assets=composition.asset_catalog,
+                        model_license_review=rules.review_selection,
+                    ),
                 )
                 client = TestClient(TestServer(app))
                 await client.start_server()
@@ -418,17 +704,47 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                     "placement": {"n": "box1"},
                 }
 
+                license_refused = await client.post(
+                    "/api/jobs", json={**body, "acquireAssets": [model_digest]}
+                )
+                license_body = await license_refused.json()
+                assert license_refused.status == 409, license_body
+                assert license_body["error"] == "model-license-required"
+                assert [model["name"] for model in license_body["models"]] == ["Test model"]
+                assert license_body["models"][0]["category"] == "unknown"
+                assert source_requests == 0
+                assert not AssetVault(daemon_vault).has(model_digest)
+                body["assetSources"] = {model_digest: [str(source.make_url("/alternate.bin"))]}
+                changed_source = await client.post(
+                    "/api/jobs", json={**body, "acquireAssets": [model_digest]}
+                )
+                changed_source_body = await changed_source.json()
+                assert changed_source.status == 409, changed_source_body
+                assert changed_source_body["error"] == "model-license-required"
+                assert (
+                    changed_source_body["models"][0]["token"] != license_body["models"][0]["token"]
+                )
+                assert source_requests == 0
+                assert not AssetVault(daemon_vault).has(model_digest)
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 1
+                )
+
                 refused = await client.post("/api/jobs", json=body)
                 refused_body = await refused.json()
                 assert refused.status == 409, refused_body
                 assert refused_body == {
                     "error": "assets-missing",
+                    "message": "Required assets are unavailable.",
                     "assets": [
                         {
                             "digest": model_digest,
                             "name": "Test model",
                             "status": "missing",
-                            "sources": [str(source.make_url("/model.bin"))],
+                            "sources": [
+                                str(source.make_url("/model.bin")),
+                                str(source.make_url("/alternate.bin")),
+                            ],
                             "fetchable": True,
                         }
                     ],
@@ -453,8 +769,38 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                     "provider": "depth-provider",
                     "pack": "depth-provider",
                 }
-                assert source_requests == 1
+                assert source_requests == 2
                 assert AssetVault(daemon_vault).has(model_digest)
+
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 2
+                )
+                held_refused = await client.post(
+                    "/api/jobs", json={**body, "jobId": "held-refused"}
+                )
+                assert held_refused.status == 409, await held_refused.text()
+                assert (await held_refused.json())["error"] == "model-license-required"
+                assert source_requests == 2
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 3
+                )
+
+                app[STATE_KEY].queue.pause()
+                changed = await client.post("/api/jobs", json={**body, "jobId": "policy-changed"})
+                assert changed.status == 202, await changed.text()
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "refuse"}, 4
+                )
+                app[STATE_KEY].queue.resume()
+                changed_job = await wait_for_job(client, "provider", "policy-changed")
+                assert changed_job["state"] == "failed"
+                changed_error = changed_job["error"]
+                assert isinstance(changed_error, dict)
+                assert "Model license refused" in changed_error["message"]
+                assert source_requests == 2
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "refuse", "unknown": "allow"}, 5
+                )
 
                 app[STATE_KEY].queue.pause()
                 body["jobId"] = "asset-disappeared"
@@ -477,7 +823,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 assert "provider assets disappeared after job admission" in message
                 assert model_digest in message
                 assert "resubmit the job" in message
-                assert source_requests == 1
+                assert source_requests == 2
             finally:
                 if client is not None:
                     await client.close()
@@ -555,7 +901,7 @@ def test_region_hint_is_recursive_and_residency_conflict_is_loud(tmp_path: Path)
                 engine = composer.composition.make_engine(events.append)
                 string = TypeExpr.concrete(CORE_STRING)
                 region = RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=Graph(
                         nodes={
                             "chat": GraphNode(
@@ -802,7 +1148,7 @@ ARMED_NODES_MODULE = '''\
 
 from collections.abc import Mapping
 
-from dinkster_schema import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
 from dinkster_values import CORE_STRING, TypeRegistry
 
 STRING = TypeExpr.concrete(CORE_STRING)
@@ -817,8 +1163,8 @@ class ArmedEcho(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="armed.echo",
-            inputs=(InputSpec("value", STRING),),
-            outputs=(OutputSpec("value", STRING),),
+            body=(Input("value", STRING),
+            Output("value", STRING),),
         )
 
     @classmethod

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from dinkster_schema import NodeSchema
 
 from .model import Graph, Link, RegionNode
+from .wire import GraphWireError, graph_to_wire
 
 
 class GraphCycleError(Exception):
@@ -46,6 +50,34 @@ def reachable_from(graph: Graph, targets: Sequence[str]) -> set[str]:
         needed.add(node_id)
         stack.extend(_dependencies(graph, node_id))
     return needed
+
+
+def node_identities(graph: Graph) -> dict[str, str]:
+    """A digest per node of the node's document form and of everything
+    upstream of it, with links naming upstream digests rather than node
+    ids. The same node gets the same digest in every run of a workflow;
+    editing a node changes its digest and its dependents'. A node on a
+    cycle reads the other cycle members by id."""
+    digests: dict[str, str] = {}
+    remaining = {node_id: _dependencies(graph, node_id) for node_id in graph.nodes}
+    while remaining:
+        ready = [n for n, deps in remaining.items() if deps <= digests.keys()]
+        for node_id in ready or [min(remaining)]:
+            node = graph.nodes[node_id]
+            inputs = {
+                input_id: Link(digests.get(value.node_id, value.node_id), value.output_id)
+                if isinstance(value, Link)
+                else value
+                for input_id, value in node.inputs.items()
+            }
+            try:
+                document = graph_to_wire(Graph({node_id: replace(node, inputs=inputs)}))
+                text = json.dumps(document["nodes"][node_id], sort_keys=True, default=repr)
+            except GraphWireError:
+                text = node_id
+            digests[node_id] = hashlib.sha256(text.encode()).hexdigest()
+            del remaining[node_id]
+    return digests
 
 
 def dependency_map(graph: Graph, targets: Sequence[str]) -> dict[str, set[str]]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import struct
@@ -12,10 +13,10 @@ from dinkster_api.v1 import (
     LATENT_TYPE,
     LAYERS_TYPE,
     VOXEL_TYPE,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     materialize_latent,
 )
@@ -26,6 +27,8 @@ from dinkster_values import (
     EncodedMultiStreamLatent,
     decode_latent,
     encode_latent,
+    latent_meta,
+    latent_storage_meta,
     validate_latent_encoded,
 )
 
@@ -38,7 +41,7 @@ class EmptyLatentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.source",
-            outputs=(OutputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
+            body=(Output("latent", TypeExpr.concrete(LATENT_TYPE)),),
         )
 
     @classmethod
@@ -51,8 +54,10 @@ class EmptyLatentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.inspect",
-            inputs=(InputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
+            body=(
+                Input("latent", TypeExpr.concrete(LATENT_TYPE)),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
+            ),
         )
 
     @classmethod
@@ -189,8 +194,8 @@ class VoxelSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.source",
-            outputs=tuple(
-                OutputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
+            body=(
+                *tuple(Output(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
             ),
         )
 
@@ -216,10 +221,10 @@ class VoxelInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.inspect",
-            inputs=tuple(
-                InputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
+            body=(
+                *tuple(Input(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
             ),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -348,6 +353,102 @@ def test_structural_latent_codec_is_deterministic_and_round_trips_streams() -> N
     assert decoded["metadata"] == {"enabled": True, "name": "value"}
 
 
+def test_repeated_latent_reads_keep_the_mapping_and_return_private_samples() -> None:
+    from dinkster_api.v1 import TypeRegistry, register_media_types
+    from dinkster_values import EncodedPayload
+
+    registry = TypeRegistry()
+    register_media_types(registry)
+    frame = encode_latent({"samples": EncodedLatentTensor("uint8", (2,), b"\x01\x02")})
+    payload = EncodedPayload.from_buffer(
+        LATENT_TYPE, memoryview(frame), registry.spec(LATENT_TYPE).decode, "shm", lambda: None
+    )
+    materialize_latent(payload.load())["samples"].zero_()
+    assert materialize_latent(payload.load())["samples"].tolist() == [1, 2]
+    with payload.borrow_data() as view:
+        assert view.obj is frame
+
+
+def test_latent_legacy_bytes_and_binary_length_checks() -> None:
+    legacy = (
+        LATENT_CODEC_MAGIC + b'\x01{"$":"map","items":{"samples":{"$":"tensor",'
+        b'"data":"AQI=","dtype":"uint8","shape":[2]}}}'
+    )
+    value = {"samples": EncodedLatentTensor("uint8", (2,), b"\x01\x02")}
+    validate_latent_encoded(legacy, {})
+    assert decode_latent(legacy) == value
+    frame = encode_latent(value)
+    for invalid in (
+        frame[:-1],
+        frame + b"x",
+        frame.replace(b'"blob":0', b'"blob":1'),
+        frame.replace(b'"byte_length":2', b'"byte_length":1')[:-1],
+    ):
+        with pytest.raises(ValueError):
+            validate_latent_encoded(memoryview(invalid), {})
+        with pytest.raises(ValueError):
+            decode_latent(invalid)
+
+
+def test_sparse_latent_authenticates_coordinates_during_buffer_validation() -> None:
+    from dinkster_values.latent_codec import EncodedSparseLatent, EncodedSparseSupport
+
+    rows = (0, 1, 2, 3, 1, 3, 2, 1)
+    digest = hashlib.sha256(b"dinkster.sparse-support.v1\0" + struct.pack("<Q8q", 2, *rows))
+    support = EncodedSparseSupport(
+        EncodedLatentTensor("int32", (2, 4), struct.pack("=8i", *rows)),
+        (1, 1),
+        4,
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        "sha256:" + digest.hexdigest(),
+    )
+    value = {"samples": EncodedSparseLatent(support, _tensor(fill=1, shape=(2, 3)))}
+    frame = bytearray(encode_latent(value))
+    validate_latent_encoded(memoryview(frame), {})
+    assert decode_latent(memoryview(frame)) == value
+    frame[-4:] = struct.pack("=i", 2)
+    with memoryview(frame) as view, pytest.raises(ValueError, match="digest") as error:
+        validate_latent_encoded(view, {})
+    # A retained exception must not pin a failed SHM borrow.
+    assert error.value
+    frame.clear()
+
+
+def test_latent_descriptions_cross_the_value_boundary_without_shape_inference() -> None:
+    import numpy as np
+    from dinkster_api.v1 import TypeRegistry, register_inference_types
+    from dinkster_workers.boundary import ValueCodec
+
+    registry = TypeRegistry()
+    register_inference_types(registry)
+    codec = ValueCodec(registry)
+    samples = np.arange(60, dtype=np.float32).reshape(1, 2, 3, 2, 5)
+    for description in (
+        {"kind": "video", "temporal": {"axis": 2, "sizes": [1, 4, 0]}},
+        {"kind": "picture"},
+        None,
+    ):
+        source = {"samples": samples, **({"description": description} if description else {})}
+        value = registry.wrap(LATENT_TYPE, source)
+        blobs, segments = [], []
+        wire, _ = codec.encode(value, blobs, segments)
+        received, _ = codec.decode(wire, blobs, [])
+        if description is None:
+            assert "description" not in received.meta.entries
+        else:
+            assert received.meta.get("description") == description
+        decoded = materialize_latent(received.resolve())
+        np.testing.assert_array_equal(decoded["samples"], samples)
+        assert decoded.get("description") == description
+
+    assert latent_meta({"samples": _tensor(fill=0, shape=(2, 64, 216))}) == {"shape": [2, 64, 216]}
+    streams = EncodedMultiStreamLatent((("video", _tensor(fill=0, shape=(1, 2, 3))),))
+    assert latent_meta({"samples": streams}) == {}
+    assert latent_storage_meta({"samples": streams})["stream_shapes"] == {"video": [1, 2, 3]}
+    assert latent_meta({}) == {}
+
+
 @pytest.mark.parametrize(
     ("dtype", "maximum", "boundary", "format"),
     (("uint16", 65535, 32768, "H"), ("uint32", 4294967295, 2147483648, "I")),
@@ -444,7 +545,7 @@ class LayerDocumentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.source",
-            outputs=(OutputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
+            body=(Output("layers", TypeExpr.concrete(LAYERS_TYPE)),),
         )
 
     @classmethod
@@ -465,8 +566,10 @@ class LayerDocumentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.inspect",
-            inputs=(InputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
+            body=(
+                Input("layers", TypeExpr.concrete(LAYERS_TYPE)),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
+            ),
         )
 
     @classmethod

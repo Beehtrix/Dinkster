@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from typing import cast
 from urllib.parse import urlsplit
 from zipfile import BadZipFile
 
-from dinkster_library.client import API_VERSION, CAPABILITIES
+from dinkster_library.client import API_VERSION, CAPABILITIES, COMMAND_ENV, helper_command
 from dinkster_store import object_path, readable_label, relative_path
 from filelock import FileLock
 from packaging.version import InvalidVersion, Version
@@ -38,7 +39,7 @@ TOOLS_ARCHIVES = frozenset(
 )
 
 
-def _helper_description(command: list[str]) -> tuple[int, int, frozenset[str]]:
+def describe_library_helper(command: list[str]) -> tuple[int, int, frozenset[str]]:
     try:
         result = subprocess.run(
             [*command, "--describe"],
@@ -76,9 +77,12 @@ def _installed_helper(root: Path) -> tuple[list[str], int, int, frozenset[str]]:
             "-m",
             "dinkster_library",
         ]
-        low, high, capabilities = _helper_description(selected)
+        low, high, capabilities = describe_library_helper(selected)
         if low <= API_VERSION <= high:
             return selected, low, high, capabilities
+    if COMMAND_ENV in os.environ:
+        command = helper_command()
+        return command, *describe_library_helper(command)
     return command, API_VERSION, API_VERSION, frozenset(CAPABILITIES)
 
 
@@ -101,8 +105,10 @@ def library_command(
     needed = frozenset(cast("list[str]", requested))
     if needed and required is None:
         raise EnvironmentError("engine libraryCapabilities requires libraryApi")
+    required = API_VERSION if required is None else required
+    needed |= {"records.coordination"}
     command, low, high, capabilities = _installed_helper(root)
-    if required is None or (low <= required <= high and needed <= capabilities):
+    if low <= required <= high and needed <= capabilities:
         return command
     if not acquire:
         raise EnvironmentError(
@@ -144,7 +150,7 @@ def library_command(
                 except (OSError, BadZipFile) as exc:
                     raise EnvironmentError(f"tools archive extraction failed: {exc}") from exc
                 candidate = [str(interpreter(staged)), "-I", "-m", "dinkster_library"]
-                candidate_low, candidate_high, candidate_capabilities = _helper_description(
+                candidate_low, candidate_high, candidate_capabilities = describe_library_helper(
                     candidate
                 )
                 missing = (capabilities | needed) - candidate_capabilities
@@ -159,7 +165,7 @@ def library_command(
                     )
                 staged.rename(runtime)
         command = [str(interpreter(runtime)), "-I", "-m", "dinkster_library"]
-        candidate_low, candidate_high, candidate_capabilities = _helper_description(command)
+        candidate_low, candidate_high, candidate_capabilities = describe_library_helper(command)
         missing = (capabilities | needed) - candidate_capabilities
         if missing:
             raise EnvironmentError(

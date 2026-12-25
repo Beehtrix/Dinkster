@@ -9,9 +9,8 @@
   node is not registered; positional workflow import remains a frontend concern.
 - Native EmptyImage supports CPU-only execution as the first image node in a
   fresh worker, preserving its dimensions, batch size and RGB color values.
-- Native POSE_KEYPOINT values preserve frame canvas dimensions, people and flat
-  body, foot, face and hand keypoints across isolated hosts, including absent
-  and empty optional fields. This is distinct from the existing POSE format.
+- Body and face poses use `POSE`; the separate `POSE_KEYPOINT` and
+  `FACE_LANDMARKS` kinds are not registered.
 - Native schemas can opt into typed additional input names and editable COMBO
   vocabularies. Ordinary nodes remain closed; this declaration alone does not
   provide a CustomCombo authoring editor or workflow projection.
@@ -157,8 +156,8 @@
   zero, and set area or timestep metadata under their exact ComfyUI interfaces.
 - Native hook conditioning preserves paired ordering, default records, mask and
   timestep metadata, and CLIP hook clone scheduling under exact core interfaces.
-- Hook keyframes from floats preserve the forced FLOATS socket and its numeric
-  default, minimum, and step under the exact core interface.
+- Hook keyframes from floats take one FLOAT or a list<FLOAT> on their strengths
+  input, keeping its numeric default, minimum, and step.
 - Native VAE inpainting encoding and model conditioning preserve crop, mask,
   latent, and conditioning metadata behavior under exact ComfyUI interfaces.
 - Fifteen native mask and composite nodes convert, create, invert, crop, combine,

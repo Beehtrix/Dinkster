@@ -13,8 +13,8 @@ parent's governor as ordinary Shedders:
   reply. Residency is a snapshot; live use is queried from the parent's
   current pin registry using the consumer's explicit reference identity.
   Unsupported use remains absent, not a cached false.
-- **shed() is the live surface.** Both device unloading and terminal RAM
-  release require the parent's ReleaseGuard. The child proposes candidates;
+- **shed() is the live surface.** Plain worker-private pools return measured
+  release directly. For referenced resources the child proposes candidates;
   the parent refuses live-run pins and blocks new pins during the commit.
   The child rechecks use-clock tokens and in-flight result holds before
   freeing memory. Terminal release also invalidates parent caches and keeps
@@ -36,14 +36,57 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
-from dinkster_memory import ConsumerItem, PageMap, PressureSignal, Shedder
+from dinkster_memory import (
+    ConsumerItem,
+    DetailedConsumer,
+    FootprintDevices,
+    MemoryGovernor,
+    PageMap,
+    PressureSignal,
+    ProcessMemoryCoverage,
+    ReleasableConsumer,
+    Shedder,
+)
 from dinkster_values import ResourcePins
 
 from .devices import DeviceMap
+
+
+def consumer_snapshot(consumer: Shedder, declared: set[str], *, details: bool) -> dict[str, object]:
+    devices = set(declared)
+    if isinstance(consumer, FootprintDevices):
+        devices.update(consumer.footprint_devices())
+    body: dict[str, object] = {}
+    if isinstance(consumer, DetailedConsumer):
+        items = tuple(consumer.details())
+        for item in items:
+            devices.update(item.bytes_by_residency)
+        if details:
+            body["items"] = [consumer_item_to_wire(item) for item in items]
+    body["footprints"] = {device: n for device in devices if (n := consumer.footprint(device))}
+    if isinstance(consumer, ProcessMemoryCoverage):
+        body["unmeasuredProcessDevices"] = list(consumer.unmeasured_process_devices())
+    return body
+
+
+async def trim_private_pool(consumer: Shedder, device: str, needed: int) -> int:
+    """Referenced values require the owning engine's pin and invalidation gate."""
+    if isinstance(consumer, (ReleasableConsumer, DetailedConsumer)) or needed <= 0:
+        return 0
+    try:
+        before = consumer.footprint(device)
+        if before > 0:
+            reported = await consumer.shed(PressureSignal(device, needed))
+            return max(0, min(reported, before - consumer.footprint(device)))
+    except Exception:  # noqa: BLE001 - a failed trim proves no release
+        logging.getLogger(__name__).warning("worker pool could not shed memory", exc_info=True)
+    return 0
+
 
 SendHeader = Callable[[dict[str, object]], Awaitable[None]]
 """How the relay reaches the child: send one frame header (no blobs)."""
@@ -157,7 +200,38 @@ def consumer_item_from_wire(
 @dataclass
 class _ConsumerSnapshot:
     footprints: dict[str, int] = field(default_factory=dict[str, int])
+    unmeasured: tuple[str, ...] = ()
     items: tuple[ConsumerItem, ...] = ()
+    revision: int = 0
+
+
+class RelayPools:
+    """One governor registration per pool in a single child process."""
+
+    def __init__(self, governor: MemoryGovernor, priority: int) -> None:
+        self.governor = governor
+        self.priority = priority
+        self.routes: dict[object, dict[Shedder, str]] = {}
+        self.snapshots: dict[object, _ConsumerSnapshot] = {}
+
+    def attach(self, key: object, proxy: Shedder, name: str) -> _ConsumerSnapshot:
+        routes = self.routes.setdefault(key, {})
+        if not routes:
+            self.governor.register_shedder(proxy, priority=self.priority, name=name)
+        routes[proxy] = name
+        return self.snapshots.setdefault(key, _ConsumerSnapshot())
+
+    def detach(self, key: object, proxy: Shedder) -> None:
+        routes = self.routes[key]
+        active = next(iter(routes)) is proxy
+        del routes[proxy]
+        if active:
+            self.governor.unregister_shedder(proxy)
+            if routes:
+                peer, name = next(iter(routes.items()))
+                self.governor.register_shedder(peer, priority=self.priority, name=name)
+            else:
+                del self.routes[key], self.snapshots[key]
 
 
 class MemoryRelay:
@@ -174,11 +248,15 @@ class MemoryRelay:
         send: SendHeader,
         device_map: DeviceMap | None,
         release_guard: ReleaseGuard | None = None,
+        pools: RelayPools | None = None,
     ) -> None:
         self._send = send
         self._device_map = device_map
         self._release_guard = release_guard
         self._snapshots: dict[str, _ConsumerSnapshot] = {}
+        self._private: set[str] = set()
+        self._pools = pools
+        self._registrations: dict[Shedder, object] = {}
         # Release round trips (query, commit): requestId -> reply header.
         # None resolution means the transport died - never a claim of bytes.
         self._replies: dict[str, asyncio.Future[Mapping[str, Any] | None]] = {}
@@ -204,11 +282,28 @@ class MemoryRelay:
 
     # -- snapshot --------------------------------------------------------
 
+    def register(
+        self, pack: str, consumer: str, *, detailed: bool, pool: int | None, private: bool = False
+    ) -> None:
+        if self._pools is None:
+            return
+        if private:
+            self._private.add(consumer)
+        key = object() if pool is None else pool
+        proxy = self.proxy(consumer, detailed=detailed)
+        self._registrations[proxy] = key
+        self._snapshots[consumer] = self._pools.attach(key, proxy, f"{pack}:{consumer}")
+
     def apply_report(self, consumers: Mapping[str, Any]) -> None:
         for name, body_raw in consumers.items():
             if not isinstance(body_raw, Mapping):
                 continue
             body = cast("Mapping[str, Any]", body_raw)
+            snapshot = self._snapshots.setdefault(name, _ConsumerSnapshot())
+            # Independent group pipes can deliver an older observation last.
+            revision = body.get("revision", 0)
+            if not isinstance(revision, int) or revision < snapshot.revision:
+                continue
             footprints: dict[str, int] = {}
             for key, nbytes in cast("Mapping[str, object]", body.get("footprints", {})).items():
                 parent_key = self._parent_residency(str(key))
@@ -218,13 +313,34 @@ class MemoryRelay:
                 for wire in cast("Sequence[object]", body.get("items", ()))
                 if isinstance(wire, Mapping)
             )
-            self._snapshots[str(name)] = _ConsumerSnapshot(footprints, items)
+            snapshot.unmeasured = tuple(
+                self._parent_residency(key) for key in body.get("unmeasuredProcessDevices", ())
+            )
+            snapshot.footprints, snapshot.items, snapshot.revision = footprints, items, revision
+
+    def worker_footprint(self, device: str) -> int:
+        snapshots = {id(s): s for s in self._snapshots.values()}
+        return sum(s.footprints.get(device, 0) for s in snapshots.values())
+
+    def worker_pools(self) -> tuple[Shedder, ...]:
+        # A sibling pack may own the registered proxy for the same physical pool.
+        if self._pools is None:
+            return ()
+        return tuple(proxy for routes in self._pools.routes.values() for proxy in routes)
 
     def footprint(self, consumer: str, device: str) -> int:
         snapshot = self._snapshots.get(consumer)
         if snapshot is None:
             return 0
         return snapshot.footprints.get(device, 0)
+
+    def footprint_devices(self, consumer: str) -> tuple[str, ...]:
+        snapshot = self._snapshots.get(consumer)
+        return tuple(snapshot.footprints) if snapshot is not None else ()
+
+    def unmeasured_process_devices(self, consumer: str) -> tuple[str, ...]:
+        snapshot = self._snapshots.get(consumer)
+        return snapshot.unmeasured if snapshot is not None else ()
 
     def details(self, consumer: str) -> tuple[ConsumerItem, ...]:
         snapshot = self._snapshots.get(consumer)
@@ -250,7 +366,9 @@ class MemoryRelay:
 
     async def _shed_release(self, consumer: str, pressure: PressureSignal) -> int:
         guard = self._release_guard
-        if guard is None:
+        if guard is None and (
+            consumer not in self._private or not self.footprint(consumer, pressure.device)
+        ):
             return 0  # no gate wired: refusing beats a dangling stub
         child_device = self.to_child_residency(pressure.device)
         if child_device is None:
@@ -265,6 +383,10 @@ class MemoryRelay:
             query["items"] = list(pressure.items)
         reply = await self._round_trip(query)
         if reply is None:
+            return 0
+        if reply.get("type") == "memoryReleaseResult":
+            return int(reply["freedBytes"])
+        if guard is None:
             return 0
         # The gate, per candidate: invalidate every parent cache that could
         # hand out a stub, then atomically condemn - which fails if a live
@@ -676,6 +798,10 @@ class MemoryRelay:
         resolve to zero freed. Idempotent - the read loop and close() both
         call it."""
         self._alive = False
+        if self._pools is not None:
+            for proxy, key in self._registrations.items():
+                self._pools.detach(key, proxy)
+            self._registrations.clear()
         self._snapshots.clear()
         for reply in self._replies.values():
             if not reply.done():
@@ -727,6 +853,12 @@ class _RelayedConsumer:
 
     def footprint(self, device: str) -> int:
         return self._relay.footprint(self._consumer, device)
+
+    def footprint_devices(self) -> tuple[str, ...]:
+        return self._relay.footprint_devices(self._consumer)
+
+    def unmeasured_process_devices(self) -> tuple[str, ...]:
+        return self._relay.unmeasured_process_devices(self._consumer)
 
     async def shed(self, pressure: PressureSignal) -> int:
         return await self._relay.shed(self._consumer, pressure)

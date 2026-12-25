@@ -15,12 +15,12 @@ Two layers with a hard boundary between them:
 
 Surface (present only when create_app got a ServerLibrary):
 
-- POST   /api/assets                     upload raw bytes; Content-Type is
+- POST   /api/assets?scope=              upload raw bytes; Content-Type is
                                          recorded nowhere (records carry
                                          mediaType); optional X-Dinkster-Digest
                                          header verified against the bytes;
                                          413 over the limit; -> {"digest"}
-                                         (201 new, 200 already-held)
+                                         (201 new scoped grant, 200 already-granted)
 - POST   /api/assets?scope=&name=        named file import through a granted
                                          project folder; optional project,
                                          mount and relative folder;
@@ -32,18 +32,15 @@ Surface (present only when create_app got a ServerLibrary):
                                          304, forever cache lifetime (the
                                          icon/blueprint contract)
 - GET    /api/assets/{digest}/preview    shared media thumbnail image, edge 512
-- GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video,
+- GET    /api/assets/{digest}/video      browser playback, or PNG with ?frame=N/Ns;
+                                         both accept edits; PNG returns frame index/time
+- GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video
+                                         and X-Dinkster-Source-Size (WxH) for both,
                                          JSON peaks/duration for audio;
                                          fixed size 128/256/512, default 256
 - GET    /api/assets/{digest}/metadata   digest-keyed probe facts (probe.py:
                                          safetensors headers today); 404
                                          when not held; immutable-cache
-- GET    /api/assets/{digest}/sources    provenance record (leads, never
-                                         authorities); empty record when
-                                         unknown  [with a ProvenanceStore]
-- POST   /api/assets/{digest}/sources    register leads {urls, license?,
-                                         note?}; additive merge
-                                         [with a ProvenanceStore]
 - POST   /api/library                    create record {scope, name, digest,
                                          mediaType, labels?, folder?}; 409
                                          when the digest is not held here
@@ -64,6 +61,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -72,9 +70,11 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import InitVar, dataclass, field, replace
+from dataclasses import dataclass, field, replace
+from functools import partial
+from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
@@ -84,7 +84,6 @@ from aiohttp import web
 from dinkster_assets import (
     LATENT_ASSET_KIND,
     LATENT_MEDIA_TYPE,
-    MAX_LATENT_DATA_BYTES,
     AcquisitionResult,
     AssetError,
     AssetIntegrityError,
@@ -99,7 +98,6 @@ from dinkster_assets import (
     LocalAssetRef,
     MediaGrant,
     PackAssetCatalog,
-    ProvenanceRecord,
     ProvenanceStore,
     PublicAcquisitionReceiptStore,
     PublicAcquisitionSourceV1,
@@ -108,45 +106,77 @@ from dinkster_assets import (
     StaleRevision,
     acquire_need,
     classify_media_file,
-    digest_bytes,
     is_digest,
     new_hasher,
     open_verified,
     parse_latent_asset,
-    probe_handle,
-    valid_vae_hint,
 )
-from dinkster_assets.model import LocalAssetResolver
+from dinkster_assets.model import AssetResolution, LocalAssetResolver, RecordedAssetResolver
+from dinkster_assets.probe import probe_cached, probe_handle
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_shared_routes.library import (
+    AVAILABLE_ASSETS_KEY,
+    LIBRARY_LIST_KEY,
+    LibraryQuery,
+    availability_routes,
+)
+from dinkster_store.http_endpoints import EndpointError, StreamBody
+from dinkster_store.primitives import open_read, read_text, replace_file
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
+    LATENT_UPLOAD_LIMIT_BYTES,
     MEBIBYTE,
     MEDIA_AUDIO_UPLOAD_LIMIT_BYTES,
     MEDIA_IMAGE_UPLOAD_LIMIT_BYTES,
     MEDIA_MODEL3D_UPLOAD_LIMIT_BYTES,
     MEDIA_VIDEO_UPLOAD_LIMIT_BYTES,
 )
+from dinkster_values.registry import Rendition
 
 from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
+from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
+from .lookups import announce_asset_kinds, recorded_asset_kinds
+from .media_reads import INSPECTION_KEY, MediaRead, media_body, read_media
+from .output_trash import OutputTrash, TrashConflict
 from .paging import decode_cursor, encode_cursor
+from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
 
 if TYPE_CHECKING:
-    from dinkster_engine import RunResult
-
     from .cleanup import CleanupPolicy, EngineReferences
     from .queue import Job
+    from .routes.assets import (
+        AccessBody,
+        BindingParams,
+        CatalogQuery,
+        CreateRecordBody,
+        DigestParams,
+        OfferParams,
+        OutputProfileQuery,
+        RecordParams,
+        ResultParams,
+        ScopeQuery,
+        ThumbnailQuery,
+        UpdateRecordBody,
+        UploadQuery,
+        VideoQuery,
+    )
+    from .routes.mounts import ImportFileQuery
 
-__all__ = ["LIBRARY_KEY", "ServerLibrary", "add_library_routes"]
+__all__ = [
+    "LIBRARY_KEY",
+    "ServerLibrary",
+    "add_library_routes",
+    "import_file",
+    "require_asset_read",
+]
 
 DIGEST_HEADER = "X-Dinkster-Digest"
 IMAGE_DOCUMENT_MEDIA_TYPE = "application/vnd.dinkster.image-document+json"
-#: Per-kind byte bounds for POST /api/assets/media, mirroring the limits the
-#: frontend asset picker surfaces so the backend enforces them instead of
-#: trusting the client. The mapping is also the authority on which media
-#: kinds the ingest endpoint accepts.
+#: Ceilings when upload size limits are enabled. The keys also define which
+#: classified media kinds the ingest endpoint accepts.
 _MEDIA_UPLOAD_LIMITS: Mapping[str, int] = MappingProxyType(
     {
         "media/image": MEDIA_IMAGE_UPLOAD_LIMIT_BYTES,
@@ -161,6 +191,7 @@ _MEDIA_TYPES = frozenset(
         "image/png",
         "image/jpeg",
         "image/webp",
+        "image/gif",
         "audio/wav",
         "audio/flac",
         "audio/mpeg",
@@ -169,6 +200,8 @@ _MEDIA_TYPES = frozenset(
         "audio/mp4",
         "video/mp4",
         "video/webm",
+        "video/x-matroska",
+        "video/mp2t",
         "model/gltf-binary",
         "model/ply",
     )
@@ -189,6 +222,7 @@ class ServerLibrary:
 
     vault: AssetVault
     store: LibraryStore
+    trash: OutputTrash | None = field(default=None, kw_only=True)
     cleanup_policy: CleanupPolicy | None = field(default=None, kw_only=True)
     engine_references: EngineReferences | None = field(default=None, kw_only=True)
     preview_vaults: tuple[AssetVault, ...] = field(default=(), kw_only=True)
@@ -197,28 +231,27 @@ class ServerLibrary:
     upload_limit: int = 16 * MEBIBYTE
     #: Per-kind bounds for classified media ingest; must cover _MEDIA_KINDS.
     media_upload_limits: Mapping[str, int] = _MEDIA_UPLOAD_LIMITS
-    #: Operator caps may lower, never raise, the host's transport/media bounds.
-    upload_limits: InitVar[Mapping[str, int] | None] = field(default=None, kw_only=True)
+    #: None disables size limits; a map enables ceilings with per-kind lowering.
+    upload_limits: Mapping[str, int] | None = field(default_factory=dict[str, int], kw_only=True)
+    local_upload_limits: Mapping[str, int] | None = field(init=False)
     #: Optional read fallback for digest GETs (e.g. filesystem mounts).
     #: Hits stream rather than buffer: a mount can hold model-sized files.
     resolver: AssetResolver | None = None
     #: Local-only presence checks must never call a fetching resolver.
     #: Embedding hosts explicitly provide their granted local resolver here.
     local_resolver: AssetResolver | None = None
+    #: Host-owned live mount authority, separate from immutable byte grants.
+    mount_access: Callable[[str, Sequence[str]], str] | None = field(default=None, kw_only=True)
     project_folders_for: Callable[[str], AssetFolderContext] | None = None
     #: Hosts with mount grants publish named files through the same writer as saves.
     #: Vault-only embedding hosts retain digest-only media storage.
     upload_writer: AssetWriter | None = None
-    import_mount: str = "imports"
+    import_mount: str | Callable[[str], str] = "imports"
     #: Optional digest-keyed source leads (where bytes can be obtained).
     #: Enables the sources routes and job-preflight acquisition; records
     #: are leads, never authorities - fetched bytes verify against the
     #: digest or land nowhere.
     provenance: ProvenanceStore | None = None
-    #: Digest-keyed probe results (probe_file). Content is immutable by
-    #: construction, so entries never invalidate; unbounded in principle,
-    #: bounded in practice by the number of distinct assets ever probed.
-    probe_cache: dict[str, dict[str, object]] = field(default_factory=dict[str, dict[str, object]])
     #: Optional pack-declared asset catalog ([[pack.assets]]), maintained
     #: by the composed surface: pack artifact roots for verified packaged
     #: acquisition plus declared needs by digest and by requiring node
@@ -231,15 +264,17 @@ class ServerLibrary:
     receipts: PublicAcquisitionReceiptStore | None = None
     #: Current trusted declarations, kept separate from advisory provenance.
     public_sources_for: Callable[[str], Sequence[PublicAcquisitionSourceV1]] | None = None
-    acquire_model: (
-        Callable[[AssetNeed, str, Callable[[AssetRef, str], None]], AcquisitionResult] | None
-    ) = None
-    model_destination: Callable[[AssetNeed, str], str | None] | None = None
     model_sources_for_name: Callable[[str, str], Sequence[str]] | None = None
     disabled_model_name_locations: Callable[[str, str], tuple[str, ...]] | None = None
     disabled_model_locations: Callable[[str, str], tuple[str, ...]] | None = None
     hidden_model_name: Callable[[str, str], bool] | None = None
     hidden_model: Callable[[str, str], bool] | None = None
+    model_license_review: (
+        Callable[
+            [AssetNeed | AssetRef | LocalAssetRef | str, str, str], Sequence[dict[str, object]]
+        ]
+        | None
+    ) = None
     #: Host-owned metadata classifier; this package does not depend on inference.
     model_output_profile: Callable[[Path, BinaryIO, str, int], Mapping[str, object]] | None = None
     #: Explicit host configuration, never a client-selected filesystem target.
@@ -268,13 +303,43 @@ class ServerLibrary:
     image_document_render_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(1), init=False, repr=False, compare=False
     )
+    video_rendition_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
+    video_delivery_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
+    video_streams: dict[tuple[str, str], VideoStream] = field(
+        default_factory=dict[tuple[str, str], VideoStream], init=False, repr=False, compare=False
+    )
+    video_reads: dict[str, MediaRead[Rendition]] = field(
+        default_factory=dict[str, MediaRead[Rendition]], init=False, repr=False, compare=False
+    )
+    metadata_reads: dict[str, MediaRead[dict[str, object] | None]] = field(
+        default_factory=dict[str, MediaRead[dict[str, object] | None]],
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    metadata_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
 
-    def __post_init__(self, upload_limits: Mapping[str, int] | None) -> None:
-        limits = upload_limits or {}
-        if set(limits) - {"generic", *_MEDIA_KINDS} or any(
+    def __post_init__(self) -> None:
+        limits = self.upload_limits
+        object.__setattr__(self, "local_upload_limits", None)
+        if limits is None:
+            return
+        if set(limits) - {"generic", LATENT_ASSET_KIND, *_MEDIA_KINDS} or any(
             type(limit) is not int or limit <= 0 for limit in limits.values()
         ):
             raise ValueError("upload limits require known kinds and positive integer byte counts")
+        saved = dict(limits)
+        if self.upload_limit != 16 * MEBIBYTE:
+            saved["generic"] = min(self.upload_limit, saved.get("generic", self.upload_limit))
+        for kind, limit in self.media_upload_limits.items():
+            if limit != _MEDIA_UPLOAD_LIMITS[kind]:
+                saved[kind] = min(limit, saved.get(kind, limit))
         object.__setattr__(
             self, "upload_limit", min(self.upload_limit, limits.get("generic", self.upload_limit))
         )
@@ -288,6 +353,20 @@ class ServerLibrary:
                 }
             ),
         )
+        effective = {
+            "generic": self.upload_limit,
+            **self.media_upload_limits,
+            LATENT_ASSET_KIND: min(
+                LATENT_UPLOAD_LIMIT_BYTES,
+                limits.get(LATENT_ASSET_KIND, LATENT_UPLOAD_LIMIT_BYTES),
+            ),
+        }
+        object.__setattr__(self, "upload_limits", MappingProxyType(effective))
+        object.__setattr__(
+            self,
+            "local_upload_limits",
+            MappingProxyType({kind: min(limit, effective[kind]) for kind, limit in saved.items()}),
+        )
 
     @property
     def storage_policy(self) -> LibraryStore | CleanupPolicy:
@@ -297,15 +376,45 @@ class ServerLibrary:
     def stored_assets(self) -> ChainResolver:
         return ChainResolver(self.vault, *self.preview_vaults)
 
+    def import_mount_for(self, project: str) -> str:
+        return self.import_mount(project) if callable(self.import_mount) else self.import_mount
+
+    def locate_resolution(self, digest: str) -> AssetResolution | None:
+        resolution = self.stored_assets.resolve_asset(digest)
+        if resolution is not None:
+            return resolution
+        if self.resolver is not None:
+            if isinstance(self.resolver, RecordedAssetResolver):
+                return self.resolver.resolve_asset(digest)
+            if (resolved_path := self.resolver.resolve(digest)) is not None:
+                return AssetResolution(resolved_path)
+        return None
+
     def locate(self, digest: str) -> Path | None:
         """Locate byte GETs and metadata through the host's read fallback.
 
         Preflight and availability use asset_available to exclude acquisition.
         """
-        path = self.stored_assets.resolve(digest)
-        if path is None and self.resolver is not None:
-            path = self.resolver.resolve(digest)
-        return path
+        resolution = self.locate_resolution(digest)
+        return resolution.path if resolution is not None else None
+
+    def metadata(
+        self, digest: str, *, video_preview: bool = False, source: AssetResolution | None = None
+    ) -> dict[str, object] | None:
+        """Read retained source facts after the caller has authorized the digest."""
+        resolution = source or self.locate_resolution(digest)
+        if resolution is None:
+            return None
+        if video_preview:
+            # Never queue a poster behind the full decode's cache lock.
+            with open_verified(resolution.path, digest, resolution.verification) as handle:
+                return probe_handle(handle, video_preview=True)
+        return probe_cached(
+            resolution.path,
+            digest,
+            self.vault.root / "metadata",
+            record=resolution.verification,
+        )
 
     def asset_need(self, digest: str) -> AssetNeed | None:
         """Look up distribution metadata without making it an execution requirement."""
@@ -323,6 +432,18 @@ class ServerLibrary:
             except (AssetError, OSError):
                 continue
         return False
+
+    def asset_access(self, scope: str, digest: str) -> str:
+        """Return positive authority independently of byte availability."""
+        if not self.store.has_asset_grant(scope, digest):
+            return "denied"
+        if self.mount_access is None:
+            return "unavailable"
+        sources = self.store.asset_grant_sources(scope, digest)
+        if "" in sources:
+            return "unavailable"
+        # Engine folder grants belong to local, never a caller-selected scope.
+        return self.mount_access(digest, sources) if scope == "local" else "denied"
 
     def preserve_asset(self, digest: str) -> None:
         """Copy saved content out of engine temporary storage before publishing it."""
@@ -345,7 +466,9 @@ class ServerLibrary:
 
         return await publish_original_documents(self, node_id, claims)
 
-    def record_saved_outputs(self, job: Job, result: RunResult) -> RunResult:
+    def record_saved_artifacts(
+        self, job: Job, saved: Sequence[SavedArtifact]
+    ) -> tuple[SavedArtifact, ...]:
         """Retain required encoded attachments and catalog saves before completion."""
 
         def prepare(ref: AssetRef, node_id: str, journal: Path) -> None:
@@ -364,7 +487,7 @@ class ServerLibrary:
             )
 
         artifacts: list[SavedArtifact] = []
-        for artifact in result.artifacts:
+        for artifact in saved:
             journal = self.vault.root / ".upload-observations" / f"{uuid.uuid4().hex}.json"
             ref = AssetRef(
                 artifact.digest,
@@ -414,14 +537,21 @@ class ServerLibrary:
                 with AssetRef(
                     ref.digest, ref.name, ref.size, ref.media_type, resolver=self.vault
                 ).open() as source:
+                    publication: dict[str, object] = {}
                     retained = self.upload_writer.save_named_stream(
                         target,
                         source,
                         media_type=ref.media_type,
                         limit=ref.size,
                         before_publish=before_publish,
+                        published=publication.update,
                     )
-                artifact = replace(artifact, name=retained.name, virtual_path=retained.virtual_path)
+                artifact = replace(
+                    artifact,
+                    name=retained.name,
+                    virtual_path=retained.virtual_path,
+                    publication=publication,
+                )
             else:
                 prepare(ref, artifact.node_id, journal)
             recover_asset_observations(self, journals=(journal,))
@@ -429,6 +559,19 @@ class ServerLibrary:
                 raise AssetError(
                     "saved output is unavailable or its catalog could not be committed"
                 )
+            if self.trash and artifact.publication and job.project_uid:
+                # Missing custody evidence disables deletion, never the save itself.
+                with contextlib.suppress(AssetError, OSError, TrashConflict, sqlite3.Error):
+                    self.trash.record(
+                        job.owner_id or job.principal_id,
+                        job.scope,
+                        job.project,
+                        job.project_uid,
+                        artifact.virtual_path,
+                        artifact.digest,
+                        artifact.publication,
+                    )
+                artifact = replace(artifact, publication=None)
             if ref.virtual_path.startswith("previews/"):
                 vault_journal = (
                     self.vault.root / ".upload-observations" / f"{uuid.uuid4().hex}.json"
@@ -462,21 +605,37 @@ class ServerLibrary:
                     with contextlib.suppress(OSError):
                         preview_journal.unlink(missing_ok=True)
             artifacts.append(artifact)
-        return replace(result, artifacts=tuple(artifacts))
+        return tuple(artifacts)
 
 
 LIBRARY_KEY: web.AppKey[ServerLibrary] = web.AppKey("server_library")
+ASSET_GRANTS_KEY: web.AppKey[LibraryStore] = web.AppKey("asset_grants")
 
 
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
+def _json_error(
+    status: int, message: str, *, headers: Mapping[str, str] | None = None
+) -> web.Response:
+    code = "invalid-request" if status == 400 else HTTPStatus(status).name.lower().replace("_", "-")
+    if re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", message):
+        code = message
+    error = EndpointError(status, code, message)
+    error.headers = headers
+    raise error
 
 
 def _media_error(status: int, code: str, message: str) -> web.Response:
-    return web.json_response(
-        {"error": {"code": f"asset.media.{code}", "message": message}},
-        status=status,
-    )
+    raise EndpointError(status, f"asset-media-{code.replace('_', '-')}", message)
+
+
+def _import_error(status: int, code: str, message: str) -> web.Response:
+    raise EndpointError(status, code, message)
+
+
+@dataclass(frozen=True)
+class UploadDestination:
+    project: str | None
+    mount: str | None
+    folder: str | None
 
 
 def _safe_asset_name(name: str) -> bool:
@@ -495,6 +654,18 @@ def _base_media_type(value: str) -> str:
     return value.split(";", 1)[0].strip().lower()
 
 
+def _check_gif_frames(path: Path) -> None:
+    # The container check bounds the work. FFmpeg can conceal damaged LZW
+    # data, so also require the file facts reader to decode every frame.
+    from dinkster_values.file_facts import decoded_file_facts
+
+    with open_read(path, "rb") as source:
+        try:
+            decoded_file_facts(source, "image/gif")
+        except (EOFError, OSError, ValueError, SyntaxError, IndexError) as exc:
+            raise AssetError("invalid GIF frame data") from exc
+
+
 def _spool_media_upload_chunk(temporary: Any, hasher: Any, chunk: bytes) -> None:
     temporary.write(chunk)
     hasher.update(chunk)
@@ -504,20 +675,28 @@ async def run_owned_thread(function: Callable[[], _T]) -> _T:
     """Return borrowed resources only after an offloaded operation settles."""
     task = asyncio.create_task(asyncio.to_thread(function))
     cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        if not task.cancelled():
-            task.exception()
-        raise asyncio.CancelledError
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+    finally:
+        # A worker failure must not let its caller swallow shutdown cancellation.
+        if cancelled:
+            if not task.cancelled():
+                task.exception()
+            raise asyncio.CancelledError
     return task.result()
 
 
 async def _write_media_upload_chunk(temporary: Any, hasher: Any, chunk: bytes) -> None:
     await run_owned_thread(lambda: _spool_media_upload_chunk(temporary, hasher, chunk))
+
+
+async def _file_chunks(source: BinaryIO) -> AsyncIterator[bytes]:
+    while chunk := await run_owned_thread(lambda: source.read(_MEDIA_UPLOAD_CHUNK_SIZE)):
+        yield chunk
 
 
 def _finish_upload_spool(temporary: BinaryIO) -> None:
@@ -527,86 +706,114 @@ def _finish_upload_spool(temporary: BinaryIO) -> None:
 
 
 def _parse_latent_path(path: Path) -> None:
-    with path.open("rb") as source:
+    with open_read(path, "rb") as source:
         parse_latent_asset(source)
 
 
-async def json_body(request: web.Request) -> dict[str, Any]:
-    # Mirrors app.py's helper (importing it back would be a cycle:
-    # app.py imports this module).
-    try:
-        raw = cast(object, await request.json())
-    except json.JSONDecodeError as exc:
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": f"invalid JSON: {exc}"}),
-            content_type="application/json",
-        ) from exc
-    if not isinstance(raw, dict):
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "request body must be an object"}),
-            content_type="application/json",
-        )
-    return cast(dict[str, Any], raw)
-
-
-def _string_labels(value: object) -> list[str] | None:
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) for item in cast(list[Any], value)
-    ):
-        return None
-    return cast(list[str], value)
-
-
 async def handle_upload_limits(request: web.Request) -> web.Response:
-    library = request.app[LIBRARY_KEY]
+    limits = effective_upload_limits(request)
     return web.json_response(
-        {"generic": library.upload_limit, **library.media_upload_limits},
+        dict(limits) if limits is not None else None,
         headers={"Cache-Control": "no-store"},
     )
 
 
-async def handle_upload(request: web.Request) -> web.Response:
+def effective_upload_limits(
+    request: web.Request, *, native: bool = False
+) -> Mapping[str, int] | None:
+    library = request.app[LIBRARY_KEY]
+    proof = request.app.get(LOCAL_UPLOADS_KEY)
+    if native or (proof is not None and proof.permits(request)):
+        return library.local_upload_limits
+    return library.upload_limits
+
+
+async def handle_upload(request: web.Request, query: UploadQuery, body: StreamBody) -> web.Response:
     """Named project import or anonymous idempotent digest transfer.
 
-    Both verify declared digests. Anonymous uploads deduplicate in the vault;
-    named imports preserve filenames and never overwrite an existing file.
+    Both verify declared digests and grant bytes in the authorized scope.
+    Anonymous uploads deduplicate in the vault; named imports preserve
+    filenames and never overwrite an existing file.
     """
-    if request.query:
-        query = _file_upload_query(request, classified=False)
-        if isinstance(query, web.Response):
-            return query
-        scope, _kind, name = query
-        return await _ingest_file_upload(request, scope, None, name)
+    if query.fields() - {"scope"}:
+        decoded = _file_upload_query(query, classified=False)
+        if isinstance(decoded, web.Response):
+            return decoded
+        scope, _kind, name = decoded
+        return await _ingest_file_upload(
+            request,
+            scope,
+            None,
+            name,
+            body=body,
+            destination=UploadDestination(
+                query.project,
+                query.mount,
+                query.folder,
+            ),
+        )
+    scope = resolve_scope(principal_for(request), "assets:write", query.scope)
     library = request.app[LIBRARY_KEY]
-    if request.content_length is not None and request.content_length > library.upload_limit:
-        return _json_error(413, f"upload exceeds {library.upload_limit} bytes")
-    received = bytearray()
-    async for chunk in request.content.iter_chunked(64 * 1024):
-        received.extend(chunk)
-        if len(received) > library.upload_limit:
-            return _json_error(413, f"upload exceeds {library.upload_limit} bytes")
-    data = bytes(received)
-    if not data:
-        return _json_error(400, "empty upload")
-    digest = await asyncio.to_thread(digest_bytes, data)
-    declared = request.headers.get(DIGEST_HEADER)
-    if declared is not None and declared != digest:
-        return _json_error(400, f"declared digest {declared} does not match bytes ({digest})")
+    limits = effective_upload_limits(request)
+    limit = limits.get("generic") if limits is not None else None
+    if limit is not None and body.length is not None and body.length > limit:
+        return _json_error(413, f"upload exceeds {limit} bytes")
+    temporary = tempfile.NamedTemporaryFile(
+        mode="w+b",
+        prefix=".media-upload-",
+        dir=library.upload_staging_root or library.vault.root,
+        delete=False,
+    )
+    temporary_path = Path(temporary.name)
+    hasher = new_hasher()
+    received = 0
+    publication_handoff = asyncio.Event()
+    try:
+        try:
+            async for chunk in body.content.iter_chunked(_MEDIA_UPLOAD_CHUNK_SIZE):
+                received += len(chunk)
+                if limit is not None and received > limit:
+                    return _json_error(413, f"upload exceeds {limit} bytes")
+                await _write_media_upload_chunk(temporary, hasher, chunk)
+        except (ConnectionError, OSError, web.RequestPayloadError):
+            return _json_error(400, "upload was interrupted")
+        finally:
+            temporary.close()
+        if not received:
+            return _json_error(400, "empty upload")
+        digest = "blake3:" + hasher.hexdigest()
+        declared = request.headers.get(DIGEST_HEADER)
+        if declared is not None and declared != digest:
+            return _json_error(400, f"declared digest {declared} does not match bytes ({digest})")
 
-    def ingest() -> bool:
-        if library.vault.has(digest):
-            return False
-        with library.vault.writer(digest) as writer:
-            writer.write(data)
-            writer.commit()
-        return True
+        def ingest() -> bool:
+            try:
+                bytes_created = False
+                if not library.vault.has(digest):
+                    with (
+                        library.vault.writer(digest) as writer,
+                        open_read(temporary_path, "rb") as source,
+                    ):
+                        while chunk := source.read(_MEDIA_UPLOAD_CHUNK_SIZE):
+                            writer.write(chunk)
+                        _path, bytes_created = writer.commit_with_result()
+                grant_created = library.store.grant_asset(scope, digest, temporary_path)
+                return bytes_created or grant_created
+            finally:
+                temporary_path.unlink(missing_ok=True)
 
-    stored = await asyncio.to_thread(ingest)
-    return web.json_response({"digest": digest}, status=201 if stored else 200)
+        stored = await run_media_publication(
+            library, ingest, handoff=publication_handoff, request=request
+        )
+        return web.json_response({"digest": digest}, status=201 if stored else 200)
+    finally:
+        temporary.close()
+        if not publication_handoff.is_set():
+            temporary_path.unlink(missing_ok=True)
 
 
 def _file_upload_query(
-    request: web.Request, *, classified: bool
+    query: UploadQuery, *, classified: bool, kinds: frozenset[str] = _MEDIA_KINDS
 ) -> tuple[str, str | None, str] | web.Response:
     error: Callable[[int, str, str], web.Response] = (
         _media_error if classified else lambda status, _code, message: _json_error(status, message)
@@ -615,11 +822,7 @@ def _file_upload_query(
     if classified:
         expected.add("kind")
     optional = {"project", "mount", "folder"}
-    if (
-        not expected.issubset(request.query)
-        or set(request.query) - expected - optional
-        or any(len(request.query.getall(field, [])) != 1 for field in request.query)
-    ):
+    if not expected.issubset(query.fields()) or query.fields() - expected - optional:
         return error(
             400,
             "invalid_query",
@@ -627,14 +830,18 @@ def _file_upload_query(
             if classified
             else "exactly one scope and name query field is required",
         )
-    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", request.query.get("project", "default")) is None:
+    if (
+        re.fullmatch(
+            r"[a-z0-9][a-z0-9-]{0,63}", query.project if query.project is not None else "default"
+        )
+        is None
+    ):
         return error(400, "invalid_project", "project must be a lowercase project id")
-    scope = request.query["scope"]
-    kind = request.query.get("kind")
-    name = request.query["name"]
+    scope, kind, name = query.scope, query.kind, query.name
+    assert scope is not None and name is not None
     if not scope or scope != scope.strip() or any(character.isspace() for character in scope):
         return error(400, "invalid_scope", "scope must be non-empty and whitespace-free")
-    if classified and kind not in _MEDIA_KINDS:
+    if classified and kind not in kinds:
         return error(400, "invalid_kind", "kind is not a supported media kind")
     if not _safe_asset_name(name):
         return error(
@@ -645,13 +852,12 @@ def _file_upload_query(
     return scope, kind, name
 
 
-def _latent_query(request: web.Request) -> tuple[str, str] | web.Response:
+def _latent_query(query: UploadQuery) -> tuple[str, str] | web.Response:
     expected = {"scope", "name"}
-    if set(request.query) != expected or any(
-        len(request.query.getall(field, [])) != 1 for field in expected
-    ):
+    if query.fields() != expected:
         return _media_error(400, "invalid_query", "exactly one scope and name is required")
-    scope, name = request.query["scope"], request.query["name"]
+    scope, name = query.scope, query.name
+    assert scope is not None and name is not None
     if not scope or scope != scope.strip() or any(character.isspace() for character in scope):
         return _media_error(400, "invalid_scope", "scope must be non-empty and whitespace-free")
     if not _safe_asset_name(name):
@@ -659,49 +865,58 @@ def _latent_query(request: web.Request) -> tuple[str, str] | web.Response:
     return scope, name
 
 
-async def handle_latent_upload(request: web.Request) -> web.Response:
+async def handle_latent_upload(
+    request: web.Request, query: UploadQuery, body: StreamBody
+) -> web.Response:
     """Stream, validate, and publish one classified latent asset."""
-    query = _latent_query(request)
-    if isinstance(query, web.Response):
-        return query
-    scope, name = query
+    decoded = _latent_query(query)
+    if isinstance(decoded, web.Response):
+        return decoded
+    scope, name = decoded
+    return await _ingest_latent_upload(request, scope, name, body=body)
+
+
+async def _ingest_latent_upload(
+    request: web.Request,
+    scope: str,
+    name: str,
+    *,
+    body: StreamBody | None = None,
+    source: BinaryIO | None = None,
+    source_media_type: str | None = None,
+    progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+    error: Callable[[int, str, str], web.Response] = _media_error,
+) -> web.Response:
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
-        return _media_error(403, "scope_forbidden", f"scope {scope} does not grant assets:write")
-    media_type = request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        return error(403, "scope-forbidden", f"scope {scope} does not grant assets:write")
+    media_type = (
+        (source_media_type or request.headers.get("Content-Type", ""))
+        .split(";", 1)[0]
+        .strip()
+        .lower()
+    )
     if media_type not in {LATENT_MEDIA_TYPE, "application/octet-stream"}:
-        return _media_error(415, "unsupported_content_type", "unsupported latent Content-Type")
+        return error(415, "unsupported-content-type", "unsupported latent Content-Type")
     declared = request.headers.get(DIGEST_HEADER)
     if declared is not None and not is_digest(declared):
-        return _media_error(400, "invalid_digest", "X-Dinkster-Digest is not canonical")
-    if request.content_length is not None and request.content_length > MAX_LATENT_DATA_BYTES:
-        return _media_error(413, "too_large", "latent upload exceeds 1 GiB")
-
+        return error(400, "invalid-digest", "X-Dinkster-Digest is not canonical")
     library = request.app[LIBRARY_KEY]
+    limits = effective_upload_limits(request, native=source is not None)
+    limit = limits.get(LATENT_ASSET_KIND) if limits is not None else None
+    content_length = (
+        os.fstat(source.fileno()).st_size if source is not None else body.length if body else None
+    )
+    if limit is not None and content_length is not None and content_length > limit:
+        return error(413, "too-large", f"latent upload exceeds {limit} bytes")
     try:
         await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=0.001)
     except TimeoutError:
-        return _media_error(429, "busy", "at most two latent uploads may run concurrently")
+        return error(429, "busy", "at most two latent uploads may run concurrently")
     handle: BinaryIO | None = None
     temp_name: str | None = None
-    reserved = False
+    reserved = 0
     try:
-        async with library.latent_reservation_lock:
-            free = await asyncio.to_thread(
-                lambda: min(
-                    shutil.disk_usage(library.vault.root).free,
-                    shutil.disk_usage(library.upload_staging_root or library.vault.root).free,
-                )
-            )
-            required = (
-                library.latent_reserved_bytes[0] + MAX_LATENT_DATA_BYTES + _LATENT_UPLOAD_HEADROOM
-            )
-            if free < required:
-                return _media_error(
-                    507, "disk_reserve", "latent upload would consume disk headroom"
-                )
-            library.latent_reserved_bytes[0] += MAX_LATENT_DATA_BYTES
-            reserved = True
         handle = cast(
             BinaryIO,
             tempfile.NamedTemporaryFile(
@@ -716,32 +931,60 @@ async def handle_latent_upload(request: web.Request) -> web.Response:
         temporary_path = Path(temp_name)
         hasher = new_hasher()
         size = 0
+        chunks = _file_chunks(source) if source is not None else None
         try:
-            while not request.content.at_eof():
+            if progress is not None:
+                await progress("copying", 0, content_length)
+            assert source is not None or body is not None
+            while source is not None or (body is not None and not body.content.at_eof()):
                 chunk = await asyncio.wait_for(
-                    request.content.read(_MEDIA_UPLOAD_CHUNK_SIZE),
+                    anext(chunks, b"")
+                    if chunks is not None
+                    else cast(StreamBody, body).content.read(_MEDIA_UPLOAD_CHUNK_SIZE),
                     timeout=_LATENT_UPLOAD_IDLE_SECONDS,
                 )
                 if not chunk:
                     break
                 size += len(chunk)
-                if size > MAX_LATENT_DATA_BYTES:
-                    return _media_error(413, "too_large", "latent upload exceeds 1 GiB")
-                await _write_media_upload_chunk(handle, hasher, chunk)
+                if limit is not None and size > limit:
+                    return error(413, "too-large", f"latent upload exceeds {limit} bytes")
+                async with library.latent_reservation_lock:
+                    free = await asyncio.to_thread(
+                        lambda: min(
+                            shutil.disk_usage(library.vault.root).free,
+                            shutil.disk_usage(
+                                library.upload_staging_root or library.vault.root
+                            ).free,
+                        )
+                    )
+                    # Retain room for publication of every spool and this chunk's
+                    # staging write, even when the body has no declared length.
+                    required = (
+                        library.latent_reserved_bytes[0] + 2 * len(chunk) + _LATENT_UPLOAD_HEADROOM
+                    )
+                    if free < required:
+                        return error(
+                            507, "disk-reserve", "latent upload would consume disk headroom"
+                        )
+                    library.latent_reserved_bytes[0] += len(chunk)
+                    reserved += len(chunk)
+                    await _write_media_upload_chunk(handle, hasher, chunk)
+                if progress is not None:
+                    await progress("copying", size, content_length)
         except TimeoutError:
-            return _media_error(408, "idle_timeout", "latent upload body became idle")
+            return error(408, "idle-timeout", "latent upload body became idle")
         except (ConnectionError, OSError, web.RequestPayloadError):
-            return _media_error(400, "interrupted", "latent upload was interrupted")
+            return error(400, "interrupted", "latent upload was interrupted")
         if size == 0:
-            return _media_error(400, "empty", "latent upload is empty")
+            return error(400, "empty", "latent upload is empty")
         await run_owned_thread(lambda: _finish_upload_spool(handle))
         try:
             await run_owned_thread(lambda: _parse_latent_path(temporary_path))
         except AssetError:
-            return _media_error(415, "invalid_latent", "uploaded bytes are not a supported latent")
+            return error(415, "invalid-latent", "uploaded bytes are not a supported latent")
         digest = "blake3:" + hasher.hexdigest()
         if declared is not None and declared != digest:
-            return _media_error(409, "digest_mismatch", "declared digest does not match bytes")
+            return error(409, "digest-mismatch", "declared digest does not match bytes")
         grant = MediaGrant(
             scope=scope,
             digest=digest,
@@ -754,7 +997,10 @@ async def handle_latent_upload(request: web.Request) -> web.Response:
         def publish() -> tuple[bool, bool]:
             bytes_created = False
             try:
-                with library.vault.writer(digest) as writer, temporary_path.open("rb") as source:
+                with (
+                    library.vault.writer(digest) as writer,
+                    open_read(temporary_path, "rb") as source,
+                ):
                     while chunk := source.read(_MEDIA_UPLOAD_CHUNK_SIZE):
                         writer.write(chunk)
                     _path, bytes_created = writer.commit_with_result()
@@ -770,10 +1016,14 @@ async def handle_latent_upload(request: web.Request) -> web.Response:
         # mid-mutation. Serialization makes rollback of newly created bytes safe.
         await library.media_ingest_lock.acquire()
         try:
+            if request.transport is None or request.transport.is_closing():
+                raise ConnectionResetError("file upload consumer disconnected")
+            if progress is not None:
+                await progress("publishing", size, content_length)
             bytes_created, grant_created = await run_owned_thread(publish)
         finally:
             library.media_ingest_lock.release()
-        body = {
+        response_body = {
             "asset": {
                 "digest": digest,
                 "name": name,
@@ -783,34 +1033,46 @@ async def handle_latent_upload(request: web.Request) -> web.Response:
             },
             "kind": LATENT_ASSET_KIND,
         }
-        return web.json_response(body, status=201 if bytes_created or grant_created else 200)
+        return web.json_response(
+            response_body, status=201 if bytes_created or grant_created else 200
+        )
     except (AssetError, OSError, sqlite3.Error):
-        return _media_error(503, "storage_unavailable", "latent storage is unavailable")
+        return error(503, "storage-unavailable", "latent storage is unavailable")
     finally:
         if handle is not None:
             handle.close()
         if temp_name is not None:
             Path(temp_name).unlink(missing_ok=True)
-        if reserved:
-            library.latent_reserved_bytes[0] -= MAX_LATENT_DATA_BYTES
+        library.latent_reserved_bytes[0] -= reserved
         library.latent_ingest_slots.release()
 
 
-async def handle_media_upload(request: web.Request) -> web.Response:
+async def handle_media_upload(
+    request: web.Request, query: UploadQuery, body: StreamBody
+) -> web.Response:
     """Bounded byte-derived media ingest with exact scoped authority."""
-    query = _file_upload_query(request, classified=True)
-    if isinstance(query, web.Response):
-        return query
-    scope, claimed_kind, name = query
+    decoded = _file_upload_query(query, classified=True)
+    if isinstance(decoded, web.Response):
+        return decoded
+    scope, claimed_kind, name = decoded
     assert claimed_kind is not None
-    return await _ingest_file_upload(request, scope, claimed_kind, name)
+    return await _ingest_file_upload(
+        request,
+        scope,
+        claimed_kind,
+        name,
+        body=body,
+        destination=UploadDestination(query.project, query.mount, query.folder),
+    )
 
 
-async def handle_transfer_upload(request: web.Request) -> web.Response:
-    query = _file_upload_query(request, classified=False)
-    if isinstance(query, web.Response):
-        return query
-    if {"mount", "folder"}.intersection(request.query):
+async def handle_transfer_upload(
+    request: web.Request, query: UploadQuery, body: StreamBody
+) -> web.Response:
+    decoded = _file_upload_query(query, classified=False)
+    if isinstance(decoded, web.Response):
+        return decoded
+    if {"mount", "folder"}.intersection(query.fields()):
         return _json_error(400, "digest transfers do not accept a folder destination")
     machine = request.headers.get("X-Dinkster-Source-Machine", "")
     if (
@@ -822,8 +1084,113 @@ async def handle_transfer_upload(request: web.Request) -> web.Response:
         return _json_error(400, "X-Dinkster-Source-Machine must be a nonempty machine label")
     if not is_digest(request.headers.get(DIGEST_HEADER, "")):
         return _json_error(400, "digest transfers require a canonical X-Dinkster-Digest")
-    scope, _kind, name = query
-    return await _ingest_file_upload(request, scope, None, name, transfer_from=machine)
+    scope, _kind, name = decoded
+    return await _ingest_file_upload(
+        request,
+        scope,
+        None,
+        name,
+        body=body,
+        transfer_from=machine,
+        destination=UploadDestination(query.project, None, None),
+    )
+
+
+async def import_file(
+    request: web.Request, source: BinaryIO, media_type: str, query: ImportFileQuery
+) -> web.StreamResponse:
+    """Ingest a host-authorized open file using the upload publication contract."""
+    if request.headers.get("Accept") != "application/x-ndjson":
+        return await _import_file(request, source, media_type, query)
+    response = web.StreamResponse(
+        headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"}
+    )
+    await response.prepare(request)
+
+    async def progress(phase: str, received: int, total: int | None) -> None:
+        if request.transport is None or request.transport.is_closing():
+            raise ConnectionResetError("file import consumer disconnected")
+        await response.write(
+            (
+                json.dumps(
+                    {"type": "progress", "phase": phase, "received": received, "total": total}
+                )
+                + "\n"
+            ).encode()
+        )
+
+    try:
+        try:
+            result = await _import_file(request, source, media_type, query, progress=progress)
+        except EndpointError as exc:
+            result = exc.response()
+        except web.HTTPException as exc:
+            result = EndpointError(exc.status, "file-import-failed", exc.reason).response()
+        assert result.text is not None
+        await response.write(
+            (
+                json.dumps(
+                    {"type": "result", "status": result.status, "body": json.loads(result.text)}
+                )
+                + "\n"
+            ).encode()
+        )
+        await response.write_eof()
+    except ConnectionError:
+        # Disconnects stop staging. Publication, once announced, remains atomic.
+        pass
+    return response
+
+
+async def _import_file(
+    request: web.Request,
+    source: BinaryIO,
+    media_type: str,
+    query: ImportFileQuery,
+    *,
+    progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+) -> web.Response:
+    scope, claimed_kind, name = query.scope, query.kind, query.name
+    project = query.project if query.project is not None else "default"
+    if (
+        not scope
+        or any(character.isspace() for character in scope)
+        or not _safe_asset_name(name)
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None
+        or claimed_kind is not None
+        and claimed_kind not in _MEDIA_KINDS | {LATENT_ASSET_KIND}
+    ):
+        raise EndpointError(
+            400, "invalid-request", "Invalid file import scope, name, project or kind."
+        )
+    if claimed_kind == LATENT_ASSET_KIND:
+        if query.mount is not None or query.folder is not None:
+            raise EndpointError(
+                400, "invalid-destination", "latent imports do not accept a folder destination"
+            )
+        from .projects import validate_project
+
+        await validate_project(request, project)
+        return await _ingest_latent_upload(
+            request,
+            scope,
+            name,
+            source=source,
+            source_media_type=media_type,
+            progress=progress,
+            error=_import_error,
+        )
+    return await _ingest_file_upload(
+        request,
+        scope,
+        claimed_kind,
+        name,
+        source=source,
+        source_media_type=media_type,
+        progress=progress,
+        destination=UploadDestination(query.project, query.mount, query.folder),
+        error=_import_error,
+    )
 
 
 async def _ingest_file_upload(
@@ -832,37 +1199,49 @@ async def _ingest_file_upload(
     claimed_kind: str | None,
     name: str,
     *,
+    destination: UploadDestination,
+    body: StreamBody | None = None,
     transfer_from: str | None = None,
+    source: BinaryIO | None = None,
+    source_media_type: str | None = None,
+    progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+    error: Callable[[int, str, str], web.Response] | None = None,
 ) -> web.Response:
-    error: Callable[[int, str, str], web.Response] = (
-        _media_error
-        if claimed_kind is not None
-        else lambda status, _code, message: _json_error(status, message)
-    )
+    if error is None:
+        error = (
+            _media_error
+            if claimed_kind is not None
+            else lambda status, _code, message: _json_error(status, message)
+        )
     upload_label = "media upload" if claimed_kind is not None else "upload"
     principal = principal_for(request)
     if principal is not LOCAL_PRINCIPAL and not principal.allows_in(scope, "assets:write"):
         return error(
             403,
-            "scope_forbidden",
+            "scope-forbidden",
             f"scope {scope} does not grant assets:write",
         )
 
-    raw_media_type = request.headers.get("Content-Type", "")
+    raw_media_type = (
+        source_media_type if source is not None else request.headers.get("Content-Type", "")
+    )
+    assert raw_media_type is not None
     media_type = raw_media_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
+    if media_type == "video/matroska":
+        media_type = "video/x-matroska"
     if claimed_kind is not None and media_type not in _MEDIA_TYPES:
         return error(
             415,
-            "unsupported_content_type",
+            "unsupported-content-type",
             "Content-Type is not a supported media type",
         )
 
     declared = request.headers.get(DIGEST_HEADER)
     if declared is not None and not is_digest(declared):
-        return error(400, "invalid_digest", "X-Dinkster-Digest must be a canonical asset digest")
+        return error(400, "invalid-digest", "X-Dinkster-Digest must be a canonical asset digest")
 
     library = request.app[LIBRARY_KEY]
-    project = request.query.get("project", "default")
+    project = destination.project if destination.project is not None else "default"
     from .projects import validate_project
 
     await validate_project(request, project)
@@ -870,31 +1249,34 @@ async def _ingest_file_upload(
     if transfer_from is None and (
         claimed_kind is None
         or library.upload_writer is not None
-        or {"mount", "folder", "project"}.intersection(request.query)
+        or destination.mount is not None
+        or destination.folder is not None
+        or destination.project is not None
     ):
         if library.upload_writer is None or library.project_folders_for is None:
-            return error(503, "destination_unavailable", "upload folders are not configured")
-        folder = request.query.get("folder", "")
+            return error(503, "destination-unavailable", "upload folders are not configured")
+        folder = destination.folder or ""
         try:
+            mount = destination.mount
             target = SaveTarget(
-                request.query.get("mount", library.import_mount),
+                mount if mount is not None else library.import_mount_for(project),
                 f"{folder}/{name}" if folder else name,
             )
             context = library.project_folders_for(project)
         except (AssetError, ValueError):
-            return error(400, "invalid_destination", "invalid project or upload folder")
+            return error(400, "invalid-destination", "invalid project or upload folder")
         if target.mount not in context.mounts:
-            return error(403, "destination_forbidden", "upload folder is not in this project")
+            return error(403, "destination-forbidden", "upload folder is not in this project")
     # The claimed kind is binding: classification later rejects any body
     # whose actual kind differs (kind_mismatch), so an oversized image
     # cannot ride in under a roomier video claim.
-    limit = (
-        library.media_upload_limits[claimed_kind]
-        if claimed_kind is not None
-        else library.upload_limit
+    limits = effective_upload_limits(request, native=source is not None)
+    limit = limits.get(claimed_kind or "generic") if limits is not None else None
+    content_length = (
+        os.fstat(source.fileno()).st_size if source is not None else body.length if body else None
     )
-    if request.content_length is not None and request.content_length > limit:
-        return error(413, "too_large", f"{upload_label} exceeds {limit} bytes")
+    if limit is not None and content_length is not None and content_length > limit:
+        return error(413, "too-large", f"{upload_label} exceeds {limit} bytes")
     temporary = tempfile.NamedTemporaryFile(
         mode="w+b",
         prefix=".media-upload-",
@@ -907,15 +1289,25 @@ async def _ingest_file_upload(
     publication_handoff = asyncio.Event()
     try:
         try:
-            async for chunk in request.content.iter_chunked(_MEDIA_UPLOAD_CHUNK_SIZE):
+            assert source is not None or body is not None
+            chunks = (
+                _file_chunks(source)
+                if source is not None
+                else cast(StreamBody, body).content.iter_chunked(_MEDIA_UPLOAD_CHUNK_SIZE)
+            )
+            if progress is not None:
+                await progress("copying", 0, content_length)
+            async for chunk in chunks:
                 received += len(chunk)
-                if received > limit:
+                if limit is not None and received > limit:
                     return error(
                         413,
-                        "too_large",
+                        "too-large",
                         f"{upload_label} exceeds {limit} bytes",
                     )
                 await _write_media_upload_chunk(temporary, hasher, chunk)
+                if progress is not None:
+                    await progress("copying", received, content_length)
         except (ConnectionError, OSError, web.RequestPayloadError):
             return error(400, "interrupted", f"{upload_label} was interrupted")
         finally:
@@ -926,22 +1318,24 @@ async def _ingest_file_upload(
         digest = "blake3:" + hasher.hexdigest()
         if declared is not None and declared != digest:
             return error(
-                409, "digest_mismatch", "X-Dinkster-Digest does not match the uploaded bytes"
+                409, "digest-mismatch", "X-Dinkster-Digest does not match the uploaded bytes"
             )
         grant: MediaGrant | None = None
         if claimed_kind is not None:
             try:
                 classification = await asyncio.to_thread(classify_media_file, temporary_path)
+                if classification.media_type == "image/gif":
+                    await asyncio.to_thread(_check_gif_frames, temporary_path)
             except AssetError:
                 return error(
-                    415, "unsupported_media", "uploaded bytes are malformed or unsupported"
+                    415, "unsupported-media", "uploaded bytes are malformed or unsupported"
                 )
             if claimed_kind != classification.kind:
-                return error(409, "kind_mismatch", "kind does not match the uploaded bytes")
+                return error(409, "kind-mismatch", "kind does not match the uploaded bytes")
             if media_type != classification.media_type:
                 return error(
                     409,
-                    "content_type_mismatch",
+                    "content-type-mismatch",
                     "Content-Type does not match the uploaded bytes",
                 )
 
@@ -989,16 +1383,29 @@ async def _ingest_file_upload(
                     )
                     if target.mount not in library.project_folders_for(project).mounts:
                         raise AssetError("upload folder was removed from this project")
-                    with temporary_path.open("rb") as source:
+                    # Adding the same bytes to a folder again uses the copy
+                    # already there and records no second observation of it.
+                    stored = library.upload_writer.find_identical(
+                        target, digest, size=received, media_type=media_type
+                    )
+                    if stored is not None:
+                        if grant is not None:
+                            library.store.grant_media_result(grant, temporary_path)
+                        else:
+                            library.store.grant_asset(scope, digest, temporary_path)
+                        return stored, False
+                    with open_read(temporary_path, "rb") as source:
                         ref = library.upload_writer.save_named_stream(
                             target,
                             source,
                             media_type=media_type,
-                            limit=limit,
+                            limit=received,
                             before_publish=prepare,
                         )
                     if grant is not None:
                         library.store.grant_media_result(grant, temporary_path)
+                    else:
+                        library.store.grant_asset(scope, ref.digest, temporary_path)
                     library.store.record_asset(
                         scope,
                         ref,
@@ -1009,17 +1416,22 @@ async def _ingest_file_upload(
                         observation_id=observation_id,
                         created=created_at,
                     )
-                    journal.unlink()
+                    journal.unlink(missing_ok=True)
                     return ref, True
                 ref = AssetRef(digest, name, received, media_type, "")
                 prepare(ref)
-                with library.vault.writer(digest) as writer, temporary_path.open("rb") as source:
+                with (
+                    library.vault.writer(digest) as writer,
+                    open_read(temporary_path, "rb") as source,
+                ):
                     while chunk := source.read(64 * 1024):
                         writer.write(chunk)
                     _path, bytes_created = writer.commit_with_result()
                 grant_created = False
                 if grant is not None:
                     _stored, grant_created = library.store.grant_media_result(grant, temporary_path)
+                else:
+                    grant_created = library.store.grant_asset(scope, digest, temporary_path)
                 library.store.record_asset(
                     scope,
                     ref,
@@ -1030,30 +1442,41 @@ async def _ingest_file_upload(
                     observation_id=observation_id,
                     created=created_at,
                 )
-                journal.unlink()
+                journal.unlink(missing_ok=True)
                 return ref, bytes_created or grant_created
             finally:
                 temporary_path.unlink(missing_ok=True)
 
         try:
             ref, created = await run_media_publication(
-                library, publish, handoff=publication_handoff
+                library,
+                publish,
+                handoff=publication_handoff,
+                request=request,
+                before_publish=(lambda: progress("publishing", received, content_length))
+                if progress is not None
+                else None,
             )
         except (AssetError, OSError, sqlite3.Error):
+            logging.getLogger(__name__).exception("Media upload storage publication failed")
             return error(
                 503,
-                "storage_unavailable",
+                "storage-unavailable",
                 "media storage is unavailable"
                 if claimed_kind is not None
                 else "upload storage is unavailable",
             )
+        announce_asset_kinds(
+            request.app,
+            recorded_asset_kinds(grant.kind if grant is not None else "asset/file", ref.media_type),
+        )
 
-        body = (
+        response_body = (
             {"asset": ref.to_wire(), "kind": grant.kind}
             if grant is not None
             else {"asset": ref.to_wire(), "digest": ref.digest}
         )
-        return web.json_response(body, status=201 if created else 200)
+        return web.json_response(response_body, status=201 if created else 200)
     finally:
         temporary.close()
         if not publication_handoff.is_set():
@@ -1065,6 +1488,8 @@ async def run_media_publication(
     publish: Callable[[], _T],
     *,
     handoff: asyncio.Event | None = None,
+    request: web.Request | None = None,
+    before_publish: Callable[[], Awaitable[None]] | None = None,
 ) -> _T:
     """Keep serialization owned until an uncancellable worker actually settles."""
     from dinkster_assets.scratch import hold_produced_vault
@@ -1074,6 +1499,15 @@ async def run_media_publication(
             return publish()
 
     await library.media_ingest_lock.acquire()
+    try:
+        # Waiting for another publication can outlast the upload connection.
+        if request is not None and (request.transport is None or request.transport.is_closing()):
+            raise ConnectionResetError("file upload consumer disconnected")
+        if before_publish is not None:
+            await before_publish()
+    except BaseException:
+        library.media_ingest_lock.release()
+        raise
     task = asyncio.ensure_future(asyncio.to_thread(owned_publish))
     if handoff is not None:
         handoff.set()
@@ -1105,7 +1539,7 @@ def _write_asset_observation_journal(journal: Path, payload: Mapping[str, object
             json.dump(dict(payload), handle)
             handle.flush()
             os.fsync(handle.fileno())
-        temporary.replace(journal)
+        replace_file(temporary, journal, durable=False)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -1143,7 +1577,7 @@ def acquire_library_asset(
             },
         )
 
-    model_acquire = library.acquire_model
+    reuse_existing = library.store.has_asset_grant(scope, need.digest)
     result = acquire_need(
         need,
         library.vault,
@@ -1157,13 +1591,7 @@ def acquire_library_asset(
         ),
         receipts=library.receipts,
         before_publish=prepare,
-        remote_acquire=(
-            lambda remote_need: model_acquire(
-                remote_need, project, lambda ref, url: prepare(RemoteSource(url), ref.size, ref)
-            )
-        )
-        if model_acquire is not None and need.kind.startswith("model/")
-        else None,
+        reuse_existing=reuse_existing,
     )
     if result.ok and journal.exists():
         recover_asset_observations(library, journals=(journal,))
@@ -1183,7 +1611,7 @@ def recover_asset_observations(
         if journal.is_symlink():
             continue
         try:
-            loaded: object = json.loads(journal.read_text("utf-8"))
+            loaded: object = json.loads(read_text(journal, "utf-8"))
             if not isinstance(loaded, dict):
                 continue
             payload = cast("dict[str, Any]", loaded)
@@ -1231,6 +1659,20 @@ def recover_asset_observations(
                         with open_verified(resource, digest) as source:
                             if os.fstat(source.fileno()).st_size != dependency["byteSize"]:
                                 raise AssetError("saved document resource byte size changed")
+                        classification = classify_media_file(resource)
+                        if classification.kind != "media/image":
+                            raise AssetError("saved document resource is not a raster image")
+                        library.store.grant_media_result(
+                            MediaGrant(
+                                payload["scope"],
+                                digest,
+                                classification.kind,
+                                classification.media_type,
+                                classification.extension,
+                                cast(int, dependency["byteSize"]),
+                            ),
+                            resource,
+                        )
                     library.store.put_dependencies(ref.digest, dependencies)
                 try:
                     classification = classify_media_file(path)
@@ -1252,6 +1694,8 @@ def recover_asset_observations(
                     ),
                     path,
                 )
+            else:
+                library.store.grant_asset(payload["scope"], ref.digest, path)
             library.store.record_asset(
                 payload["scope"],
                 ref,
@@ -1270,58 +1714,59 @@ def recover_asset_observations(
         library.store.backfill_asset_observations(library.vault)
 
 
-async def handle_asset_availability(request: web.Request) -> web.Response:
-    resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
-    if (
-        set(request.query) - {"scope", "digest"}
-        or len(request.query.getall("scope", [])) > 1
-        or not request.query.getall("digest", [])
-    ):
-        return _json_error(400, "availability requires digest query fields and optional scope")
-    digests = list(dict.fromkeys(request.query.getall("digest")))
-    if any(not is_digest(digest) for digest in digests):
-        return _json_error(400, "availability requires canonical asset digests")
+async def available_assets(
+    request: web.Request, requested: str | None, digests: list[str]
+) -> set[str]:
+    scope = resolve_scope(principal_for(request), "assets:read", requested)
     library = request.app[LIBRARY_KEY]
 
-    def check() -> list[dict[str, str]]:
-        return [
-            {
-                "digest": digest,
-                "status": "available" if library.asset_available(digest) else "missing",
-            }
+    def check() -> set[str]:
+        return {
+            digest
             for digest in digests
-        ]
+            if library.asset_access(scope, digest) != "denied" and library.asset_available(digest)
+        }
+
+    return await asyncio.to_thread(check)
+
+
+async def handle_asset_access(request: web.Request, body: AccessBody) -> web.Response:
+    from .routes.trash import media_sources
+
+    scope = resolve_scope(principal_for(request), "assets:read", body.scope)
+    library = request.app[LIBRARY_KEY]
+    copies = await media_sources(
+        request, scope, [d for d in body.digests if d.startswith("trash:")]
+    )
+
+    def check() -> list[dict[str, str]]:
+        assets: list[dict[str, str]] = []
+        for digest in body.digests:
+            if digest.startswith("trash:"):
+                assets.append(
+                    {"digest": digest, "status": "available" if digest in copies else "denied"}
+                )
+                continue
+            status = library.asset_access(scope, digest)
+            if status != "denied" and library.asset_available(digest):
+                status = "available"
+            assets.append({"digest": digest, "status": status})
+        return assets
 
     return web.json_response(
         {"assets": await asyncio.to_thread(check)}, headers={"Cache-Control": "no-store"}
     )
 
 
-async def handle_asset_catalog(request: web.Request) -> web.Response:
+async def handle_asset_catalog(request: web.Request, query: CatalogQuery) -> web.Response:
     principal = principal_for(request)
-    scope = resolve_scope(principal, "assets:read", request.query.get("scope"))
-    source = request.query.get("source", "scoped")
+    scope = resolve_scope(principal, "assets:read", query.scope)
+    source = query.source
     if source not in {"scoped", "unrecorded"}:
         return _json_error(400, "unknown catalog source")
-    if source == "unrecorded" and not principal.is_operator:
+    if source == "unrecorded" and not principal.may_operate:
         return _json_error(403, "operator-required")
-    allowed = {
-        "scope",
-        "project",
-        "q",
-        "kind",
-        "origin",
-        "since",
-        "until",
-        "limit",
-        "cursor",
-        "source",
-    }
-    if set(request.query) - allowed or any(
-        len(request.query.getall(field, [])) != 1 for field in request.query
-    ):
-        return _json_error(400, "unknown or repeated catalog query field")
-    project = request.query.get("project", "default")
+    project = query.project
     if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None:
         return _json_error(400, "project must be a lowercase project id")
     from .projects import validate_project
@@ -1330,13 +1775,14 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
     if source == "unrecorded" and scope != "local":
         return _json_error(400, "unrecorded bytes belong only in the local operator inventory")
     if source == "unrecorded" and (
-        project != "default" or set(request.query) & {"kind", "origin", "since", "until"}
+        project != "default"
+        or any(value is not None for value in (query.kind, query.origin, query.since, query.until))
     ):
         return _json_error(400, "unrecorded bytes have no project, kind, origin or date")
     try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-        since = float(request.query["since"]) if "since" in request.query else None
-        until = float(request.query["until"]) if "until" in request.query else None
+        limit = min(200, max(1, int(query.limit)))
+        since = float(query.since) if query.since is not None else None
+        until = float(query.until) if query.until is not None else None
         if any(value is not None and not math.isfinite(value) for value in (since, until)):
             raise ValueError
         if since is not None and until is not None and since > until:
@@ -1344,10 +1790,14 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
     except ValueError:
         return _json_error(400, "invalid catalog limit or date range")
     bound = {
-        field: request.query.get(field, "") for field in ("q", "kind", "origin", "since", "until")
+        "q": query.q,
+        "kind": query.kind or "",
+        "origin": query.origin or "",
+        "since": query.since or "",
+        "until": query.until or "",
     }
     bound.update(scope=scope, project=project, source=source)
-    cursor = request.query.get("cursor")
+    cursor = query.cursor
     after = decode_cursor(cursor, bound) if cursor else None
     library = request.app[LIBRARY_KEY]
     if source == "unrecorded":
@@ -1381,7 +1831,8 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
             limit=limit + 1,
             after=after,
         )
-    except AssetError:
+    except AssetError as exc:
+        _unwrap_library_error(exc)
         return _json_error(400, "invalid asset kind")
     assets: list[dict[str, object]] = []
     for observations in groups[:limit]:
@@ -1405,15 +1856,15 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 
 
-async def handle_local_asset_get(request: web.Request) -> web.StreamResponse:
+async def handle_local_asset_get(
+    request: web.Request, params: BindingParams, query: ScopeQuery
+) -> web.StreamResponse:
     """Read an existing host binding without promoting it to content identity."""
     resolve_scope(principal_for(request), "assets:read", "local")
-    if set(request.query) - {"scope"} or len(request.query.getall("scope", [])) > 1:
-        return _json_error(400, "local asset reads accept only one optional scope")
-    if request.query.get("scope", "local") != "local":
+    if query.scope is not None and query.scope != "local":
         return _json_error(403, "local asset bindings require local scope")
     resolver = request.app[LIBRARY_KEY].local_resolver
-    binding = request.match_info["binding"]
+    binding = params.binding
 
     def open_bound() -> BinaryIO:
         if not isinstance(resolver, LocalAssetResolver):
@@ -1426,55 +1877,108 @@ async def handle_local_asset_get(request: web.Request) -> web.StreamResponse:
     try:
         handle, size = await open_sized(open_bound)
     except (AssetError, OSError):
-        return web.json_response(
-            {"error": "local asset binding is unavailable, revoked or changed"},
-            status=404,
+        return _json_error(
+            404,
+            "local asset binding is unavailable, revoked or changed",
             headers={"Cache-Control": "no-store"},
         )
     return await stream_verified(request, handle, size, headers={"Cache-Control": "no-store"})
 
 
-async def handle_asset_get(request: web.Request) -> web.StreamResponse:
+async def require_asset_read(request: web.Request, digest: str, *, scope: str | None = None) -> str:
+    """Require assets:read and a byte grant in the selected resource scope."""
+    scope = resolve_scope(principal_for(request), "assets:read", scope)
+    library = request.app.get(LIBRARY_KEY)
+    store = request.app.get(ASSET_GRANTS_KEY)
+    authorized = (
+        await asyncio.to_thread(library.asset_access, scope, digest) != "denied"
+        if library is not None
+        else store is not None and await asyncio.to_thread(store.has_asset_grant, scope, digest)
+    )
+    if not authorized:
+        raise web.HTTPNotFound(
+            text='{"error": "asset not held here"}',
+            content_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+    return scope
+
+
+async def _media_source(
+    request: web.Request, key: str, scope: str | None
+) -> tuple[str, AssetResolution | None]:
+    from .routes.assets import trash_key
+    from .routes.trash import media_sources
+
+    if trash_key(key):
+        source = (await media_sources(request, scope, [key])).get(key)
+        if source is None:
+            raise web.HTTPNotFound(
+                text="asset not held here", headers={"Cache-Control": "no-store"}
+            )
+        return source
+    if not is_digest(key):
+        raise EndpointError(400, "invalid-digest", "malformed digest (expected 'blake3:<64 hex>')")
+    await require_asset_read(request, key, scope=scope)
+    return key, None
+
+
+def _media_cache(source: AssetResolution | None) -> str:
+    return "no-store" if source else "private, max-age=31536000, immutable"
+
+
+async def handle_asset_get(
+    request: web.Request, params: DigestParams, query: ScopeQuery
+) -> web.StreamResponse:
     """Bytes for a digest, with the immutable-cache contract every other
     digest-addressed endpoint honors. Vault or mount, the body streams
     from the SAME descriptor the digest was verified on (asset_stream.py):
     an immutable ETag stamped on unverified bytes would let one stale file
     poison a browser cache forever."""
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
+    digest, source = await _media_source(request, params.digest, query.scope)
     library = request.app[LIBRARY_KEY]
-    etag = f'"{digest}"'
-    path = await asyncio.to_thread(library.locate, digest)
-    if path is None:
+    etag = f'"{params.digest}"'
+    resolution = source or await asyncio.to_thread(library.locate_resolution, digest)
+    if resolution is None:
         return _json_error(404, "asset not held here")
-    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers={"ETag": etag})
+    if not source and any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})
     try:
-        handle, size = await open_verified_sized(path, digest)
+        handle, size = await open_verified_sized(
+            resolution.path, digest, record=resolution.verification
+        )
     except AssetIntegrityError:
         # Deliberately no filesystem path in the public body.
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
+        return _json_error(
+            409,
+            f"asset content on disk no longer matches {digest}",
             headers={"Cache-Control": "no-store"},
         )
     except AssetError as error:
-        return _json_error(500, str(error))
+        return _json_error(500, "asset read failed" if source else str(error))
     except OSError:
         return _json_error(404, "asset not held here")  # moved since resolve
+    if source:
+        try:
+            await _media_source(request, params.digest, query.scope)
+        except BaseException:
+            handle.close()
+            raise
     return await stream_verified(
         request,
         handle,
         size,
         headers={
             "ETag": etag,
-            "Cache-Control": "private, max-age=31536000, immutable",
+            "Cache-Control": _media_cache(source),
+            "Vary": "Authorization",
         },
     )
 
 
-async def handle_asset_thumbnail(request: web.Request) -> web.Response:
+async def handle_asset_thumbnail(
+    request: web.Request, params: DigestParams, query: ThumbnailQuery
+) -> web.Response:
     """The shared digest thumbnail, or its fixed-size Projects page image."""
     from dinkster_library.previews import (
         PREVIEW_EDGE,
@@ -1486,19 +1990,17 @@ async def handle_asset_thumbnail(request: web.Request) -> web.Response:
         thumbnail_etag,
     )
 
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
+    digest, source = await _media_source(request, params.digest, query.scope)
     preview = request.path.endswith("/preview")
-    if set(request.query) - {"size"} or len(request.query.getall("size", [])) > 1:
-        return _json_error(400, "thumbnail accepts only one optional size")
     try:
-        size = PREVIEW_EDGE if preview else int(request.query.get("size", "256"))
+        size = PREVIEW_EDGE if preview else int(query.size)
         if size not in THUMBNAIL_SIZES:
             raise ValueError
     except ValueError:
         return _json_error(400, "thumbnail size must be 128, 256 or 512")
-    path = await asyncio.to_thread(request.app[LIBRARY_KEY].locate, digest)
+    path = (
+        source.path if source else await asyncio.to_thread(request.app[LIBRARY_KEY].locate, digest)
+    )
     if path is None:
         return _json_error(404, "asset not held here")
     try:
@@ -1506,17 +2008,25 @@ async def handle_asset_thumbnail(request: web.Request) -> web.Response:
     except OSError:
         return _json_error(404, "asset not held here")
     except ThumbnailUnavailable as error:
-        return _json_error(404, str(error))
+        return _json_error(404, "thumbnail unavailable" if source else str(error))
     except ContentMismatch:
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
+        return _json_error(
+            409,
+            f"asset content on disk no longer matches {digest}",
             headers={"Cache-Control": "no-store"},
         )
-    etag = thumbnail_etag(digest, size, preview=preview)
-    headers = {"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"}
+    if source:
+        await _media_source(request, params.digest, query.scope)
+    etag = thumbnail_etag(params.digest, size, preview=preview)
+    headers = {
+        "ETag": etag,
+        "Cache-Control": _media_cache(source),
+        "Vary": "Authorization",
+    }
     if result.duration is not None:
         headers["Duration"] = str(result.duration)
+    if result.source_size is not None:
+        headers["X-Dinkster-Source-Size"] = "{}x{}".format(*result.source_size)
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
     return web.Response(
@@ -1526,86 +2036,263 @@ async def handle_asset_thumbnail(request: web.Request) -> web.Response:
     )
 
 
-async def handle_asset_metadata(request: web.Request) -> web.Response:
-    """GET /api/assets/{digest}/metadata - digest-keyed facts about held
-    bytes (probe.py: safetensors headers today, more formats additively).
-
-    Immutable by construction - the digest names the bytes, the bytes
-    determine the answer - hence the forever-cache contract and the
-    process-lifetime probe cache. Not held here is a plain 404: metadata
-    describes local content, never remote promises (those are needs)."""
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
+async def handle_asset_metadata(
+    request: web.Request, params: DigestParams, query: ScopeQuery
+) -> web.Response:
+    """Read authorized, verified source facts retained across engine restarts."""
+    digest, source = await _media_source(request, params.digest, query.scope)
     library = request.app[LIBRARY_KEY]
-    metadata = library.probe_cache.get(digest)
-    if metadata is None:
-        path = await asyncio.to_thread(library.locate, digest)
-        if path is None:
-            return _json_error(404, "asset not held here")
+    preview = request.headers.get("Prefer") == "video-preview"
 
-        def probe_verified() -> dict[str, object]:
-            # Facts come from the PROVEN bytes: probing a reopened path
-            # could cache the wrong file's metadata under this digest
-            # forever (the response carries an immutable cache contract).
-            with open_verified(path, digest) as handle:
-                result = probe_handle(handle)
-                try:
-                    latent = parse_latent_asset(handle)
-                except AssetError:
-                    return result
-                result["latent"] = {
-                    "profile": latent.profile,
-                    "streams": [
-                        {
-                            "name": tensor.name,
-                            "dtype": tensor.dtype,
-                            "shape": list(tensor.shape),
-                            **({} if tensor.role is None else {"role": tensor.role}),
-                        }
-                        for tensor in latent.tensors
-                    ],
-                    "vaeHint": valid_vae_hint(latent),
-                }
-                return result
-
-        try:
-            metadata = await asyncio.to_thread(probe_verified)
-        except AssetIntegrityError:
-            return web.json_response(
-                {"error": f"asset content on disk no longer matches {digest}"},
-                status=409,
-                headers={"Cache-Control": "no-store"},
+    async def probe() -> dict[str, object] | None:
+        async with library.video_rendition_slots if preview else library.metadata_slots:
+            return await run_owned_thread(
+                lambda: library.metadata(digest, video_preview=preview, source=source)
             )
-        except AssetError as error:
-            return _json_error(500, str(error))
-        except OSError:
-            return _json_error(404, "asset not held here")  # moved since resolve
-        library.probe_cache[digest] = metadata
+
+    try:
+        metadata = await read_media(
+            request, library.metadata_reads, f"{params.digest}:{preview}", probe
+        )
+    except AssetIntegrityError:
+        return _json_error(
+            409,
+            f"asset content on disk no longer matches {digest}",
+            headers={"Cache-Control": "no-store"},
+        )
+    except AssetError as error:
+        return _json_error(500, "metadata unavailable" if source else str(error))
+    except OSError:
+        return _json_error(404, "asset not held here")
+    if metadata is None:
+        return _json_error(404, "asset not held here")
+    if source:
+        await _media_source(request, params.digest, query.scope)
+    if preview or source:
+        return web.json_response(
+            {"digest": params.digest, "metadata": metadata}, headers={"Cache-Control": "no-store"}
+        )
     etag = f'"{digest}"'
     if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers={"ETag": etag})
+        return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization, Prefer"})
     return web.json_response(
         {"digest": digest, "metadata": metadata},
         headers={
             "ETag": etag,
             "Cache-Control": "private, max-age=31536000, immutable",
+            "Vary": "Authorization, Prefer",
         },
     )
 
 
-async def handle_model_output_profile(request: web.Request) -> web.Response:
-    def respond_error(status: int, message: str) -> web.Response:
-        response = _json_error(status, message)
-        response.headers["Cache-Control"] = "no-cache"
-        return response
+async def handle_asset_video(
+    request: web.Request, params: DigestParams, query: VideoQuery
+) -> web.StreamResponse:
+    """Browser playback and indexed pictures of a chosen video, without a run."""
+    from dinkster_library.previews import ContentMismatch, completed_playback, file_video_rendition
+    from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
+    from dinkster_video_runtime.renditions import PREVIEW_SECONDS, normalize_frame
 
-    digest = request.query.get("digest")
-    revision = request.query.get("revision")
+    digest, source = await _media_source(request, params.digest, query.scope)
+    selector = query.frame
+    if query.quality is not None and (selector is None or query.quality != "source"):
+        return _json_error(400, "source quality requires a video frame")
+    if query.offset is not None and selector is None:
+        return _json_error(400, "offset requires a video frame")
+    try:
+        parameters: Mapping[str, str] = (
+            normalize_frame(
+                {"frame": selector, "offset": query.offset if query.offset is not None else "0"}, {}
+            )
+            if selector is not None
+            else {}
+        )
+        frame = parameters.get("frame")
+        offset = int(parameters.get("offset", "0"))
+    except InvalidRenditionRequest as error:
+        return _json_error(400, str(error))
+    edits: list[dict[str, object]] = []
+    edit_query = query.edits
+    if edit_query is not None:
+        try:
+            if len(edit_query) > 4096:
+                raise ValueError
+            parsed: object = json.loads(edit_query)
+            if not isinstance(parsed, list) or len(cast(list[object], parsed)) > 32:
+                raise ValueError
+            for edit in cast(list[object], parsed):
+                if not isinstance(edit, dict):
+                    raise ValueError
+                item = cast(dict[str, object], edit)
+                if len(item) != 1 or next(iter(item)) not in {"trim", "crop", "frames", "scale"}:
+                    raise ValueError
+                edits.append(item)
+        except (ValueError, TypeError):
+            return _json_error(400, "edits must be a bounded list of trim, crop, frames or scale")
+    library = request.app[LIBRARY_KEY]
+    path = source.path if source else await asyncio.to_thread(library.locate, digest)
+    if path is None:
+        return _json_error(404, "asset not held here")
+    inspection = request.app.get(INSPECTION_KEY)
+    inspection_ownership = json.dumps(
+        [query.scope, params.digest, edits], sort_keys=True, allow_nan=False
+    )
+    try:
+        streaming = edits and frame is None and request.headers.get("Accept") == FRAGMENTED
+        if query.playback is not None or (
+            streaming and request.headers.get("Prefer") == "indexed-video"
+        ):
+            if frame is not None or (edits and query.playback == "smaller"):
+                return _json_error(400, "invalid video playback selector")
+            probe = query.playback in (None, "smaller")
+            # A smaller file is optional. Never queue behind renders to start the original.
+            if query.playback == "smaller" and library.video_rendition_slots.locked():
+                return web.Response(status=204, headers={"Cache-Control": "no-store"})
+            # Bound slow range readers independently of work producing fresh pictures.
+            async with library.video_rendition_slots if probe else library.video_delivery_slots:
+                ready = await run_owned_thread(
+                    lambda: completed_playback(
+                        path, digest, library.vault.root / "video-renditions", edits, query.playback
+                    )
+                )
+                if ready is not None and not edits:
+                    # A saved-file fallback can be trimmed. Never substitute a partial timeline.
+                    metadata = await asyncio.to_thread(library.metadata, digest, source=source)
+                    facts = metadata.get("facts") if metadata is not None else None
+                    duration = (
+                        cast(dict[str, object], facts).get("duration")
+                        if isinstance(facts, dict)
+                        else None
+                    )
+                    if (
+                        not isinstance(duration, (float, int))
+                        or not 0 < duration <= PREVIEW_SECONDS
+                    ):
+                        ready = None
+                if source:
+                    await _media_source(request, params.digest, query.scope)
+                if probe and (ready is not None or query.playback == "smaller"):
+                    offer = {"Cache-Control": "no-store"}
+                    if ready is not None:
+                        offer["X-Dinkster-Playback"] = ready[0]
+                    return web.Response(status=204, headers=offer)
+                if ready is not None:
+                    identity, data = ready
+                    return await completed_video(
+                        request,
+                        data,
+                        "video/mp4",
+                        {"ETag": f'"{identity}"', "Vary": "Authorization"},
+                    )
+            if query.playback is not None:
+                return _json_error(
+                    410, "video preview expired", headers={"Cache-Control": "no-store"}
+                )
+        if streaming:
+            return await stream_video(
+                request,
+                library,
+                path,
+                digest,
+                edits,
+                params.digest,
+                partial(_media_source, request, params.digest, query.scope),
+            )
+
+        async def render() -> Rendition:
+            # Leave capacity for status reads, even across multiple players.
+            async with library.video_rendition_slots:
+                produce = partial(
+                    file_video_rendition,
+                    path,
+                    digest,
+                    library.vault.root / "video-renditions",
+                    frame,
+                    edits,
+                    offset=offset,
+                    source_frame=query.quality == "source",
+                )
+                return await run_owned_thread(
+                    partial(inspection.produce, produce)
+                    if frame is not None and inspection is not None and inspection.supported
+                    else produce
+                )
+
+        with (
+            inspection.reader()
+            if frame is not None and inspection is not None
+            else contextlib.nullcontext()
+        ):
+            rendition = await read_media(
+                request,
+                library.video_reads,
+                json.dumps(
+                    [params.digest, frame, offset, edits, query.quality],
+                    sort_keys=True,
+                    allow_nan=False,
+                ),
+                render,
+                ownership=inspection_ownership,
+            )
+    except InvalidRenditionRequest as error:
+        return _json_error(400, str(error))
+    except (AssetIntegrityError, ContentMismatch):
+        return _json_error(409, "asset content no longer matches its digest")
+    except (ImportError, OSError, ValueError, RenditionUnavailable):
+        return _json_error(422, "video picture could not be decoded")
+    # Shared work supplies pixels, not a grant. A reader may lose access
+    # while another authorized reader continues waiting for those pixels.
+    try:
+        await _media_source(request, params.digest, query.scope)
+    except web.HTTPException:
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        raise
+    if not source and not await run_owned_thread(lambda: library.asset_available(digest)):
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        return _json_error(404, "video source is unavailable")
+    variant = f"source-{frame}" if query.quality else frame or "preview"
+    if offset:
+        variant += f"-by{offset}"
+    etag = f'"{params.digest}-video-v3-{variant}"'
+    if edits:
+        hasher = new_hasher()
+        hasher.update(json.dumps(edits, sort_keys=True, allow_nan=False).encode())
+        etag = f'"{params.digest}-video-v3-{variant}-edited-{hasher.hexdigest()}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": _media_cache(source),
+        "Vary": "Authorization",
+    }
+    if rendition.frame_index is not None:
+        headers["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
+    if rendition.frame_time is not None:
+        headers["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
+    elif edits:
+        headers["Vary"] = "Authorization, Accept"
+    if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
+    if frame is None:
+        return await completed_video(request, rendition.data, rendition.mime, headers)
+    return web.Response(
+        body=media_body(request, rendition.data), content_type=rendition.mime, headers=headers
+    )
+
+
+async def handle_model_output_profile(
+    request: web.Request, query: OutputProfileQuery
+) -> web.Response:
+    def respond_error(status: int, message: str) -> web.Response:
+        return _json_error(status, message, headers={"Cache-Control": "no-cache"})
+
+    digest = query.digest
+    revision = query.revision
     if digest is None or not is_digest(digest):
         return respond_error(400, "digest must be a canonical blake3 asset digest")
     if revision != "1":
         return respond_error(400, "revision must be '1'")
+    await require_asset_read(request, digest, scope=query.scope)
     library = request.app[LIBRARY_KEY]
     callback = library.model_output_profile
     if callback is None:
@@ -1621,85 +2308,14 @@ async def handle_model_output_profile(request: web.Request) -> web.Response:
     try:
         profile = await asyncio.to_thread(probe_verified)
     except AssetIntegrityError:
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
-            headers={"Cache-Control": "no-cache"},
-        )
+        return respond_error(409, f"asset content on disk no longer matches {digest}")
     except OSError:
         return respond_error(404, "asset not held here")
     except ValueError:
-        return web.json_response(
-            {"error": "model metadata probe failed: invalid safetensors or profile metadata"},
-            status=422,
-            headers={"Cache-Control": "no-cache"},
+        return respond_error(
+            422, "model metadata probe failed: invalid safetensors or profile metadata"
         )
     return web.json_response(profile, headers={"Cache-Control": "no-cache"})
-
-
-async def handle_asset_sources_get(request: web.Request) -> web.Response:
-    """GET /api/assets/{digest}/sources - the provenance record for one
-    identity: candidate URLs plus license/note. An identity nobody has
-    recorded leads for is an EMPTY record, not a 404 - absence of leads
-    is a valid, useful answer for acquisition planning."""
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
-    library = request.app[LIBRARY_KEY]
-    store = library.provenance
-    assert store is not None  # route registered only with a store
-    record = store.get(digest)
-    empty: dict[str, object] = {
-        "digest": digest,
-        "sources": [],
-        "license": "",
-        "note": "",
-        "metadata": {},
-    }
-    wire: dict[str, object] = record.to_wire() if record is not None else empty
-    # Declarations merge at read time so withdrawing a pack or host source
-    # removes its leads instead of leaving stale URLs in provenance.json.
-    declared = library.asset_need(digest)
-    if declared is not None:
-        known = cast("list[str]", wire["sources"])
-        wire["sources"] = known + [
-            source.url
-            for source in declared.sources
-            if isinstance(source, RemoteSource) and source.url not in known
-        ]
-    return web.json_response(wire)
-
-
-async def handle_asset_sources_add(request: web.Request) -> web.Response:
-    """POST /api/assets/{digest}/sources - register acquisition leads:
-    {"urls": [...], "license"?, "note"?}. Additive merge (provenance
-    accretes); URLs must be http(s). Safe to accept from any client the
-    server trusts to submit jobs: sources are leads, never authorities -
-    a hostile URL can waste bandwidth, never plant wrong bytes."""
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
-    library = request.app[LIBRARY_KEY]
-    store = library.provenance
-    assert store is not None  # route registered only with a store
-    body = await json_body(request)
-    urls_raw = body.get("urls")
-    if not isinstance(urls_raw, list) or not all(
-        isinstance(url, str) for url in cast(list[Any], urls_raw)
-    ):
-        return _json_error(400, "'urls' must be a list of strings")
-    urls = cast(list[str], urls_raw)
-    if not all(url.startswith(("http://", "https://")) for url in urls):
-        return _json_error(400, "source URLs must be http(s)")
-    license_value = body.get("license", "")
-    note = body.get("note", "")
-    if not isinstance(license_value, str) or not isinstance(note, str):
-        return _json_error(400, "'license' and 'note' must be strings")
-    merged = await asyncio.to_thread(
-        store.add,
-        ProvenanceRecord(digest=digest, sources=tuple(urls), license=license_value, note=note),
-    )
-    return web.json_response(merged.to_wire())
 
 
 def _require_scope(value: object) -> str:
@@ -1711,199 +2327,211 @@ def _require_scope(value: object) -> str:
     return value.strip()
 
 
-async def handle_library_create(request: web.Request) -> web.Response:
+def _unwrap_library_error(exc: BaseException, *, mutating: bool = False) -> web.Response | None:
+    from dinkster_library import LibraryError
+    from dinkster_shared_routes import library_errors
+
+    cause = exc if isinstance(exc, LibraryError) else exc.__cause__
+    if isinstance(cause, LibraryError):
+        with library_errors(mutating=mutating):
+            raise cause
+    return None
+
+
+async def handle_library_create(request: web.Request, body: CreateRecordBody) -> web.Response:
     library = request.app[LIBRARY_KEY]
-    body = await json_body(request)
-    scope = _require_scope(body.get("scope"))
-    digest = body.get("digest")
-    if not isinstance(digest, str) or not is_digest(digest):
+    scope = _require_scope(body.scope)
+    digest = body.digest
+    if not is_digest(digest):
         return _json_error(400, "digest must be 'blake3:<64 hex>'")
-    if not await asyncio.to_thread(library.vault.has, digest):
-        # Membership is scoped but presence is not fabricated: a record
-        # must point at bytes this instance actually holds - upload first.
-        return _json_error(409, "digest not held here: upload the bytes first")
-    name = body.get("name", "")
-    media_type = body.get("mediaType", "")
-    folder = body.get("folder", "")
-    if not all(isinstance(value, str) for value in (name, media_type, folder)):
-        return _json_error(400, "name, mediaType and folder must be strings")
-    labels = _string_labels(body.get("labels", []))
-    if labels is None:
-        return _json_error(400, "labels must be a list of strings")
-    if (
-        _base_media_type(cast(str, media_type)) == IMAGE_DOCUMENT_MEDIA_TYPE
-        and await asyncio.to_thread(library.store.get_dependencies, digest) is None
-    ):
-        return _json_error(409, "image document must be adopted before it enters the library")
+    name, media_type, folder, labels = body.name, body.media_type, body.folder, body.labels
+    from dinkster_library import LibraryError
+
     from .projects import validate_project, workflow_project, workflow_record_wire
 
-    project = (
-        await workflow_project(request, body | {"scope": scope})
-        if media_type == "application/x-dinkster-workflow+json"
-        else None
-    )
-    if project is None and "project" in body:
-        await validate_project(request, body["project"])
     try:
+        await require_asset_read(request, digest, scope=scope)
+        if not await asyncio.to_thread(library.vault.has, digest):
+            # Membership is scoped but presence is not fabricated: a record
+            # must point at bytes this instance actually holds - upload first.
+            return _json_error(409, "digest not held here: upload the bytes first")
+        if (
+            _base_media_type(media_type) == IMAGE_DOCUMENT_MEDIA_TYPE
+            and await asyncio.to_thread(library.store.get_dependencies, digest) is None
+        ):
+            return _json_error(409, "image document must be adopted before it enters the library")
+        project = (
+            await workflow_project(
+                request,
+                {"scope": scope, **({"project": body.project} if body.project is not None else {})},
+            )
+            if media_type == "application/x-dinkster-workflow+json"
+            else None
+        )
+        if project is None and body.project is not None:
+            await validate_project(request, body.project)
         record = await asyncio.to_thread(
             library.store.create,
             scope,
-            cast(str, name),
+            name,
             digest,
-            cast(str, media_type),
+            media_type,
             labels=labels,
-            folder=cast(str, folder),
+            folder=folder,
+            project=project,
         )
-    except AssetError as exc:
-        return _json_error(400, str(exc))
-    wire = await workflow_record_wire(request, record, project=project)
+        wire = await workflow_record_wire(request, record, project=project)
+    except (AssetError, StaleRevision, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, AssetError):
+            return _json_error(400, str(exc))
+        raise
     return web.json_response(wire, status=201)
 
 
-async def handle_library_list(request: web.Request) -> web.Response:
-    library = request.app[LIBRARY_KEY]
-    scope = _require_scope(request.query.get("scope"))
-    text = request.query.get("q", "")
-    label = request.query.get("label", "")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
-    from dinkster_library import LibraryError
-    from dinkster_library.http_routes import LIST_ERROR_STATUS, library_list_call
-
+async def list_library(request: web.Request, query: LibraryQuery) -> dict[str, object]:
+    scope = query.scope.strip()
+    if not principal_for(request).allows_in(scope, "assets:read"):
+        return {"records": []}
     from .projects import PROJECTS_KEY
 
-    helper = request.app.get(PROJECTS_KEY)
-    if helper is not None:
-        try:
-            result = await helper.call("records.list", **library_list_call(request.query))
-        except LibraryError as error:
-            return _json_error(LIST_ERROR_STATUS.get(error.code, 503), str(error))
-        if result["cursor"] is None:
-            del result["cursor"]
-        return web.json_response(result)
-    bound = {"s": scope, "q": text, "l": label}
-    after = None
-    cursor = request.query.get("cursor")
-    if cursor:
-        after = decode_cursor(cursor, bound)
-    records = await asyncio.to_thread(
-        library.store.query,
-        scope,
-        text=text,
-        label=label,
-        limit=limit + 1,
-        after=after,
-    )
-    wire: dict[str, object] = {"records": [record.to_wire() for record in records[:limit]]}
-    if len(records) > limit:
-        last = records[limit - 1]
-        wire["cursor"] = encode_cursor(bound, (last.modified, last.id))
-    return web.json_response(wire)
+    return await request.app[PROJECTS_KEY].call("records.list", **query.arguments())
 
 
-async def handle_library_get(request: web.Request) -> web.Response:
+async def handle_library_get(
+    request: web.Request, params: RecordParams, query: ScopeQuery
+) -> web.Response:
     library = request.app[LIBRARY_KEY]
-    scope = _require_scope(request.query.get("scope"))
-    record = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
-    if record is None:
+    scope = _require_scope(query.scope)
+    if not principal_for(request).allows_in(scope, "assets:read"):
         return _json_error(404, "no such record")
+    from dinkster_library import LibraryError
+
     from .projects import workflow_record_wire
 
-    return web.json_response(await workflow_record_wire(request, record))
-
-
-async def handle_library_update(request: web.Request) -> web.Response:
-    library = request.app[LIBRARY_KEY]
-    body = await json_body(request)
-    scope = _require_scope(body.get("scope"))
-    revision = body.get("revision")
-    if not isinstance(revision, int) or isinstance(revision, bool):
-        return _json_error(400, "revision is required (optimistic concurrency)")
-    digest = body.get("digest")
-    if digest is not None:
-        if not isinstance(digest, str) or not is_digest(digest):
-            return _json_error(400, "digest must be 'blake3:<64 hex>'")
-        if not await asyncio.to_thread(library.vault.has, digest):
-            return _json_error(409, "digest not held here: upload the bytes first")
-    name = body.get("name")
-    media_type = body.get("mediaType")
-    folder = body.get("folder")
-    for value in (name, media_type, folder):
-        if value is not None and not isinstance(value, str):
-            return _json_error(400, "name, mediaType and folder must be strings")
-    labels: list[str] | None = None
-    if body.get("labels") is not None:
-        labels = _string_labels(body.get("labels"))
-        if labels is None:
-            return _json_error(400, "labels must be a list of strings")
-    current = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
-    if current is not None:
-        target_digest = digest if digest is not None else current.digest
-        target_media_type = media_type if media_type is not None else current.media_type
-        if (
-            _base_media_type(target_media_type) == IMAGE_DOCUMENT_MEDIA_TYPE
-            and await asyncio.to_thread(library.store.get_dependencies, target_digest) is None
-        ):
-            return _json_error(409, "image document must be adopted before it enters the library")
-    from .projects import validate_project, workflow_project, workflow_record_wire
-
-    project = (
-        await workflow_project(
-            request, body | {"scope": scope}, record_id=request.match_info["record_id"]
-        )
-        if current is not None
-        and (media_type if media_type is not None else current.media_type)
-        == "application/x-dinkster-workflow+json"
-        else None
-    )
-    if project is None and "project" in body:
-        await validate_project(request, body["project"])
     try:
+        record = await asyncio.to_thread(library.store.get, scope, params.record_id)
+        if record is None:
+            return _json_error(404, "no such record")
+        return web.json_response(await workflow_record_wire(request, record))
+    except (AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc)
+        if unwrapped is not None:
+            return unwrapped
+        raise
+
+
+async def handle_library_update(
+    request: web.Request, params: RecordParams, body: UpdateRecordBody
+) -> web.Response:
+    library = request.app[LIBRARY_KEY]
+    scope = _require_scope(body.scope)
+    revision = body.revision
+    digest = body.digest
+    if digest is not None and not is_digest(digest):
+        return _json_error(400, "digest must be 'blake3:<64 hex>'")
+    name, media_type, folder, labels = body.name, body.media_type, body.folder, body.labels
+    from dinkster_library import LibraryError
+
+    from .projects import PROJECTS_KEY, validate_project, workflow_project, workflow_record_wire
+
+    try:
+        if digest is not None:
+            await require_asset_read(request, digest, scope=scope)
+            if not await asyncio.to_thread(library.vault.has, digest):
+                return _json_error(409, "digest not held here: upload the bytes first")
+        current = await asyncio.to_thread(library.store.get, scope, params.record_id)
+        if current is not None:
+            target_digest = digest if digest is not None else current.digest
+            target_media_type = media_type if media_type is not None else current.media_type
+            if (
+                _base_media_type(target_media_type) == IMAGE_DOCUMENT_MEDIA_TYPE
+                and await asyncio.to_thread(library.store.get_dependencies, target_digest) is None
+            ):
+                return _json_error(
+                    409, "image document must be adopted before it enters the library"
+                )
+        if (
+            current is not None
+            and PROJECTS_KEY in request.app
+            and (media_type if media_type is not None else current.media_type)
+            == "application/x-dinkster-workflow+json"
+        ):
+            await require_asset_read(
+                request, digest if digest is not None else current.digest, scope=scope
+            )
+        project = (
+            await workflow_project(
+                request,
+                {"scope": scope, **({"project": body.project} if body.project is not None else {})},
+                record_id=params.record_id,
+            )
+            if current is not None
+            and (media_type if media_type is not None else current.media_type)
+            == "application/x-dinkster-workflow+json"
+            else None
+        )
+        if project is None and body.project is not None:
+            await validate_project(request, body.project)
         record = await asyncio.to_thread(
             lambda: library.store.update(
                 scope,
-                request.match_info["record_id"],
+                params.record_id,
                 revision,
-                name=cast("str | None", name),
+                name=name,
                 digest=digest,
-                media_type=cast("str | None", media_type),
+                media_type=media_type,
                 labels=labels,
-                folder=cast("str | None", folder),
+                folder=folder,
             )
         )
-    except StaleRevision as exc:
-        return _json_error(409, str(exc))
-    except AssetError as exc:
-        return _json_error(400, str(exc))
-    if record is None:
-        return _json_error(404, "no such record")
-    return web.json_response(await workflow_record_wire(request, record, project=project))
+        if record is None:
+            return _json_error(404, "no such record")
+        return web.json_response(await workflow_record_wire(request, record, project=project))
+    except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, StaleRevision):
+            return _json_error(409, str(exc))
+        if isinstance(exc, AssetError):
+            return _json_error(400, str(exc))
+        raise
 
 
-async def handle_library_delete(request: web.Request) -> web.Response:
+async def handle_library_delete(
+    request: web.Request, params: RecordParams, query: ScopeQuery
+) -> web.Response:
     library = request.app[LIBRARY_KEY]
-    scope = _require_scope(request.query.get("scope"))
+    scope = _require_scope(query.scope)
+    from dinkster_library import LibraryError
+
     try:
-        deleted = await asyncio.to_thread(
-            library.store.delete, scope, request.match_info["record_id"]
-        )
-    except StaleRevision as exc:
-        return _json_error(409, str(exc))
+        deleted = await asyncio.to_thread(library.store.delete, scope, params.record_id)
+    except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, StaleRevision):
+            return _json_error(409, str(exc))
+        raise
     if not deleted:
         return _json_error(404, "no such record")
     return web.Response(status=204)
 
 
-async def handle_result_asset_offer(request: web.Request) -> web.Response:
+async def handle_result_asset_offer(
+    request: web.Request, params: OfferParams, query: ScopeQuery
+) -> web.Response:
     """Read a persisted source snapshot, never regenerate it from a cache."""
-    scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
+    scope = resolve_scope(principal_for(request), "assets:read", query.scope)
     try:
         offer = await asyncio.to_thread(
             request.app[LIBRARY_KEY].store.result_asset_offer,
             scope,
-            request.match_info["token"],
+            params.token,
         )
     except AssetError as exc:
         return _json_error(400, str(exc))
@@ -1914,14 +2542,16 @@ async def handle_result_asset_offer(request: web.Request) -> web.Response:
     return web.json_response(offer.to_wire(), headers={"Cache-Control": "no-store"})
 
 
-async def handle_terminal_result(request: web.Request) -> web.Response:
-    scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
+async def handle_terminal_result(
+    request: web.Request, params: ResultParams, query: ScopeQuery
+) -> web.Response:
+    scope = resolve_scope(principal_for(request), "assets:read", query.scope)
     resolve_scope(principal_for(request), "history:read", scope)
     try:
         result = await asyncio.to_thread(
             request.app[LIBRARY_KEY].store.terminal_result,
             scope,
-            request.match_info["job_ref"],
+            params.job_ref,
         )
     except (AssetError, sqlite3.Error):
         return _json_error(503, "terminal result state is unavailable")
@@ -1934,65 +2564,24 @@ async def handle_terminal_result(request: web.Request) -> web.Response:
     return web.json_response(result, headers={"Cache-Control": "no-store"})
 
 
-async def handle_cleanup_policy(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup policy requires an operator")
-    if request.query:
-        raise web.HTTPBadRequest(text="cleanup policy accepts no filesystem targets")
-    body = await json_body(request)
-    if set(body) != {"limitBytes"}:
-        raise web.HTTPBadRequest(text="cleanup policy requires only limitBytes")
-    limit = body["limitBytes"]
-    if limit is not None and (type(limit) is not int or not 0 < limit <= 2**53 - 1):
-        raise web.HTTPBadRequest(text="limitBytes must be a positive safe integer or null")
-    from dinkster_library import LibraryError
+def add_library_routes(
+    app: web.Application,
+    library: ServerLibrary,
+    *,
+    trusted_origins: Callable[[], Sequence[str]] = lambda: (),
+) -> None:
+    from dinkster_store.http_endpoints import install_routes
 
-    try:
-        await run_owned_thread(
-            lambda: request.app[LIBRARY_KEY].storage_policy.set_cleanup_limit(limit)
-        )
-    except LibraryError as exc:
-        if exc.code == "stale":
-            raise web.HTTPConflict(
-                text="cleanup policy changed; read it again before saving"
-            ) from None
-        raise web.HTTPServiceUnavailable(text="asset cleanup policy is unavailable") from None
-    except (AssetError, sqlite3.Error):
-        raise web.HTTPServiceUnavailable(text="asset cleanup policy is unavailable") from None
-    from .cleanup import POLICY_KEY, POLICY_WAKE_KEY
-
-    request.app[POLICY_KEY].clear()
-    request.app[POLICY_WAKE_KEY].set()
-    return web.json_response(
-        {"limitBytes": limit, "collectionEnabled": False}, headers={"Cache-Control": "no-store"}
-    )
-
-
-async def handle_cleanup_clear(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
-        raise web.HTTPForbidden(text="asset cleanup requires an operator")
-    if request.query or await json_body(request):
-        raise web.HTTPBadRequest(text="asset cleanup accepts only an empty object")
-    from .cleanup import inspect_engine_temporary
-
-    result = inspect_engine_temporary(request.app, collect=True)
-    return web.json_response(
-        result,
-        status=200 if result["collectionEnabled"] else 409,
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-def add_library_routes(app: web.Application, library: ServerLibrary) -> None:
     from .cleanup import (
         POLICY_KEY,
         POLICY_WAKE_KEY,
         RECOVERY_KEY,
-        handle_cleanup_status,
         maintain_cleanup_policy,
         recover_produced_publications,
     )
-    from .image_document import handle_dependencies, handle_image_document, handle_render
+    from .routes.assets import record_routes
+    from .routes.assets import routes as asset_routes
+    from .routes.storage_cleanup import routes as storage_cleanup_routes
 
     async def cleanup_policy(app: web.Application) -> AsyncIterator[None]:
         task = asyncio.create_task(maintain_cleanup_policy(app))
@@ -2015,40 +2604,17 @@ def add_library_routes(app: web.Application, library: ServerLibrary) -> None:
             (library.vault, *library.preview_vaults),
         )
     app[LIBRARY_KEY] = library
+    app[ASSET_GRANTS_KEY] = library.store
     app[POLICY_KEY] = {}
     app[POLICY_WAKE_KEY] = asyncio.Event()
+    install_local_uploads(app, trusted_origins)
     app.cleanup_ctx.append(cleanup_policy)
-    app.router.add_post("/api/assets", handle_upload)
-    app.router.add_post("/api/assets/transfers", handle_transfer_upload)
-    app.router.add_post("/api/assets/media", handle_media_upload)
-    app.router.add_post("/api/assets/latent", handle_latent_upload)
-    app.router.add_post("/api/assets/image-document", handle_image_document)
-    app.router.add_get("/api/assets/upload-limits", handle_upload_limits)
-    app.router.add_get("/api/assets/catalog", handle_asset_catalog)
-    app.router.add_get("/api/assets/availability", handle_asset_availability)
-    app.router.add_get("/api/assets/local/{binding}", handle_local_asset_get)
-    app.router.add_get("/api/assets/{digest}", handle_asset_get)
-    app.router.add_get("/api/assets/{digest}/dependencies", handle_dependencies)
-    app.router.add_post("/api/assets/{digest}/render", handle_render)
-    app.router.add_get("/api/assets/{digest}/preview", handle_asset_thumbnail)
-    app.router.add_get("/api/assets/{digest}/thumbnail", handle_asset_thumbnail)
-    app.router.add_get("/api/assets/{digest}/metadata", handle_asset_metadata)
-    app.router.add_get("/api/output-profiles/model", handle_model_output_profile)
-    if library.provenance is not None:
-        # Provenance routes exist only when a store exists (the standard
-        # not-registered = 404 posture; no half-open surface).
-        app.router.add_get("/api/assets/{digest}/sources", handle_asset_sources_get)
-        app.router.add_post("/api/assets/{digest}/sources", handle_asset_sources_add)
-    app.router.add_post("/api/library", handle_library_create)
-    app.router.add_get("/api/library", handle_library_list)
-    app.router.add_get("/api/library/storage", handle_cleanup_status)
-    app.router.add_put("/api/library/storage/policy", handle_cleanup_policy)
-    app.router.add_post("/api/library/storage/clear", handle_cleanup_clear)
-    app.router.add_get("/api/library/result-offers/{token}", handle_result_asset_offer)
-    app.router.add_get("/api/library/terminal-results/{job_ref}", handle_terminal_result)
-    app.router.add_get("/api/library/{record_id}", handle_library_get)
-    app.router.add_patch("/api/library/{record_id}", handle_library_update)
-    app.router.add_delete("/api/library/{record_id}", handle_library_delete)
+    app[AVAILABLE_ASSETS_KEY] = available_assets
+    install_routes(app, availability_routes)
+    install_routes(app, asset_routes)
+    app[LIBRARY_LIST_KEY] = list_library
+    install_routes(app, storage_cleanup_routes)
+    install_routes(app, record_routes)
 
     async def recover_upload_observations(app: web.Application) -> None:
         await run_media_publication(library, lambda: recover_asset_observations(library))

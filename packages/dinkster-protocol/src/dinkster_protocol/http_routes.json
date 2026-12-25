@@ -1,0 +1,4688 @@
+{
+  "version": 1,
+  "permissionCategories": {
+    "edit": [
+      "sessions:write"
+    ],
+    "execute": [
+      "jobs:cancel",
+      "jobs:submit",
+      "secrets:use"
+    ],
+    "read": [
+      "assets:read",
+      "cache:read",
+      "history:read",
+      "jobs:read",
+      "memory:read",
+      "sessions:read",
+      "settings:read",
+      "training:read"
+    ],
+    "assets": [
+      "assets:write"
+    ],
+    "assetDelete": [
+      "assets:delete"
+    ],
+    "assetRestore": [
+      "assets:restore"
+    ],
+    "assetPurge": [
+      "assets:purge"
+    ],
+    "settings": [
+      "settings:write"
+    ],
+    "queue": [
+      "queue:control"
+    ],
+    "operate": [],
+    "share": [
+      "sessions:share"
+    ]
+  },
+  "routes": [
+    {
+      "listener": "engine",
+      "area": "assetExport",
+      "name": "export",
+      "method": "GET",
+      "path": "/assets/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "worker"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assetGuess",
+      "name": "guess",
+      "method": "POST",
+      "path": "/api/assets/guess",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "access",
+      "method": "POST",
+      "path": "/api/assets/access",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "availability",
+      "method": "GET",
+      "path": "/api/assets/availability",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "bytes",
+      "method": "GET",
+      "path": "/api/assets/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "catalog",
+      "method": "GET",
+      "path": "/api/assets/catalog",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "dependencies",
+      "method": "GET",
+      "path": "/api/assets/{digest}/dependencies",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "local",
+      "method": "GET",
+      "path": "/api/assets/local/{binding}",
+      "params": [
+        "binding"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "metadata",
+      "method": "GET",
+      "path": "/api/assets/{digest}/metadata",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "modelOutputProfile",
+      "method": "GET",
+      "path": "/api/output-profiles/model",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "preview",
+      "method": "GET",
+      "path": "/api/assets/{digest}/preview",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "render",
+      "method": "POST",
+      "path": "/api/assets/{digest}/render",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "selections",
+      "method": "GET",
+      "path": "/api/assets/selections",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "thumbnail",
+      "method": "GET",
+      "path": "/api/assets/{digest}/thumbnail",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "transfer",
+      "method": "POST",
+      "path": "/api/assets/transfers",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "upload",
+      "method": "POST",
+      "path": "/api/assets",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadImageDocument",
+      "method": "POST",
+      "path": "/api/assets/image-document",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadLatent",
+      "method": "POST",
+      "path": "/api/assets/latent",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadLimits",
+      "method": "GET",
+      "path": "/api/assets/upload-limits",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "uploadMedia",
+      "method": "POST",
+      "path": "/api/assets/media",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
+      "area": "assets",
+      "name": "video",
+      "method": "GET",
+      "path": "/api/assets/{digest}/video",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "blueprint",
+      "method": "GET",
+      "path": "/api/packs/{packId}/blueprints/{blueprintId}",
+      "params": [
+        "packId",
+        "blueprintId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "choices",
+      "method": "GET",
+      "path": "/api/choices/{choiceId}",
+      "params": [
+        "choiceId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "composition",
+      "method": "GET",
+      "path": "/api/composition",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "diagnostics",
+      "method": "GET",
+      "path": "/api/diagnostics",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docAsset",
+      "method": "GET",
+      "path": "/api/packs/{packId}/docs/assets/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docPage",
+      "method": "GET",
+      "path": "/api/packs/{packId}/docs/pages/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "docs",
+      "method": "GET",
+      "path": "/api/docs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "extensionSnapshot",
+      "method": "GET",
+      "path": "/api/extensions/snapshot",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "locale",
+      "method": "GET",
+      "path": "/api/packs/{packId}/locales/{digest}",
+      "params": [
+        "packId",
+        "digest"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "nodes",
+      "method": "GET",
+      "path": "/api/nodes",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "packIcon",
+      "method": "GET",
+      "path": "/api/packs/{packId}/icon",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "packStatic",
+      "method": "GET",
+      "path": "/packs/{packId}/static/{path:.*}",
+      "params": [
+        "packId",
+        "path"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "replacements",
+      "method": "GET",
+      "path": "/api/nodes/replacements/{hash}",
+      "params": [
+        "hash"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "template",
+      "method": "GET",
+      "path": "/api/packs/{packId}/templates/{templateId}",
+      "params": [
+        "packId",
+        "templateId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "templateThumbnail",
+      "method": "GET",
+      "path": "/api/packs/{packId}/templates/{templateId}/thumbnail",
+      "params": [
+        "packId",
+        "templateId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "templates",
+      "method": "GET",
+      "path": "/api/templates",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "workers",
+      "method": "GET",
+      "path": "/api/workers",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "appendOp",
+      "method": "POST",
+      "path": "/api/sessions/{sessionId}/ops",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "bindActor",
+      "method": "POST",
+      "path": "/api/sessions/{sessionId}/actors",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "closeSession",
+      "method": "DELETE",
+      "path": "/api/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "createSession",
+      "method": "POST",
+      "path": "/api/sessions",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getAcl",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/acl",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getSession",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "getSnapshot",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/snapshot",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "listSessions",
+      "method": "GET",
+      "path": "/api/sessions",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "opsAfter",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/ops",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "putAcl",
+      "method": "PUT",
+      "path": "/api/sessions/{sessionId}/acl",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "sessions:share",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "renameSession",
+      "method": "PUT",
+      "path": "/api/sessions/{sessionId}/title",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "collab",
+      "name": "sessionEvents",
+      "method": "GET",
+      "path": "/api/sessions/{sessionId}/events",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "sessions:read",
+      "operator": false,
+      "socketTicket": true,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "cancel",
+      "method": "DELETE",
+      "path": "/api/jobs/{clientId}/{jobId}",
+      "params": [
+        "clientId",
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:cancel",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "cancelByRef",
+      "method": "DELETE",
+      "path": "/api/jobs/by-ref/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:cancel",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "checkWorkflow",
+      "method": "POST",
+      "path": "/api/workflows/check",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/queue/clear",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "clearHistory",
+      "method": "DELETE",
+      "path": "/api/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:cancel",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "deleteHistoryRecord",
+      "method": "DELETE",
+      "path": "/api/history/{runId}",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:cancel",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "events",
+      "method": "GET",
+      "path": "/api/jobs/by-ref/{jobRef}/events",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "history",
+      "method": "GET",
+      "path": "/api/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "historyRecord",
+      "method": "GET",
+      "path": "/api/history/{runId}",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "history:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "job",
+      "method": "GET",
+      "path": "/api/jobs/{clientId}/{jobId}",
+      "params": [
+        "clientId",
+        "jobId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "jobByRef",
+      "method": "GET",
+      "path": "/api/jobs/by-ref/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "journal",
+      "method": "GET",
+      "path": "/api/runs/{runId}/journal",
+      "params": [
+        "runId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "pause",
+      "method": "POST",
+      "path": "/api/queue/pause",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "plan",
+      "method": "POST",
+      "path": "/api/workflows/plan",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "queueIdle",
+      "method": "GET",
+      "path": "/api/queue/idle",
+      "params": [],
+      "audience": [
+        "supervisor"
+      ],
+      "capability": "queue:control",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "resume",
+      "method": "POST",
+      "path": "/api/queue/resume",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "stream",
+      "method": "GET",
+      "path": "/api/events",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": true,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "submit",
+      "method": "POST",
+      "path": "/api/jobs",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
+      "name": "value",
+      "method": "GET",
+      "path": "/api/values",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "federatedAssets",
+      "name": "candidates",
+      "method": "POST",
+      "path": "/api/catalog/candidates",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "pathConfig": "candidates"
+    },
+    {
+      "listener": "engine",
+      "area": "federatedAssets",
+      "name": "catalog",
+      "method": "POST",
+      "path": "/api/catalog",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "pathConfig": "catalog"
+    },
+    {
+      "listener": "supervisor",
+      "area": "folders",
+      "name": "create",
+      "method": "POST",
+      "path": "/supervisor/folders/create",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "folders",
+      "name": "listing",
+      "method": "GET",
+      "path": "/supervisor/folders",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "folders",
+      "name": "places",
+      "method": "GET",
+      "path": "/supervisor/folders/places",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "chatCompletions",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "closeSession",
+      "method": "DELETE",
+      "path": "/api/generation/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "external"
+      ],
+      "capability": "sessions:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "completions",
+      "method": "POST",
+      "path": "/v1/completions",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "load",
+      "method": "POST",
+      "path": "/api/generation/models/load",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "models",
+      "method": "GET",
+      "path": "/api/generation/models",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "native",
+      "method": "POST",
+      "path": "/api/generation",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "openaiModels",
+      "method": "GET",
+      "path": "/v1/models",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "responses",
+      "method": "POST",
+      "path": "/v1/responses",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "errorEnvelope": "openai"
+    },
+    {
+      "listener": "engine",
+      "area": "generation",
+      "name": "unload",
+      "method": "POST",
+      "path": "/api/generation/models/unload",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "health",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/health",
+      "params": [],
+      "audience": [
+        "operator",
+        "supervisor"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "engineLog",
+      "method": "GET",
+      "path": "/supervisor/engine/log",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "openEngine",
+      "method": "POST",
+      "path": "/supervisor/engine",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "openProjectFolder",
+      "method": "POST",
+      "path": "/supervisor/projects/{project}/folder",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "projectInstallation",
+      "method": "GET",
+      "path": "/supervisor/projects/{project}/installation",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "provisionalNodes",
+      "method": "GET",
+      "path": "/api/nodes/provisional",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "setProjectInstallation",
+      "method": "PUT",
+      "path": "/supervisor/projects/{project}/installation",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "shutdown",
+      "method": "POST",
+      "path": "/supervisor/shutdown",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "stopEngine",
+      "method": "POST",
+      "path": "/supervisor/engine/stop",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "updating",
+      "method": "POST",
+      "path": "/supervisor/updating",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "account",
+      "method": "GET",
+      "path": "/api/account",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "accountProjects",
+      "method": "GET",
+      "path": "/api/account/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "accountSignInCode",
+      "method": "POST",
+      "path": "/api/account/sign-in/code",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "authority",
+      "method": "GET",
+      "path": "/api/auth/authority",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "cancelAccountSignIn",
+      "method": "DELETE",
+      "path": "/api/account/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "createDelegation",
+      "method": "POST",
+      "path": "/api/auth/delegations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "delegations",
+      "method": "GET",
+      "path": "/api/auth/delegations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "deleteSecret",
+      "method": "DELETE",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "linkAccountProject",
+      "method": "PUT",
+      "path": "/api/account/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "machines",
+      "method": "GET",
+      "path": "/api/machines",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "permissions",
+      "method": "PUT",
+      "path": "/api/principals/{principalId}/permissions",
+      "params": [
+        "principalId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "principals",
+      "method": "GET",
+      "path": "/api/principals",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "revokeDelegation",
+      "method": "DELETE",
+      "path": "/api/auth/delegations/{delegationId}",
+      "params": [
+        "delegationId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "secret",
+      "method": "GET",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "secretNames",
+      "method": "GET",
+      "path": "/api/secrets",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "signOutAccount",
+      "method": "POST",
+      "path": "/api/account/sign-out",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "startAccountSignIn",
+      "method": "POST",
+      "path": "/api/account/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "stopMachineTrust",
+      "method": "POST",
+      "path": "/api/machines/{name}/stop-trust",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "trustMachine",
+      "method": "PUT",
+      "path": "/api/machines/{name}/trust",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "writeSecret",
+      "method": "PUT",
+      "path": "/api/secrets/{name}",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
+      "name": "wsTicket",
+      "method": "POST",
+      "path": "/api/auth/ws-ticket",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "allowPackInternet",
+      "method": "POST",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "facts",
+      "method": "GET",
+      "path": "/supervisor/installations/facts",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "gitRefs",
+      "method": "GET",
+      "path": "/supervisor/installations/git-refs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "history",
+      "method": "GET",
+      "path": "/supervisor/installations/history",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "listInstallations",
+      "method": "GET",
+      "path": "/supervisor/installations",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "openFolder",
+      "method": "POST",
+      "path": "/supervisor/installations/folder",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "packInternet",
+      "method": "GET",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "packs",
+      "method": "GET",
+      "path": "/supervisor/installations/packs",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "removePackInternet",
+      "method": "DELETE",
+      "path": "/supervisor/installations/packs/internet",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "rename",
+      "method": "PUT",
+      "path": "/supervisor/installations/name",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "sandbox",
+      "method": "GET",
+      "path": "/supervisor/installations/sandbox",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "sandboxReadiness",
+      "method": "GET",
+      "path": "/supervisor/installations/sandbox/readiness",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "setSandbox",
+      "method": "PUT",
+      "path": "/supervisor/installations/sandbox",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "space",
+      "method": "GET",
+      "path": "/supervisor/installations/space",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "installations",
+      "name": "usage",
+      "method": "GET",
+      "path": "/supervisor/installations/usage",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryBrowse",
+      "name": "listRecords",
+      "method": "GET",
+      "path": "/api/library",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "create",
+      "method": "POST",
+      "path": "/api/library",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "delete",
+      "method": "DELETE",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "get",
+      "method": "GET",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "resultOffer",
+      "method": "GET",
+      "path": "/api/library/result-offers/{token}",
+      "params": [
+        "token"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "terminalResult",
+      "method": "GET",
+      "path": "/api/library/terminal-results/{jobRef}",
+      "params": [
+        "jobRef"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "libraryRecords",
+      "name": "update",
+      "method": "PATCH",
+      "path": "/api/library/{recordId}",
+      "params": [
+        "recordId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "preflight",
+      "method": "OPTIONS",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "prove",
+      "method": "POST",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
+      "listener": "engine",
+      "area": "localUploads",
+      "name": "challenge",
+      "method": "POST",
+      "path": "/api/assets/local-upload-challenge",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
+      "listener": "engine",
+      "area": "localUploads",
+      "name": "redeem",
+      "method": "POST",
+      "path": "/api/assets/local-upload-redeem",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "cacheBlob",
+      "method": "GET",
+      "path": "/cache/cas/{digest}",
+      "params": [
+        "digest"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "cache:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "cacheEntry",
+      "method": "GET",
+      "path": "/cache/entry/{key}",
+      "params": [
+        "key"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "cache:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "free",
+      "method": "POST",
+      "path": "/memory/free",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "release",
+      "method": "DELETE",
+      "path": "/memory/reserve/{leaseId}",
+      "params": [
+        "leaseId"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "renew",
+      "method": "POST",
+      "path": "/memory/reserve/{leaseId}/renew",
+      "params": [
+        "leaseId"
+      ],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "reserve",
+      "method": "POST",
+      "path": "/memory/reserve",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "resetPeak",
+      "method": "POST",
+      "path": "/memory/reset-peak",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "shed",
+      "method": "POST",
+      "path": "/memory/shed",
+      "params": [],
+      "audience": [
+        "peer"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "status",
+      "method": "GET",
+      "path": "/memory/status",
+      "params": [],
+      "audience": [
+        "frontend",
+        "peer"
+      ],
+      "capability": "memory:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "memory",
+      "name": "trim",
+      "method": "POST",
+      "path": "/cache/trim",
+      "params": [],
+      "audience": [
+        "frontend",
+        "peer"
+      ],
+      "capability": "cache:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "cancelDownload",
+      "method": "DELETE",
+      "path": "/api/models/downloads/{jobId}",
+      "params": [
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "cancelProviderSignIn",
+      "method": "DELETE",
+      "path": "/api/models/providers/huggingface/sign-in/{flowId}",
+      "params": [
+        "flowId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "clearProviderCredentials",
+      "method": "DELETE",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "downloadJob",
+      "method": "GET",
+      "path": "/api/models/downloads/{jobId}",
+      "params": [
+        "jobId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "downloads",
+      "method": "GET",
+      "path": "/api/models/downloads",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "hideModel",
+      "method": "PUT",
+      "path": "/api/models/hidden/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "inspectLocation",
+      "method": "POST",
+      "path": "/api/models/inspect",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "licenses",
+      "method": "GET",
+      "path": "/api/models/licenses",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "locationChildren",
+      "method": "GET",
+      "path": "/api/models/locations/{location}/children",
+      "params": [
+        "location"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "modelPresence",
+      "method": "POST",
+      "path": "/api/models/presence",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "planDownload",
+      "method": "POST",
+      "path": "/api/models/downloads/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "pollProviderSignIn",
+      "method": "POST",
+      "path": "/api/models/providers/huggingface/sign-in/{flowId}",
+      "params": [
+        "flowId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "projectLocation",
+      "method": "PUT",
+      "path": "/api/models/locations/{location}/projects/{project}",
+      "params": [
+        "location",
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "providerCallback",
+      "method": "GET",
+      "path": "/oauth/callback/huggingface",
+      "params": [],
+      "audience": [
+        "external"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "providerCredentials",
+      "method": "GET",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "reviewLicenses",
+      "method": "POST",
+      "path": "/api/models/licenses/review",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveLicenses",
+      "method": "PUT",
+      "path": "/api/models/licenses",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveProviderCredentials",
+      "method": "PUT",
+      "path": "/api/models/providers/huggingface",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "saveSettings",
+      "method": "PUT",
+      "path": "/api/models/settings",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/models/settings",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "startDownload",
+      "method": "POST",
+      "path": "/api/models/downloads/start",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "startProviderSignIn",
+      "method": "POST",
+      "path": "/api/models/providers/huggingface/sign-in",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "models",
+      "name": "unhideModel",
+      "method": "DELETE",
+      "path": "/api/models/hidden/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "access",
+      "method": "PUT",
+      "path": "/api/mounts/{mountId}/access",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "add",
+      "method": "POST",
+      "path": "/api/mounts",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "batchLocations",
+      "method": "POST",
+      "path": "/api/mounts/locations",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "deleteFolder",
+      "method": "DELETE",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "entries",
+      "method": "GET",
+      "path": "/api/mounts/entries",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "folder",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/list",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "forgetFolder",
+      "method": "POST",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "importFile",
+      "method": "POST",
+      "path": "/api/mounts/import-file",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "listMounts",
+      "method": "GET",
+      "path": "/api/mounts",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "locations",
+      "method": "GET",
+      "path": "/api/mounts/locations",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "mountEntries",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/entries",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "output",
+      "method": "PUT",
+      "path": "/api/mounts/output",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "placeCount",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/place-count",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "project",
+      "method": "PUT",
+      "path": "/api/mounts/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "removal",
+      "method": "GET",
+      "path": "/api/mounts/{mountId}/removal",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "removals",
+      "method": "GET",
+      "path": "/api/mounts/removal",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "remove",
+      "method": "DELETE",
+      "path": "/api/mounts/{mountId}",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "resolvePath",
+      "method": "POST",
+      "path": "/api/mounts/resolve-path",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "mounts",
+      "name": "retry",
+      "method": "POST",
+      "path": "/api/mounts/{mountId}/retry",
+      "params": [
+        "mountId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "callFunction",
+      "method": "POST",
+      "path": "/api/node-functions/call",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576,
+      "contentType": "application/json",
+      "packSurface": "function",
+      "responseFormat": "ndjson"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "frontendModule",
+      "method": "GET",
+      "path": "/api/extension-assets/{pack_id}/{digest}/{entry_id}.js",
+      "params": [
+        "pack_id",
+        "digest",
+        "entry_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "packSurface": "frontend-module",
+      "responseFormat": "javascript"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "getRoute",
+      "method": "GET",
+      "path": "/api/extensions/{pack_id}/routes/{route_id}",
+      "params": [
+        "pack_id",
+        "route_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "allowHead": false,
+      "packSurface": "route"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "lookup",
+      "method": "POST",
+      "path": "/api/lookups",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 65536,
+      "contentType": "application/json",
+      "packSurface": "lookup"
+    },
+    {
+      "listener": "engine",
+      "area": "packExtensions",
+      "name": "postRoute",
+      "method": "POST",
+      "path": "/api/extensions/{pack_id}/routes/{route_id}",
+      "params": [
+        "pack_id",
+        "route_id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "jobs:submit",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 65536,
+      "contentType": "application/json",
+      "packSurface": "route"
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "activate",
+      "method": "POST",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "activationPlan",
+      "method": "GET",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "apply",
+      "method": "POST",
+      "path": "/api/packs/install/apply",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationCancel",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/cancel",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationStatus",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/status",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "prepare",
+      "method": "POST",
+      "path": "/api/packs/install/prepare",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "reload",
+      "method": "POST",
+      "path": "/api/packs/{packId}/reload",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "remove",
+      "method": "DELETE",
+      "path": "/api/packs/{packId}",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "updateSettings",
+      "method": "PUT",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "projectEnvironment",
+      "name": "active",
+      "method": "GET",
+      "path": "/api/environment",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "delete",
+      "method": "DELETE",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "getProject",
+      "method": "GET",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "listProjects",
+      "method": "GET",
+      "path": "/api/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "needs",
+      "method": "GET",
+      "path": "/api/projects/{project}/needs",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "opened",
+      "method": "POST",
+      "path": "/api/projects/{project}/opened",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "outputs",
+      "method": "GET",
+      "path": "/api/projects/{project}/outputs",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "patch",
+      "method": "PATCH",
+      "path": "/api/projects/{project}",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "register",
+      "method": "POST",
+      "path": "/api/projects",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 16777216,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "removal",
+      "method": "GET",
+      "path": "/api/projects/{project}/removal",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "projects",
+      "name": "usage",
+      "method": "GET",
+      "path": "/api/projects/{project}/usage",
+      "params": [
+        "project"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "listSubscriptions",
+      "method": "GET",
+      "path": "/api/assets/resolver-indexes",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "refresh",
+      "method": "POST",
+      "path": "/api/assets/resolver-indexes/refresh",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "subscribe",
+      "method": "POST",
+      "path": "/api/assets/resolver-indexes",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "resolver",
+      "name": "unsubscribe",
+      "method": "DELETE",
+      "path": "/api/assets/resolver-indexes/{subscriptionId}",
+      "params": [
+        "subscriptionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "runtimeSettings",
+      "name": "answerSecurity",
+      "method": "POST",
+      "path": "/api/security/answers",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "runtimeSettings",
+      "name": "clear",
+      "method": "DELETE",
+      "path": "/api/settings/{category}",
+      "params": [
+        "category"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "runtimeSettings",
+      "name": "security",
+      "method": "GET",
+      "path": "/api/security",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "runtimeSettings",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/settings",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "runtimeSettings",
+      "name": "update",
+      "method": "PUT",
+      "path": "/api/settings/{category}",
+      "params": [
+        "category"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "activeJob",
+      "method": "GET",
+      "path": "/supervisor/setup/active",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "cancelInstallationJob",
+      "method": "DELETE",
+      "path": "/supervisor/installations/jobs/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "cancelSetupJob",
+      "method": "DELETE",
+      "path": "/supervisor/setup/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "installationJob",
+      "method": "GET",
+      "path": "/supervisor/installations/jobs/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planCheck",
+      "method": "GET",
+      "path": "/supervisor/installations/check",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planCleanup",
+      "method": "GET",
+      "path": "/supervisor/installations/cleanup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planDevelopment",
+      "method": "POST",
+      "path": "/supervisor/installations/development/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planMove",
+      "method": "POST",
+      "path": "/supervisor/installations/move/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planRemove",
+      "method": "POST",
+      "path": "/supervisor/installations/remove/plan",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planRestore",
+      "method": "GET",
+      "path": "/supervisor/installations/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planSetup",
+      "method": "GET",
+      "path": "/supervisor/setup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "planUpdate",
+      "method": "GET",
+      "path": "/supervisor/installations/update",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "setupJob",
+      "method": "GET",
+      "path": "/supervisor/setup/{id}",
+      "params": [
+        "id"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startCheck",
+      "method": "POST",
+      "path": "/supervisor/installations/check",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startCleanup",
+      "method": "POST",
+      "path": "/supervisor/installations/cleanup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startDevelopment",
+      "method": "POST",
+      "path": "/supervisor/installations/development",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startMove",
+      "method": "POST",
+      "path": "/supervisor/installations/move",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startRemove",
+      "method": "POST",
+      "path": "/supervisor/installations/remove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startRestore",
+      "method": "POST",
+      "path": "/supervisor/installations/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startSetup",
+      "method": "POST",
+      "path": "/supervisor/setup",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startUpdate",
+      "method": "POST",
+      "path": "/supervisor/installations/update",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "standaloneFolders",
+      "name": "places",
+      "method": "GET",
+      "path": "/supervisor/folders/places",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "installs",
+      "method": "GET",
+      "path": "/supervisor/installs",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "restart",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/restart",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "start",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/start",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "station",
+      "name": "stop",
+      "method": "POST",
+      "path": "/supervisor/installs/{name}/stop",
+      "params": [
+        "name"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/library/storage/clear",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "policy",
+      "method": "PUT",
+      "path": "/api/library/storage/policy",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/library/storage",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "restartEngine",
+      "method": "POST",
+      "path": "/supervisor/engine/restart",
+      "params": [],
+      "audience": [
+        "frontend",
+        "supervisor"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "shutdown",
+      "method": "POST",
+      "path": "/supervisor/shutdown",
+      "params": [],
+      "audience": [
+        "supervisor"
+      ],
+      "capability": "shutdown-token",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "supervisor",
+      "name": "status",
+      "method": "GET",
+      "path": "/supervisor/status",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator",
+        "supervisor"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "checkpoints",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/checkpoints",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "events",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/events",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "session",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "deleteOutput",
+      "method": "POST",
+      "path": "/api/trash/delete",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:purge",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "inspectOutput",
+      "method": "POST",
+      "path": "/api/trash/inspect",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "moveOutput",
+      "method": "POST",
+      "path": "/api/trash/move",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:delete",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "purgeTrash",
+      "method": "POST",
+      "path": "/api/trash/purge",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:purge",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "restoreOutput",
+      "method": "POST",
+      "path": "/api/trash/restore",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:restore",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "trash",
+      "method": "GET",
+      "path": "/api/trash",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "trashFolder",
+      "method": "POST",
+      "path": "/api/trash/folder",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
+      "name": "trashRetention",
+      "method": "POST",
+      "path": "/api/trash/retention",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    }
+  ]
+}

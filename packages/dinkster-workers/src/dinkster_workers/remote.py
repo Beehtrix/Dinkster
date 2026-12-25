@@ -37,35 +37,41 @@ network or an authenticated tunnel (see service.py's docstring).
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import math
 import os
 import secrets
 import socket
 import ssl
+import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from dinkster_assets import DeclaredAsset, RemoteSource
 from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationService
 from dinkster_protocol import (
+    AccountSecretResolver,
     AdmissionInvocation,
     AdmissionResult,
-    CompatGateDiagnostic,
     Invocation,
     InvocationResult,
     LazyStatusInvocation,
     LazyStatusResult,
+    MachineIdentity,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
-    WorkGroupDefinition,
 )
-from dinkster_protocol.pack_surfaces import PackRoute
+from dinkster_protocol.pack_functions import (
+    PackFunctionAnswer,
+    PackFunctionRequest,
+    secret_arguments,
+)
 from dinkster_schema import NodeSchema
 from dinkster_values import (
     ASSET_BASE_TYPE,
-    Rendition,
     TypeRegistry,
     Value,
     iter_value_tree,
@@ -75,15 +81,51 @@ from dinkster_values import (
 from .boundary import PROTOCOL_VERSION, ValueCodec, ValueStore, read_frame, write_frame
 from .devices import DeviceMap
 from .diagnostics import DiagnosticListener
+from .lease import ExecutionUsage, LeaseCapabilities
 from .manifest import GenerationProvider, VisionProvider
 from .relay import ReleaseGuard, WorkerFullReleaseResult
-from .session import BoundarySession, RenditionDeclaration, WorkerDied
-from .staging import StageAsset, StagingSource
+from .session import BoundarySession, RenditionDeclaration, SessionWorker, WorkerDied
+from .staging import AssetSinkTarget, StageAsset, StagingSource
 from .transport import TransportError
-from .workgroup import ReplicaEndpoint
+
+AssetSourceResolver = Callable[[str], Sequence[StagingSource]]
+AssetSinkResolver = Callable[[str, str], AssetSinkTarget | None]
+
+MACHINE_HELLO_DOMAIN = b"dinkster-machine-hello"
 
 
-class RemoteWorker:
+def machine_hello_message(engine_instance_id: str, nonce: bytes, certificate_sha256: str) -> bytes:
+    """The bytes a remote machine signs to prove its account key on one connection.
+
+    ``nonce`` is the engine's fresh 32 random bytes and ``certificate_sha256``
+    the lowercase hex SHA-256 of the DER certificate the engine sees over TLS.
+    """
+    return b"\x00".join(
+        (
+            MACHINE_HELLO_DOMAIN,
+            engine_instance_id.encode("utf-8"),
+            nonce,
+            certificate_sha256.encode("ascii"),
+        )
+    )
+
+
+class MachineIssuer(Protocol):
+    """The engine's configured identity issuer, the only judge of machine proofs."""
+
+    async def verify(
+        self, assertion: str, message: bytes, signature: str
+    ) -> Mapping[str, object] | None:
+        """The assertion's claims when this issuer signed it, it is current, and
+        ``signature`` by the machine key it names signs ``message``."""
+        ...
+
+    async def active(self, assertion: str) -> bool:
+        """Whether the issuer answers now that the assertion's enrollment is active."""
+        ...
+
+
+class RemoteWorker(SessionWorker):
     """A Worker served by a ``dinkster_workers.service`` daemon elsewhere.
 
     ``name`` identifies this remote in the parent's device namespace: it
@@ -115,6 +157,10 @@ class RemoteWorker:
         tls_ca_file: Path | None = None,
         engine_instance_id: str | None = None,
         resume_from: RemoteWorker | None = None,
+        machine_issuer: MachineIssuer | None = None,
+        soft_handles: bool = False,
+        asset_source_resolver: AssetSourceResolver | None = None,
+        asset_sink_resolver: AssetSinkResolver | None = None,
     ) -> None:
         if not name:
             raise ValueError("RemoteWorker requires a non-empty name")
@@ -133,6 +179,9 @@ class RemoteWorker:
         # provenance URLs never see it.
         self._asset_endpoint = asset_endpoint.rstrip("/") if asset_endpoint else None
         self._asset_endpoint_token = asset_endpoint_token
+        self._asset_source_resolver = asset_source_resolver
+        self._asset_sink_resolver = asset_sink_resolver
+        self._soft_handles = soft_handles
         self._value_store = value_store
         self._engine_instance_id = engine_instance_id or secrets.token_urlsafe(24)
         self._resumable = engine_instance_id is not None
@@ -155,6 +204,10 @@ class RemoteWorker:
                 telemetry=telemetry,
                 death_detail=lambda: f" (connection to {host}:{port} lost)",
                 resumable=self._resumable,
+                # Credentials cross only server-authenticated TLS; each value
+                # still needs the requesting account's trust of this machine.
+                trusted_secret_channel=tls_ca_file is not None,
+                allow_soft_handles=soft_handles,
             )
 
         self._session_factory: Callable[[], tuple[ValueCodec, BoundarySession]] = new_session
@@ -167,6 +220,140 @@ class RemoteWorker:
         else:
             self._codec, self._session = self._session_factory()
         self._started = False
+        self._machine_id: str | None = None
+        self._machine_issuer = machine_issuer
+        self._proven_identity: tuple[BoundarySession, str, MachineIdentity] | None = None
+        self._approved_run: tuple[BoundarySession, str, str, MachineIdentity] | None = None
+        self._confirmed_held_scope: tuple[BoundarySession, str | None, object] | None = None
+        self._confirmed_held_digests: set[str] = set()
+        self._last_execution_usage = ExecutionUsage()
+
+    @property
+    def last_machine_id(self) -> str | None:
+        """The TLS fingerprint its last connection presented, kept while offline.
+
+        Never authority to send anything: delivery reads ``machine_id``.
+        """
+        return self._machine_id
+
+    @property
+    def machine_id(self) -> str | None:
+        """The live TLS peer's certificate fingerprint; plaintext has no proof.
+
+        Read from the shared session, so a resumed connection's new peer
+        replaces the old one for every worker that shares it.
+        """
+        return self._session.machine_id
+
+    async def _prove(self) -> MachineIdentity | None:
+        """Verify a fresh proof over a new nonce; every reply is checked again."""
+        machine_id = self.machine_id
+        if self._machine_issuer is None or machine_id is None or not self._session.machine_proof:
+            return None
+        nonce = secrets.token_bytes(32)
+        reply = await self._session.request_machine_proof(
+            base64.urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii")
+        )
+        assertion = reply.get("assertion")
+        signature = reply.get("signature")
+        if type(assertion) is not str or type(signature) is not str:
+            return None
+        fingerprint = machine_id.removeprefix("tls-sha256:")
+        claims = await self._machine_issuer.verify(
+            assertion,
+            machine_hello_message(self._engine_instance_id, nonce, fingerprint),
+            signature,
+        )
+        if (
+            claims is None
+            or claims.get("certificate_sha256") != fingerprint
+            or self.machine_id != machine_id
+        ):
+            return None
+        issuer = claims.get("iss")
+        subject = claims.get("sub")
+        machine_class = claims.get("class")
+        if type(issuer) is not str or type(subject) is not str or type(machine_class) is not str:
+            return None
+        enrollment = claims.get("machine_id")
+        return MachineIdentity(
+            machine_id,
+            issuer,
+            subject,
+            machine_class,
+            assertion,
+            enrollment if type(enrollment) is str and enrollment else None,
+        )
+
+    async def approve_machine(self, *, run_id: str | None = None) -> MachineIdentity | None:
+        """Session-once Ed25519 machine proof with per-run enrollment check."""
+        machine_id = self.machine_id
+        if self._machine_issuer is None or machine_id is None:
+            return None
+        if (
+            run_id is not None
+            and self._approved_run is not None
+            and self._approved_run[0] is self._session
+            and self._approved_run[1] == machine_id
+            and self._approved_run[2] == run_id
+        ):
+            return self._approved_run[3]
+        try:
+            async with asyncio.timeout(self._connect_timeout):
+                identity: MachineIdentity | None = None
+                if (
+                    self._proven_identity is not None
+                    and self._proven_identity[0] is self._session
+                    and self._proven_identity[1] == machine_id
+                ):
+                    identity = self._proven_identity[2]
+                else:
+                    identity = await self._prove()
+                if identity is not None and not await self._machine_issuer.active(
+                    identity.assertion
+                ):
+                    # Renewal or revocation: clear cached proof and ask once more.
+                    self._proven_identity = None
+                    self._approved_run = None
+                    identity = await self._prove()
+                    if identity is not None and not await self._machine_issuer.active(
+                        identity.assertion
+                    ):
+                        identity = None
+                if identity is None or self.machine_id != identity.machine_id:
+                    self._proven_identity = None
+                    self._approved_run = None
+                    return None
+                self._proven_identity = (self._session, identity.machine_id, identity)
+                if run_id is not None:
+                    self._approved_run = (self._session, identity.machine_id, run_id, identity)
+                return identity
+        except Exception:  # noqa: BLE001 - an unproven machine is simply not trusted
+            self._proven_identity = None
+            self._approved_run = None
+            return None
+
+    async def _secret_approval(
+        self,
+        resolver: Callable[[str], str | None] | None,
+        schema: NodeSchema | None = None,
+        inputs: Mapping[str, Value] | None = None,
+        *,
+        run_id: str | None = None,
+    ) -> MachineIdentity | None:
+        """Approve this machine's account proof when a secret could go to it unmarked."""
+        if not isinstance(resolver, AccountSecretResolver):
+            return None
+        owners = (
+            _secret_owners(schema, inputs or {}, resolver)
+            if schema is not None
+            else {"account", "deployment"}
+        )
+        if not owners or all(
+            resolver.machine_trusted(owner, self.machine_id, None) for owner in owners
+        ):
+            return None
+        return await self.approve_machine(run_id=run_id)
 
     @property
     def session_identity(self) -> object:
@@ -175,15 +362,6 @@ class RemoteWorker:
     @property
     def engine_instance_id(self) -> str:
         return self._engine_instance_id
-
-    @property
-    def pack(self) -> str:
-        return self._session.pack
-
-    @property
-    def alive(self) -> bool:
-        """Whether the connection's session is currently serving."""
-        return self._session.alive
 
     @property
     def schemas(self) -> Mapping[str, NodeSchema]:
@@ -206,50 +384,66 @@ class RemoteWorker:
     def renditions(self) -> tuple[RenditionDeclaration, ...]:
         return self._session.renditions
 
-    async def resolve_rendition(
+    def _trusted_resolver(
         self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
+        resolver: Callable[[str], str | None] | None,
+        approved: MachineIdentity | None,
+    ) -> Callable[[str], str | None] | None:
+        if resolver is None:
+            return None
+        account = resolver if isinstance(resolver, AccountSecretResolver) else None
 
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
+        def resolve(name: str) -> str | None:
+            # Asked at every disclosure, so revoked trust or a replaced peer
+            # refuses the next value even within a run. The account proof is
+            # only the one this invocation's issuer check approved. The owner
+            # is read with the value, so the trust checked is the trust of the
+            # value actually sent.
+            value, owner = account.resolve_owned(name) if account is not None else (None, None)
+            if account is None or not account.machine_trusted(owner, self.machine_id, approved):
+                raise PermissionError(f"{self._name} is not trusted to use this secret")
+            return value
 
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._session.render_rendition(value, kind, parameters)
+        return resolve
+
+    def _untrusted_secret(
+        self,
+        schema: NodeSchema,
+        inputs: Mapping[str, Value],
+        resolver: Callable[[str], str | None] | None,
+        approved: MachineIdentity | None,
+    ) -> bool:
+        """Whether a named secret input would be sent to a machine its account has not trusted."""
+        if resolver is None:
+            return False
+        owners = _secret_owners(schema, inputs, resolver)
+        if owners is None:
+            return True
+        return bool(owners) and (
+            not isinstance(resolver, AccountSecretResolver)
+            or not all(
+                resolver.machine_trusted(owner, self.machine_id, approved) for owner in owners
+            )
+        )
+
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        approved = (
+            await self._secret_approval(request.resolve_secret)
+            if secret_arguments(self._session.schemas.get(request.node_type), request)
+            else None
+        )
+        return await self._session.call_pack_function(
+            replace(
+                request, resolve_secret=self._trusted_resolver(request.resolve_secret, approved)
+            ),
+            on_progress,
+        )
 
     @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        """Choice-list ids the remote pack computes per fetch (see
-        ``fetch_choices``), as announced by the service's hello."""
-        return self._session.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        """Run the remote pack's lazy choice provider for ``choice_id``
-        and return its values; one invocation per call."""
-        return await self._session.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._session.call_pack_route(route, data)
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        """Classified compat translation skips announced by the service."""
-        return self._session.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        """The service's registered same-session body capabilities."""
-        return self._session.body_arms
+    def record_namespaces(self) -> tuple[str, ...] | None:
+        return self._session.record_namespaces
 
     @property
     def vision_providers(self) -> tuple[VisionProvider, ...] | None:
@@ -277,6 +471,19 @@ class RemoteWorker:
         return self._session.instance_token
 
     @property
+    def lease_capabilities(self) -> LeaseCapabilities:
+        return self._session.lease_capabilities
+
+    @property
+    def last_execution_usage(self) -> ExecutionUsage:
+        return self._last_execution_usage
+
+    def resolve_asset_sink(self, digest: str, kind: str = "") -> AssetSinkTarget | None:
+        if self._asset_sink_resolver is None:
+            return None
+        return self._asset_sink_resolver(digest, kind)
+
+    @property
     def device_map_wire(self) -> dict[str, object]:
         return self._session.device_map_wire
 
@@ -300,20 +507,6 @@ class RemoteWorker:
     def declared_assets(self) -> tuple[DeclaredAsset, ...]:
         """The remote pack's [[pack.assets]] declarations from the hello."""
         return self._session.declared_assets
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     def _build_client_tls(self) -> ssl.SSLContext | None:
         if self._tls_ca_file is None:
@@ -355,6 +548,11 @@ class RemoteWorker:
                 f"remote worker '{self._name}' could not connect to "
                 f"{self._host}:{self._port}: {exc}{hint}"
             ) from exc
+        tls_peer: ssl.SSLObject | None = writer.get_extra_info("ssl_object")
+        certificate = tls_peer.getpeercert(binary_form=True) if tls_peer is not None else None
+        self._machine_id = (
+            "tls-sha256:" + hashlib.sha256(certificate).hexdigest() if certificate else None
+        )
         try:
             try:
                 writer.write(self._token)
@@ -423,6 +621,7 @@ class RemoteWorker:
                     resuming=resumed,
                     owner_epoch=owner_epoch,
                     resume_grace=float(cast("float", resume_grace)),
+                    machine_id=self._machine_id,
                 )
                 if resumed:
                     await self._session.rebind()
@@ -497,23 +696,30 @@ class RemoteWorker:
         )
         return StagingSource(url=f"{self._asset_endpoint}/assets/{digest}", headers=headers)
 
+    def _external_sources(self, digest: str) -> tuple[StagingSource, ...]:
+        if self._asset_source_resolver is None:
+            return ()
+        return tuple(self._asset_source_resolver(digest))
+
     def _staging_sources(
         self,
         digest: str,
         declared: DeclaredAsset,
         hinted_sources: Sequence[str] = (),
     ) -> tuple[StagingSource, ...]:
-        """Candidate pull URLs for one digest, best-first: this engine's
-        advertised endpoint (the bytes consented acquisition landed here),
-        then the declaration's own remote leads."""
-        sources: list[StagingSource] = []
-        endpoint = self._endpoint_source(digest)
-        if endpoint is not None:
-            sources.append(endpoint)
-        for source in declared.need.sources:
-            if isinstance(source, RemoteSource):
-                sources.append(StagingSource(url=source.url))
+        """Candidate pull URLs for one digest, best-first: pluggable direct
+        AssetSource locators (presigned object storage / CDN), this engine's
+        advertised endpoint, then the declaration's own remote leads."""
+        sources: list[StagingSource] = list(self._external_sources(digest))
         known = {source.url for source in sources}
+        endpoint = self._endpoint_source(digest)
+        if endpoint is not None and endpoint.url not in known:
+            sources.append(endpoint)
+            known.add(endpoint.url)
+        for source in declared.need.sources:
+            if isinstance(source, RemoteSource) and source.url not in known:
+                sources.append(StagingSource(url=source.url))
+                known.add(source.url)
         for url in hinted_sources:
             if url not in known:
                 sources.append(StagingSource(url=url))
@@ -544,14 +750,29 @@ class RemoteWorker:
             entry["detail"] = detail
         return entry
 
-    async def _query_missing(self, digests: Sequence[str]) -> set[str]:
+    def _held_cache_set(self, run_scope: object = None) -> set[str] | None:
+        if run_scope is None:
+            return None
+        scope = (self._session, self._session.instance_token, run_scope)
+        if self._confirmed_held_scope != scope:
+            self._confirmed_held_scope = scope
+            self._confirmed_held_digests = set()
+        return self._confirmed_held_digests
+
+    async def _query_missing(self, digests: Sequence[str], *, run_scope: object = None) -> set[str]:
         """The subset of ``digests`` the daemon's store does not hold.
 
-        The daemon's vault stays the single source of truth for what is
-        held: each dispatch asks (assetQuery) and stages only the missing
-        digests, so an operator clearing the daemon's store is safe and a
-        held digest costs one round trip, never a transfer."""
-        query = await self._session.query_assets(sorted(digests))
+        Within an active job run (``run_scope``), confirmed held digests are
+        cached so repeated invocations and loop iterations do not repeat
+        ``assetQuery`` disk-stat sweeps, while admission/prepare and the first
+        invocation of each job re-verify against the daemon vault."""
+        confirmed = self._held_cache_set(run_scope)
+        unchecked = (
+            sorted(set(digests) - confirmed) if confirmed is not None else sorted(set(digests))
+        )
+        if not unchecked:
+            return set()
+        query = await self._session.query_assets(unchecked)
         query_error = query.get("error")
         if query_error is not None:
             raise TransportError(f"remote worker '{self._name}': asset query failed: {query_error}")
@@ -564,15 +785,19 @@ class RemoteWorker:
             )
         held = {str(digest) for digest in cast("list[Any]", held_raw)}
         missing = {str(digest) for digest in cast("list[Any]", missing_raw)}
-        unaccounted = sorted(set(digests) - held - missing)
+        unaccounted = sorted(set(unchecked) - held - missing)
         if unaccounted:
             raise TransportError(
                 f"remote worker '{self._name}': assetQueryResult did not "
                 f"account for digests: {', '.join(unaccounted)}"
             )
+        if confirmed is not None:
+            confirmed.update(held)
         return missing
 
-    async def _run_stage(self, assets: Sequence[StageAsset], what: str) -> None:
+    async def _run_stage(
+        self, assets: Sequence[StageAsset], what: str, *, run_scope: object = None
+    ) -> None:
         """Pull ``assets`` into the daemon's vault; every failure is a loud
         TransportError naming this worker and the digest."""
         result = await self._session.stage_assets(assets)
@@ -602,6 +827,27 @@ class RemoteWorker:
                 f"remote worker '{self._name}': service did not stage "
                 f"digests: {', '.join(unstaged)}"
             )
+        confirmed = self._held_cache_set(run_scope)
+        if confirmed is not None:
+            confirmed.update(staged)
+
+    async def prewarm_digests(self, digests: Sequence[str]) -> None:
+        """Pre-stage model/input digests during job admission (prepare_lease hook)."""
+        if not digests or not self.alive or not self._session.asset_staging:
+            return
+        missing = await self._query_missing(digests)
+        if not missing:
+            return
+        assets: list[StageAsset] = []
+        for digest in sorted(missing):
+            sources = list(self._external_sources(digest))
+            endpoint = self._endpoint_source(digest)
+            if endpoint is not None and all(s.url != endpoint.url for s in sources):
+                sources.append(endpoint)
+            if sources:
+                assets.append(StageAsset(digest=digest, sources=tuple(sources)))
+        if assets:
+            await self._run_stage(assets, "prewarmed assets")
 
     async def preflight_provider_assets(
         self,
@@ -717,7 +963,9 @@ class RemoteWorker:
                 )
         return plan
 
-    async def _verify_provider_assets(self, invocation: Invocation) -> None:
+    async def _verify_provider_assets(
+        self, invocation: Invocation, *, run_scope: object = None
+    ) -> None:
         if not self._session.asset_staging:
             return
         provider = next(
@@ -732,7 +980,7 @@ class RemoteWorker:
             return
         declared_by_id = {asset.id: asset for asset in self._session.declared_assets}
         needed = {declared_by_id[asset_id].need.digest: asset_id for asset_id in provider.artifacts}
-        missing = await self._query_missing(sorted(needed))
+        missing = await self._query_missing(sorted(needed), run_scope=run_scope)
         if missing:
             descriptions = ", ".join(f"{needed[digest]} ({digest})" for digest in sorted(missing))
             raise TransportError(
@@ -788,7 +1036,7 @@ class RemoteWorker:
             )
         await self._run_stage(assets, "declared assets")
 
-    async def _stage_job_assets(self, invocation: Invocation) -> None:
+    async def _stage_job_assets(self, invocation: Invocation, *, run_scope: object = None) -> None:
         """Materialize every asset the invocation's input values reference.
 
         Job-referenced assets (engine-library/mount assets such as
@@ -849,14 +1097,17 @@ class RemoteWorker:
                 f"{self._host}:{self._port} predates asset staging - "
                 "upgrade the daemon, or pre-seed its asset store"
             )
-        missing = await self._query_missing(sorted(needed))
+        missing = await self._query_missing(sorted(needed), run_scope=run_scope)
         to_stage = sorted(set(needed) & missing)
         if not to_stage:
             return
         assets: list[StageAsset] = []
         for digest in to_stage:
-            source = self._endpoint_source(digest)
-            if source is None:
+            sources = list(self._external_sources(digest))
+            endpoint = self._endpoint_source(digest)
+            if endpoint is not None and all(s.url != endpoint.url for s in sources):
+                sources.append(endpoint)
+            if not sources:
                 raise TransportError(
                     f"remote worker '{self._name}': asset {digest} referenced "
                     f"by node {invocation.node_id!r} ({invocation.node_type}) "
@@ -865,17 +1116,40 @@ class RemoteWorker:
                     "pre-seed the daemon's asset store"
                 )
             name, size = needed[digest]
-            assets.append(StageAsset(digest=digest, name=name, size=size, sources=(source,)))
-        await self._run_stage(assets, "job assets")
+            assets.append(StageAsset(digest=digest, name=name, size=size, sources=tuple(sources)))
+        await self._run_stage(assets, "job assets", run_scope=run_scope)
 
     async def invoke(
         self,
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
+        run_scope = invocation.job_ref or (
+            invocation.invocation_id.partition(":")[0] if ":" in invocation.invocation_id else None
+        )
+        approved = await self._secret_approval(
+            invocation.resolve_secret,
+            invocation.effective_schema,
+            invocation.inputs,
+            run_id=run_scope,
+        )
+        if self._untrusted_secret(
+            invocation.effective_schema, invocation.inputs, invocation.resolve_secret, approved
+        ):
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    f"{self._name} is not trusted to use this secret",
+                )
+            )
+        invocation = replace(
+            invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret, approved)
+        )
+        stage_start = time.perf_counter()
         try:
-            await self._verify_provider_assets(invocation)
-            await self._stage_job_assets(invocation)
+            await self._verify_provider_assets(invocation, run_scope=run_scope)
+            await self._stage_job_assets(invocation, run_scope=run_scope)
         except WorkerDied:
             # Fall through: session.invoke returns the canonical dead result.
             pass
@@ -885,14 +1159,49 @@ class RemoteWorker:
             return InvocationResult(
                 error=NodeError(invocation.node_id, invocation.node_type, str(exc))
             )
-        return await self._session.invoke(invocation, on_event=on_event)
+        stage_ms = (time.perf_counter() - stage_start) * 1000.0
+        compute_start = time.perf_counter()
+        result = await self._session.invoke(invocation, on_event=on_event)
+        compute_ms = (time.perf_counter() - compute_start) * 1000.0
+        caps = self.lease_capabilities
+        self._last_execution_usage = ExecutionUsage(
+            model_load_ms=stage_ms,
+            compute_ms=compute_ms,
+            gpu_class=caps.gpu_class,
+            gpu_count=caps.gpu_count,
+        )
+        return result
 
     async def check_lazy_status(
         self,
         invocation: LazyStatusInvocation,
         on_event: OnInvocationEvent | None = None,
     ) -> LazyStatusResult:
-        return await self._session.check_lazy_status(invocation, on_event=on_event)
+        approved = await self._secret_approval(
+            invocation.resolve_secret,
+            invocation.effective_schema,
+            invocation.available_inputs,
+        )
+        if self._untrusted_secret(
+            invocation.effective_schema,
+            invocation.available_inputs,
+            invocation.resolve_secret,
+            approved,
+        ):
+            return LazyStatusResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    f"{self._name} is not trusted to use this secret",
+                )
+            )
+        return await self._session.check_lazy_status(
+            replace(
+                invocation,
+                resolve_secret=self._trusted_resolver(invocation.resolve_secret, approved),
+            ),
+            on_event=on_event,
+        )
 
     async def validate_admission(
         self,
@@ -901,15 +1210,55 @@ class RemoteWorker:
     ) -> AdmissionResult:
         return await self._session.validate_admission(invocation, on_event=on_event)
 
+    async def _close_machine_issuer(self) -> None:
+        issuer_close = getattr(self._machine_issuer, "close", None)
+        if callable(issuer_close):
+            maybe = issuer_close()
+            if asyncio.iscoroutine(maybe):
+                await maybe
+
     async def close(self) -> None:
         """Disconnect. The service keeps running and keeps its pack state;
         this ends only our conversation (deliberately no ``shutdown`` frame
         - a client must not be able to stop a shared daemon)."""
+        self._proven_identity = None
+        self._approved_run = None
+        self._confirmed_held_scope = None
+        self._confirmed_held_digests.clear()
+        await self._close_machine_issuer()
         await self._session.close()
 
     async def rollback_start(self) -> None:
         """Undo an unpublished dial without discarding a shared resume session."""
+        self._proven_identity = None
+        self._approved_run = None
+        await self._close_machine_issuer()
         if self._resume_from is not None and self._session is self._resume_from._session:
             await self._session.detach_transport()
         else:
             await self._session.close()
+
+
+def _secret_owners(
+    schema: NodeSchema, inputs: Mapping[str, Value], resolver: Callable[[str], str | None]
+) -> set[str | None] | None:
+    """The owner of each value this node names (None when unset or unknown).
+
+    None when a name or its owner cannot be read, so callers fail closed.
+    """
+    owners: set[str | None] = set()
+    for spec in schema.inputs:
+        named = inputs.get(spec.id) if spec.secret else None
+        try:
+            name = named.resolve() if named is not None else None
+            if name is not None:
+                if type(name) is not str:
+                    return None
+                owners.add(
+                    resolver.resolve_owned(name)[1]
+                    if isinstance(resolver, AccountSecretResolver)
+                    else None
+                )
+        except Exception:  # noqa: BLE001 - an unreadable name must fail closed
+            return None
+    return owners

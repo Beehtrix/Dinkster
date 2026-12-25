@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import math
+import os
 import struct
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import closing
 from fractions import Fraction
-from io import BytesIO
+from io import BufferedReader, BytesIO, UnsupportedOperation
 from tempfile import SpooledTemporaryFile
 from typing import Any, BinaryIO, Protocol, cast, runtime_checkable
 
 from .limits import MEBIBYTE
+from .transport_stream import transport_packets
 
 AUDIO_INLINE_LIMIT = 256 * 1024
 AUDIO_WINDOW_LIMIT = 32 * MEBIBYTE
@@ -97,31 +99,35 @@ def _decoded_frame_count(frames: Iterable[Any], rate: int, channels: int) -> int
 
 
 def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str, object]:
+    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
+        return probe_audio_handle(handle, stream_index)
+
+
+def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, object]:
+    """Read source facts from a borrowed, already-verified descriptor."""
     import av
 
     integer(stream_index, "audio stream index")
-    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
-        prefix = handle.read(14)
-        if prefix[8:] == b"\x93NUMPY":
-            rate = struct.unpack("<Q", prefix[:8])[0]
-            shape, _, _ = pcm_asset_header(handle)
-            integer(rate, "audio sample_rate", 1)
-            if stream_index:
-                raise ValueError("PCM assets have one audio stream")
-            return {
-                "sample_rate": rate,
-                "channels": shape[1],
-                "layout": channel_layout(shape[1]),
-                "duration": shape[2] / rate,
-                "codec": "pcm_npy",
-                "frames": shape[2],
-                "batch": shape[0],
-                "stream_index": 0,
-            }
-    with (
-        BytesIO(source) if isinstance(source, bytes) else source.open() as handle,
-        closing(av.open(handle, mode="r")) as container,
-    ):
+    handle.seek(0)
+    prefix = handle.read(14)
+    if prefix[8:] == b"\x93NUMPY":
+        rate = struct.unpack("<Q", prefix[:8])[0]
+        shape, _, _ = pcm_asset_header(handle)
+        integer(rate, "audio sample_rate", 1)
+        if stream_index:
+            raise ValueError("PCM assets have one audio stream")
+        return {
+            "sample_rate": rate,
+            "channels": shape[1],
+            "layout": channel_layout(shape[1]),
+            "duration": shape[2] / rate,
+            "codec": "pcm_npy",
+            "frames": shape[2],
+            "batch": shape[0],
+            "stream_index": 0,
+        }
+    handle.seek(0)
+    with closing(av.open(handle, mode="r")) as container:
         if stream_index >= len(container.streams.audio):
             raise ValueError("audio asset contains no selected audio stream")
         stream = cast(Any, container.streams.audio[stream_index])
@@ -133,9 +139,20 @@ def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str,
             Fraction(stream.duration) * stream.time_base
             if stream.duration is not None and stream.time_base is not None
             else Fraction(container.duration, av.time_base)
-            if container.duration is not None
+            if container.duration is not None and not container.streams.video
             else None
         )
+        if container.format.name == "mpegts" and container.streams.video:
+            origin = stream.start_time or 0
+            stop = max(
+                (
+                    p.pts + p.duration
+                    for p in transport_packets(container, stream)
+                    if p.pts is not None
+                ),
+                default=origin,
+            )
+            duration = Fraction(stop - origin, 90000)
         # Ogg Opus granule duration includes pre-skip; decoded timestamps exclude it.
         if (
             duration is not None
@@ -143,11 +160,34 @@ def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str,
             and stream.codec_context.name == "opus"
         ):
             duration = max(Fraction(0), duration - Fraction(stream.codec_context.delay, rate))
-        if (
-            duration is None
-            and "webm" in container.format.name.split(",")
-            and stream.codec_context.name in {"opus", "vorbis"}
-            and not container.streams.video
+        if duration is None and stream.codec_context.name == "flac":
+            # STREAMINFO records the exact count even when the container omits stream duration.
+            streaminfo = stream.codec_context.extradata
+            if streaminfo is not None and len(streaminfo) == 34:
+                samples = int.from_bytes(streaminfo[10:18], "big") & ((1 << 36) - 1)
+                if samples:
+                    duration = Fraction(samples, rate)
+        pcm_bytes = {
+            "pcm_s16le": 2,
+            "pcm_s16be": 2,
+            "pcm_s32le": 4,
+            "pcm_s32be": 4,
+        }.get(stream.codec_context.name)
+        if duration is None and pcm_bytes is not None:
+            # Interleaved PCM packets contain only complete sample frames, without codec headers.
+            frame_bytes = pcm_bytes * channels
+            samples = 0
+            for packet in cast("Iterable[Any]", container.demux(stream)):
+                if packet.size % frame_bytes:
+                    raise ValueError("PCM packet does not contain complete sample frames")
+                samples += packet.size // frame_bytes
+            duration = Fraction(samples, rate)
+        if duration is None and (
+            container.streams.video
+            or (
+                "webm" in container.format.name.split(",")
+                and stream.codec_context.name in {"opus", "vorbis"}
+            )
         ):
             duration = Fraction(
                 _decoded_frame_count(
@@ -425,7 +465,8 @@ def _independent_packets(codec: str) -> bool:
 def _decode_frames(container: Any, stream: Any, start: int, rate: int) -> Iterator[Any]:
     independent = _independent_packets(stream.codec_context.name)
     origin = stream.start_time or 0
-    for packet in container.demux(stream):
+    transport = container.format.name == "mpegts" and container.streams.video
+    for packet in transport_packets(container, stream) if transport else container.demux(stream):
         # FLAC/PCM packets need no codec pre-roll, unlike MP3's bit reservoir or Opus overlap.
         if (
             independent
@@ -446,31 +487,38 @@ def _decode_source_window(
     count: int,
     batch_index: int | None = None,
 ) -> Any:
-    import numpy as np
-
     if probe["codec"] != "pcm_npy":
         with closing(_SourceWindowReader(source, probe)) as reader:
             return reader.read(start, count, retain=False)
-    measured = probe_audio(source, probe["stream_index"])
+    _check_pcm_probe(probe_audio(source, probe["stream_index"]), probe)
+    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
+        return _read_pcm(handle, probe, start, count, batch_index)
+
+
+def _check_pcm_probe(measured: dict[str, object], probe: Mapping[str, Any]) -> None:
     if measured["codec"] == "pcm_npy":
         # PCM headers store channel count, not speaker assignments; the value declares layout.
         measured["layout"] = probe["layout"]
     if measured != probe:
         raise ValueError("AUDIO probe does not match source stream")
+
+
+def _read_pcm(
+    handle: BinaryIO, probe: Mapping[str, Any], start: int, count: int, batch_index: int | None
+) -> Any:
+    import numpy as np
+
     channels = probe["channels"]
     batches = range(probe["batch"]) if batch_index is None else range(batch_index, batch_index + 1)
     result = np.empty((len(batches), channels, count), dtype=np.float32)
-    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
-        shape, dtype, offset = pcm_asset_header(handle)
-        for output_batch, batch in enumerate(batches):
-            for channel in range(channels):
-                handle.seek(
-                    offset + ((batch * channels + channel) * shape[2] + start) * dtype.itemsize
-                )
-                data = handle.read(count * dtype.itemsize)
-                if len(data) != count * dtype.itemsize:
-                    raise ValueError("truncated PCM asset window")
-                result[output_batch, channel] = np.frombuffer(data, dtype=dtype)
+    shape, dtype, offset = pcm_asset_header(handle)
+    for output_batch, batch in enumerate(batches):
+        for channel in range(channels):
+            handle.seek(offset + ((batch * channels + channel) * shape[2] + start) * dtype.itemsize)
+            data = handle.read(count * dtype.itemsize)
+            if len(data) != count * dtype.itemsize:
+                raise ValueError("truncated PCM asset window")
+            result[output_batch, channel] = np.frombuffer(data, dtype=dtype)
     if dtype == np.int16:
         result /= 32768.0
     return result
@@ -498,7 +546,7 @@ def _source_frames(
         seek_start = max(0, start - (0 if _independent_packets(probe["codec"]) else rate))
         # FFmpeg AAC PNS advances random_state across all prior frames (aacdec_proc_template.c,
         # NOISE_BT); decoder flush does not reset it. Only a fresh origin decode is exact.
-        if probe["codec"] == "aac" or probe["frames"] is None:
+        if probe["codec"] == "aac" or probe["frames"] is None or container.format.name == "mpegts":
             seek_start = 0
         if seek_start and stream.time_base is not None:
             container.seek(
@@ -519,6 +567,9 @@ def _source_frames(
                 else cursor
             )
             end = position + frame.samples
+            overlap = max(0, cursor - position) if container.format.name == "mpegts" else 0
+            if overlap >= frame.samples:
+                continue
             cursor = end
             extent = max(extent, end)
             if end <= start:
@@ -531,7 +582,7 @@ def _source_frames(
                 data = (data.astype(np.float32) - (128 if data.dtype.kind == "u" else 0)) / float(
                     128 if data.dtype.kind == "u" else max(abs(info.min), info.max)
                 )
-            yield position, np.asarray(data, dtype=np.float32)
+            yield position + overlap, np.asarray(data[:, overlap:], dtype=np.float32)
     return extent
 
 
@@ -613,15 +664,31 @@ class _SourceWindowReader:
         return result
 
 
+def _pcm_identity(handle: BinaryIO) -> tuple[int, ...] | None:
+    if isinstance(handle, BufferedReader):
+        try:
+            st = os.fstat(handle.fileno())
+        except UnsupportedOperation:
+            return None
+        if st.st_dev and st.st_ino:
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return None
+
+
 class AudioWindowReader:
     """Consumer-owned AUDIO decoder; use with a context manager or close explicitly.
 
     Sequential reads reuse codec state and a bounded overlap buffer. Reads behind that buffer
     reopen deterministically. A reader is not thread-safe and never mutates its AUDIO value.
+    pcm_stop permits read-ahead up to that exclusive sample for plain file-backed PCM.
     """
 
-    def __init__(self, obj: object, *, _clip_at_eof: bool = False) -> None:
+    def __init__(
+        self, obj: object, *, _clip_at_eof: bool = False, pcm_stop: int | None = None
+    ) -> None:
         self._value = coerce_audio(obj)
+        self._pcm_stop = pcm_stop if not self._value["edits"] else None
+        self._pcm_block: tuple[tuple[int, ...], int, Any] | None = None
         self._sources: dict[tuple[int, ...], _SourceWindowReader] = {}
         self._used: set[tuple[int, ...]] = set()
         self._active: _SourceWindowReader | None = None
@@ -640,11 +707,34 @@ class AudioWindowReader:
 
     def close(self) -> None:
         self._closed = True
+        self._pcm_block = None
         for source in self._sources.values():
             source.close()
         self._sources.clear()
         self._used.clear()
         self._active = None
+
+    def _pcm_window(
+        self, source: AudioSource, probe: Mapping[str, Any], start: int, count: int, stop: int
+    ) -> Any:
+        # Resolve and verify on every window, even on a hit. Never retain a lease
+        # across encoder yields or reuse samples from a replaced descriptor.
+        with source.open() as handle:
+            key = _pcm_identity(handle)
+            if self._pcm_block is not None:
+                previous, first, data = self._pcm_block
+                i = start - first
+                if key == previous and 0 <= i and i + count <= data.shape[-1]:
+                    return data[..., i : i + count].copy()
+            self._pcm_block = None
+            _check_pcm_probe(probe_audio_handle(handle, probe["stream_index"]), probe)
+            capacity = (128 * 1024) // (4 * probe["channels"])
+            length = min(capacity, stop - start)
+            if length <= count or key is None:
+                return _read_pcm(handle, probe, start, count, 0)
+            data = _read_pcm(handle, probe, start, length, 0)
+            self._pcm_block = key, start, data
+            return data[..., :count].copy()
 
     def _decode(
         self,
@@ -656,6 +746,16 @@ class AudioWindowReader:
         batch_index: int | None = None,
     ) -> Any:
         if probe["codec"] == "pcm_npy":
+            if (
+                self._pcm_stop is not None
+                and probe["frames"] is not None
+                and batch_index == 0
+                and not isinstance(source, bytes)
+                and os.name == "posix"
+            ):
+                return self._pcm_window(
+                    source, probe, start, count, min(probe["frames"], self._pcm_stop)
+                )
             return _decode_source_window(source, probe, start, count, batch_index)
         self._used.add(path)
         if path not in self._sources:

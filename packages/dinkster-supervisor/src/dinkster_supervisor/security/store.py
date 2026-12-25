@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from dinkster_store.primitives import open_sqlite
+
 from .documents import (
     Document,
     SecurityError,
@@ -45,7 +47,7 @@ class SecurityStore:
             )
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=30)
+        return open_sqlite(self.path, timeout=30)
 
     def provision_trust(self, data: bytes, *, recovery: bool = False) -> None:
         """Install keys authenticated by the caller's independent provisioning channel.

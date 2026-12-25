@@ -23,6 +23,7 @@ from dinkster_assets.resolution import (
     ResolutionSnapshot,
     ResolutionStore,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from . import federated_assets_v1 as dto
 from .auth import Principal, principal_for, resolve_scope
@@ -61,20 +62,12 @@ def _error(
     status: int, error: dto.ErrorV1, *, headers: Mapping[str, str] | None = None
 ) -> web.Response:
     body = dto.encode_error_response(dto.ErrorResponseV1(error), status=status)
-    return web.json_response(body, status=status, headers=headers)
-
-
-async def _request_model(
-    request: web.Request,
-    decoder: Callable[[object], dto.CatalogRequestV1 | dto.CandidatesRequestV1],
-) -> dto.CatalogRequestV1 | dto.CandidatesRequestV1 | web.Response:
-    try:
-        body = await request.json(loads=json.loads)
-        return decoder(body)
-    except dto.FederatedAssetCodecError as exc:
-        return _error(400, dto.ErrorV1("invalid-request", reason=exc.reason, field=exc.field))
-    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError):
-        return _error(400, dto.ErrorV1("invalid-request", reason="body must be valid JSON"))
+    fields = dict(cast(dict[str, object], body["error"]))
+    code = str(fields.pop("code"))
+    message = str(fields.pop("reason", code.replace("-", " ").capitalize() + "."))
+    failure = EndpointError(status, code, message, **fields)
+    failure.headers = headers
+    raise failure
 
 
 def _authorized_scope(
@@ -658,11 +651,7 @@ def _selection_error(
     return None
 
 
-async def _catalog(request: web.Request) -> web.Response:
-    decoded = await _request_model(request, dto.decode_catalog_request)
-    if isinstance(decoded, web.Response):
-        return decoded
-    assert isinstance(decoded, dto.CatalogRequestV1)
+async def handle_catalog(request: web.Request, decoded: dto.CatalogRequestV1) -> web.Response:
     authorized = _authorized_scope(request, decoded.scope)
     if isinstance(authorized, web.Response):
         return authorized
@@ -695,11 +684,7 @@ async def _catalog(request: web.Request) -> web.Response:
         return _error(503, dto.ErrorV1("service-unavailable", reason="catalog-authority-conflict"))
 
 
-async def _candidates(request: web.Request) -> web.Response:
-    decoded = await _request_model(request, dto.decode_candidates_request)
-    if isinstance(decoded, web.Response):
-        return decoded
-    assert isinstance(decoded, dto.CandidatesRequestV1)
+async def handle_candidates(request: web.Request, decoded: dto.CandidatesRequestV1) -> web.Response:
     authorized = _authorized_scope(request, decoded.scope)
     if isinstance(authorized, web.Response):
         return authorized
@@ -767,7 +752,7 @@ def add_federated_asset_routes(
     provider_policy: Mapping[str, frozenset[str]],
     cursor_key: bytes | None = None,
     clock: Callable[[], float] | None = None,
-) -> Mapping[tuple[str, str], str]:
+) -> None:
     if set(paths) != {"catalog", "candidates"}:
         raise ValueError("federated asset paths must contain exactly catalog and candidates")
     catalog_path = paths["catalog"]
@@ -789,9 +774,6 @@ def add_federated_asset_routes(
         key,
         clock or time.time,
     )
-    app.router.add_post(catalog_path, _catalog)
-    app.router.add_post(candidates_path, _candidates)
-    return {
-        ("POST", catalog_path): "assets:read",
-        ("POST", candidates_path): "assets:read",
-    }
+    from .routes.federated_assets import routes
+
+    install_routes(app, routes, paths=paths)

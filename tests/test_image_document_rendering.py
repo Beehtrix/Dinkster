@@ -22,6 +22,7 @@ from dinkster_image_document import (
 from dinkster_server.auth import LOCAL_PRINCIPAL, PRINCIPAL_KEY
 from dinkster_server.library import ServerLibrary, add_library_routes
 from dinkster_server.preflight import asset_preflight
+from dinkster_server.routes.assets import DigestParams, ImageScopeQuery, RenderBody
 from PIL import Image
 
 from tests.async_scenarios import run_scenario
@@ -90,7 +91,7 @@ def _document(
 ) -> dict[str, object]:
     return {
         "format": "dinkster-image",
-        "formatVersion": 1,
+        "formatVersion": 2,
         "lineage": "render-test",
         "canvas": {
             "width": width,
@@ -404,20 +405,61 @@ def test_render_endpoint_persists_output_and_provenance_cache(tmp_path: Path) ->
             assert library.store.get_derivation(first["cacheKey"]) == first["provenance"]
             with library.store.hold_asset_references() as roots:
                 assert roots == {source_digest, document_digest, first["asset"]["digest"]}
+            other_upload = await client.post(
+                "/api/assets/media?scope=other&kind=media/image&name=source.png",
+                data=source,
+                headers={"Content-Type": "image/png"},
+            )
+            assert other_upload.status == 201
+            for headers in ({}, {"If-None-Match": f'"{document_digest}"'}):
+                dependencies = await client.get(
+                    f"/api/assets/{document_digest}/dependencies?scope=other", headers=headers
+                )
+                assert dependencies.status == 404
             wrong_scope = await client.post(
                 f"/api/assets/{document_digest}/render?scope=other",
                 json={"selector": "composite"},
             )
-            assert wrong_scope.status == 409
-            assert (await wrong_scope.json())["error"]["code"] == (
-                "asset.image_document.dependency_missing"
+            assert wrong_scope.status == 404
+            denied_output = await client.get(f"/api/assets/{first['asset']['digest']}?scope=other")
+            assert denied_output.status == 404
+            other_adoption = await client.post(
+                "/api/assets/image-document?scope=other",
+                data=body,
+                headers={"Content-Type": MEDIA_TYPE},
             )
+            assert other_adoption.status == 201
+            dependencies = await client.get(
+                f"/api/assets/{document_digest}/dependencies?scope=other"
+            )
+            assert dependencies.status == 200
+            assert (await dependencies.json())["dependencies"] == (await other_adoption.json())[
+                "dependencies"
+            ]
+            other_render = await client.post(
+                f"/api/assets/{document_digest}/render?scope=other", json={}
+            )
+            assert other_render.status == 200
+            assert (await other_render.json())["asset"] == first["asset"]
+            granted_output = await client.get(f"/api/assets/{first['asset']['digest']}?scope=other")
+            assert granted_output.status == 200
+            assert digest_bytes(await granted_output.read()) == first["asset"]["digest"]
             with sqlite3.connect(tmp_path / "library.sqlite") as connection:
                 connection.execute("UPDATE asset_derivations SET asset_digests = 'broken'")
             corrupt = await client.post(
                 f"/api/assets/{document_digest}/render?scope=local", json={}
             )
             assert corrupt.status == 503
+            library.vault.delete(document_digest)
+            missing_parent = await client.get(
+                f"/api/assets/{document_digest}/dependencies?scope=local",
+                headers={"If-None-Match": f'"{document_digest}"'},
+            )
+            assert missing_parent.status == 404
+            missing_render = await client.post(
+                f"/api/assets/{document_digest}/render?scope=local", json={}
+            )
+            assert missing_render.status == 404
         finally:
             await client.close()
 
@@ -446,12 +488,14 @@ def test_http_render_retains_produced_vault_until_work_settles(
         handlers: list[asyncio.Task[object]] = []
         original_handler = endpoint.handle_render
 
-        async def handler(request: web.Request) -> web.Response:
+        async def handler(
+            request: web.Request, params: DigestParams, query: ImageScopeQuery, body: RenderBody
+        ) -> web.Response:
             task = asyncio.current_task()
             assert task is not None
             handlers.append(task)
             try:
-                return await original_handler(request)
+                return await original_handler(request, params, query, body)
             finally:
                 finished.set()
 
@@ -577,6 +621,7 @@ def test_preflight_expands_trusted_document_dependencies(tmp_path: Path) -> None
         with library.vault.writer(document_digest) as writer:
             writer.write(document_bytes)
             writer.commit()
+        library.store.grant_asset("local", document_digest, document_bytes)
         library.store.put_dependencies(
             document_digest,
             [{"resourceId": "r0", "digest": child_digest}],

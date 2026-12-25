@@ -10,10 +10,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_bytes
+
 from .environment_artifacts import (
     artifact_rows,
     engine_constraints,
     parse_metadata,
+    supports_base_protocol,
     validate_dependency_base,
     validate_manifest,
 )
@@ -57,7 +60,7 @@ def write_channel(
     """Validate all inputs before atomically replacing one local channel document."""
     if channel not in {"stable", "nightly"}:
         raise EnvironmentError("channel must be stable or nightly")
-    data = (release / "release-manifest.json").read_bytes()
+    data = read_bytes(release / "release-manifest.json")
     engine_id = "sha256:" + hashlib.sha256(data).hexdigest()
     engine = validate_manifest(data, engine_id, None)
     if engine.get("repository") != "Kosinkadink/Dinkster":
@@ -69,10 +72,10 @@ def write_channel(
             "str", row["sha256"]
         ):
             raise EnvironmentError(f"engine artifact {artifact.name} differs from release manifest")
-    constraints = (release / "constraints.txt").read_bytes()
+    constraints = read_bytes(release / "constraints.txt")
     selected: dict[str, object] = {}
     for path in bases:
-        base_data = path.read_bytes()
+        base_data = read_bytes(path)
         raw = parse_metadata(base_data)
         variant, base_id = raw.get("variant"), raw.get("id")
         if not isinstance(variant, str) or not isinstance(base_id, str):
@@ -80,7 +83,7 @@ def write_channel(
         base = validate_manifest(base_data, base_id, variant)
         if variant in selected:
             raise EnvironmentError(f"duplicate selected base variant: {variant}")
-        if base["workerProtocol"] != engine["workerProtocol"]:
+        if not supports_base_protocol(engine, base):
             raise EnvironmentError(f"workerProtocol mismatch for selected base {variant}")
         if "dependencies" in engine:
             selection = cast("dict[str, object]", engine["dependencies"]).get(variant)
@@ -137,7 +140,7 @@ def main() -> None:
             channel=args.channel,
             output_root=args.output_root,
             minimum_desktop_version=args.minimum_desktop_version,
-            frontend=parse_metadata(args.frontend.read_bytes())
+            frontend=parse_metadata(read_bytes(args.frontend))
             if args.frontend is not None
             else None,
         )

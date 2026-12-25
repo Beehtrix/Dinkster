@@ -2,33 +2,47 @@
 
 from __future__ import annotations
 
-import json
-import os
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_library import LibraryClient, LibraryError
+from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
+from dinkster_engine import Engine, EventListener
+from dinkster_library import LibraryClient
 from dinkster_memory import MemoryGovernor
+from dinkster_schema import build_node_types
 from dinkster_server import (
+    SETTING_DEFAULTS,
+    STATE_KEY,
     Principal,
     RuntimeSettings,
     SettingsError,
     create_app,
     load_settings,
 )
-from test_server import SCHEMAS, StubAuthenticator, make_engine
+from dinkster_values import TypeRegistry, register_core_types
+from dinkster_workers import InProcessWorker
+from test_cache_budget import entry
+from test_server import NODES, SCHEMAS, StubAuthenticator, make_engine
 
 from tests.async_scenarios import run_scenario
+
+ENVIRONMENT = "ab" * 16
+
+
+@pytest.fixture
+def helper(tmp_path: Path) -> Iterator[LibraryClient]:
+    with LibraryClient(tmp_path / "library") as client:
+        yield client
 
 
 def settings(
     *,
     granted: frozenset[str] = frozenset(),
-    path: Path | LibraryClient | None = None,
-    persisted: Mapping[str, object] | None = None,
+    helper: LibraryClient | None = None,
     features: object = None,
     environment: str | None = None,
 ) -> RuntimeSettings:
@@ -46,6 +60,9 @@ def settings(
             "worker-comfy-args": (),
             "jobs": {"maxRunningJobs": 1},
             "logging": {"level": "info", "overrides": {}},
+            "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+            "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+            "agent-presence-seconds": None,
         },
         {
             "memory-budgets": "config",
@@ -56,19 +73,19 @@ def settings(
             "worker-comfy-args": "default",
             "jobs": "default",
             "logging": "default",
+            "execution-cache-ram": "default",
+            "execution-cache-disk": "default",
+            "agent-presence-seconds": "default",
         },
         granted=granted,
-        path=path,
-        persisted_values=persisted,
+        helper=helper,
         features=features,
         environment=environment,
     )
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
 def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_view(
     tmp_path: Path,
-    failure: str,
 ) -> None:
     async def scenario() -> None:
         root = tmp_path / "library"
@@ -99,7 +116,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
             pushed: list[int] = []
             runtime = settings(
                 granted=frozenset({"jobs", "memory-headroom", "memory-budgets", "logging"}),
-                path=helper,
+                helper=helper,
                 environment="env-one",
             )
             assert runtime.memory_budgets == {"ram": 4096}
@@ -132,7 +149,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                         category: "cli" if category == "jobs" else "default"
                         for category in effective
                     },
-                    path=helper,
+                    helper=helper,
                     environment="env-one",
                 )
                 assert cli.section("jobs")["value"] == {"maxRunningJobs": 7}
@@ -153,6 +170,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                 before = peer.call("changes", after=0)
                 response = await client.put("/api/settings/memory-headroom", json="64M")
                 assert response.status == 409
+                assert (await response.json())["error"] == "settings-stale"
                 assert runtime.memory_headroom == 256 * 1024**2
                 assert pushed == []
                 assert peer.call("settings.get", environment="env-one") == record
@@ -202,7 +220,7 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                     },
                 )
                 with pytest.raises(SettingsError):
-                    settings(path=peer, environment="env-one")
+                    settings(helper=peer, environment="env-one")
                 response = await client.get("/api/settings")
                 assert response.status == 200
                 active = await response.json()
@@ -233,21 +251,14 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                         "features": {"resolver": {"enabled": True}},
                     },
                 )
-                legacy = root / "settings.json"
-                if failure == "disconnected":
-                    helper.close()
-                else:
-                    legacy.write_bytes(b"untouched")
+                helper.close()
                 response = await client.get("/api/settings")
                 assert response.status == 503
                 response = await client.put("/api/settings/memory-headroom", json="32M")
                 assert response.status == 503
                 assert runtime.memory_headroom == 64 * 1024**2
                 assert pushed == [64 * 1024**2]
-                if failure == "migration":
-                    assert legacy.read_bytes() == b"untouched"
-                    legacy.unlink()
-            reopened = settings(path=peer, environment="env-one")
+            reopened = settings(helper=peer, environment="env-one")
             assert reopened.memory_headroom == 64 * 1024**2
             assert reopened.memory_budgets == {"ram": 6144, "cpu": 8192}
             assert reopened.section("jobs")["value"] == {"maxRunningJobs": 6}
@@ -258,20 +269,9 @@ def test_helper_runtime_settings_preserve_extensions_and_bind_http_edits_to_a_vi
                 assert response.status == 200
             assert peer.call("settings.get", environment="env-one")["settings"]
         with LibraryClient(root) as helper:
-            assert settings(path=helper, environment="env-one").memory_headroom == 64 * 1024**2
+            assert settings(helper=helper, environment="env-one").memory_headroom == 64 * 1024**2
 
     run_scenario(scenario())
-
-
-@pytest.mark.parametrize("legacy", ["settings.json", "pack-settings", "library.sqlite"])
-def test_helper_runtime_settings_refuse_legacy_storage(tmp_path: Path, legacy: str) -> None:
-    root = tmp_path / "library"
-    with LibraryClient(root) as helper:
-        path = root / legacy
-        path.write_bytes(b"untouched")
-        with pytest.raises(LibraryError, match="migration"):
-            settings(path=helper, environment="env-one")
-        assert path.read_bytes() == b"untouched"
 
 
 def test_settings_get_is_ungated_and_reports_mutability() -> None:
@@ -288,6 +288,7 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
             assert body["settings"]["aimdo-policy"]["mutability"] == ("on-worker-restart")
             assert body["settings"]["fp8-matmul"] == {
                 "value": False,
+                "default": False,
                 "source": "default",
                 "mutability": "on-worker-restart",
                 "writable": False,
@@ -302,15 +303,103 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("storage", ["memory", "helper"])
+def test_settings_clear_restores_defaults_without_resetting_siblings(
+    tmp_path: Path, storage: str
+) -> None:
+    async def scenario(helper: LibraryClient | None) -> None:
+        runtime = settings(
+            granted=frozenset({"jobs", "dtype-policy", "memory-budgets", "logging"}),
+            helper=helper,
+            environment="env-clear" if helper is not None else None,
+        )
+        governor = MemoryGovernor({"ram": 1024})
+        app = create_app(make_engine, SCHEMAS, settings=runtime, governor=governor)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/api/settings")
+            initial = (await response.json())["settings"]
+            assert initial["jobs"]["default"] == {"maxRunningJobs": 1}
+            assert initial["fp8-matmul"]["default"] is False
+            response = await client.put("/api/settings/jobs", json={"maxRunningJobs": 4})
+            assert response.status == 200
+            assert (await response.json())["default"] == {"maxRunningJobs": 1}
+            response = await client.delete("/api/settings/jobs")
+            assert response.status == 200
+            cleared = await response.json()
+            assert cleared["value"] == {"maxRunningJobs": 1}
+            assert cleared["source"] == "default"
+            assert cleared["persistence"]["persisted"] is False
+            response = await client.put(
+                "/api/settings/dtype-policy",
+                json={"diffusion": "float16", "textEncoder": "bfloat16", "vae": "auto"},
+            )
+            assert response.status == 200
+            response = await client.delete("/api/settings/dtype-policy?field=diffusion")
+            assert response.status == 200
+            assert (await response.json())["value"] == {
+                "diffusion": "auto",
+                "textEncoder": "bfloat16",
+                "vae": "auto",
+            }
+            response = await client.put("/api/settings/memory-budgets", json={"cpu": 4096})
+            assert response.status == 200
+            assert governor.status()["cpu"]["budgetBytes"] == 4096
+            response = await client.delete("/api/settings/memory-budgets")
+            assert response.status == 200
+            assert governor.available("cpu") is None
+            response = await client.put(
+                "/api/settings/logging",
+                json={"level": "warning", "overrides": {"dinkster.server": "error"}},
+            )
+            assert response.status == 200
+            response = await client.delete("/api/settings/logging?field=level")
+            assert response.status == 200
+            assert (await response.json())["value"] == {
+                "level": "info",
+                "overrides": {"dinkster.server": "error"},
+            }
+            response = await client.delete("/api/settings/logging")
+            assert response.status == 200
+            assert (await response.json())["source"] == "default"
+            response = await client.delete("/api/settings/fp8-matmul")
+            assert response.status == 403
+            assert (await response.json())["error"] == "settings-changes-disabled"
+            response = await client.get("/api/settings")
+            final = (await response.json())["settings"]
+            assert final["jobs"]["value"] == {"maxRunningJobs": 1}
+            assert final["jobs"]["source"] == "default"
+            assert final["fp8-matmul"]["value"] is False
+        if helper is not None:
+            loaded = load_settings(helper, environment="env-clear")
+            assert "jobs" not in loaded
+            assert "logging" not in loaded
+            assert loaded["dtype-policy"] == {
+                "diffusion": "auto",
+                "textEncoder": "bfloat16",
+                "vae": "auto",
+            }
+            reopened = settings(helper=helper, environment="env-clear")
+            assert reopened.dtype_policy == {
+                "diffusion": "auto",
+                "textEncoder": "bfloat16",
+                "vae": "auto",
+            }
+            assert reopened.section("jobs")["source"] == "default"
+
+    if storage == "helper":
+        with LibraryClient(tmp_path / "library") as helper:
+            run_scenario(scenario(helper))
+    else:
+        run_scenario(scenario(None))
+
+
 def test_memory_headroom_put_pushes_live_persists_and_updates_reload_value(
-    tmp_path: Path,
+    helper: LibraryClient,
 ) -> None:
     async def scenario() -> None:
-        path = tmp_path / "settings.json"
         pushed: list[int] = []
         runtime = settings(
-            granted=frozenset({"memory-headroom"}),
-            path=path,
+            granted=frozenset({"memory-headroom"}), helper=helper, environment=ENVIRONMENT
         )
         app = create_app(
             make_engine,
@@ -325,7 +414,9 @@ def test_memory_headroom_put_pushes_live_persists_and_updates_reload_value(
             assert response.status == 200
             assert (await response.json())["value"] == 192 * 1024**2
             assert pushed == [192 * 1024**2]
-            assert load_settings(path)["memory-headroom"] == 192 * 1024**2
+            assert load_settings(helper, environment=ENVIRONMENT)["memory-headroom"] == (
+                192 * 1024**2
+            )
             assert runtime.memory_headroom == 192 * 1024**2
         finally:
             await client.close()
@@ -349,6 +440,14 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
             {"level": "debug", "overrides": {"dinkster.server": "warning"}},
             {"level": "loud", "overrides": {}},
         ),
+        "execution-cache-ram": (
+            {"activeHeadroomBytes": "2G", "inactiveHeadroomBytes": None, "capBytes": "1G"},
+            {"activeHeadroomBytes": -1, "inactiveHeadroomBytes": None, "capBytes": None},
+        ),
+        "execution-cache-disk": (
+            {"enabled": False, "budgetBytes": "1G"},
+            {"enabled": "yes", "budgetBytes": "1G"},
+        ),
     }
 
     async def scenario() -> None:
@@ -362,6 +461,7 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
                 assert response.status == 403
                 assert await response.json() == {
                     "error": "settings-changes-disabled",
+                    "message": "Runtime changes are disabled for this settings category.",
                     "category": category,
                     "granted": [],
                 }
@@ -377,6 +477,11 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
         allowed = TestClient(TestServer(allowed_app))
         await allowed.start_server()
         try:
+            response = await allowed.put("/api/settings/jobs", data="{")
+            assert response.status == 400
+            malformed = await response.json()
+            assert malformed["error"] == "invalid-request"
+            assert malformed["message"].startswith("invalid JSON:")
             for category, (valid, invalid) in categories.items():
                 response = await allowed.put(f"/api/settings/{category}", json=invalid)
                 assert response.status == 400, (category, await response.text())
@@ -392,6 +497,74 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
             assert governor.status()["ram"]["budgetBytes"] == 2048
         finally:
             await allowed.close()
+
+    run_scenario(scenario())
+
+
+def test_execution_cache_settings_apply_live_without_a_restart(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        memory = MemoryLRUCache()
+        disk = DiskCacheStore(tmp_path / "cache", registry)
+        cache = LayeredCache(memory, disk)
+
+        def engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        granted = frozenset({"execution-cache-ram", "execution-cache-disk"})
+        app = create_app(engine, SCHEMAS, settings=settings(granted=granted))
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await cache.put("old", entry(40, text="old"))
+            await cache.put("new", entry(30, text="new"))
+            await cache.flush()
+            on_disk = sum(
+                f.stat().st_size
+                for f in (tmp_path / "cache").rglob("*")
+                if f.is_file() and f.name != ".lock"
+            )
+            assert memory.footprint("ram") == 70 and on_disk > 0
+            status = await (await client.get("/memory/status")).json()
+            assert status["executionCache"]["disk"]["usedBytes"] == on_disk
+
+            # A lower cap evicts down to it at once.
+            response = await client.put(
+                "/api/settings/execution-cache-ram",
+                json={"activeHeadroomBytes": None, "inactiveHeadroomBytes": None, "capBytes": 30},
+            )
+            assert response.status == 200
+            await cast("asyncio.Task[None]", app[STATE_KEY].ram_relief)
+            assert memory.footprint("ram") == 30
+            assert await memory.get("old") is None
+
+            # Off, the disk layer is emptied and nothing more reaches it.
+            response = await client.put(
+                "/api/settings/execution-cache-disk",
+                json={"enabled": False, "budgetBytes": "1G"},
+            )
+            assert response.status == 200
+            await cast("asyncio.Task[None]", app[STATE_KEY].ram_relief)
+            assert disk.used_bytes() == 0
+            assert await cache.get("old") is None
+            await cache.put("later", entry(30, text="later"))
+            await cache.flush()
+            assert disk.used_bytes() == 0
+            status = await (await client.get("/memory/status")).json()
+            assert status["executionCache"]["disk"] == {
+                "enabled": False,
+                "budgetBytes": 1024**3,
+                "usedBytes": 0,
+            }
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 
@@ -448,6 +621,7 @@ def test_settings_write_rbac_composes_with_operator_category_grants() -> None:
             assert response.status == 403
             assert await response.json() == {
                 "error": "settings-changes-disabled",
+                "message": "Runtime changes are disabled for this settings category.",
                 "category": "jobs",
                 "granted": [],
             }
@@ -458,59 +632,11 @@ def test_settings_write_rbac_composes_with_operator_category_grants() -> None:
     run_scenario(scenario())
 
 
-def test_settings_persistence_round_trip_is_atomic_and_preserves_prior_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "settings.json"
-    initial = {"aimdo-policy": "on"}
-    runtime = settings(granted=frozenset({"memory-headroom"}), path=path, persisted=initial)
-    replaced: list[tuple[Path, Path]] = []
-    real_replace = os.replace
-
-    def recording_replace(source: str | Path, destination: str | Path) -> None:
-        source_path, destination_path = Path(source), Path(destination)
-        assert source_path.name == "settings.json.tmp"
-        assert source_path.is_file()
-        replaced.append((source_path, destination_path))
-        real_replace(source_path, destination_path)
-
-    monkeypatch.setattr("dinkster_server.settings.os.replace", recording_replace)
-    runtime.update("memory-headroom", "128M")
-
-    assert replaced == [(path.with_name("settings.json.tmp"), path)]
-    assert load_settings(path) == {
-        "aimdo-policy": "on",
-        "memory-headroom": 128 * 1024**2,
-    }
-    assert not path.with_name("settings.json.tmp").exists()
-
-
 def test_settings_without_library_root_visibly_reports_unpersisted() -> None:
     runtime = settings(granted=frozenset({"aimdo-policy"}))
     section = runtime.update("aimdo-policy", "off")
     assert section["value"] == "off"
     assert section["persistence"] == {"available": False, "persisted": False}
-
-
-@pytest.mark.parametrize(
-    ("category", "value"),
-    [
-        ("memory-budgets", {"ram": True}),
-        ("memory-headroom", "1.5G"),
-        ("aimdo-policy", 1),
-        ("fp8-matmul", 1),
-        ("worker-comfy-args", "--preview-size"),
-        ("jobs", {"maxRunningJobs": True}),
-        ("logging", {"level": "info", "overrides": {"urllib3": "debug"}}),
-    ],
-)
-def test_settings_file_rejects_each_invalid_value_kind(
-    tmp_path: Path, category: str, value: object
-) -> None:
-    path = tmp_path / "settings.json"
-    path.write_text(json.dumps({category: value}), "utf-8")
-    with pytest.raises(SettingsError):
-        load_settings(path)
 
 
 @pytest.mark.parametrize(
@@ -525,13 +651,11 @@ def test_settings_file_rejects_each_invalid_value_kind(
     ],
 )
 def test_worker_comfy_args_put_deny_list_is_structured_and_precedes_mutation(
-    tmp_path: Path, argument: str, flag: str, owner: str
+    helper: LibraryClient, argument: str, flag: str, owner: str
 ) -> None:
     async def scenario() -> None:
-        path = tmp_path / "settings.json"
         runtime = settings(
-            granted=frozenset({"worker-comfy-args"}),
-            path=path,
+            granted=frozenset({"worker-comfy-args"}), helper=helper, environment=ENVIRONMENT
         )
         app = create_app(make_engine, SCHEMAS, settings=runtime)
         client = TestClient(TestServer(app))
@@ -545,7 +669,7 @@ def test_worker_comfy_args_put_deny_list_is_structured_and_precedes_mutation(
             assert flag in body["message"]
             assert owner in body["message"]
             assert runtime.worker_comfy_args == ()
-            assert not path.exists()
+            assert load_settings(helper, environment=ENVIRONMENT) == {}
         finally:
             await client.close()
 
@@ -553,13 +677,11 @@ def test_worker_comfy_args_put_deny_list_is_structured_and_precedes_mutation(
 
 
 def test_worker_comfy_args_put_round_trip_persists_unknown_passthrough(
-    tmp_path: Path,
+    helper: LibraryClient,
 ) -> None:
     async def scenario() -> None:
-        path = tmp_path / "settings.json"
         runtime = settings(
-            granted=frozenset({"worker-comfy-args"}),
-            path=path,
+            granted=frozenset({"worker-comfy-args"}), helper=helper, environment=ENVIRONMENT
         )
         app = create_app(make_engine, SCHEMAS, settings=runtime)
         client = TestClient(TestServer(app))
@@ -570,7 +692,9 @@ def test_worker_comfy_args_put_round_trip_persists_unknown_passthrough(
             assert response.status == 200
             assert (await response.json())["value"] == value
             assert runtime.worker_comfy_args == tuple(value)
-            assert load_settings(path)["worker-comfy-args"] == tuple(value)
+            assert load_settings(helper, environment=ENVIRONMENT)["worker-comfy-args"] == tuple(
+                value
+            )
         finally:
             await client.close()
 

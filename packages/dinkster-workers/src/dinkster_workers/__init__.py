@@ -25,6 +25,15 @@ from .headroom import HeadroomMirror
 from .in_process import InProcessWorker
 from .isolated import GroupIsolatedWorker, GroupMemberWorker, IsolatedWorker
 from .launch import LaunchSpec
+from .lease import (
+    ExecutionUsage,
+    LeaseCapabilities,
+    LeaseRequirements,
+    StaticEndpointProvider,
+    StaticWorkerEntry,
+    WorkerEndpointProvider,
+    WorkerLease,
+)
 from .manifest import (
     KNOWN_ACCELERATORS,
     PACK_AUTHOR_API_CONTRACT,
@@ -76,10 +85,7 @@ from .sandbox import (
     detect_probe_jail,
 )
 from .seatbelt import SeatbeltCapability, SeatbeltLauncher, detect_seatbelt
-from .single_job_multi_gpu import (
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuMode,
-)
+from .staging import AssetSinkTarget, StageAsset, StagingSource, push_asset
 from .transport import (
     BoundaryListener,
     TransportChoice,
@@ -87,18 +93,6 @@ from .transport import (
     connect_endpoint,
     unix_endpoints_supported,
 )
-from .workgroup import (
-    ReplicaEndpoint,
-    WorkGroupCoordinator,
-    WorkGroupPreparationRefused,
-    WorkGroupRuntimeError,
-)
-from .workgroup_compose import (
-    WorkGroupBoundaryWorker,
-    WorkGroupWorkerLane,
-    compose_workgroup_configuration,
-)
-from .workgroup_config import WorkGroupLaneCandidate, build_workgroup_configuration
 
 __all__ = [
     "DEFAULT_SHM_THRESHOLD",
@@ -108,6 +102,7 @@ __all__ = [
     "PACK_INFERENCE_CONTRACT",
     "PROTOCOL_VERSION",
     "AcceleratorError",
+    "AssetSinkTarget",
     "BoundaryDiagnostic",
     "BoundaryError",
     "BoundaryListener",
@@ -121,6 +116,7 @@ __all__ = [
     "EdgeCost",
     "EgressProxyError",
     "ExecutionContext",
+    "ExecutionUsage",
     "EncodedPayload",
     "Finding",
     "GenerationProvider",
@@ -132,6 +128,8 @@ __all__ = [
     "GroupMemberWorker",
     "IsolatedWorker",
     "LaunchSpec",
+    "LeaseCapabilities",
+    "LeaseRequirements",
     "ManifestError",
     "PackBlueprint",
     "PackCapability",
@@ -151,7 +149,6 @@ __all__ = [
     "PlacementWorker",
     "ProbeJail",
     "ReleaseGuard",
-    "ReplicaEndpoint",
     "RemoteWorker",
     "ReservationPlanner",
     "ResolveOwner",
@@ -161,25 +158,22 @@ __all__ = [
     "SandboxUnavailable",
     "SeatbeltCapability",
     "SeatbeltLauncher",
-    "SingleJobMultiGpuConfig",
-    "SingleJobMultiGpuMode",
+    "StageAsset",
+    "StagingSource",
     "StaticDoctorReport",
+    "StaticEndpointProvider",
+    "StaticWorkerEntry",
     "TransportChoice",
     "TransportError",
     "ValueCodec",
     "ValueStore",
     "VisionProvider",
-    "WorkGroupCoordinator",
-    "WorkGroupBoundaryWorker",
-    "WorkGroupLaneCandidate",
-    "WorkGroupWorkerLane",
-    "WorkGroupPreparationRefused",
-    "WorkGroupRuntimeError",
+    "WorkerEndpointProvider",
+    "WorkerLease",
     "bare_pin",
+    "push_asset",
     "build_bwrap_command",
     "build_probe_bwrap_command",
-    "build_workgroup_configuration",
-    "compose_workgroup_configuration",
     "connect_endpoint",
     "current_execution_context",
     "use_execution_context",

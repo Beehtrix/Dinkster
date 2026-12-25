@@ -86,6 +86,15 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
     """Validate all source fields before asking the CLI for aggregate approval."""
     arguments = ["develop"]
     refusals: dict[str, object] = {}
+    if "name" in body:
+        from .environment_stores import display_name
+
+        try:
+            if not isinstance(body["name"], str):
+                raise ValueError("installation name must be text")
+            arguments.extend(("--name", display_name(body["name"])))
+        except ValueError as error:
+            refusals["name"] = {"code": "invalid-name", "detail": str(error)}
 
     def source(value: object, field: str, kind: str) -> None:
         code = "invalid-source"
@@ -180,12 +189,10 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
     return arguments, refusals
 
 
-async def handle_git_refs(request: web.Request) -> web.Response:
+async def git_refs(address: str) -> web.Response:
+    """The branches and tags at a git address; a refusal is part of the answer."""
     result: dict[str, object] = {"branches": [], "tags": [], "defaultBranch": None, "refusal": None}
     try:
-        if set(request.query) != {"address"}:
-            raise ValueError("supply only address")
-        address = request.query["address"]
         parse_git_source(address)
     except ValueError as error:
         result["refusal"] = {"code": "not-git-address", "detail": str(error)}

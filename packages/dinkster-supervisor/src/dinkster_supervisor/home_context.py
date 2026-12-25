@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from dinkster_store.primitives import read_text
+
 from .environment_state import EnvironmentError
 
 _UNC = re.compile(r"^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\(.*))?$", re.IGNORECASE)
@@ -100,7 +102,7 @@ def configured_wsl() -> WslContext | None:
     config = os.environ.get("DINKSTER_DESKTOP_WSL_CONTEXT")
     if sys.platform != "win32" or not config or not Path(config).exists():
         return None
-    value = json.loads(Path(config).read_text(encoding="utf-8"))
+    value = json.loads(read_text(Path(config), encoding="utf-8"))
     if not isinstance(value, dict):
         raise EnvironmentError("invalid Desktop WSL context")
     value = cast("dict[str, object]", value)
@@ -208,8 +210,43 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     root = root.resolve()
     if root not in home.known_installations():
         raise EnvironmentError("not an installation Dinkster knows")
+    if operation == "project-roots":
+        roots, preferred = arguments
+        identities, fallback = home.project_installation_roots(
+            root,
+            frozenset(Path(value) for value in cast("list[str]", roots)),
+            Path(preferred) if isinstance(preferred, str) else None,
+        )
+        return {
+            "identities": {identity: str(path) for identity, path in identities.items()},
+            "fallback": str(fallback) if fallback is not None else None,
+        }
     if operation == "project-usage":
-        return home.installation_project_usage(root)
+        from dinkster_library import LibraryError
+
+        roots, preferred = arguments
+        try:
+            return home.installation_project_usage(
+                root,
+                frozenset(Path(value) for value in cast("list[str]", roots)),
+                Path(preferred) if isinstance(preferred, str) else None,
+            )
+        except LibraryError as error:
+            return {"errorCode": error.code, "message": str(error)}
+    if operation == "project-choice":
+        from dinkster_library import LibraryError
+
+        project, roots, preferred, revision = arguments
+        try:
+            return home.project_installation_choice(
+                root,
+                cast("str", project),
+                frozenset(Path(value) for value in cast("list[str]", roots)),
+                Path(preferred) if isinstance(preferred, str) else None,
+                cast("int | None", revision),
+            )
+        except LibraryError as error:
+            return {"errorCode": error.code, "message": str(error)}
     if operation == "update-facts":
         return home_setup.update_facts(root)
     if operation == "restore-plan":
@@ -253,6 +290,10 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         )
     if operation == "node-table":
         return home.recorded_node_table(home.OpenTarget(root, cast("str", arguments[0])))
+    if operation == "node-replacements":
+        return home.recorded_node_replacements(
+            home.OpenTarget(root, cast("str", arguments[0])), cast("str", arguments[1])
+        )
     if operation == "frontend":
         found = home_frontend.installation_frontend(root, cast("str", arguments[0]))
         return {
@@ -260,12 +301,20 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             "selected": found.selected,
             "source": None if found.source is None else found.source.wire(),
         }
+    if operation == "installation-id":
+        from .environment_stores import installation_id
+
+        return installation_id(root)
+    if operation == "name":
+        from .environment_stores import installation_name
+
+        return installation_name(root, name=cast("str | None", arguments[0]))
     raise EnvironmentError("unknown WSL installation operation")
 
 
 def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] in {"--environment-owner", "--library-owner"}:
-        if Path("/etc/dinkster-desktop-owner").read_text().strip() != sys.argv[2]:
+        if read_text(Path("/etc/dinkster-desktop-owner")).strip() != sys.argv[2]:
             raise EnvironmentError("WSL distribution is not owned by Desktop")
         context = WslContext(sys.argv[2], sys.executable)
         arguments = [
@@ -283,7 +332,7 @@ def main() -> None:
     try:
         request = json.load(sys.stdin)
         distribution = request["distribution"]
-        if Path("/etc/dinkster-desktop-owner").read_text().strip() != distribution:
+        if read_text(Path("/etc/dinkster-desktop-owner")).strip() != distribution:
             raise EnvironmentError("WSL distribution is not owned by Desktop")
         root = Path(request["root"])
         if not root.is_absolute():

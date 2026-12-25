@@ -176,6 +176,66 @@ def test_generation_loading_requires_exact_execution_locks(
             generation_pack_specs(generation, ("before", "multipart"))
 
 
+@pytest.mark.parametrize("live", [False, True])
+def test_generation_worker_imports_declared_src_layout_dependency(
+    tmp_path: Path, live: bool
+) -> None:
+    from dinkster.generation_packs import generation_pack_specs, stage_generation_packs
+
+    generation = tmp_path / "generation"
+    entries = []
+    artifacts = {}
+    sources = []
+    for name in ("helper-provider", "consumer", "unrelated"):
+        root = tmp_path / name
+        root.mkdir()
+        module = name.replace("-", "_")
+        (root / "dinkster-pack.toml").write_text(
+            f'[pack]\nname="{name}"\nversion="1.0"\npublisher="example"\n'
+            f'engine=">=0"\nnamespaces=["{name}"]\n[pack.entry]\nnodes="{module}:NODES"\n'
+            + ('[pack.dependencies]\nhelper-provider=">=1,<2"\n' if name == "consumer" else ""),
+            encoding="ascii",
+        )
+        if name == "consumer":
+            (root / "consumer.py").write_text(
+                "from helper_provider import VALUE\nNODES = []\n", encoding="ascii"
+            )
+        else:
+            package = root / "src" / module
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("VALUE = 37\nNODES = []\n", encoding="ascii")
+        archive = tmp_path / f"{name}.zip"
+        digest = build_artifact(root, archive)
+        source = "local-build:" + str(root)
+        entries.append(LockedPack(name, "1.0", digest, "example", (name,), source))
+        artifacts[name] = archive
+        sources.append({"kind": "pack", "path": str(root), "live": live})
+        python = venv_python(generation / "packs" / name)
+        python.parent.mkdir(parents=True)
+        python.write_text("prepared-interpreter", encoding="ascii")
+    stage_generation_packs(generation, Lockfile.of(entries), artifacts)
+    (generation / "development-sources.json").write_text(
+        json.dumps({"format": "dinkster.development-sources/1", "sources": sources}),
+        encoding="ascii",
+    )
+    specs = generation_pack_specs(generation)
+    consumer = next(spec for spec in specs if Path(spec.manifest).parent.name == "consumer")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import consumer, importlib.util; print(consumer.VALUE); "
+            "print(importlib.util.find_spec('unrelated'))",
+        ],
+        env={**os.environ, **consumer.env},
+        cwd=generation,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["37", "None"]
+
+
 def test_explicit_generation_sources_preserve_locks_hosting_and_retained_versions(
     tmp_path: Path,
 ) -> None:

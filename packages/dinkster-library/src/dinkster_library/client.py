@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
@@ -24,6 +24,7 @@ CAPABILITIES = (
     "transport.chunks",
     "transport.progress",
     "projects",
+    "projects.removal",
     "changes",
     "changes.head",
     "index.hash",
@@ -34,6 +35,7 @@ CAPABILITIES = (
     "records.list",
     "records",
     "records.migrate",
+    "records.coordination",
     "history",
     "dependencies",
     "derivations",
@@ -48,6 +50,7 @@ CAPABILITIES = (
     "records.list.after",
     "assets.list.after",
     "assets.list.digest",
+    "assets.list.digests",
     "grants",
     "results.offers",
     "results.renditions",
@@ -58,6 +61,7 @@ CAPABILITIES = (
     "folders.grants",
     "folders.models",
     "folders.transactions",
+    "folders.removal",
     "permissions",
     "delegations",
     "sources.receipts",
@@ -65,6 +69,7 @@ CAPABILITIES = (
     "sources.resolvers",
     "sources.resolvers.transactions",
     "projects.needs.workflows",
+    "projects.pack-selection",
     "projects.environment-selection",
 )
 COMMAND_ENV = "DINKSTER_LIBRARY_COMMAND"
@@ -131,12 +136,25 @@ class EngineLifetime:
 
 class LibraryClient:
     def __init__(
-        self, library: Path, *, command: Sequence[str] | None = None, api: int = API_VERSION
+        self,
+        library: Path,
+        *,
+        command: Sequence[str] | None = None,
+        api: int = API_VERSION,
+        environment: Mapping[str, str] | None = None,
+        wait_notice: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._api = api
         self._chunked = False
         self._progress = False
+        self.database_identity: tuple[int, int, int, int] | None = None
+        selected_env = environment
+        if wait_notice:
+            selected_env = {
+                **(os.environ if environment is None else environment),
+                "DINKSTER_LIBRARY_WAIT_NOTICE": "1",
+            }
         self._process = subprocess.Popen(
             [*(command if command is not None else helper_command()), "--library", str(library)],
             stdin=subprocess.PIPE,
@@ -144,6 +162,7 @@ class LibraryClient:
             # Diagnostics never share the wire stream, and cannot fill an unread pipe.
             stderr=None,
             close_fds=True,
+            env=selected_env,
         )
         try:
             self.hello = self.call("hello")
@@ -155,7 +174,10 @@ class LibraryClient:
                 "list[object]", capabilities
             )
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            except Exception:
+                pass
             raise
 
     @property
@@ -231,6 +253,14 @@ class LibraryClient:
             result = reply.get("result")
             if not isinstance(result, dict):
                 raise LibraryError("message", "library helper result must be an object")
+            identity = reply.get("databaseIdentity")
+            if identity is not None:
+                if not isinstance(identity, list):
+                    raise LibraryError("message", "library helper database identity is invalid")
+                parts = cast("list[object]", identity)
+                if len(parts) != 4 or any(type(part) is not int for part in parts):
+                    raise LibraryError("message", "library helper database identity is invalid")
+                self.database_identity = cast("tuple[int, int, int, int]", tuple(parts))
             return cast("dict[str, object]", result)
 
     def close(self) -> None:

@@ -55,7 +55,9 @@ def comfy_resident_meta(obj: object) -> Mapping[str, object]:
         return {COST_META_KEY: cast("dict[str, int]", dict(raw_cost))}
     patcher = _patcher_of(obj)
     if patcher is None:
-        return {}
+        # A deferred load has an invocation cost but no resident weights yet.
+        plan = getattr(obj, "_dinkster_reservation_plan", None)
+        return {"reservationPlan": plan} if plan is not None else {}
     devices = _device_strings(patcher)
     nbytes = _model_nbytes(patcher)
     if not devices:
@@ -133,6 +135,10 @@ class ResidencyTable:
             self._ids_by_identity[id(obj)] = rid
         return rid
 
+    def resource_rid_for(self, obj: object) -> str:
+        """The release and pin identity, which may cover several distinct stubs."""
+        return self.rid_for(obj)
+
     def get(self, rid: str) -> object:
         try:
             return self._objects[rid]
@@ -196,9 +202,10 @@ class ResidentCodec:
         owners = resident_owners(obj)
         owner = owners[0]
         enriched: dict[str, object] = dict(self._meta(owner)) if self._meta is not None else {}
-        enriched[RESOURCE_ID_META_KEY] = resident_resource_id(self._table.rid_for(owner))
+        enriched[RESOURCE_ID_META_KEY] = resident_resource_id(self._table.resource_rid_for(owner))
         additional = tuple(
-            resident_resource_id(self._table.rid_for(reference)) for reference in owners[1:]
+            resident_resource_id(self._table.resource_rid_for(reference))
+            for reference in owners[1:]
         )
         if additional:
             enriched[RESOURCE_REFS_META_KEY] = additional

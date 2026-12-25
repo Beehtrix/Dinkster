@@ -19,6 +19,7 @@ from typing import cast
 from dinkster_assets import MountDef, dump_mounts, load_mounts, load_output_mount
 from dinkster_library import LibraryClient
 from dinkster_registry import InstallError
+from dinkster_store.primitives import replace_file
 from dinkster_workers.provision import ProvisionError
 
 from .project_folders import ProjectFolders
@@ -83,7 +84,7 @@ def _ensure_default_mount(library_root: Path, name: str, library: LibraryClient 
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, mounts_path)
+        replace_file(temporary, mounts_path, durable=False)
     finally:
         temporary.unlink(missing_ok=True)
     if projects is not None:

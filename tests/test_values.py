@@ -1,15 +1,20 @@
 import gc
+import json
 from typing import cast
 
 import pytest
 from dinkster_values import (
+    ARRAY_TYPE,
     CORE_COMBO,
     CORE_INT,
     CORE_STRING,
     CURVE_TYPE,
+    DICT_TYPE,
     INLINE_STRING_CAP,
+    JSON_TYPE,
     Curve,
     EncodedPayload,
+    RenditionUnavailable,
     TypeRegistry,
     default_encode,
     register_core_types,
@@ -20,6 +25,61 @@ def make_registry() -> TypeRegistry:
     registry = TypeRegistry()
     register_core_types(registry)
     return registry
+
+
+def test_json_preserves_nested_values_across_the_worker_boundary() -> None:
+    from dinkster_workers.boundary import ValueCodec
+
+    registry = make_registry()
+    codec = ValueCodec(registry)
+    expected = {"nested": [None, True, -3, 0.25, {"text": "hello"}], "empty": {}}
+    for obj in (expected, [expected, "other"], None, False, 17, -0.5, "text"):
+        value = registry.wrap(JSON_TYPE, obj)
+        blobs, segments = [], []
+        wire, _ = codec.encode(value, blobs, segments)
+        received, _ = codec.decode(wire, blobs, [])
+        assert received.type_id == "json"
+        assert received.resolve() == obj
+        assert received.fingerprint == value.fingerprint
+    for obj in ({1: "key"}, [float("nan")], {"bad": float("inf")}, (1, 2), 2**53, b"bytes"):
+        with pytest.raises((TypeError, ValueError), match="json"):
+            registry.wrap(JSON_TYPE, obj)
+
+
+def test_json_retains_nested_content_identities_without_binding_authority() -> None:
+    from dinkster_assets import AssetRef, digest_bytes
+    from dinkster_assets.value import value_asset_references
+    from dinkster_workers.boundary import BoundaryError, ValueCodec
+
+    registry = make_registry()
+    codec = ValueCodec(registry)
+    ref = AssetRef(digest_bytes(b"capture"), "frame.png", 7)
+    document = {"views": [{"image": ref.to_wire()}], "ordinary": {"digest": "not an asset"}}
+    value = registry.wrap(JSON_TYPE, document)
+    blobs, segments = [], []
+    wire, _ = codec.encode(value, blobs, segments)
+    received, _ = codec.decode(wire, blobs, [])
+    assert received.resolve() == document
+    assert value_asset_references({"state": received}) == {ref.digest: ref}
+    for references in ([], [{**ref.to_wire(), "size": 99}]):
+        blobs[cast(int, wire["metaBlob"])] = default_encode({"asset_refs": references})
+        with pytest.raises(BoundaryError, match="metadata"):
+            codec.decode(wire, blobs, [])
+
+
+def test_resident_exposes_invocation_plan_without_charging_it_as_storage() -> None:
+    from dinkster_values import COST_META_KEY, register_resident_type
+    from dinkster_values.resident import comfy_resident_meta
+
+    class Deferred:
+        _dinkster_reservation_plan = ("weights", 400, 2, 0)
+
+    registry = make_registry()
+    register_resident_type(registry, "custom.RESIDENT", meta=comfy_resident_meta)
+    value = registry.wrap("custom.RESIDENT", Deferred())
+    assert value.meta.get("reservationPlan") == Deferred._dinkster_reservation_plan
+    assert value.meta.get(COST_META_KEY) is None
+    assert registry.wrap("custom.RESIDENT", object()).meta.get("reservationPlan") is None
 
 
 def test_residency_declarations_include_mixed_and_custom_types_not_portable_sigmas() -> None:
@@ -210,6 +270,51 @@ def test_encoded_buffer_borrow_pins_owner_past_payload_lifetime() -> None:
     assert released == [True]
 
 
+def test_resident_reader_borrows_mapping_without_copying_or_retiring_worker() -> None:
+    import asyncio
+    import mmap
+    import tracemalloc
+
+    mapping = mmap.mmap(-1, 16 * 1024 * 1024)
+    mapping[:7] = b"payload"
+    released: list[bool] = []
+
+    async def read(_profile: object) -> mmap.mmap:
+        return mapping
+
+    async def scenario() -> None:
+        payload = EncodedPayload.from_deferred(
+            "test.value",
+            "handle",
+            "worker",
+            len(mapping),
+            None,
+            read,
+            lambda: released.append(True),
+        )
+        tracemalloc.start()
+        try:
+            readable = await payload.readable_here_async()
+            with readable.borrow_data() as view:
+                assert view.readonly and bytes(view[:7]) == b"payload"
+                # This is an allocation budget, not a timing bound. A mapping
+                # reader must not allocate another complete encoded value.
+                assert tracemalloc.get_traced_memory()[1] < 1024 * 1024
+                del readable
+                gc.collect()
+                with pytest.raises(BufferError):
+                    mapping.close()
+        finally:
+            tracemalloc.stop()
+        del view
+        gc.collect()
+        assert payload.handle_ref == ("worker", "handle")
+        assert payload.is_deferred_unmaterialized and released == []
+        mapping.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "selected", [False, True, 0, 1, 8, 10, 1.5, -2.75, "8", -(2**53 - 1), 2**53 - 1]
 )
@@ -264,6 +369,23 @@ def test_long_strings_do_not_inline() -> None:
 
 
 # -- renditions (DESIGN 3.5) ---------------------------------------------------
+
+
+def test_dictionaries_arrays_and_json_render_as_json() -> None:
+    registry = make_registry()
+    document = {"zeta": [1, 2.5, None], "alpha": {"text": "\u03a9"}}
+    for type_id, obj in (
+        (DICT_TYPE, document),
+        (ARRAY_TYPE, [document, "x"]),
+        (JSON_TYPE, document),
+    ):
+        rendered = registry.render(registry.wrap(type_id, obj), "json")
+        assert rendered.mime == "application/json"
+        assert json.loads(rendered.data) == obj
+    with pytest.raises(RenditionUnavailable):
+        registry.render(registry.wrap(DICT_TYPE, {"set": {1, 2}}), "json")
+    with pytest.raises(RenditionUnavailable):
+        registry.render(registry.wrap(ARRAY_TYPE, [float("nan")]), "json")
 
 
 def test_rendition_default_negotiation() -> None:

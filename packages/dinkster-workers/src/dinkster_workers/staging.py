@@ -20,6 +20,9 @@ preflight that materializes assets host-side."""
 from __future__ import annotations
 
 import contextlib
+import os
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,16 +34,19 @@ from dinkster_assets import (
     AssetVault,
     DeclaredAsset,
     fetch_asset,
+    open_verified,
     require_digest,
 )
 from dinkster_assets.fetch import DEFAULT_FETCH_TIMEOUT
 from dinkster_assets.model import AssetResolver
 
 __all__ = [
+    "AssetSinkTarget",
     "AssetStagingService",
     "StageAsset",
     "StagingSource",
     "declared_assets_from_wire",
+    "push_asset",
 ]
 
 
@@ -228,3 +234,73 @@ def declared_assets_from_wire(raw: object) -> tuple[DeclaredAsset, ...]:
         nodes = tuple(str(node) for node in cast("Sequence[object]", nodes_raw))
         assets.append(DeclaredAsset(id=asset_id, need=AssetNeed.from_wire(wire), nodes=nodes))
     return tuple(assets)
+
+
+@dataclass(frozen=True)
+class AssetSinkTarget:
+    """One direct HTTP(S) upload locator (presigned S3/R2 URL or library endpoint)."""
+
+    url: str
+    method: str = "PUT"
+    headers: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def __post_init__(self) -> None:
+        if not self.url.startswith(("http://", "https://")):
+            raise AssetError(f"asset sink targets must be http(s) URLs, got: {self.url!r}")
+        normalized_method = self.method.upper()
+        if normalized_method not in ("PUT", "POST"):
+            raise AssetError(f"asset sink method must be PUT or POST, got: {self.method!r}")
+        object.__setattr__(self, "method", normalized_method)
+
+    def to_wire(self) -> dict[str, object]:
+        wire: dict[str, object] = {"url": self.url, "method": self.method}
+        if self.headers:
+            wire["headers"] = dict(self.headers)
+        return wire
+
+    @classmethod
+    def from_wire(cls, wire: Mapping[str, object]) -> AssetSinkTarget:
+        url = wire.get("url")
+        if not isinstance(url, str) or not url:
+            raise AssetError("asset sink target requires a non-empty 'url' string")
+        method = wire.get("method", "PUT")
+        if not isinstance(method, str) or not method:
+            raise AssetError("asset sink target 'method' must be a string")
+        headers_raw = wire.get("headers", {})
+        if not isinstance(headers_raw, Mapping):
+            raise AssetError("asset sink target 'headers' must be an object")
+        headers = {
+            str(name): str(value)
+            for name, value in cast("Mapping[object, object]", headers_raw).items()
+        }
+        return cls(url=url, method=method, headers=headers)
+
+
+def push_asset(
+    path: Path,
+    digest: str,
+    sink: AssetSinkTarget,
+    *,
+    timeout: float = DEFAULT_FETCH_TIMEOUT,
+) -> int:
+    """Stream a digest-verified local file directly to an HTTP(S) AssetSinkTarget."""
+    require_digest(digest)
+    # The verified handle is the request body, so the bytes sent are the bytes
+    # proven and a multi-GB file is never held in memory.
+    with open_verified(path, digest) as handle:
+        size = os.fstat(handle.fileno()).st_size
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+            "X-Dinkster-Asset-Digest": digest,
+            **dict(sink.headers),
+        }
+        req = urllib.request.Request(sink.url, data=handle, headers=headers, method=sink.method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - validated http(s)
+                status = getattr(resp, "status", 200)
+                if not (200 <= int(status) < 300):
+                    raise AssetError(f"asset sink returned HTTP {status} for {digest}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise AssetError(f"failed pushing {digest} to asset sink: {exc}") from exc
+    return size

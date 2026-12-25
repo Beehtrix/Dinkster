@@ -5,11 +5,17 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
-import sqlite3
+import runpy
 import subprocess
 from contextlib import closing
 from pathlib import Path
 from typing import cast
+
+if not __package__:
+    # Run inside selected engines without importing the tools' package.
+    read_text = runpy.run_path(str(Path(__file__).with_name("primitives.py")))["read_text"]
+else:
+    from dinkster_store.primitives import read_text
 
 
 class LibraryCompatibilityError(RuntimeError):
@@ -42,7 +48,7 @@ def engine_readers(
     if asset_locations:
         for location in asset_locations:
             for path in (Path(location) / "migrations" / "versions").glob("*.py"):
-                for node in ast.parse(path.read_text("utf-8")).body:
+                for node in ast.parse(read_text(path, "utf-8")).body:
                     targets = (
                         node.targets
                         if isinstance(node, ast.Assign)
@@ -76,7 +82,7 @@ def engine_readers(
             if path.is_file():
                 hidden_models = any(
                     isinstance(node, ast.Constant) and node.value == "hiddenModels"
-                    for node in ast.walk(ast.parse(path.read_text("utf-8")))
+                    for node in ast.walk(ast.parse(read_text(path, "utf-8")))
                 )
     return tuple(sorted(revisions)), hidden_models
 
@@ -86,9 +92,10 @@ def library_requirements(root: Path) -> tuple[tuple[str, ...], bool]:
     revisions: tuple[str, ...] = ()
     database = root / "library.sqlite"
     if database.exists():
-        with closing(
-            sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
-        ) as connection:
+        # This file also runs inside selected engines without tools on sys.path.
+        open_sqlite = runpy.run_path(str(Path(__file__).with_name("primitives.py")))["open_sqlite"]
+
+        with closing(open_sqlite(database.resolve(), mode="ro")) as connection:
             present = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'"
             ).fetchone()
@@ -97,7 +104,7 @@ def library_requirements(root: Path) -> tuple[tuple[str, ...], bool]:
                     row[0] for row in connection.execute("SELECT version_num FROM alembic_version")
                 )
     folders = root / "project-folders.json"
-    hidden_models = folders.exists() and "hiddenModels" in json.loads(folders.read_text("utf-8"))
+    hidden_models = folders.exists() and "hiddenModels" in json.loads(read_text(folders, "utf-8"))
     return revisions, hidden_models
 
 
@@ -126,7 +133,7 @@ def library_capabilities(root: Path) -> tuple[str, ...]:
     """Read the published format, including interrupted stop-file publication."""
     marker = root / "library-format.json"
     if marker.exists():
-        raw: object = json.loads(marker.read_text("utf-8"))
+        raw: object = json.loads(read_text(marker, "utf-8"))
         if not isinstance(raw, dict):
             raise LibraryCompatibilityError("The library format is not supported by these tools.")
         document = cast("dict[str, object]", raw)
@@ -179,7 +186,7 @@ def check_library(
             "no engine was started and library data was not changed."
         )
     if hidden_models and not supports_hidden:
-        document = json.loads((root / "project-folders.json").read_text("utf-8"))
+        document = json.loads(read_text(root / "project-folders.json", "utf-8"))
         projects = sorted(project for project, models in document["hiddenModels"].items() if models)
         remedy = (
             "Unhide models in projects " + ", ".join(projects) + " using the current engine "

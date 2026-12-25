@@ -34,15 +34,18 @@ import math
 import mmap
 import os
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from dinkster_assets import AssetError, digest_bytes
+from dinkster_assets.privacy import check_secret_data, secret_output_protection_active
 from dinkster_protocol import (
     AssetFolderContext,
     ErrorHint,
@@ -57,26 +60,47 @@ from dinkster_protocol import (
     validate_preview_animation,
     validate_preview_mode,
 )
-from dinkster_schema import schema_from_wire, schema_to_wire
+from dinkster_schema import (
+    schema_from_wire,
+    schema_to_wire,
+    type_expr_from_wire,
+    type_expr_to_wire,
+)
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     CONVERSATION_CAS_BUDGET_BYTES,
+    COST_META_KEY,
+    IMAGE_TYPE,
+    MASK_TYPE,
+    RESOURCE_ID_META_KEY,
+    TRANSPORT_LOCAL_SHM,
+    TRANSPORT_NETWORK_COMPACT,
+    VIDEO_TYPE,
     WORKER_FRAME_HEADER_LIMIT_BYTES,
     BufferEncoding,
     EncodedPayload,
     ListPayload,
+    RecordPayload,
+    TransportProfile,
     TuplePayload,
     TypeRegistry,
     Value,
     ValueMeta,
     default_decode,
     default_encode,
+    encode_image_array_compact,
     parse_list_type_id,
     parse_tuple_type_id,
+    process_instance_token,
     stable_hash,
     value_children,
 )
+from dinkster_values.latent_codec import encode_latent, encode_latent_for_cas
+from dinkster_values.lists import list_child_matches_type
+from dinkster_values.model import DeferredBody, PyObjPayload
+from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
+from dinkster_values.video_codec import VideoPlayback
 
 #: Windows and macOS report shared-memory mappings rounded up to a page
 #: multiple (macOS ftruncates POSIX shm to 16 KiB pages on Apple Silicon);
@@ -86,6 +110,10 @@ _SHM_MAPPING_ROUNDS = os.name == "nt" or sys.platform == "darwin"
 DEFAULT_SHM_THRESHOLD = 256 * 1024
 """Encoded payloads at or above this many bytes ride shared memory instead
 of the socket frame."""
+
+DEFAULT_HANDLE_THRESHOLD = 64 * 1024
+"""Intermediate outputs at or above this many bytes stay soft-resident in the
+worker process unless materialized across workers or persisted to disk."""
 
 DEFAULT_CAS_THRESHOLD = 256 * 1024
 """Encoded payloads at or above this many bytes are content-addressed over
@@ -98,12 +126,14 @@ Once a codec's retained bytes reach this budget, further first-crossings
 still work - they just carry their bytes every time instead of becoming
 digest-only. Bounds the RAM a long-lived connection can pin."""
 
-PROTOCOL_VERSION = 14
+PROTOCOL_VERSION = 15
 """The boundary protocol version. Carried in the remote hello exchange
 (clientHello/hello) so peers built against different wire contracts refuse
 each other explicitly instead of corrupting frames. Local parent/child pairs
 ship together and do not negotiate.
 
+v15: linked record declarations accompany generic input envelopes, and
+invocation-bound credential requests use a non-retained secret channel;
 v14: device unloading uses the gated release protocol instead of memoryShed;
 v13: original image document attachments and source closure in successful results;
 v12: explicit mounted saved-file attachments in successful invocation results;
@@ -241,7 +271,8 @@ def _create_empty_segment(size: int) -> SharedMemory:
     return SharedMemory(name="dinkster" + uuid.uuid4().hex[:16], create=True, size=size)
 
 
-def _create_segment(data: bytes | memoryview) -> SharedMemory:
+def create_segment(data: bytes | memoryview) -> SharedMemory:
+    check_secret_data(data)
     segment = _create_empty_segment(len(data))
     buffer = segment.buf
     assert buffer is not None  # always set on a live segment
@@ -254,7 +285,18 @@ def _create_segment(data: bytes | memoryview) -> SharedMemory:
     return segment
 
 
-def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
+_create_segment = create_segment
+
+
+def create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
+    if secret_output_protection_active():
+        # Private encoders must finish inspection before allocating shared storage.
+        data = bytearray(encoding.size)
+        with memoryview(data) as target:
+            written = encoding.write(target)
+            if written != encoding.size:
+                raise ValueError(f"buffer encoder wrote {written} bytes, expected {encoding.size}")
+            return create_segment(target)
     segment = _create_empty_segment(encoding.size)
     buffer = segment.buf
     assert buffer is not None  # always set on a live segment
@@ -272,6 +314,9 @@ def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
         raise
     target.release()
     return segment
+
+
+_create_segment_from_encoding = create_segment_from_encoding
 
 
 def _attach_segment(name: str) -> SharedMemory:
@@ -302,7 +347,7 @@ def release_segment(segment: SharedMemory) -> None:
         segment.unlink()
 
 
-def _open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
+def open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
     if size <= 0:
         raise BoundaryError("shared-memory payload size must be positive")
     try:
@@ -323,6 +368,142 @@ def _open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
             f"shared-memory segment '{name}' has size {actual_size}, expected {expected_size}"
         )
     return segment, buffer
+
+
+_open_segment = open_segment
+
+
+@dataclass
+class WorkerHandleEntry:
+    type_id: str
+    fingerprint: str
+    obj: object
+    size_bytes: int
+    references: dict[object, int] = field(default_factory=dict[object, int])
+    """Descriptors handed out per conversation and not yet released."""
+
+
+def _storage(obj: object) -> tuple[object, ...] | None:
+    """The memory an array or tensor reads, with the layout it reads it in."""
+    array = getattr(obj, "__array_interface__", None)
+    if isinstance(array, dict):
+        interface = cast("dict[str, Any]", array)
+        return (
+            interface["data"][0],
+            interface["shape"],
+            interface.get("strides"),
+            interface["typestr"],
+        )
+    data_ptr = getattr(obj, "data_ptr", None)
+    if callable(data_ptr):
+        tensor = cast("Any", obj)
+        return (
+            str(tensor.device),
+            data_ptr(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            str(tensor.dtype),
+        )
+    return None
+
+
+def _same_storage(stored: object, obj: object) -> bool:
+    return stored is obj or ((storage := _storage(obj)) is not None and storage == _storage(stored))
+
+
+class WorkerHandleStore:
+    """Soft-resident intermediate value store for one worker process.
+
+    A handle descriptor names the producing process, so every conversation that
+    process serves must resolve handles from the same store: a value one grouped
+    pack produced is then read in place by another pack in that process.
+
+    The store has no limit of its own. It holds exactly what the engine still
+    references, and the engine releases a handle when its cache drops the
+    value, so the cache's memory budget bounds what stays here. Declining a
+    value would not save memory: the value would cross as a copy and be held
+    by the engine under that same budget.
+
+    Each value is stored once. A node that returns a value it received,
+    even through a new view of the same array, gets the stored value's
+    handle back, so the engine charges it once; the entry stays until every
+    descriptor for it is released. A fingerprint alone never aliases two
+    objects, because a type may fingerprint a value's recipe rather than
+    its bytes: the stored object must be the same object or the same
+    memory region with the same layout.
+    """
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[str, WorkerHandleEntry] = OrderedDict()
+        self._by_value: dict[tuple[str, str], str] = {}
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    @property
+    def retained_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def put(
+        self,
+        type_id: str,
+        fingerprint: str,
+        obj: object,
+        size_bytes: int,
+        owner: object | None = None,
+    ) -> str:
+        with self._lock:
+            handle_id = self._by_value.get((type_id, fingerprint))
+            if handle_id is None or not _same_storage(self._entries[handle_id].obj, obj):
+                handle_id = "wh-" + uuid.uuid4().hex[:16]
+                self._entries[handle_id] = WorkerHandleEntry(type_id, fingerprint, obj, size_bytes)
+                self._by_value[(type_id, fingerprint)] = handle_id
+                self._bytes += size_bytes
+            references = self._entries[handle_id].references
+            references[owner] = references.get(owner, 0) + 1
+            return handle_id
+
+    def get(self, handle_id: str) -> WorkerHandleEntry:
+        with self._lock:
+            entry = self._entries.get(handle_id)
+            if entry is None:
+                raise BoundaryError(f"unknown or released worker handle: {handle_id!r}")
+            self._entries.move_to_end(handle_id)
+            return entry
+
+    def release(self, handle_id: str, owner: object | None = None) -> int:
+        """Release one descriptor; returns the bytes freed when it was the last."""
+        with self._lock:
+            entry = self._entries.get(handle_id)
+            if entry is None or owner not in entry.references:
+                return 0
+            entry.references[owner] -= 1
+            if entry.references[owner] == 0:
+                del entry.references[owner]
+            return 0 if entry.references else self._drop(handle_id)
+
+    def clear(self, owner: object | None = None) -> None:
+        """Drop every entry, or release every descriptor ``owner`` handed out."""
+        with self._lock:
+            if owner is None:
+                self._entries.clear()
+                self._by_value.clear()
+                self._bytes = 0
+                return
+            for handle_id, entry in list(self._entries.items()):
+                if entry.references.pop(owner, None) is not None and not entry.references:
+                    self._drop(handle_id)
+
+    def _drop(self, handle_id: str) -> int:
+        entry = self._entries.pop(handle_id)
+        if self._by_value.get(value := (entry.type_id, entry.fingerprint)) == handle_id:
+            del self._by_value[value]
+        self._bytes = max(0, self._bytes - entry.size_bytes)
+        return entry.size_bytes
 
 
 class ValueCodec:
@@ -367,6 +548,9 @@ class ValueCodec:
         cas_threshold: int = DEFAULT_CAS_THRESHOLD,
         cas_budget: int = DEFAULT_CAS_BUDGET,
         value_store: ValueStore | None = None,
+        handle_threshold: int = DEFAULT_HANDLE_THRESHOLD,
+        handle_store: WorkerHandleStore | None = None,
+        transport_profile: TransportProfile = TRANSPORT_LOCAL_SHM,
     ) -> None:
         if shm_threshold < 1:
             raise ValueError("shm_threshold must be >= 1")
@@ -374,6 +558,8 @@ class ValueCodec:
             raise ValueError("cas_threshold must be >= 1")
         if cas_budget < 0:
             raise ValueError("cas_budget must be >= 0")
+        if handle_threshold < 1:
+            raise ValueError("handle_threshold must be >= 1")
         self._registry = registry
         self._shm_threshold = shm_threshold
         self._use_shm = use_shm
@@ -387,14 +573,101 @@ class ValueCodec:
         self._cas = False
         self._conversation: dict[str, bytes] = {}
         self._conversation_bytes = 0
+        self._persistent_latents: dict[str, bytes] = {}
+        self._persistent_bytes = 0
         self._value_store = value_store
         self._persistent = False
         self._pending_store: list[tuple[str, bytes]] = []
+        self._handle_threshold = handle_threshold
+        self._handle_store = handle_store
+        self._allow_deferred_outputs = False
+        self._peer_instance_token: str | None = None
+        self._peer_supports_handles = False
+        self._transport_profile: TransportProfile = transport_profile
+        self._deferred_materializer: (
+            Callable[[str, str, TransportProfile], Awaitable[DeferredBody]] | None
+        ) = None
+        self._deferred_releaser: Callable[[str, str], None] | None = None
+
+    @property
+    def uses_shm(self) -> bool:
+        return self._use_shm
+
+    @property
+    def transport_profile(self) -> TransportProfile:
+        return self._transport_profile
+
+    def set_transport_profile(self, profile: TransportProfile) -> None:
+        self._transport_profile = profile
+
+    def ensure_handle_store(self, shared: WorkerHandleStore | None = None) -> WorkerHandleStore:
+        """Use ``shared`` when the process serves several conversations."""
+        if self._handle_store is None:
+            self._handle_store = shared if shared is not None else WorkerHandleStore()
+        return self._handle_store
+
+    def clear_handles(self) -> None:
+        """Drop the handles this conversation produced; peers keep theirs."""
+        if self._handle_store is not None:
+            self._handle_store.clear(self)
+
+    def configure_peer_handles(
+        self,
+        instance_token: str | None,
+        *,
+        supported: bool,
+        materializer: Callable[[str, str, TransportProfile], Awaitable[DeferredBody]] | None = None,
+        releaser: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self._peer_instance_token = instance_token
+        self._peer_supports_handles = supported and instance_token is not None
+        self._deferred_materializer = materializer
+        self._deferred_releaser = releaser
+
+    @contextlib.contextmanager
+    def allow_deferred_outputs(self, enabled: bool = True) -> Generator[None]:
+        previous, self._allow_deferred_outputs = self._allow_deferred_outputs, enabled
+        try:
+            yield
+        finally:
+            self._allow_deferred_outputs = previous
+
+    @staticmethod
+    def _declared_value_bytes(meta: ValueMeta) -> int:
+        storage_bytes = meta.get("storage_bytes")
+        if type(storage_bytes) is int and storage_bytes > 0:
+            return storage_bytes
+        cost = meta.get(COST_META_KEY)
+        if isinstance(cost, Mapping):
+            ram = cast("Mapping[str, object]", cost).get("ram")
+            if type(ram) is int and ram > 0:
+                return ram
+            total = sum(
+                v for v in cast("Mapping[str, object]", cost).values() if type(v) is int and v > 0
+            )
+            if total > 0:
+                return total
+        return 0
 
     def _retain(self, digest: str, data: bytes) -> None:
         if digest not in self._conversation:
-            self._conversation[digest] = data
+            if not data or self._conversation_bytes + len(data) > self._cas_budget:
+                raise BoundaryError("cas retention exceeds conversation budget or is empty")
+            # Negotiated references cannot be evicted. Local fallback bodies can.
+            while self._persistent_bytes + self._conversation_bytes + len(data) > self._cas_budget:
+                self._persistent_bytes -= len(self._persistent_latents.popitem()[1])
+            self._conversation[digest] = bytes(data)
             self._conversation_bytes += len(data)
+
+    def clear_cas(self) -> None:
+        self._conversation.clear()
+        self._persistent_latents.clear()
+        self._pending_store.clear()
+        self._conversation_bytes = self._persistent_bytes = 0
+
+    @property
+    def peer_supports_handles(self) -> bool:
+        return self._peer_supports_handles
 
     def enable_cas(self) -> None:
         """Turn on the cas transport - called only after both hellos listed
@@ -440,9 +713,19 @@ class ValueCodec:
         """Roll back CAS retention after a frame that was never sent."""
         self._conversation, self._conversation_bytes = checkpoint
 
+    def _stored_by(self, type_id: str) -> str | None:
+        """The pack whose codec this side uses for an atom, when one does."""
+        if type_id not in self._registry:
+            return None
+        pack = self._registry.storing_pack(type_id)
+        return None if pack in (None, "core") else pack
+
     def encode(
         self, value: Value, blobs: list[bytes], segments: list[SharedMemory]
     ) -> tuple[dict[str, object], TransferStat]:
+        check_secret_data((value.type_id, value.fingerprint, value.meta.entries))
+        meta_data = default_encode(dict(value.meta.entries))
+        check_secret_data(meta_data)
         children = value_children(value)
         if children is not None:
             # Containers cross as recursive descriptors: each child is a full
@@ -455,6 +738,12 @@ class ValueCodec:
             all_declared = True
             all_reused = bool(children)
             for child in children:
+                if (producer := value.meta.get("producer.pack")) is not None and child.meta.get(
+                    "producer.pack"
+                ) is None:
+                    child = replace(
+                        child, meta=ValueMeta({**child.meta.entries, "producer.pack": producer})
+                    )
                 child_wire, child_stat = self.encode(child, blobs, segments)
                 element_wires.append(child_wire)
                 total_size += child_stat.size_bytes
@@ -467,18 +756,52 @@ class ValueCodec:
                 "metaBlob": len(blobs),
                 "elements": element_wires,
             }
-            blobs.append(default_encode(dict(value.meta.entries)))
+            if isinstance(value.payload, RecordPayload):
+                wire["recordFields"] = [list(field) for field in value.payload.fields]
+            blobs.append(meta_data)
             return wire, TransferStat(
                 value.payload.transport, total_size, total_ms, all_declared, all_reused
             )
         started = time.perf_counter()
         payload = value.payload
+        latent_cas = False
+        retained_digest = None
+        playback = value.video_playback
         reused = isinstance(payload, EncodedPayload) and payload.type_id == value.type_id
         if reused:
             encoded = cast(EncodedPayload, payload)
+            check_secret_data(encoded.storing)
+            if secret_output_protection_active() and encoded.decoder is not None:
+                check_secret_data(encoded.load())
+            href = encoded.handle_ref
+            if (
+                href is not None
+                and self._peer_supports_handles
+                and self._peer_instance_token == href[0]
+            ):
+                codec_ms = (time.perf_counter() - started) * 1000.0
+                declared = (
+                    self._registry.spec(value.type_id).declared_codec
+                    if value.type_id in self._registry
+                    else False
+                )
+                wire = {
+                    "typeId": value.type_id,
+                    "fingerprint": value.fingerprint,
+                    "metaBlob": len(blobs),
+                    "payload": {
+                        "transport": "handle",
+                        "handleId": href[1],
+                        "owner": href[0],
+                        "size": encoded.size,
+                    },
+                }
+                if encoded.storing is not None:
+                    wire["storing"] = encoded.storing
+                blobs.append(meta_data)
+                return wire, TransferStat("handle", encoded.size, codec_ms, declared, True)
             if self._use_shm and self._shm_threshold <= encoded.size:
                 codec_ms = (time.perf_counter() - started) * 1000.0
-                meta_data = default_encode(dict(value.meta.entries))
                 with encoded.borrow_data() as data:
                     segment = _create_segment(data)
                 segments.append(segment)
@@ -497,6 +820,8 @@ class ValueCodec:
                         "size": encoded.size,
                     },
                 }
+                if encoded.storing is not None:
+                    wire["storing"] = encoded.storing
                 blobs.append(meta_data)
                 return wire, TransferStat("shm", encoded.size, codec_ms, declared, True)
             data = encoded.data
@@ -509,10 +834,44 @@ class ValueCodec:
                     "registered in this process and the payload is not already encoded"
                 ) from exc
             obj = payload.load()
+            check_secret_data(obj)
+            if (
+                self._allow_deferred_outputs
+                and self._handle_store is not None
+                and not secret_output_protection_active()
+                and RESOURCE_ID_META_KEY not in value.meta.entries
+                and not value.meta.get("asset_refs")
+            ):
+                est_bytes = self._declared_value_bytes(value.meta)
+                prepared_encoding: BufferEncoding | None = None
+                if est_bytes <= 0 and spec.prepare_buffer_encoding is not None:
+                    prepared_encoding = spec.prepare_buffer_encoding(obj)
+                    est_bytes = prepared_encoding.size
+                if est_bytes >= self._handle_threshold:
+                    handle_id = self._handle_store.put(
+                        value.type_id, value.fingerprint, obj, est_bytes, self
+                    )
+                    codec_ms = (time.perf_counter() - started) * 1000.0
+                    wire = {
+                        "typeId": value.type_id,
+                        "fingerprint": value.fingerprint,
+                        "metaBlob": len(blobs),
+                        "payload": {
+                            "transport": "handle",
+                            "handleId": handle_id,
+                            "owner": process_instance_token(),
+                            "size": est_bytes,
+                        },
+                    }
+                    if (stored_by := self._stored_by(value.type_id)) is not None:
+                        wire["storing"] = stored_by
+                    blobs.append(meta_data)
+                    return wire, TransferStat(
+                        "handle", est_bytes, codec_ms, spec.declared_codec, False
+                    )
             if self._use_shm and spec.prepare_buffer_encoding is not None:
                 encoding = spec.prepare_buffer_encoding(obj)
                 if self._shm_threshold <= encoding.size:
-                    meta_data = default_encode(dict(value.meta.entries))
                     segment = _create_segment_from_encoding(encoding)
                     segments.append(segment)
                     codec_ms = (time.perf_counter() - started) * 1000.0
@@ -526,11 +885,28 @@ class ValueCodec:
                             "size": encoding.size,
                         },
                     }
+                    if (stored_by := self._stored_by(value.type_id)) is not None:
+                        wire["storing"] = stored_by
                     blobs.append(meta_data)
                     return wire, TransferStat(
                         "shm", encoding.size, codec_ms, spec.declared_codec, False
                     )
-            data = spec.encode(obj)
+            if (
+                self._transport_profile == TRANSPORT_NETWORK_COMPACT
+                and value.type_id in (IMAGE_TYPE, MASK_TYPE)
+                and spec.declared_codec
+            ):
+                data = encode_image_array_compact(obj)
+            elif spec.encode is encode_latent and (self._cas or self._persistent):
+                latent_cas = True
+                data, retained_digest = encode_latent_for_cas(
+                    obj, self._persistent_latents if self._persistent else self._conversation
+                )
+            else:
+                data = spec.encode(obj)
+            if value.type_id == VIDEO_TYPE:
+                playback = VideoPlayback.capture(obj, data)
+        check_secret_data(data)
         codec_ms = (time.perf_counter() - started) * 1000.0
         declared = (
             self._registry.spec(value.type_id).declared_codec
@@ -542,7 +918,14 @@ class ValueCodec:
             "fingerprint": value.fingerprint,
             "metaBlob": len(blobs),
         }
-        blobs.append(default_encode(dict(value.meta.entries)))
+        stored_by = (
+            cast(EncodedPayload, payload).storing if reused else self._stored_by(value.type_id)
+        )
+        if stored_by is not None:
+            wire["storing"] = stored_by
+        if playback is not None and playback.matches(data):
+            wire["videoPlayback"] = playback.to_wire()
+        blobs.append(meta_data)
         if self._use_shm and 0 < self._shm_threshold <= len(data):
             segment = _create_segment(data)
             segments.append(segment)
@@ -553,6 +936,16 @@ class ValueCodec:
             # frame sender's obligation (take_pending_store_blobs) to land
             # in the peer's store before this frame crosses.
             digest = digest_bytes(data)
+            # A persistent hit still has to satisfy a peer cache miss. Keep
+            # its fallback bytes separate from negotiated conversation IDs.
+            if (
+                latent_cas
+                and retained_digest is None
+                and self._persistent_bytes + self._conversation_bytes + len(data)
+                <= self._cas_budget
+            ):
+                self._persistent_latents[stable_hash([data])] = data
+                self._persistent_bytes += len(data)
             self._pending_store.append((digest, data))
             wire["payload"] = {
                 "transport": "persistentCas",
@@ -561,7 +954,7 @@ class ValueCodec:
             }
             transport = "persistentCas"
         elif self._cas and self._cas_threshold <= len(data):
-            digest = stable_hash([data])
+            digest = retained_digest or stable_hash([data])
             payload_wire: dict[str, object] = {
                 "transport": "cas",
                 "digest": digest,
@@ -584,7 +977,9 @@ class ValueCodec:
             wire["payload"] = {"transport": "inline", "blob": len(blobs)}
             blobs.append(data)
             transport = "inline"
-        return wire, TransferStat(transport, len(data), codec_ms, declared, reused)
+        return wire, TransferStat(
+            transport, len(data), codec_ms, declared, reused or retained_digest is not None
+        )
 
     def decode(
         self,
@@ -609,7 +1004,12 @@ class ValueCodec:
             # and their positional or homogeneous parent. Identity crosses
             # verbatim like every fingerprint does (hazard H4).
             positions = parse_tuple_type_id(type_id)
-            if parse_list_type_id(type_id) is None and positions is None:
+            fields = record_fields(wire["recordFields"]) if "recordFields" in wire else None
+            if fields is not None and (
+                parse_list_type_id(type_id) is not None or positions is not None
+            ):
+                raise BoundaryError("record fields on a list or tuple envelope")
+            if parse_list_type_id(type_id) is None and positions is None and fields is None:
                 raise BoundaryError(f"elements on a non-container type id: {type_id!r}")
             child_values: list[Value] = []
             total_size = 0
@@ -627,7 +1027,9 @@ class ValueCodec:
             ):
                 raise BoundaryError("tuple child types do not match their envelope positions")
             payload = (
-                ListPayload(tuple(child_values))
+                RecordPayload(fields, tuple(child_values))
+                if fields is not None
+                else ListPayload(tuple(child_values))
                 if positions is None
                 else TuplePayload(tuple(child_values))
             )
@@ -647,6 +1049,104 @@ class ValueCodec:
         segment: SharedMemory | None = None
         segment_view: memoryview | None = None
         size_bytes: int
+        if transport == "handle":
+            handle_id = payload_wire.get("handleId")
+            owner = payload_wire.get("owner")
+            raw_size = payload_wire.get("size")
+            if (
+                type(handle_id) is not str
+                or not handle_id
+                or type(owner) is not str
+                or not owner
+                or type(raw_size) is not int
+                or raw_size < 0
+            ):
+                raise BoundaryError("malformed worker handle descriptor")
+            spec_for_handle = self._registry.spec(type_id) if type_id in self._registry else None
+            declared_handle = (
+                spec_for_handle.declared_codec if spec_for_handle is not None else False
+            )
+            if self._handle_store is not None and owner == process_instance_token():
+                entry = self._handle_store.get(handle_id)
+                if entry.type_id != type_id:
+                    raise BoundaryError(
+                        f"worker handle {handle_id!r} has type {entry.type_id!r}, "
+                        f"expected {type_id!r}"
+                    )
+                codec_ms = (time.perf_counter() - started) * 1000.0
+                return (
+                    Value(
+                        type_id=type_id,
+                        fingerprint=fingerprint,
+                        meta=meta,
+                        payload=PyObjPayload(entry.obj),
+                    ),
+                    TransferStat("handle", raw_size, codec_ms, declared_handle, True),
+                )
+            if self._deferred_materializer is None:
+                raise BoundaryError("handle payloads were not negotiated over this boundary")
+            materializer = self._deferred_materializer
+            releaser = self._deferred_releaser
+            storing_raw = wire.get("storing")
+            storing_str = storing_raw if isinstance(storing_raw, str) else None
+            mismatch_handle = self._registry.storing_mismatch(type_id, storing_str)
+            if spec_for_handle is not None and mismatch_handle is not None:
+                message = self._registry.unreadable_value_message(
+                    type_id, meta.get("producer.pack")
+                )
+                raise EncodedPayloadValidationError(
+                    f"{message}: {mismatch_handle}"
+                    if message is not None
+                    else (
+                        f"encoded payload validation failed for type '{type_id}': {mismatch_handle}"
+                    )
+                )
+            decoder_handle = spec_for_handle.decode if spec_for_handle is not None else None
+
+            async def materialize_handle(
+                prof: TransportProfile,
+                _owner: str = owner,
+                _hid: str = handle_id,
+            ) -> DeferredBody:
+                raw_bytes = await materializer(_owner, _hid, prof)
+                if spec_for_handle is not None:
+                    if spec_for_handle.validate_encoded_buffer is not None:
+                        with memoryview(raw_bytes) as view:
+                            spec_for_handle.validate_encoded_buffer(view, meta.codec_entries)
+                    elif spec_for_handle.validate_encoded is not None:
+                        raw_bytes = bytes(raw_bytes)
+                        spec_for_handle.validate_encoded(raw_bytes, meta.codec_entries)
+                return raw_bytes
+
+            release_cb = (
+                (lambda _owner=owner, _hid=handle_id: releaser(_owner, _hid))
+                if releaser is not None
+                else (lambda: None)
+            )
+            # Every value left in a worker is charged to whoever references it
+            # here: the cache's memory budget is the only limit on the store.
+            held_meta = encoded_storage_meta(meta.entries, raw_size)
+            held_meta.setdefault(COST_META_KEY, {"ram": raw_size})
+            codec_ms = (time.perf_counter() - started) * 1000.0
+            return (
+                Value(
+                    type_id=type_id,
+                    fingerprint=fingerprint,
+                    meta=ValueMeta(held_meta),
+                    payload=EncodedPayload.from_deferred(
+                        type_id,
+                        handle_id,
+                        owner,
+                        raw_size,
+                        decoder_handle,
+                        materialize_handle,
+                        release_cb,
+                        storing=storing_str,
+                        available=lambda: self._peer_instance_token == owner,
+                    ),
+                ),
+                TransferStat("handle", raw_size, codec_ms, declared_handle, False),
+            )
         if transport == "shm":
             if not self._accept_shm:
                 raise BoundaryError(
@@ -714,8 +1214,14 @@ class ValueCodec:
         else:
             raise BoundaryError(f"unknown payload transport: {transport!r}")
         spec = self._registry.spec(type_id) if type_id in self._registry else None
+        storing = wire.get("storing")
+        mismatch = self._registry.storing_mismatch(
+            type_id, storing if isinstance(storing, str) else None
+        )
         if spec is not None and (
-            spec.validate_encoded is not None or spec.validate_encoded_buffer is not None
+            mismatch is not None
+            or spec.validate_encoded is not None
+            or spec.validate_encoded_buffer is not None
         ):
             if segment_view is not None:
                 validation_view = segment_view.toreadonly()
@@ -728,15 +1234,17 @@ class ValueCodec:
                 validation_view = None
                 validation_data = data
             try:
+                if mismatch is not None:
+                    raise ValueError(mismatch)
                 if spec.validate_encoded_buffer is not None:
                     if isinstance(validation_data, memoryview):
-                        spec.validate_encoded_buffer(validation_data, meta.entries)
+                        spec.validate_encoded_buffer(validation_data, meta.codec_entries)
                     else:
                         with memoryview(validation_data) as inline_view:
-                            spec.validate_encoded_buffer(inline_view, meta.entries)
+                            spec.validate_encoded_buffer(inline_view, meta.codec_entries)
                 else:
                     assert spec.validate_encoded is not None
-                    spec.validate_encoded(bytes(validation_data), meta.entries)
+                    spec.validate_encoded(bytes(validation_data), meta.codec_entries)
             except Exception as exc:
                 if validation_view is not None:
                     validation_view.release()
@@ -747,8 +1255,13 @@ class ValueCodec:
                     assert segment is not None
                     segment.close()
                     segment = None
+                message = self._registry.unreadable_value_message(
+                    type_id, meta.get("producer.pack")
+                )
                 raise EncodedPayloadValidationError(
-                    f"encoded payload validation failed for type '{type_id}': {exc}"
+                    f"{message}: {exc}"
+                    if message is not None
+                    else f"encoded payload validation failed for type '{type_id}': {exc}"
                 ) from exc
             if validation_view is not None:
                 validation_view.release()
@@ -770,11 +1283,25 @@ class ValueCodec:
                     transport,
                     cast(SharedMemory, segment).close,
                     size_bytes,
+                    storing=storing if isinstance(storing, str) else None,
                 )
                 if segment_view is not None
-                else EncodedPayload(type_id, data, decoder, transport)
+                else EncodedPayload(
+                    type_id,
+                    data,
+                    decoder,
+                    transport,
+                    storing if isinstance(storing, str) else None,
+                )
             ),
         )
+        if "videoPlayback" in wire:
+            if type_id != VIDEO_TYPE:
+                raise BoundaryError("VIDEO playback evidence on another value type")
+            assert isinstance(value.payload, EncodedPayload)
+            with value.payload.borrow_data() as view:
+                playback = VideoPlayback.from_wire(wire["videoPlayback"], view)
+            value = replace(value, video_playback=playback)
         return value, TransferStat(transport, size_bytes, codec_ms, declared, False)
 
 
@@ -827,6 +1354,11 @@ def encode_invocation(
         ],
         "inputs": inputs_wire,
     }
+    if invocation.input_types:
+        header["inputTypes"] = {
+            name: type_expr_to_wire(declaration)
+            for name, declaration in invocation.input_types.items()
+        }
     if invocation.arm is not None:
         header["arm"] = invocation.arm
     if invocation.expected_execution_identity is not None:
@@ -837,6 +1369,8 @@ def encode_invocation(
         header["assetFolders"] = invocation.asset_folders.to_wire()
     if invocation.connected_undemanded_inputs:
         header["connectedUndemandedInputs"] = list(invocation.connected_undemanded_inputs)
+    if invocation.needed_outputs is not None:
+        header["neededOutputs"] = list(invocation.needed_outputs)
     if invocation.export_snapshot is not None:
         snapshot_wire: dict[str, object] = {}
         if invocation.export_snapshot.prompt is not None:
@@ -852,8 +1386,14 @@ def encode_invocation(
             "vae": invocation.vae_dtype,
         }
     header["attentionPolicy"] = invocation.attention_policy
+    if invocation.preserve_image_precision:
+        header["preserveImagePrecision"] = True
+    if invocation.image_storage_float16:
+        header["imageStorageFloat16"] = True
     if invocation.saved_file_previews_enabled:
         header["savedFilePreviewsEnabled"] = True
+    if invocation.allow_deferred_outputs and codec.peer_supports_handles:
+        header["allowDeferredOutputs"] = True
     if invocation.preview_mode != "off":
         header["previewMode"] = invocation.preview_mode
         if invocation.preview_animation != "ring":
@@ -863,14 +1403,6 @@ def encode_invocation(
 
         header["attentionRouteToken"] = attention_route_token_to_wire(
             invocation.attention_route_token
-        )
-    if invocation.single_job_multi_gpu is not None:
-        raise BoundaryError("host single-job multi-GPU selection was not resolved by its pool")
-    if invocation.single_job_multi_gpu_execution is not None:
-        from dinkster_protocol import single_job_multi_gpu_execution_to_wire
-
-        header["singleJobMultiGpuExecution"] = single_job_multi_gpu_execution_to_wire(
-            invocation.single_job_multi_gpu_execution
         )
     if invocation.media_sources:
         header["mediaSources"] = [
@@ -904,7 +1436,6 @@ def decode_invocation(
     from dinkster_protocol import (
         attention_route_token_from_wire,
         resolve_attention_runtime_status,
-        single_job_multi_gpu_execution_from_wire,
         validate_attention_policy,
     )
 
@@ -922,6 +1453,8 @@ def decode_invocation(
             raise PersistentBlobMissing(
                 f"input '{input_id}' of node '{header.get('nodeId')}': {exc}"
             ) from exc
+        except EncodedPayloadValidationError as exc:
+            raise EncodedPayloadValidationError(f"input '{input_id}': {exc}") from exc
         inputs[str(input_id)] = value
     output_members = tuple(
         (str(family_id), tuple(str(suffix) for suffix in suffixes))
@@ -1010,14 +1543,8 @@ def decode_invocation(
         resolve_attention_runtime_status(attention_policy, attention_token)
     except (TypeError, ValueError) as exc:
         raise BoundaryError(f"malformed invocation attention routing: {exc}") from exc
-    try:
-        single_job_multi_gpu_execution = (
-            single_job_multi_gpu_execution_from_wire(header["singleJobMultiGpuExecution"])
-            if "singleJobMultiGpuExecution" in header
-            else None
-        )
-    except (TypeError, ValueError) as exc:
-        raise BoundaryError(f"malformed invocation single-job multi-GPU execution: {exc}") from exc
+    if "singleJobMultiGpuExecution" in header:
+        raise BoundaryError("worker does not support per-process sampling ranks")
     try:
         preview_mode = validate_preview_mode(header.get("previewMode", "off"))
     except ValueError as exc:
@@ -1027,9 +1554,24 @@ def decode_invocation(
     except ValueError as exc:
         raise BoundaryError(f"malformed invocation preview animation: {exc}") from exc
     undemanded_raw = cast("object", header.get("connectedUndemandedInputs", ()))
+    needed_raw = cast("object", header.get("neededOutputs"))
+    if needed_raw is not None and (
+        not isinstance(needed_raw, list)
+        or not all(isinstance(item, str) for item in cast("list[object]", needed_raw))
+    ):
+        raise BoundaryError("invocation neededOutputs must be a list of output ids")
+    preserve_image_precision = header.get("preserveImagePrecision", False)
+    if type(preserve_image_precision) is not bool:
+        raise BoundaryError("preserveImagePrecision must be boolean")
+    image_storage_float16 = header.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise BoundaryError("imageStorageFloat16 must be boolean")
     saved_file_previews_enabled = header.get("savedFilePreviewsEnabled", False)
     if type(saved_file_previews_enabled) is not bool:
         raise BoundaryError("savedFilePreviewsEnabled must be boolean")
+    allow_deferred_outputs = header.get("allowDeferredOutputs", False)
+    if type(allow_deferred_outputs) is not bool:
+        raise BoundaryError("allowDeferredOutputs must be boolean")
     if (
         not isinstance(undemanded_raw, (list, tuple))
         or not all(isinstance(item, str) for item in cast("Sequence[object]", undemanded_raw))
@@ -1066,6 +1608,14 @@ def decode_invocation(
         except (TypeError, ValueError) as exc:
             raise BoundaryError(f"invalid invocation mediaSources entry: {exc}") from exc
     try:
+        input_types_raw = header.get("inputTypes", {})
+        if not isinstance(input_types_raw, Mapping):
+            raise ValueError("inputTypes must be an object")
+        input_types = {}
+        for name, raw in input_types_raw.items():
+            if not isinstance(name, str) or not isinstance(raw, Mapping):
+                raise ValueError("inputTypes must map input names to type declarations")
+            input_types[name] = type_expr_from_wire(dict(raw))
         return Invocation(
             invocation_id=str(header["invocationId"]),
             node_id=str(header["nodeId"]),
@@ -1074,10 +1624,12 @@ def decode_invocation(
             effective_schema=schema_from_wire(
                 dict(cast("Mapping[str, Any]", header["effectiveSchema"]))
             ),
+            input_types=input_types,
             job_ref=job_ref_raw,
             attempt_id=attempt_id_raw,
             output_members=output_members,
             connected_undemanded_inputs=tuple(cast("Sequence[str]", undemanded_raw)),
+            needed_outputs=None if needed_raw is None else tuple(cast("list[str]", needed_raw)),
             arm=arm_raw,
             expected_execution_identity=identity_raw,
             extension_snapshot_digest=extension_digest_raw,
@@ -1088,10 +1640,12 @@ def decode_invocation(
             text_dtype=component_dtypes[1],
             vae_dtype=component_dtypes[2],
             attention_policy=attention_policy,
-            single_job_multi_gpu_execution=single_job_multi_gpu_execution,
             attention_route_token=attention_token,
             media_sources=tuple(media_sources),
+            preserve_image_precision=preserve_image_precision,
+            image_storage_float16=image_storage_float16,
             saved_file_previews_enabled=saved_file_previews_enabled,
+            allow_deferred_outputs=allow_deferred_outputs,
             preview_mode=preview_mode,
             preview_animation=preview_animation,
         )
@@ -1109,6 +1663,7 @@ def encode_result(
 ) -> tuple[dict[str, object], list[bytes], list[SharedMemory]]:
     from .saved_artifacts import MAX_SAVED_ARTIFACTS, validate_candidate
 
+    check_secret_data(result)
     if len(result.artifact_candidates) > MAX_SAVED_ARTIFACTS:
         raise BoundaryError(f"result artifactCandidates exceeds {MAX_SAVED_ARTIFACTS} entries")
     try:
@@ -1177,6 +1732,7 @@ def encode_result(
                     "code": hint.code,
                     "message": hint.message,
                     **({"suggestion": hint.suggestion} if hint.suggestion is not None else {}),
+                    **({"inputId": hint.input_id} if hint.input_id is not None else {}),
                 }
                 for hint in result.error.hints
             ],
@@ -1385,6 +1941,7 @@ def encode_invocation_outcome(
         RESULT_ALGEBRA_MAX_DOCUMENT_BYTES,
     )
 
+    check_secret_data(outcome)
     if type(invocation_id) is not str:
         raise BoundaryError("typed result invocation id must be a string")
     _finite_number(execute_ms, "typed result executeMs")
@@ -1449,7 +2006,12 @@ def _outcome_to_document(
             "kind": "error",
             "error": {
                 "hints": [
-                    {"code": h.code, "message": h.message, "suggestion": h.suggestion}
+                    {
+                        "code": h.code,
+                        "message": h.message,
+                        "suggestion": h.suggestion,
+                        **({"input_id": h.input_id} if h.input_id is not None else {}),
+                    }
                     for h in error.hints
                 ],
                 "message": error.message,
@@ -1486,7 +2048,10 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
         children = value_children(value)
         element_type = parse_list_type_id(value.type_id)
         positions = parse_tuple_type_id(value.type_id)
-        if (children is None) != (element_type is None and positions is None):
+        record = isinstance(value.payload, RecordPayload)
+        if record and (element_type is not None or positions is not None):
+            raise BoundaryError("result algebra record has a list or tuple type")
+        if (children is None) != (element_type is None and positions is None and not record):
             raise BoundaryError("result algebra value has a noncanonical container envelope")
         if children is not None:
             if positions is not None:
@@ -1494,8 +2059,13 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
                     child.type_id for child in children
                 ):
                     raise BoundaryError("result algebra tuple child types do not match positions")
-            elif not isinstance(value.payload, ListPayload) or any(
-                element_type != "*" and child.type_id != element_type for child in children
+            elif not record and (
+                not isinstance(value.payload, ListPayload)
+                or element_type is None
+                or any(
+                    not list_child_matches_type(element_type, child.type_id, child.meta.entries)
+                    for child in children
+                )
             ):
                 raise BoundaryError("result algebra list child type does not match its envelope")
             pending.extend((child, depth + 1) for child in children)
@@ -1685,6 +2255,7 @@ def _validate_value_descriptor(
     budget: list[int],
     depth: int = 0,
     expected_type: str | None = None,
+    allow_absent: bool = False,
 ) -> None:
     """Validate the exact ValueCodec wire shape before invoking its permissive decoder."""
     from dinkster_protocol import RESULT_ALGEBRA_MAX_COUNT, RESULT_ALGEBRA_MAX_NESTING
@@ -1698,22 +2269,41 @@ def _validate_value_descriptor(
         or type(wire.get("fingerprint")) is not str
     ):
         raise BoundaryError("invalid result algebra value descriptor")
-    if expected_type is not None and wire["typeId"] != expected_type:
-        raise BoundaryError("result algebra list child type does not match its envelope")
     _blob_index(wire.get("metaBlob"), blobs, used)
+    if expected_type is not None and wire["typeId"] != expected_type:
+        meta = default_decode(blobs[wire["metaBlob"]]) if allow_absent else None
+        if not isinstance(meta, Mapping) or not list_child_matches_type(
+            expected_type, wire["typeId"], meta
+        ):
+            raise BoundaryError("result algebra list child type does not match its envelope")
     element_type = parse_list_type_id(wire["typeId"])
     positions = parse_tuple_type_id(wire["typeId"])
     if "elements" in wire:
-        if (element_type is None and positions is None) or set(wire) != {
+        fields = None
+        if "recordFields" in wire:
+            try:
+                fields = record_fields(wire["recordFields"])
+            except ValueError as exc:
+                raise BoundaryError(str(exc)) from exc
+            if element_type is not None or positions is not None:
+                raise BoundaryError("record fields on a list or tuple envelope")
+        expected_keys = {
             "typeId",
             "fingerprint",
             "metaBlob",
             "elements",
-        }:
+        }
+        if fields is not None:
+            expected_keys.add("recordFields")
+        if (element_type is None and positions is None and fields is None) or set(
+            wire
+        ) != expected_keys:
             raise BoundaryError("invalid list value descriptor fields")
         elements = wire["elements"]
         if type(elements) is not list or len(elements) > RESULT_ALGEBRA_MAX_COUNT:
             raise BoundaryError("invalid list value descriptor elements")
+        if fields is not None and len(fields) != len(elements):
+            raise BoundaryError("record fields and children must have equal lengths")
         if positions is not None and len(elements) != len(positions):
             raise BoundaryError("tuple value descriptor arity does not match its envelope")
         for index, child in enumerate(elements):
@@ -1725,6 +2315,7 @@ def _validate_value_descriptor(
                 used,
                 budget=budget,
                 depth=depth + 1,
+                allow_absent=element_type is not None,
                 expected_type=(
                     positions[index]
                     if positions is not None
@@ -1737,7 +2328,11 @@ def _validate_value_descriptor(
     if (
         element_type is not None
         or positions is not None
-        or set(wire) != {"typeId", "fingerprint", "metaBlob", "payload"}
+        or not {"typeId", "fingerprint", "metaBlob", "payload"}
+        <= set(wire)
+        <= {"typeId", "fingerprint", "metaBlob", "payload", "storing", "videoPlayback"}
+        or ("storing" in wire and type(wire["storing"]) is not str)
+        or ("videoPlayback" in wire and wire["typeId"] != VIDEO_TYPE)
     ):
         raise BoundaryError("invalid value descriptor fields")
     payload = wire["payload"]
@@ -1828,12 +2423,20 @@ def _document_to_outcome(
         ):
             raise ValueError("invalid error primitives")
         hints = tuple(
-            ErrorHint(**_exact(item, {"code", "message", "suggestion"})) for item in error["hints"]
+            ErrorHint(
+                **_exact(
+                    item,
+                    {"code", "message", "suggestion"}
+                    | ({"input_id"} if isinstance(item, dict) and "input_id" in item else set()),
+                )
+            )
+            for item in error["hints"]
         )
         if not all(
             type(h.code) is str
             and type(h.message) is str
             and (h.suggestion is None or type(h.suggestion) is str)
+            and (h.input_id is None or type(h.input_id) is str)
             for h in hints
         ):
             raise ValueError("invalid hints")
@@ -1969,6 +2572,7 @@ def error_from_wire(wire: Mapping[str, Any]) -> NodeError:
             code=str(hint.get("code", "")),
             message=str(hint.get("message", "")),
             suggestion=(str(hint["suggestion"]) if hint.get("suggestion") is not None else None),
+            input_id=(str(hint["inputId"]) if hint.get("inputId") is not None else None),
         )
         for hint in cast("Sequence[Mapping[str, Any]]", wire.get("hints", ()))
     )

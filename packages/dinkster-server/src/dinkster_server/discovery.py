@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import read_text, replace_file
+
 
 def default_runtime_dir() -> Path:
     """The well-known per-machine directory instances rendezvous in.
@@ -99,7 +101,7 @@ class InstanceRegistry:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(entry, f)
-            os.replace(tmp_name, path)
+            replace_file(Path(tmp_name), path, durable=False)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
@@ -134,7 +136,7 @@ class InstanceRegistry:
 
 def _read_entry(path: Path) -> PeerInfo | None:
     try:
-        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        raw: object = json.loads(read_text(path, encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None  # torn write, permissions, or garbage: absence
     if not isinstance(raw, dict):

@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "version": "2026-12-04",
+  "licenses": {
+    "apache-2.0": "commercial",
+    "mit": "commercial",
+    "bsd-2-clause": "commercial",
+    "bsd-3-clause": "commercial",
+    "cc0-1.0": "commercial",
+    "cc-by-4.0": "commercial",
+    "cc-by-sa-4.0": "commercial",
+    "cc-by-nc-4.0": "non-commercial",
+    "cc-by-nc-sa-4.0": "non-commercial",
+    "cc-by-nc-nd-4.0": "non-commercial"
+  },
+  "sources": [
+    {
+      "provider": "huggingface",
+      "repo": "black-forest-labs/FLUX.1-schnell",
+      "revision": "169573f54945f633efbe126a40a5676b4228363c",
+      "file": "flux1-schnell.safetensors",
+      "reportedLicense": "apache-2.0",
+      "category": "commercial",
+      "evidence": "https://huggingface.co/black-forest-labs/FLUX.1-schnell/blob/169573f54945f633efbe126a40a5676b4228363c/README.md",
+      "reviewedAt": "2026-12-04"
+    },
+    {
+      "provider": "huggingface",
+      "repo": "black-forest-labs/FLUX.1-dev",
+      "revision": "45d95c497444bbaebe766e1528792fc9158c0c3a",
+      "file": "flux1-dev.safetensors",
+      "reportedLicense": "other",
+      "category": "non-commercial",
+      "evidence": "https://huggingface.co/black-forest-labs/FLUX.1-dev/blob/45d95c497444bbaebe766e1528792fc9158c0c3a/LICENSE.md",
+      "reviewedAt": "2026-12-04"
+    }
+  ]
+}

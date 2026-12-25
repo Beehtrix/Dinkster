@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar, cast
 
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE
 
 from .boundary import BoundaryError, TransferStat, ValueStore
@@ -115,7 +116,7 @@ class BlobTransfer:
                     if isinstance(data, Path):
                         candidate = self._store.root / f"outgoing-{uuid.uuid4().hex}"
                         try:
-                            with data.open("rb") as source, candidate.open("xb") as target:
+                            with open_read(data, "rb") as source, candidate.open("xb") as target:
                                 while chunk := source.read(_CHUNK_BYTES):
                                     target.write(chunk)
                             self._store.adopt_file(candidate, digest)
@@ -162,7 +163,7 @@ class BlobTransfer:
                 data = unique[digest]
                 started = time.perf_counter()
                 if isinstance(data, Path):
-                    with data.open("rb") as source:
+                    with open_read(data, "rb") as source:
                         size = os.fstat(source.fileno()).st_size
                         offset = 0
                         while True:

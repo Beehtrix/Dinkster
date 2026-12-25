@@ -22,11 +22,12 @@ the next machine that consults it.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Literal
 
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE
 
 from .fetch import (
@@ -88,7 +89,7 @@ def acquire_need(
     receipts: PublicAcquisitionReceiptStore | None = None,
     timeout: float = DEFAULT_FETCH_TIMEOUT,
     before_publish: Callable[[AssetSource, int], None] | None = None,
-    remote_acquire: Callable[[AssetNeed], AcquisitionResult] | None = None,
+    reuse_existing: bool = True,
 ) -> AcquisitionResult:
     """Materialize one need, verified, in cost order.
 
@@ -100,7 +101,10 @@ def acquire_need(
 
     Success from a non-local source records the winning provenance.
     ``before_publish`` observes only a source whose bytes verified; a
-    metadata failure aborts publication rather than trying another source."""
+    metadata failure aborts publication rather than trying another source.
+    Disable ``reuse_existing`` when the destination scope needs independent
+    verified source bytes rather than another scope's locally held content
+    or private provenance leads."""
     if not need.digest:
         return AcquisitionResult(
             need,
@@ -112,7 +116,7 @@ def acquire_need(
             ),
         )
 
-    for local in (vault, resolver):
+    for local in (vault, resolver) if reuse_existing else ():
         if local is None:
             continue
         try:
@@ -130,7 +134,7 @@ def acquire_need(
             failures.append(f"packaged {source.pack}:{source.path}: not present")
             continue
         try:
-            with file.open("rb") as handle, vault.writer(need.digest) as writer:
+            with open_read(file, "rb") as handle, vault.writer(need.digest) as writer:
                 while chunk := handle.read(_COPY_CHUNK_SIZE):
                     writer.write(chunk)
                 path = writer.commit(
@@ -145,11 +149,9 @@ def acquire_need(
         return AcquisitionResult(need, "acquired", path=path)
 
     urls = [source.url for source in need.sources if isinstance(source, RemoteSource)]
-    if provenance is not None:
+    if provenance is not None and reuse_existing:
         urls.extend(url for url in provenance.sources(need.digest) if url not in urls)
     if urls:
-        if remote_acquire is not None:
-            return remote_acquire(replace(need, sources=tuple(RemoteSource(url) for url in urls)))
         if receipts is not None:
             eligible = tuple(
                 source
@@ -195,6 +197,7 @@ def acquire_need(
             urls,
             vault,
             timeout=timeout,
+            reuse_existing=reuse_existing,
             before_publish=(
                 (lambda url, size: before_publish(RemoteSource(url), size))
                 if before_publish is not None

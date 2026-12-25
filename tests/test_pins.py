@@ -19,10 +19,10 @@ from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import PressureSignal
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -31,17 +31,112 @@ from dinkster_values import (
     CORE_INT,
     CORE_STRING,
     COST_META_KEY,
+    RESOURCE_ID_META_KEY,
+    ResidentCodec,
     ResourcePins,
     TypeRegistry,
     register_core_types,
     register_resident_type,
     resident_resource_id,
 )
+from dinkster_values.resident import comfy_resident_meta
 from dinkster_workers import InProcessWorker
 
 from tests.async_scenarios import run_scenario
 
 # --- ResourcePins semantics ----------------------------------------------
+
+
+def test_shared_weights_keep_distinct_stubs_and_one_pinned_release_identity() -> None:
+    class VideoModel:
+        loaded = 60
+
+    class Patcher:
+        load_device = "cuda:0"
+
+        def __init__(self, model: VideoModel) -> None:
+            self.model = model
+
+        def model_size(self) -> int:
+            return 100
+
+        def loaded_size(self) -> int:
+            return self.model.loaded
+
+    pool = ResidentPool(cost_of=comfy_resident_meta)
+    pins = ResourcePins()
+    pool.register_pins(pins)
+    codec = ResidentCodec(pool, comfy_resident_meta)
+    base = Patcher(VideoModel())
+    variant = Patcher(base.model)
+    other = Patcher(VideoModel())
+    first, second, independent = map(codec.encode, (base, variant, other))
+    assert first != second and codec.decode(second) is variant
+    resource = codec.metadata(variant)[RESOURCE_ID_META_KEY]
+    assert isinstance(resource, str) and resource == codec.metadata(base)[RESOURCE_ID_META_KEY]
+    assert resource != codec.metadata(other)[RESOURCE_ID_META_KEY]
+    assert pool.footprint("vram:cuda:0") == 120
+    base.model.loaded = 15
+    assert pool.footprint("ram") == 125
+    assert pool.footprint("vram:cuda:0") == 75
+    rows = pool.details()
+    assert len(rows) == 2 and all("VideoModel" in row.display_name for row in rows)
+    assert sum(row.bytes_by_residency["ram"] for row in rows) == 125
+    pins.pin(resource)
+    assert not pool.release_resident(base)
+    assert codec.decode(first) is base and codec.decode(second) is variant
+    pins.unpin(resource)
+    assert pool.release_resident(variant)
+    assert len(pool) == 1 and codec.decode(independent) is other
+    assert pool.footprint("ram") == 40
+
+
+def test_targeted_patcher_offload_rechecks_pins_and_counts_remaining_weights() -> None:
+    class Patcher:
+        load_device = "cuda:1"
+        offload_device = "cpu"
+
+        def __init__(self) -> None:
+            self.model = object()
+            self.loaded = 80
+
+        def model_size(self) -> int:
+            return 100
+
+        def loaded_size(self) -> int:
+            return self.loaded
+
+        def partially_unload(self, device: str, size: int) -> int:
+            assert device == "cpu"
+            self.loaded = max(0, self.loaded - 50)
+            return size
+
+    async def scenario() -> None:
+        pool = ResidentPool(cost_of=comfy_resident_meta)
+        pins = ResourcePins()
+        pool.register_pins(pins)
+        model, other = Patcher(), Patcher()
+        rid = pool.rid_for(model)
+        pool.rid_for(other)
+        device = "vram:cuda:1"
+        signal = PressureSignal(device, 80, items=(rid,))
+        assert not pool.propose_release(PressureSignal("vram:cuda:0", 80, items=(rid,)))
+        proposed = pool.propose_release(signal)
+        assert len(proposed) == 1
+        pins.pin(resident_resource_id(rid))
+        assert await pool.release(device, proposed) == {}
+        pins.unpin(resident_resource_id(rid))
+        assert pool.get(rid) is model
+        assert await pool.release(device, proposed) == {}
+        assert await pool.release(device, pool.propose_release(signal)) == {rid: 50}
+        assert pool.footprint(device) == 110
+        assert pool.footprint("ram") == 90
+        assert await pool.shed(signal) == 30
+        assert pool.footprint(device) == other.loaded == 80
+        assert not pool.propose_release(signal)
+        assert pool.get(rid) is model
+
+    run_scenario(scenario())
 
 
 def test_condemn_refuses_while_pinned() -> None:
@@ -69,6 +164,7 @@ STRING = TypeExpr.concrete(CORE_STRING)
 class FakeModel:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.device_state = bytearray(600)
 
 
 class PinLoad(Node):
@@ -78,8 +174,7 @@ class PinLoad(Node):
             node_type="pins.load",
             display_name="Load",
             category="test",
-            inputs=(InputSpec("name", STRING, default="m"),),
-            outputs=(OutputSpec("model", MODEL),),
+            body=(Input("name", STRING, default="m"), Output("model", MODEL)),
         )
 
     @classmethod
@@ -94,8 +189,7 @@ class PinUse(Node):
             node_type="pins.use",
             display_name="Use",
             category="test",
-            inputs=(InputSpec("model", MODEL),),
-            outputs=(OutputSpec("name", STRING),),
+            body=(Input("model", MODEL), Output("name", STRING)),
         )
 
     @classmethod
@@ -110,8 +204,7 @@ class PinView(Node):
             node_type="pins.view",
             display_name="View",
             category="test",
-            inputs=(InputSpec("primary", MODEL), InputSpec("additional", MODEL)),
-            outputs=(OutputSpec("model", MODEL),),
+            body=(Input("primary", MODEL), Input("additional", MODEL), Output("model", MODEL)),
         )
 
     @classmethod
@@ -132,8 +225,13 @@ def build(
     cache: MemoryLRUCache,
     on_event: EventListener | None = None,
 ) -> tuple[Engine, ResidentPool]:
+    def unload(obj: object) -> None:
+        assert isinstance(obj, FakeModel)
+        obj.device_state.clear()
+
     pool = ResidentPool(
-        cost_of=lambda obj: {COST_META_KEY: {"ram": 100, "vram:cuda:0": 400, "vram:cuda:1": 200}}
+        cost_of=lambda obj: {COST_META_KEY: {"ram": 100, "vram:cuda:0": 400, "vram:cuda:1": 200}},
+        unload=unload,
     )
     if pins is not None:
         pool.register_pins(pins)

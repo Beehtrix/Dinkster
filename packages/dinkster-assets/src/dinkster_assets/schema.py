@@ -32,6 +32,13 @@ sa.Table(
     sa.Column("byte_size", sa.Integer, nullable=False),
 )
 sa.Table(
+    "asset_grant_sources",
+    metadata,
+    sa.Column("scope", sa.Text, primary_key=True),
+    sa.Column("digest", sa.Text, primary_key=True),
+    sa.Column("source", sa.Text, primary_key=True),
+)
+sa.Table(
     "asset_dependencies",
     metadata,
     sa.Column("digest", sa.Text, primary_key=True, nullable=True),

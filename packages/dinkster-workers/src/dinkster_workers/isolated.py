@@ -48,19 +48,16 @@ from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationServic
 from dinkster_protocol import (
     AdmissionInvocation,
     AdmissionResult,
-    CompatGateDiagnostic,
     Invocation,
     InvocationResult,
     LazyStatusInvocation,
     LazyStatusResult,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
-    WorkGroupDefinition,
 )
-from dinkster_protocol.pack_surfaces import PackRoute
+from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_schema import NodeSchema
-from dinkster_values import Rendition, TypeRegistry, Value
+from dinkster_values import TypeRegistry
 
 from .boundary import DEFAULT_SHM_THRESHOLD, ValueCodec
 from .devices import DeviceMap
@@ -69,24 +66,18 @@ from .headroom import HeadroomMirror, worker_vram_bytes
 from .interpreter import InterpreterPreflightError, preflight_interpreter
 from .launch import Launcher, LaunchSpec, SubprocessLauncher
 from .manifest import load_manifest
-from .relay import ReleaseGuard, WorkerFullReleaseResult
+from .relay import RelayPools, ReleaseGuard, WorkerFullReleaseResult
 from .saved_artifacts import SavedArtifactAuthority
-from .session import BoundarySession, RenditionDeclaration
+from .session import BoundarySession, RenditionDeclaration, SessionWorker
 from .transport import BoundaryListener, TransportChoice
-from .workgroup import ReplicaEndpoint
 
 log = logging.getLogger("dinkster.workers.isolated")
 
 _CHILD_SHUTDOWN_GRACE = 5.0
 
 
-def _artifact_authority(env: Mapping[str, str]):
-    snapshot = env.get("DINKSTER_MOUNTS_SNAPSHOT") or os.environ.get("DINKSTER_MOUNTS_SNAPSHOT")
-    return SavedArtifactAuthority(snapshot).capture if snapshot else None
-
-
 async def _await_close(task: asyncio.Task[None]) -> None:
-    """Finish owned process cleanup before delivering caller cancellation."""
+    """Finish owned cleanup before delivering caller cancellation."""
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
@@ -97,6 +88,11 @@ async def _await_close(task: asyncio.Task[None]) -> None:
                 continue
         await task
         raise cancelled
+
+
+def _artifact_authority(env: Mapping[str, str]):
+    snapshot = env.get("DINKSTER_MOUNTS_SNAPSHOT") or os.environ.get("DINKSTER_MOUNTS_SNAPSHOT")
+    return SavedArtifactAuthority(snapshot).capture if snapshot else None
 
 
 def _worker_vram_budgets(
@@ -112,7 +108,7 @@ def _worker_vram_budgets(
     return worker_vram_bytes(budgets, device_map)
 
 
-class IsolatedWorker:
+class IsolatedWorker(SessionWorker):
     def __init__(
         self,
         manifest_path: Path | str,
@@ -181,6 +177,7 @@ class IsolatedWorker:
             produced_asset_source=resolver_from_env(self._extra_env),
             saved_preview_vault=saved_preview_vault,
             on_schema_reload=on_schema_reload,
+            trusted_secret_channel=True,
         )
         self._proc: asyncio.subprocess.Process | None = None
         self._process_watch: asyncio.Task[None] | None = None
@@ -193,15 +190,6 @@ class IsolatedWorker:
     def _death_detail(self) -> str:
         code = self._proc.returncode if self._proc is not None else None
         return f" (exit code {code})" if code is not None else ""
-
-    @property
-    def pack(self) -> str:
-        return self._session.pack
-
-    @property
-    def alive(self) -> bool:
-        """Whether the child's session is currently serving."""
-        return self._session.alive
 
     @property
     def instance_token(self) -> str | None:
@@ -258,50 +246,10 @@ class IsolatedWorker:
     def registered_types(self) -> tuple[str, ...]:
         return self._session.registered_types
 
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._session.render_rendition(value, kind, parameters)
-
-    @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        """Choice-list ids the pack computes per fetch (see
-        ``fetch_choices``), as announced by the hello handshake."""
-        return self._session.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        """Run the pack's lazy choice provider for ``choice_id`` in the
-        subprocess and return its values; one invocation per call."""
-        return await self._session.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._session.call_pack_route(route, data)
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        """Classified compat translation skips announced by the worker."""
-        return self._session.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        """The child's registered same-session body capabilities."""
-        return self._session.body_arms
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        return await self._session.call_pack_function(request, on_progress)
 
     @property
     def can_convert_legacy_checkpoint(self) -> bool:
@@ -311,20 +259,6 @@ class IsolatedWorker:
     def extension_contributions(self):
         """RPC-clean extension contribution descriptors from worker hello."""
         return self._session.extension_contributions
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     async def start(self) -> None:
         if self._proc is not None:
@@ -479,13 +413,18 @@ class IsolatedWorker:
 
     async def _close(self) -> None:
         if self._proc is not None:
-            if self._session.alive:
+            was_alive = self._session.alive
+            if was_alive:
                 with contextlib.suppress(Exception):
                     await self._session.send({"type": "shutdown"}, [])
             if self._proc.returncode is None:
-                try:
-                    await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
-                except TimeoutError:
+                if was_alive:
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
+                    except TimeoutError:
+                        self._proc.kill()
+                        await self._proc.wait()
+                else:
                     self._proc.kill()
                     await self._proc.wait()
             self._session.process_died()
@@ -514,20 +453,12 @@ class IsolatedWorker:
             self._scratch_directory = None
 
 
-class GroupMemberWorker:
+class GroupMemberWorker(SessionWorker):
     """One pack/session facade owned by a GroupIsolatedWorker."""
 
     def __init__(self, group: GroupIsolatedWorker, session: BoundarySession) -> None:
         self._group = group
         self._session = session
-
-    @property
-    def pack(self) -> str:
-        return self._session.pack
-
-    @property
-    def alive(self) -> bool:
-        return self._session.alive
 
     @property
     def instance_token(self) -> str | None:
@@ -576,44 +507,10 @@ class GroupMemberWorker:
     def registered_types(self):
         return self._session.registered_types
 
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._session.render_rendition(value, kind, parameters)
-
-    @property
-    def lazy_choice_ids(self):
-        return self._session.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        return await self._session.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._session.call_pack_route(route, data)
-
-    @property
-    def compat_skips(self):
-        return self._session.compat_skips
-
-    @property
-    def body_arms(self):
-        return self._session.body_arms
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        return await self._session.call_pack_function(request, on_progress)
 
     @property
     def can_convert_legacy_checkpoint(self) -> bool:
@@ -622,20 +519,6 @@ class GroupMemberWorker:
     @property
     def extension_contributions(self):
         return self._session.extension_contributions
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return self._session.workgroup_capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        return self._session.bind_workgroup_endpoint(definition, replica)
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        self._session.unbind_workgroup_endpoint(definition, replica)
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         await self._session.prepare(node_types)
@@ -746,6 +629,7 @@ class GroupIsolatedWorker:
         self._comfy_args = comfy_args
         self._headroom_mirror = headroom_mirror
         self._device_map = device_map
+        pools = RelayPools(governor, consumer_priority) if governor is not None else None
         self._sessions = tuple(
             BoundarySession(
                 registry,
@@ -756,7 +640,7 @@ class GroupIsolatedWorker:
                 reservations=reservations,
                 device_map=device_map,
                 governor=governor,
-                consumer_priority=consumer_priority,
+                group_pools=pools,
                 release_guard=release_guard,
                 telemetry=telemetry,
                 death_detail=lambda m=m: self._death_detail(m.name),
@@ -764,6 +648,7 @@ class GroupIsolatedWorker:
                 produced_asset_source=resolver_from_env(self._extra_env),
                 saved_preview_vault=saved_preview_vault,
                 on_schema_reload=on_schema_reload,
+                trusted_secret_channel=True,
             )
             for m in self._manifests
         )
@@ -862,8 +747,26 @@ class GroupIsolatedWorker:
                     on_network_denied=self._report_network_denied,
                 )
             )
-            connected = [listener.connected for listener in self._listeners]
-            pairs = await asyncio.wait_for(asyncio.gather(*connected), self._start_timeout)
+            connecting = asyncio.gather(*(listener.connected for listener in self._listeners))
+            exited = asyncio.ensure_future(self._proc.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {connecting, exited},
+                    timeout=self._start_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for waiter in (connecting, exited):
+                    if not waiter.done():
+                        waiter.cancel()
+            if connecting not in done:
+                detail = (
+                    f"exited with code {self._proc.returncode}"
+                    if exited in done
+                    else f"did not connect within {self._start_timeout}s"
+                )
+                raise RuntimeError(f"worker group {self.name!r} failed to start: {detail}")
+            pairs = connecting.result()
             await asyncio.wait_for(
                 asyncio.gather(
                     *(
@@ -905,10 +808,13 @@ class GroupIsolatedWorker:
                 with contextlib.suppress(Exception):
                     await session.send({"type": "shutdown"}, [])
 
-        await asyncio.gather(*(shutdown(session) for session in self._sessions))
+        any_alive = any(session.alive for session in self._sessions)
+        if any_alive:
+            await asyncio.gather(*(shutdown(session) for session in self._sessions))
         if self._proc is not None and self._proc.returncode is None:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
+            if any_alive:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._proc.wait(), _CHILD_SHUTDOWN_GRACE)
             if self._proc.returncode is None:
                 self._proc.kill()
                 await self._proc.wait()

@@ -6,6 +6,7 @@ import hashlib
 from dataclasses import replace
 
 from dinkster_protocol.frontend_modules import FrontendModule, validate_frontend_modules
+from dinkster_store.primitives import open_read
 from dinkster_values import MEBIBYTE
 from dinkster_workers.manifest import PackManifest
 
@@ -17,7 +18,7 @@ def read_module(manifest: PackManifest, module: FrontendModule) -> bytes:
     path = (root / module.module).resolve(strict=True)
     if not path.is_relative_to(root):
         raise ValueError("frontend module escapes its installed pack")
-    with path.open("rb") as stream:
+    with open_read(path, "rb") as stream:
         data = stream.read(MODULE_MAX_BYTES + 1)
     if len(data) > MODULE_MAX_BYTES:
         raise ValueError("frontend module exceeds 1 MiB")

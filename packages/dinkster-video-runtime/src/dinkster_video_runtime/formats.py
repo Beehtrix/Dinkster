@@ -6,6 +6,7 @@ import inspect
 import io
 import json
 import logging
+import os
 import struct
 import zlib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -146,6 +147,10 @@ def encoded_diagnostics(
         notices: list[Mapping[str, object]] = []
         bound.arguments["on_diagnostic"] = notices.append
         result = encode(*bound.args, **bound.kwargs)
+        for notice in notices:
+            if notice["code"] != "media_format_fallback":
+                report(notice)
+        notices = [notice for notice in notices if notice["code"] == "media_format_fallback"]
         if notices:
             facts = _encoded_format_facts(bound.arguments["destination"], result[0])
             audio = facts.pop("audioStreams")
@@ -302,7 +307,7 @@ def _png(
     encoder.pix_fmt = (
         ("rgba64be" if alpha else "rgb48be") if depth == 16 else "rgba" if alpha else "rgb24"
     )
-    encoder.thread_count = 1
+    encoder.thread_count = min(max(2, os.cpu_count() or 4), 16)
     encoder.options = {"compression_level": str(compression)}
     frame = frame.reformat(format=encoder.pix_fmt, src_color_range=2, dst_color_range=2)
     data = b"".join(bytes(p) for p in (*encoder.encode(frame), *encoder.encode(None)))
@@ -403,9 +408,14 @@ def save_video_frames(
     quality: int = 80,
     metadata: Mapping[str, object] | None = None,
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
+    ping_pong: bool = False,
 ) -> tuple[str, str]:
     """Write an animation or a ZIP of numbered PNGs, never a new VIDEO source type."""
-    from .runtime import iter_export_frames, save_video_stream
+    from .runtime import (
+        _repeat_frames,  # pyright: ignore[reportPrivateUsage]
+        iter_export_frames,
+        save_video_stream,
+    )
 
     if any(token in format for token in ("{", "[", "\n")):
         raise ValueError("custom FFmpeg JSON is refused")
@@ -435,11 +445,19 @@ def save_video_frames(
             codec="ffv1",
             metadata=metadata,
             on_diagnostic=on_diagnostic,
+            ping_pong=ping_pong,
         )
     target_depth = 16 if format == "png16" or depth > 8 else 8
-    with closing(iter_export_frames(value, target_depth)) as frames:
+    frames = iter_export_frames(value, target_depth)
+    if ping_pong:
+        frames = _repeat_frames(
+            frames, rate, target_depth, bool(probe["alpha"]), ping_pong=True, loop_count=0
+        )
+    with closing(frames):
         return save_frame_records(
-            _frame_durations(frames, rate, cast(Fraction | None, facts["duration"])),
+            _frame_durations(
+                frames, rate, None if ping_pong else cast(Fraction | None, facts["duration"])
+            ),
             destination,
             format=format,
             bit_depth=depth,
@@ -590,7 +608,7 @@ def save_frame_records(
                 output = cast(Any, opened)
                 stream = output.add_stream("gif", rate=rate)
                 stream.width, stream.height, stream.pix_fmt = width, height, "pal8"
-                stream.codec_context.thread_count = 1
+                stream.codec_context.thread_count = min(max(2, os.cpu_count() or 4), 16)
                 stream.codec_context.time_base = Fraction(1, 100)
                 output.metadata["comment"] = tags
                 for timestamp, duration, frame in frames:

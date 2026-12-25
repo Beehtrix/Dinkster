@@ -10,21 +10,15 @@ fetches from a mirror it chooses, and verifies the digest it already knew
 against the digest, so a wrong or malicious URL can waste bandwidth but
 can never plant wrong bytes (fetch.py enforces this via AssetVault).
 
-The store can use the library helper or a legacy JSON file keyed by digest.
-Merging ordinary records is additive because provenance accretes. Named source
-layers are replaceable and removable so a subscription can withdraw only the
-leads it contributed.
+The library helper keeps the store, keyed by digest. Merging ordinary records
+is additive because provenance accretes. Named source layers are replaceable
+and removable so a subscription can withdraw only the leads it contributed.
 """
 
 from __future__ import annotations
 
-import contextlib
-import json
-import os
-import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
@@ -97,55 +91,17 @@ class ProvenanceRecord:
 
 
 class ProvenanceStore:
-    """Digest-keyed acquisition leads in a helper or a legacy JSON file.
+    """Digest-keyed acquisition leads kept by the library helper.
 
-    Helper-backed reads always observe current rows. Named source layers can
-    be replaced or removed as a unit, while ordinary records remain additive.
-    A supplied helper belongs to its caller, not to this store.
+    Reads always observe current rows, including the layers resolver
+    subscriptions publish. Records remain additive. The helper belongs to its
+    caller, not to this store.
     """
 
-    def __init__(self, path: Path | str | LibraryClient) -> None:
-        self._helper = path if isinstance(path, LibraryClient) else None
-        self._lock = threading.RLock()
-        self._records: dict[str, ProvenanceRecord] = {}
-        self._source_records: dict[str, dict[str, ProvenanceRecord]] = {}
-        if isinstance(path, LibraryClient):
-            return
-        self._path = Path(path)
-        try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
-        except (OSError, ValueError):
-            return
-        if isinstance(loaded, list):
-            self._records = self._load_records(cast("list[object]", loaded))
-            return
-        if not isinstance(loaded, Mapping):
-            return
-        loaded_wire = cast("Mapping[str, object]", loaded)
-        if loaded_wire.get("dinksterProvenance") != 1:
-            return
-        records = loaded_wire.get("records")
-        if isinstance(records, list):
-            self._records = self._load_records(cast("list[object]", records))
-        source_records = loaded_wire.get("sourceRecords")
-        if not isinstance(source_records, Mapping):
-            return
-        for source, rows in cast("Mapping[object, object]", source_records).items():
-            if isinstance(source, str) and source and isinstance(rows, list):
-                self._source_records[source] = self._load_records(cast("list[object]", rows))
-
-    @staticmethod
-    def _load_records(rows: list[object]) -> dict[str, ProvenanceRecord]:
-        records: dict[str, ProvenanceRecord] = {}
-        for row in rows:
-            if isinstance(row, Mapping):
-                record = ProvenanceRecord.from_wire(cast("Mapping[str, object]", row))
-                if record is not None:
-                    records[record.digest] = record
-        return records
+    def __init__(self, helper: LibraryClient) -> None:
+        self._helper = helper
 
     def _call(self, operation: str, **arguments: object) -> dict[str, object]:
-        assert self._helper is not None
         try:
             return self._helper.call("sources.provenance." + operation, **arguments)
         except LibraryError as error:
@@ -170,93 +126,12 @@ class ProvenanceStore:
 
     def add(self, record: ProvenanceRecord) -> ProvenanceRecord:
         """Insert or additively merge; returns the stored record."""
-        if self._helper is not None:
-            return self._record(self._call("add", record=record.to_wire())["record"])
-        with self._lock:
-            existing = self._records.get(record.digest)
-            merged = existing.merged(record) if existing is not None else record
-            self._records[record.digest] = merged
-            try:
-                self._save()
-            except OSError:
-                if existing is None:
-                    del self._records[record.digest]
-                else:
-                    self._records[record.digest] = existing
-                raise
-            return self._merged_record(record.digest)
-
-    def replace_source(self, source: str, records: tuple[ProvenanceRecord, ...]) -> None:
-        """Replace every record contributed by one removable source."""
-        if not source:
-            raise ValueError("provenance source must be non-empty")
-        if self._helper is not None:
-            self._call("replace", source=source, records=[record.to_wire() for record in records])
-            return
-        replacement: dict[str, ProvenanceRecord] = {}
-        for record in records:
-            existing = replacement.get(record.digest)
-            replacement[record.digest] = existing.merged(record) if existing is not None else record
-        with self._lock:
-            if self._source_records.get(source) == replacement or (
-                not replacement and source not in self._source_records
-            ):
-                return
-            existing = self._source_records.get(source)
-            if replacement:
-                self._source_records[source] = replacement
-            else:
-                self._source_records.pop(source, None)
-            try:
-                self._save()
-            except OSError:
-                if existing is None:
-                    self._source_records.pop(source, None)
-                else:
-                    self._source_records[source] = existing
-                raise
-
-    def remove_source(self, source: str) -> bool:
-        """Remove one named source without disturbing any other records."""
-        if self._helper is not None:
-            return cast(bool, self._call("remove", source=source)["removed"])
-        with self._lock:
-            if source not in self._source_records:
-                return False
-            existing = self._source_records.pop(source)
-            try:
-                self._save()
-            except OSError:
-                self._source_records[source] = existing
-                raise
-            return True
-
-    def source_names(self) -> tuple[str, ...]:
-        if self._helper is not None:
-            return tuple(cast("list[str]", self._items("layers")))
-        with self._lock:
-            return tuple(self._source_records)
-
-    def _merged_record(self, digest: str) -> ProvenanceRecord:
-        record = self._records.get(digest)
-        for records in self._source_records.values():
-            contributed = records.get(digest)
-            if contributed is not None:
-                record = contributed if record is None else record.merged(contributed)
-        assert record is not None
-        return record
+        return self._record(self._call("add", record=record.to_wire())["record"])
 
     def get(self, digest: str) -> ProvenanceRecord | None:
         digest = require_digest(digest)
-        if self._helper is not None:
-            value = self._call("get", digest=digest)["record"]
-            return self._record(value) if value is not None else None
-        with self._lock:
-            if digest not in self._records and not any(
-                digest in records for records in self._source_records.values()
-            ):
-                return None
-            return self._merged_record(digest)
+        value = self._call("get", digest=digest)["record"]
+        return self._record(value) if value is not None else None
 
     def sources(self, digest: str) -> tuple[str, ...]:
         """Advisory URLs, best-first; unavailable metadata supplies no leads."""
@@ -268,32 +143,4 @@ class ProvenanceStore:
         return record.sources if record is not None else ()
 
     def records(self) -> tuple[ProvenanceRecord, ...]:
-        if self._helper is not None:
-            return tuple(self._record(value) for value in self._items("list"))
-        with self._lock:
-            digests = set(self._records)
-            for records in self._source_records.values():
-                digests.update(records)
-            return tuple(self._merged_record(digest) for digest in sorted(digests))
-
-    def _save(self) -> None:
-        serialized = json.dumps(
-            {
-                "dinksterProvenance": 1,
-                "records": [self._records[digest].to_wire() for digest in sorted(self._records)],
-                "sourceRecords": {
-                    source: [records[digest].to_wire() for digest in sorted(records)]
-                    for source, records in self._source_records.items()
-                },
-            },
-            indent=1,
-        )
-        tmp = self._path.with_name(self._path.name + f".tmp-{os.getpid()}")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            tmp.write_text(serialized, "utf-8")
-            os.replace(tmp, self._path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise
+        return tuple(self._record(value) for value in self._items("list"))

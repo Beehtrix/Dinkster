@@ -15,8 +15,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from dinkster_store.primitives import LockIdentityError
 
 from dinkster.installer import Installer, InstallError
+from dinkster.storelock import hold_lock
 
 MANIFEST_TEMPLATE = '[pack]\nname = "{name}"\n\n[pack.entry]\nnodes = "{name}:NODES"\n'
 
@@ -83,6 +85,49 @@ def test_installer_mutation_times_out_loudly_while_lock_is_held(tmp_path: Path) 
     finally:
         release(child)
     assert installer.gc() == ()  # lock released: gc runs (and finds nothing)
+
+
+def test_store_lock_rejects_a_shared_inode(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = tmp_path / ".lock"
+    lock.hardlink_to(outside)
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ) as refusal:
+        with hold_lock(lock, timeout=0):
+            pytest.fail("a store lock must not borrow another file's inode")
+    assert isinstance(refusal.value, LockIdentityError)
+    assert refusal.value.path == lock
+    assert str(lock) in str(refusal.value)
+    assert outside.read_bytes() == b"unrelated"
+
+
+def test_installer_explains_a_linked_store_lock_without_a_traceback(tmp_path: Path) -> None:
+    root = tmp_path / "install"
+    orphan = root / "store/orphan"
+    orphan.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = root / ".lock"
+    lock.hardlink_to(outside)
+    expected = (
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
+        "or has a second name. Close Dinkster, delete that file, and try again."
+    )
+    with pytest.raises(InstallError) as refusal:
+        Installer(root, accelerator="cpu").gc()
+    assert str(refusal.value) == expected
+    result = subprocess.run(
+        [sys.executable, "-m", "dinkster", "pack", "--root", str(root), "gc", "--yes"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"error: {expected}"
+    assert "Traceback" not in result.stdout + result.stderr
+    assert outside.read_bytes() == b"unrelated" and orphan.is_dir()
 
 
 def test_concurrent_cross_process_applies_share_the_store(tmp_path: Path) -> None:

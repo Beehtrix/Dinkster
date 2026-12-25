@@ -13,10 +13,10 @@ from dinkster_api.v1 import (
     CORE_STRING,
     LOAD3D_CAMERA_TYPE,
     LOAD3D_MODEL_INFO_TYPE,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     TypeRegistry,
 )
@@ -70,6 +70,8 @@ MODEL_INFO = [
             {**PERSPECTIVE, "extension": {"label": "source", "nested": [1, 2]}},
         ),
         (LOAD3D_CAMERA_TYPE, ORTHOGRAPHIC, ORTHOGRAPHIC),
+        (LOAD3D_CAMERA_TYPE, [ORTHOGRAPHIC, ORTHOGRAPHIC], [ORTHOGRAPHIC, ORTHOGRAPHIC]),
+        (LOAD3D_CAMERA_TYPE, [], []),
         (LOAD3D_MODEL_INFO_TYPE, MODEL_INFO, MODEL_INFO),
         (LOAD3D_MODEL_INFO_TYPE, [], []),
         (LOAD3D_CAMERA_TYPE, None, None),
@@ -88,15 +90,29 @@ def test_camera_metadata_json_renditions(type_id: str, value: object, expected: 
     assert registry.render(wrapped).data == rendered.data
 
 
+def test_camera_lists_round_trip_in_order_and_reject_invalid_members() -> None:
+    registry = TypeRegistry()
+    register_types(registry)
+    spec = registry.spec(LOAD3D_CAMERA_TYPE)
+    cameras = [PERSPECTIVE, {**ORTHOGRAPHIC, "up": {"x": 0.0, "y": 0.0, "z": -1.0}}]
+    encoded = spec.encode(cameras)
+    assert spec.decode(encoded) == cameras
+    assert spec.fingerprint is not None
+    assert spec.fingerprint(cameras) != spec.fingerprint(cameras[::-1])
+    for invalid in ([PERSPECTIVE, None], [PERSPECTIVE, {}], [[PERSPECTIVE]]):
+        with pytest.raises(ValueError):
+            spec.encode(invalid)
+
+
 class CameraSource(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-fixture.source",
-            inputs=(InputSpec("empty", TypeExpr.concrete(CORE_BOOLEAN), default=False),),
-            outputs=(
-                OutputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                OutputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            body=(
+                Input("empty", TypeExpr.concrete(CORE_BOOLEAN), default=False),
+                Output("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                Output("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
             ),
         )
 
@@ -113,11 +129,11 @@ class CameraConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-fixture.consumer",
-            inputs=(
-                InputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                InputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            body=(
+                Input("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                Input("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+                Output("result", TypeExpr.concrete(CORE_STRING)),
             ),
-            outputs=(OutputSpec("result", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -132,13 +148,11 @@ class CameraTransportConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-transport.consumer",
-            inputs=(
-                InputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                InputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
-            ),
-            outputs=(
-                OutputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                OutputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            body=(
+                Input("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                Input("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+                Output("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                Output("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
             ),
         )
 

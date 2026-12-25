@@ -130,7 +130,7 @@ def admit_expansion(
             dict(node.slot_variants),
         )
         origins[node_id] = (metadata(node.parent), metadata(node.display))
-    overlay = snapshot_graph(Graph(nodes))
+    overlay = snapshot_graph(Graph(nodes, graph.seed_fields))
     effective, _ = elaborate_graph(overlay, schemas)
     for node in expansion.expansion.nodes:
         node_id = ids[node.local_id]
@@ -152,7 +152,7 @@ def admit_expansion(
             dict(node.output_members),
             dict(node.slot_variants),
         )
-    overlay = snapshot_graph(Graph(nodes))
+    overlay = snapshot_graph(Graph(nodes, graph.seed_fields))
     effective, diagnostics = elaborate_graph(overlay, schemas)
     diagnostics += validate(
         overlay,

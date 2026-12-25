@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import copy
 import json
 import math
 import re
@@ -220,7 +219,7 @@ def validate_document(value: object) -> list[dict[str, object]]:
         },
         {"extensions"},
     )
-    if doc["format"] != "dinkster-image" or _integer(doc["formatVersion"], 1, 2) not in (1, 2):
+    if doc["format"] != "dinkster-image" or _integer(doc["formatVersion"], 2, 2) != 2:
         raise InvalidDocument("unsupported image document format or version")
     _string(doc["lineage"], nonempty=True)
     if "extensions" in doc and not isinstance(doc["extensions"], dict):
@@ -228,7 +227,7 @@ def validate_document(value: object) -> list[dict[str, object]]:
     canvas = _object(
         doc["canvas"],
         {"width", "height", "colorSpace", "channelDepth", "compositing"},
-        {"color", "background"} if doc["formatVersion"] == 2 else set(),
+        {"color", "background"},
     )
     if "background" in canvas:
         if not isinstance(canvas["background"], list):
@@ -303,9 +302,7 @@ def validate_document(value: object) -> list[dict[str, object]]:
                 _LAYER_KEYS
                 | ({"childLayerIds"} if kind == "group" else {"resourceId", "sourceRect"})
             ),
-            ({"z_index"} | ({"isolation"} if kind == "group" else set()))
-            if doc["formatVersion"] == 2
-            else set(),
+            {"z_index"} | ({"isolation"} if kind == "group" else set()),
         )
         if "z_index" in layer:
             _integer(layer["z_index"], -MAX_SAFE_INTEGER)
@@ -421,7 +418,7 @@ def validate_document(value: object) -> list[dict[str, object]]:
                 "channelDepth",
                 "alphaMode",
             },
-            {"inline"} if doc["formatVersion"] == 2 else set(),
+            {"inline"},
         )
         resource_width = _integer(resource["width"], 1, MAX_DIMENSION)
         resource_height = _integer(resource["height"], 1, MAX_DIMENSION)
@@ -564,6 +561,4 @@ def decode_document(data: bytes) -> ParsedDocument:
     dependencies = validate_document(value)
     if text != canonical_json(value):
         raise InvalidDocument("image document bytes are not canonical JSON")
-    migrated = copy.deepcopy(value)
-    migrated["formatVersion"] = 2
-    return ParsedDocument(migrated, tuple(dependencies))
+    return ParsedDocument(value, tuple(dependencies))

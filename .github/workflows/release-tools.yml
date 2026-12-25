@@ -1,25 +1,11 @@
-name: Supervisor tools publication
+name: Supervisor tools build
 
 on:
   workflow_call:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/release-tools.yml
-      - scripts/build_tools_release.py
-      - scripts/publish_tools_release.py
-      - scripts/build_native_tools.py
-      - scripts/build_environment_tools.py
-      - scripts/build_release.py
-      - scripts/publish_environment_channel.py
-      - packages/dinkster-supervisor/**
-      - packages/dinkster-library/**
-      - packages/dinkster-values/**
-      - packages/dinkster-assets/**
-      - packages/dinkster-image-document/**
-      - packages/dinkster-video-runtime/**
-      - pyproject.toml
-      - uv.lock
+    inputs:
+      paired:
+        type: boolean
+        default: false
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -48,7 +34,7 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.inputs.outputs.changed }}
@@ -58,7 +44,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Require declaration preview source on the feature branch
+        if: startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-')
+        run: git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
+        if: ${{ !inputs.paired && !startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') }}
         with:
           version: '0.11.29'
           python-version: '3.12'
@@ -67,7 +57,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+          if [[ '${{ inputs.paired }}' == true || "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/tags/tools-node-declaration-preview-* || "$GITHUB_REF" == refs/tags/engine-node-declaration-preview-* ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             uv sync --locked --no-dev --package dinkster-supervisor
@@ -86,15 +76,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
+        if: ${{ !inputs.paired }}
         with:
           version: '0.11.29'
           python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        if: inputs.paired
+        with:
+          name: engine
+          path: .release/engine
+      - name: Use the supervisor from the paired engine build
+        if: inputs.paired
+        run: mkdir .release/supervisor && cp .release/engine/dinkster_supervisor-*.whl .release/supervisor/
       - name: Build the supervisor with the same source identity as the engine wheel
+        if: ${{ !inputs.paired }}
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
         run: |
           arguments=()
           if [ -n "$RELEASE_TAG" ]; then arguments+=(--tag "$RELEASE_TAG"); fi
+          if [ -n "$PREVIEW_TAG" ]; then arguments+=(--tools-preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
             --supervisor-only --output .release/supervisor "${arguments[@]}"
       - uses: actions/upload-artifact@v4
@@ -224,98 +226,17 @@ jobs:
       - name: Finalize the independent tools manifest and checksums
         env:
           STABLE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
         run: |
           uv sync --locked --no-dev --package dinkster-supervisor
           arguments=()
           if [ "$STABLE_TAG" = true ]; then arguments+=(--stable); fi
+          if [ '${{ inputs.paired }}' = true ]; then arguments+=(--paired-run "$GITHUB_RUN_ID"); fi
+          if [ -n "$PREVIEW_TAG" ]; then arguments+=(--preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python .venv python -m scripts.build_tools_release --output .release/tools "${arguments[@]}"
           (cd .release/tools && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: supervisor-tools-release
           path: .release/tools/
-          if-no-files-found: error
-      - name: Wait for the first Nightly channel before entering publication serialization
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        timeout-minutes: 31
-        env:
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv run --no-project --python .venv python - <<'PY'
-          import os
-          import time
-          from urllib.error import HTTPError
-          from dinkster_supervisor.environment_channel_signatures import verify_channel
-          from dinkster_supervisor.environment_downloads import DownloadError, read_metadata
-          from dinkster_supervisor.environment_state import Channel
-
-          deadline = time.monotonic() + 1800
-          while True:
-              try:
-                  Channel.parse(verify_channel(read_metadata(os.environ['R2_PUBLIC_BASE_URL'], 'channels/nightly.json'), 'nightly'))
-                  break
-              except DownloadError as error:
-                  cause = error.__cause__
-                  if not isinstance(cause, HTTPError) or cause.code != 404 or time.monotonic() >= deadline:
-                      raise
-                  print('Waiting for the first engine Nightly publication', flush=True)
-                  time.sleep(10)
-          PY
-
-  publish:
-    needs: finalize
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: environment-channel-publication
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: true
-      - uses: actions/checkout@v4
-        with:
-          repository: Kosinkadink/Dinkster-Environments
-          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
-          path: .release/retention
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          version: '0.11.29'
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: supervisor-tools-release
-          path: .release/tools
-      - name: Publish tools and update the verified channel under the publication lock
-        env:
-          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv sync --locked --only-group release-publication
-          uv run --no-project --python .venv python .release/retention/signed_retention.py \
-            --command python -m scripts.publish_tools_release --release .release/tools
-      - name: Report tools retention after verified channel publication
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: uv run --no-project --python .venv python .release/retention/signed_retention.py --scope tools --dry-run --output tools-retention-report.json
-      - uses: actions/upload-artifact@v4
-        if: always() && github.ref == 'refs/heads/main'
-        with:
-          name: tools-release-retention
-          path: tools-retention-report.json
           if-no-files-found: error

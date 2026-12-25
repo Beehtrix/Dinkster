@@ -16,6 +16,7 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener, ExecutionError, GraphValidationError
 from dinkster_graph import (
     PORTS_NODE_ID,
+    AbsentInput,
     Graph,
     GraphNode,
     Link,
@@ -112,7 +113,7 @@ def test_mixed_lazy_results(cache_enabled: bool) -> None:
     async def scenario() -> None:
         weight = Link(PORTS_NODE_ID, "weight")
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 {
                     "black": GraphNode("dev.execution.value", {"value": 0}),
@@ -138,7 +139,11 @@ def test_mixed_lazy_results(cache_enabled: bool) -> None:
         assert result.outputs["mixed"]["results"].resolve() == [0, 127, 255]
         assert "mixed[0]/white" not in result.executed
         assert "mixed[2]/black" not in result.executed
-        assert {"mixed[1]/black", "mixed[1]/white"}.issubset(result.executed)
+        if cache_enabled:
+            assert {"mixed[0]/black", "mixed[1]/white"}.issubset(result.executed)
+            assert {"mixed[1]/black", "mixed[2]/white"}.issubset(result.cached)
+        else:
+            assert {"mixed[1]/black", "mixed[1]/white"}.issubset(result.executed)
 
     run_scenario(scenario())
 
@@ -255,6 +260,41 @@ def test_validation_error_literal(cache_enabled: bool, value: object, error: boo
     run_scenario(scenario())
 
 
+def test_admission_treats_an_absent_input_as_not_connected() -> None:
+    async def scenario() -> None:
+        graph = Graph({"check": GraphNode("dev.execution.admission", {"value": AbsentInput()})})
+        result = await make_engine().run(graph, ["check"])
+        assert result.skipped == ("check",)
+        assert is_absent(result.outputs["check"]["value"])
+
+    run_scenario(scenario())
+
+
+def test_server_advertises_and_accepts_an_absent_input() -> None:
+    async def scenario() -> None:
+        client = await make_client()
+        try:
+            nodes = await (await client.get("/api/nodes")).json()
+            assert "absentInput" in nodes["dinkster"]["graphFeatures"]
+            graph = Graph(
+                {"check": GraphNode("dev.execution.admission", {"value": AbsentInput("removed")})}
+            )
+            response = await client.post(
+                "/api/jobs", json=submit_body(graph, ["check"], "absent", cache_enabled=False)
+            )
+            assert response.status == 202
+            job_ref = (await response.json())["jobRef"]
+            assert (await wait_terminal(client, "absent"))["state"] == "completed"
+            events = await (await client.get(f"/api/jobs/by-ref/{job_ref}/events?after=0")).json()
+            kinds = [event["type"] for event in events["events"]]
+            assert "node_skipped" in kinds
+            assert "node_started" not in kinds
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_admission_receives_plain_typed_literal_and_region_link_types() -> None:
     async def scenario() -> None:
         result = await make_engine().run(
@@ -269,7 +309,7 @@ def test_admission_receives_plain_typed_literal_and_region_link_types() -> None:
         )
         assert result.outputs["check"]["value"].resolve() == 4.5
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             ports={"item": TypeExpr.concrete("FLOAT")},
             inputs={"item": [2.5, 3.5]},
             element_ports=("item",),
@@ -307,7 +347,7 @@ def test_admission_rejects_inside_region_before_any_producer() -> None:
             {
                 "source": GraphNode("dev.execution.admission_source", {"value": 5}),
                 "region": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     ports={"item": TypeExpr.concrete("INT")},
                     inputs={"item": [1]},
                     element_ports=("item",),

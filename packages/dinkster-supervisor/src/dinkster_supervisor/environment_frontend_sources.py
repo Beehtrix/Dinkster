@@ -16,6 +16,8 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from dinkster_store.primitives import read_bytes, read_text
+
 from .environment_downloads import fetch_artifact
 from .environment_local import run_local_command
 from .environment_state import EnvironmentError
@@ -123,10 +125,10 @@ def prepare_frontend_wheel(
     checkout: Path, origin: dict[str, Any], output: Path, artifact: dict[str, Any] | None
 ) -> tuple[Path, dict[str, Any]]:
     """Package verified assets without running producer Python or requiring system Git."""
-    version = json.loads((checkout / "package.json").read_text(encoding="utf-8"))["version"]
+    version = json.loads(read_text(checkout / "package.json", encoding="utf-8"))["version"]
     if not isinstance(version, str) or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
         raise EnvironmentError("frontend source version must be X.Y.Z")
-    api = json.loads((checkout / "frontend-release.json").read_text(encoding="utf-8"))["engineApi"]
+    api = json.loads(read_text(checkout / "frontend-release.json", encoding="utf-8"))["engineApi"]
     output.mkdir(parents=True, exist_ok=True)
     if artifact is not None:
         archive = output / "artifact.zip"
@@ -171,7 +173,7 @@ def prepare_frontend_wheel(
         if any(path.is_symlink() for path in paths):
             raise EnvironmentError("frontend build must not contain symlinks")
         assets = {
-            path.relative_to(dist).as_posix(): path.read_bytes() for path in paths if path.is_file()
+            path.relative_to(dist).as_posix(): read_bytes(path) for path in paths if path.is_file()
         }
         build = {"kind": "local"}
     metadata = {
@@ -192,7 +194,7 @@ def prepare_frontend_wheel(
             raise EnvironmentError("frontend branding must not contain symlinks")
         if path.is_file():
             files["dinkster_frontend/static/branding/" + path.relative_to(branding).as_posix()] = (
-                path.read_bytes()
+                read_bytes(path)
             )
     info = f"dinkster_frontend-{version}.dist-info"
     files[info + "/METADATA"] = (

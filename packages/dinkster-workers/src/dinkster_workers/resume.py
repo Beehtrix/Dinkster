@@ -70,12 +70,16 @@ class _Record:
     controls: dict[str, tuple[dict[str, object], list[bytes]]] = field(
         default_factory=lambda: cast("dict[str, tuple[dict[str, object], list[bytes]]]", {})
     )
-    reserve: tuple[dict[str, object], list[bytes]] | None = None
+    reserves: dict[str, tuple[dict[str, object], list[bytes]]] = field(
+        default_factory=lambda: cast("dict[str, tuple[dict[str, object], list[bytes]]]", {})
+    )
     result: tuple[dict[str, object], list[bytes]] | None = None
-    release: tuple[dict[str, object], list[bytes]] | None = None
+    releases: dict[str, tuple[dict[str, object], list[bytes]]] = field(
+        default_factory=lambda: cast("dict[str, tuple[dict[str, object], list[bytes]]]", {})
+    )
     result_bytes: int = 0
     event_bytes: int = 0
-    had_reservation: bool = False
+    reservations: set[str] = field(default_factory=set[str])
 
 
 class ResumableConversation:
@@ -289,11 +293,20 @@ class ResumableConversation:
                     self._retained_event_bytes -= replacing
         elif record is not None and kind == "memoryReserve":
             body = self._with_key(body, record.key)
-            record.had_reservation = True
-            record.reserve = (body, payloads)
+            reservation_id = str(body.get("reservationId", ""))
+            record.reservations.add(reservation_id)
+            record.reserves[reservation_id] = (body, payloads)
+            record.releases.pop(reservation_id, None)
         elif record is not None and kind == "memoryRelease":
             body = self._with_key(body, record.key)
-            record.release = (body, payloads)
+            # Rebind sends the newest process snapshot once, never older per-invocation copies.
+            release = body.copy()
+            if "consumers" in release:
+                report = {"type": "memoryReport", "consumers": release.pop("consumers")}
+                if "measured" in release:
+                    report["measured"] = release.pop("measured")
+                self._latest_memory_report = (report, [])
+            record.releases[str(body.get("reservationId", ""))] = (release, payloads)
         elif record is not None and kind == "runControl":
             body = self._with_key(body, record.key)
             request_id = body.get("requestId")
@@ -325,10 +338,10 @@ class ResumableConversation:
         if lost_epoch is not None:
             await self.detach(lost_epoch)
 
-    def grant_received(self, invocation_id: object) -> None:
+    def grant_received(self, invocation_id: object, reservation_id: str = "") -> None:
         record = self._record_for_frame({"requestId": invocation_id})
         if record is not None:
-            record.reserve = None
+            record.reserves.pop(reservation_id, None)
 
     def acknowledge_result(self, header: Mapping[str, object]) -> None:
         key = InvocationKey.from_header(header)
@@ -337,7 +350,7 @@ class ResumableConversation:
             raise BoundaryError("result acknowledgement names no resumable invocation")
         if record.result is None:
             raise BoundaryError("result acknowledgement precedes the result")
-        if record.had_reservation and record.release is None:
+        if not record.reservations.issubset(record.releases):
             raise BoundaryError("result acknowledgement precedes memory release")
         self._records.pop(key)
         self._keys_by_invocation.pop(key.invocation_id, None)
@@ -439,8 +452,8 @@ class ResumableConversation:
                     record = self._records.get(key)
                     if record is None:
                         continue
-                    if record.reserve is not None:
-                        await write_frame(writer, record.reserve[0], record.reserve[1])
+                    for body, blobs in record.reserves.values():
+                        await write_frame(writer, body, blobs)
                     for control in record.controls.values():
                         await write_frame(writer, control[0], control[1])
                     if record.latest_event is not None and record.event_seq > (
@@ -449,8 +462,8 @@ class ResumableConversation:
                         await write_frame(writer, record.latest_event[0], record.latest_event[1])
                     if record.result is not None:
                         await write_frame(writer, record.result[0], record.result[1])
-                    if record.release is not None:
-                        await write_frame(writer, record.release[0], record.release[1])
+                    for body, blobs in record.releases.values():
+                        await write_frame(writer, body, blobs)
             except ConnectionError:
                 lost_epoch = epoch
             else:

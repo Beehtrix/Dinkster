@@ -20,13 +20,15 @@ from dinkster_assets import (
     AssetError,
     AssetVault,
     FetchingResolver,
+    LibraryStore,
     LocalAssetLibrary,
     ProvenanceRecord,
     ProvenanceStore,
     digest_bytes,
     fetch_asset,
 )
-from dinkster_server import create_app
+from dinkster_library import LibraryClient
+from dinkster_server import ServerLibrary, create_app
 from test_server import SCHEMAS, make_engine
 
 from tests.async_scenarios import run_scenario
@@ -104,35 +106,36 @@ def test_vault_temp_files_are_ignored_by_library_scans(tmp_path: Path) -> None:
 
 
 def test_provenance_store_merges_and_persists(tmp_path: Path) -> None:
-    store_path = tmp_path / "provenance.json"
-    store = ProvenanceStore(store_path)
-    store.add(
-        ProvenanceRecord(
-            digest=MODEL_DIGEST,
-            sources=("https://hub.example/model.safetensors",),
-            license="apache-2.0",
+    with LibraryClient(tmp_path / "library") as helper:
+        store = ProvenanceStore(helper)
+        store.add(
+            ProvenanceRecord(
+                digest=MODEL_DIGEST,
+                sources=("https://hub.example/model.safetensors",),
+                license="apache-2.0",
+            )
         )
-    )
-    merged = store.add(
-        ProvenanceRecord(
-            digest=MODEL_DIGEST,
-            sources=(
-                "https://mirror.example/model.safetensors",
-                "https://hub.example/model.safetensors",  # duplicate: unioned away
-            ),
-            note="community mirror added",
+        merged = store.add(
+            ProvenanceRecord(
+                digest=MODEL_DIGEST,
+                sources=(
+                    "https://mirror.example/model.safetensors",
+                    "https://hub.example/model.safetensors",  # duplicate: unioned away
+                ),
+                note="community mirror added",
+            )
         )
-    )
-    assert merged.sources == (
-        "https://hub.example/model.safetensors",
-        "https://mirror.example/model.safetensors",
-    )
-    assert merged.license == "apache-2.0"  # earlier scalar survives the merge
+        assert merged.sources == (
+            "https://hub.example/model.safetensors",
+            "https://mirror.example/model.safetensors",
+        )
+        assert merged.license == "apache-2.0"  # earlier scalar survives the merge
 
-    reloaded = ProvenanceStore(store_path)
-    assert reloaded.sources(MODEL_DIGEST) == merged.sources
-    assert reloaded.get(MODEL_DIGEST) is not None
-    assert reloaded.get(MODEL_DIGEST).note == "community mirror added"  # type: ignore[union-attr]
+    with LibraryClient(tmp_path / "library") as helper:
+        reloaded = ProvenanceStore(helper)
+        assert reloaded.sources(MODEL_DIGEST) == merged.sources
+        assert reloaded.get(MODEL_DIGEST) is not None
+        assert reloaded.get(MODEL_DIGEST).note == "community mirror added"  # type: ignore[union-attr]
 
 
 # --- fetch: digest is the only authority --------------------------------------
@@ -196,13 +199,12 @@ def test_asset_endpoints_and_http_fetch(tmp_path: Path) -> None:
         with vault_a.writer(MODEL_DIGEST) as writer:
             writer.write(MODEL_BYTES)
             writer.commit()
-        server = TestServer(create_app(make_engine, SCHEMAS, asset_export=vault_a))
+        library = ServerLibrary(vault_a, LibraryStore(tmp_path / "a.sqlite"))
+        library.store.grant_asset("local", MODEL_DIGEST, MODEL_BYTES)
+        server = TestServer(create_app(make_engine, SCHEMAS, asset_export=vault_a, library=library))
         await server.start_server()
         try:
             async with aiohttp.ClientSession() as http:
-                listing = await http.get(server.make_url("/assets"))
-                assert listing.status == 200
-                assert (await listing.json())["digests"] == [MODEL_DIGEST]
                 bad = await http.get(server.make_url("/assets/not-a-digest"))
                 assert bad.status == 400
                 missing = await http.get(server.make_url(f"/assets/blake3:{'0' * 64}"))
@@ -218,20 +220,6 @@ def test_asset_endpoints_and_http_fetch(tmp_path: Path) -> None:
             await server.close()
         # The peer is gone; B still resolves from its own vault.
         assert vault_b.resolve(MODEL_DIGEST) is not None
-
-    run_scenario(scenario())
-
-
-def test_asset_endpoints_absent_without_export(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        server = TestServer(create_app(make_engine, SCHEMAS))
-        await server.start_server()
-        try:
-            async with aiohttp.ClientSession() as http:
-                resp = await http.get(server.make_url("/assets"))
-                assert resp.status == 404
-        finally:
-            await server.close()
 
     run_scenario(scenario())
 

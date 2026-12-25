@@ -15,18 +15,21 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from aiohttp import ClientResponse
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_caches import BudgetedDiskCAS
 from dinkster_engine.control import EngineRunContext
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
+from dinkster_memory import GovernorReservationService, MemoryGovernor
+from dinkster_protocol import Invocation
 from dinkster_server import STATE_KEY, create_app
 from dinkster_workers import TransportError
 from dinkster_workers.run_control import dispatch_run_control
 from dinkster_workers.session import WorkerDied
-from test_isolated import write_iso_manifest
-from test_remote import start_service, stop_service
+from test_isolated import DEV_MANIFEST, write_iso_manifest
+from test_remote import big_image_graph, start_service, stop_service
 from test_serve_remote import (
     composition_snapshot,
     daemon_accepts_a_client,
@@ -120,6 +123,45 @@ def test_reattach_after_daemon_restart_swaps_in_a_new_session(tmp_path: Path) ->
     run_scenario(scenario())
 
 
+def test_fresh_conversation_on_same_daemon_recomputes_only_lost_handles(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        proc, host, port = await start_service(DEV_MANIFEST, tmp_path)
+        composer = ServingComposer()
+        try:
+            spec = remote_spec(host, port, tmp_path, trust_reserved=True)
+            await composer.add_remote(spec)
+            engine = composer.composition.make_engine(lambda event: None)
+            graph = big_image_graph()
+            first = await engine.run(graph, ["s"])
+            assert first.outputs["s"]["mean"].resolve() == pytest.approx(0.5)
+            warm = await engine.run(graph, ["s"])
+            assert not warm.executed
+
+            await composer._remotes["box1"].worker.close()
+            outcome = await composer.reattach_remote(spec)
+            assert outcome.same_instance
+            again = await engine.run(graph, ["s"])
+            assert set(again.executed) == {"g", "i"}
+            assert again.cached == ("s",)
+            assert again.outputs["s"]["mean"].resolve() == pytest.approx(0.5)
+
+            image = await engine.run(graph, ["i"])
+            assert not image.executed
+            await composer._remotes["box1"].worker.close()
+            await composer.reattach_remote(spec)
+            copied = await engine.run(graph, ["i"])
+            assert copied.executed == ("g",)
+            assert copied.cached == ("i",)
+            assert (
+                copied.outputs["i"]["image"].fingerprint == image.outputs["i"]["image"].fingerprint
+            )
+        finally:
+            await composer.close()
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
 def test_inflight_invocation_resumes_after_same_daemon_network_cut(tmp_path: Path) -> None:
     async def scenario() -> None:
         proc, host, port = await start_service(write_iso_manifest(tmp_path), tmp_path)
@@ -151,6 +193,79 @@ def test_inflight_invocation_resumes_after_same_daemon_network_cut(tmp_path: Pat
             assert outcome.same_instance is True
             result = await asyncio.wait_for(run, 10.0)
             assert result.outputs["slow"]["value"].resolve() == "survived"
+        finally:
+            await composer.close()
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("lost_reservation", ["1", "3"])
+def test_image_conversion_grant_survives_reconnect(tmp_path: Path, lost_reservation: str) -> None:
+    async def scenario() -> None:
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "media-contract"\npublisher = "dinkster"\n'
+            '[pack.entry]\nnodes = "test_media_contract:SEMANTIC_NODES"\n'
+            'types = "test_media_contract:register_semantic_types"\n'
+            'reservations = "test_run_control_boundary:reserve"\n',
+            encoding="ascii",
+        )
+        proc, host, port = await start_service(manifest, tmp_path)
+        governor = MemoryGovernor({"ram@box1": 4096})
+        composer = ServingComposer(reservations=GovernorReservationService(governor))
+        lost = asyncio.Event()
+        try:
+            spec = remote_spec(host, port, tmp_path)
+            await composer.add_remote(spec)
+            worker = composer._remotes["box1"].worker
+            session = worker._session
+            send = session.send
+
+            async def lose_grant(
+                header: Mapping[str, object],
+                blobs: Sequence[bytes],
+                segments: Sequence[SharedMemory] = (),
+            ) -> None:
+                if (
+                    header.get("type") == "memoryGrant"
+                    and header.get("reservationId") == lost_reservation
+                    and not lost.is_set()
+                ):
+                    assert session._writer is not None
+                    session._writer.transport.abort()
+                    lost.set()
+                    return
+                await send(header, blobs, segments)
+
+            session.send = lose_grant  # type: ignore[method-assign]
+            run = asyncio.create_task(
+                worker.invoke(
+                    Invocation(
+                        "compact",
+                        "source",
+                        "test.semantic-source",
+                        {},
+                        worker.schemas["test.semantic-source"],
+                        job_ref="compact-reconnect",
+                        image_storage_float16=True,
+                    )
+                )
+            )
+            await asyncio.wait_for(lost.wait(), 10)
+            await wait_for_connected(composer, "box1", False)
+            # The base byte and all granted conversion buffers remain admitted.
+            assert governor.reserved("ram@box1") == (73 if lost_reservation == "1" else 109)
+            outcome = await composer.reattach_remote(spec)
+            assert outcome.same_instance is True
+            result = await asyncio.wait_for(run, 10)
+            assert result.error is None, result.error
+            assert result.outputs is not None
+            np.testing.assert_array_equal(
+                np.asarray(result.outputs["ordinary"].resolve())[:, :, 1, :], 0.50146484375
+            )
+            assert result.outputs["ordinary"].meta.get("storage_dtype") == "fp16"
+            assert governor.reserved("ram@box1") == 0
         finally:
             await composer.close()
             await stop_service(proc)

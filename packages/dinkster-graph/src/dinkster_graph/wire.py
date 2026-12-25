@@ -17,7 +17,13 @@ A INT literal outside the JSON-double-safe range uses the reserved
 
     {"$int": "18446744073709551615"}
 
-``$link``, ``$typed``, and ``$int`` are reserved: a literal dict input
+An input whose wire gives nothing (its source is a removed member's field,
+or a field under an option that is not chosen) uses the reserved
+``$absent`` marker; the input's ``on_absent`` policy then decides::
+
+    {"$absent": {"reason": "the member was removed"}}
+
+``$link``, ``$typed``, ``$int`` and ``$absent`` are reserved: a literal dict input
 carrying any of these keys cannot be expressed (decode raises rather than guessing).
 Everything else passes through untouched - literal identity belongs to
 the value boundary, not the graph model.
@@ -39,6 +45,7 @@ from dinkster_schema.wire import (
 
 from .model import (
     NODE_ID_FORBIDDEN_CHARS,
+    AbsentInput,
     AnyNode,
     BindingMode,
     Graph,
@@ -47,21 +54,23 @@ from .model import (
     RegionKind,
     RegionNode,
     RegionOutput,
+    SeedField,
     TypedLiteral,
 )
 
 LINK_KEY = "$link"
 TYPED_KEY = "$typed"
 INT_KEY = "$int"
+ABSENT_KEY = "$absent"
 
-RESERVED_INPUT_KEYS: frozenset[str] = frozenset({LINK_KEY, TYPED_KEY, INT_KEY})
+RESERVED_INPUT_KEYS: frozenset[str] = frozenset({LINK_KEY, TYPED_KEY, INT_KEY, ABSENT_KEY})
 
 _JSON_SAFE_INT = 2**53 - 1
 _DECIMAL_WIRE_INT_MIN = -(2**63)
 _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 _CANONICAL_DECIMAL_INT = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 
-REGION_KINDS: frozenset[str] = frozenset({"map", "fold", "while"})
+REGION_KINDS: frozenset[str] = frozenset({"repeat"})
 BINDING_MODES: frozenset[str] = frozenset({"zip", "cross", "broadcast"})
 OUTPUT_MODES: frozenset[str] = frozenset({"gather", "compact", "state", "flatten", "last"})
 CACHE_POLICIES: frozenset[str] = frozenset({"reuse", "rerun"})
@@ -102,6 +111,8 @@ def _input_to_wire(value: object) -> Any:
     if isinstance(value, TypedLiteral):
         _refuse_nested_unsafe_ints(value.value)
         return {TYPED_KEY: {"type": value.type_id, "value": value.value}}
+    if isinstance(value, AbsentInput):
+        return {ABSENT_KEY: {"reason": value.reason}}
     if type(value) is int and abs(value) > _JSON_SAFE_INT:
         if not _DECIMAL_WIRE_INT_MIN <= value <= _DECIMAL_WIRE_INT_MAX:
             raise GraphWireError(f"integer literal is outside the supported range: {value}")
@@ -159,6 +170,15 @@ def _input_from_wire(value: Any) -> object:
         stamped = cast(JsonObject, typed)
         _refuse_nested_unsafe_ints(stamped["value"])
         return TypedLiteral(type_id=stamped["type"], value=stamped["value"])
+    if ABSENT_KEY in obj:
+        absent: Any = obj[ABSENT_KEY]
+        if (
+            not isinstance(absent, dict)
+            or set(cast(JsonObject, absent)) != {"reason"}
+            or not isinstance(cast(JsonObject, absent)["reason"], str)
+        ):
+            raise GraphWireError(f"malformed absent input (needs only a text 'reason'): {value!r}")
+        return AbsentInput(reason=cast(JsonObject, absent)["reason"])
     if INT_KEY in obj:
         decimal: Any = obj[INT_KEY]
         if not isinstance(decimal, str) or _CANONICAL_DECIMAL_INT.fullmatch(decimal) is None:
@@ -200,10 +220,12 @@ def _region_to_wire(node: RegionNode) -> JsonObject:
         region["binding"] = node.binding
     if node.cache_policy != "reuse":
         region["cachePolicy"] = node.cache_policy
-    if node.max_iterations is not None:
-        region["maxIterations"] = node.max_iterations
-    if node.continue_source is not None:
-        region["continueSource"] = _link_to_wire(node.continue_source)
+    if node.count_port is not None:
+        region["countPort"] = node.count_port
+    if node.until_source is not None:
+        region["untilSource"] = _link_to_wire(node.until_source)
+    if node.execution_target is not None:
+        region["executionTarget"] = node.execution_target
     return {"region": region}
 
 
@@ -225,8 +247,28 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["slotVariants"] = dict(node.slot_variants)
         if node.schema_signature:
             entry["schemaSignature"] = node.schema_signature
+        if node.automatic_inputs:
+            entry["automaticInputs"] = sorted(node.automatic_inputs)
+        if node.fixed_seed_inputs:
+            entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
         nodes[node_id] = entry
-    return {"nodes": nodes}
+    document: JsonObject = {"nodes": nodes}
+    if graph.seed_fields:
+        document["seedFields"] = {
+            key: {
+                "node": source.node_id,
+                "nodeType": source.node_type,
+                "input": source.input_id,
+                "value": _input_to_wire(source.value),
+                **(
+                    {"context": graph_to_wire(Graph({source.node_id: source.context}))["nodes"]}
+                    if source.context is not None
+                    else {}
+                ),
+            }
+            for key, source in graph.seed_fields.items()
+        }
+    return document
 
 
 def _link_from_wire(value: Any, what: str) -> Link:
@@ -278,12 +320,20 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
             source=_link_from_wire(out_obj.get("source"), f"{where}: output {out_id} source"),
             mode=cast('Literal["gather", "compact", "state", "flatten", "last"]', mode),
         )
-    max_iterations = wire.get("maxIterations")
-    if max_iterations is not None and (
-        isinstance(max_iterations, bool) or not isinstance(max_iterations, int)
-    ):
-        raise GraphWireError(f"{where}: maxIterations must be an integer")
-    continue_wire = wire.get("continueSource")
+    until_wire = wire.get("untilSource")
+    count_port = wire.get("countPort")
+    if count_port is not None and not isinstance(count_port, str):
+        raise GraphWireError(f"{where}: countPort must be a string")
+    execution_target = wire.get("executionTarget")
+    if execution_target is not None:
+        if (
+            not isinstance(execution_target, str)
+            or not execution_target.strip()
+            or any(ch.isspace() for ch in execution_target)
+        ):
+            raise GraphWireError(
+                f"{where}: executionTarget must be a non-empty string without whitespace"
+            )
     return RegionNode(
         kind=cast(RegionKind, kind),
         body=graph_from_wire(wire.get("body")),
@@ -294,12 +344,11 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
         outputs=outputs,
         binding=cast(BindingMode, binding),
         cache_policy=cast('Literal["reuse", "rerun"]', cache_policy),
-        max_iterations=max_iterations,
-        continue_source=(
-            None
-            if continue_wire is None
-            else _link_from_wire(continue_wire, f"{where}: 'continueSource'")
+        count_port=count_port,
+        until_source=(
+            None if until_wire is None else _link_from_wire(until_wire, f"{where}: 'untilSource'")
         ),
+        execution_target=execution_target,
     )
 
 
@@ -329,6 +378,13 @@ def graph_from_wire(wire: Any) -> Graph:
         if not isinstance(signature, str) or ("schemaSignature" in entry and not signature):
             raise GraphWireError(f"node {node_id}: 'schemaSignature' must be a non-empty string")
         inputs_wire = _as_object(entry.get("inputs", {}), f"node {node_id}: 'inputs'")
+        automatic_wire = entry.get("automaticInputs", [])
+        if not isinstance(automatic_wire, list) or not all(
+            isinstance(key, str) and key in inputs_wire for key in cast(list[Any], automatic_wire)
+        ):
+            raise GraphWireError(
+                f"node {node_id}: 'automaticInputs' must list materialized input ids"
+            )
         members_wire = _as_object(
             entry.get("outputMembers", {}), f"node {node_id}: 'outputMembers'"
         )
@@ -357,5 +413,35 @@ def graph_from_wire(wire: Any) -> Graph:
             output_members=output_members,
             slot_variants=slot_variants,
             schema_signature=signature,
+            automatic_inputs=frozenset(cast(list[str], automatic_wire)),
+            fixed_seed_inputs=_str_list(
+                entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
+            ),
         )
-    return Graph(nodes=nodes)
+    fields: dict[str, SeedField] = {}
+    for key, raw in _as_object(document.get("seedFields", {}), "'seedFields'").items():
+        source = _as_object(raw, f"seed field {key!r}")
+        if (
+            not key
+            or set(source) - {"context"} != {"node", "nodeType", "input", "value"}
+            or any(
+                not isinstance(source[name], str) or not source[name]
+                for name in ("node", "nodeType", "input")
+            )
+        ):
+            raise GraphWireError(f"malformed seed field {key!r}")
+        value = _input_from_wire(source["value"])
+        if type(value) is not int:
+            raise GraphWireError(f"seed field {key!r}: value must be an integer literal")
+        context = None
+        if "context" in source:
+            context_nodes = graph_from_wire({"nodes": source["context"]}).nodes
+            context = context_nodes.get(source["node"])
+            if (
+                len(context_nodes) != 1
+                or not isinstance(context, GraphNode)
+                or context.node_type != source["nodeType"]
+            ):
+                raise GraphWireError(f"seed field {key!r}: context must describe its source node")
+        fields[key] = SeedField(source["node"], source["nodeType"], source["input"], value, context)
+    return Graph(nodes=nodes, seed_fields=fields)

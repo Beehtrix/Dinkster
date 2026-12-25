@@ -19,6 +19,41 @@ resources it needs, but that declaration grants nothing by itself. Dinkster-owne
 packs may run in-process in the same environment, where sandbox declarations
 do not apply and updating one may require restarting the inference process.
 
+## Making only needed outputs
+
+Inside `execute()`, `needed_outputs()` from `dinkster_api.v1` returns a
+frozen set of the elaborated output ids needed by the invocation. `None`
+means all outputs are needed, including ordinary calls outside an engine.
+In dynamic graphs, non-idempotent and run-controlling nodes are asked for all
+outputs so that a later consumer cannot repeat a side effect.
+Existing nodes can ignore the query and keep returning every output.
+
+```python
+needed = needed_outputs()
+outputs = {"fps": read_fps(video)}
+if needed is None or "images" in needed:
+    outputs["images"] = decode_frames(video)
+return cls.outputs(**outputs)
+```
+
+Omit an unneeded output from the returned mapping. Do not return `None` or
+`ABSENT` to mean unmade: those retain their value and deliberate-absence
+semantics. Omitting a needed output or returning an undeclared output is an
+error. Dotted ids identify nested outputs and dynamic members; return their
+normal nested mappings, with only unneeded leaves omitted.
+
+Demand is invocation-local and crosses isolated and remote worker boundaries.
+It includes participating consumers and preview-marked outputs; a direct node
+target requests all its outputs unless `Engine.run()` or `run_compiled()`
+receives `requested_outputs={"node_id": ["output_id"]}`. Selection keys must
+be target node ids; each selection contains unique declared output ids.
+Region output bindings request only their corresponding body outputs, with
+state and loop conditions retained for iteration. A cached result is reusable only when it
+contains every output the new invocation needs. Otherwise the node executes
+again with the union of the old and new demand, retaining the fuller result.
+The value of an output that is made must not depend on which other
+outputs were requested, so complete cached results can serve smaller requests.
+
 Start from [dinkster-pack-template](https://github.com/Kosinkadink/dinkster-pack-template).
 Click **Use this template**, clone your new repository, and follow its README.
 It includes a node, tests, a wheel build and guarded registry publication,
@@ -103,6 +138,7 @@ name = "my-pack"                 # the pack id; also the attribution key
 publisher = "my-publisher"       # checkout publisher identity
 # namespaces = ["my-pack"]       # node-type claims; default: the pack name
 # type-namespaces = ["my-pack"]  # type id or namespace claims; default: the pack name
+# uses-types = ["seg-pack.SEGS"] # other packs' types used without requiring them
 requires = ["numpy>=1.26"]       # pip requirements; PIN them (doctor warns)
 
 [pack.sandbox]
@@ -305,13 +341,12 @@ declared settings returns 404. Unauthenticated requests return 401; PUT also
 requires `settings:write` and returns 403 without it. Unreadable stored data or
 a persistence failure returns 500.
 
-With `python -m dinkster.serve --library-root <root>`, accepted values are atomically
-stored by the host in `<root>/pack-settings/<packId>.json`, one complete JSON
-object per pack. Packs do not read or write these files themselves. Without a
-library root, values live in memory and reset when the server restarts. A pack
-schema change does not silently coerce stored values: incompatible stored data
-causes GET to fail until a valid complete object is PUT or the operator removes
-the host-owned file.
+With `python -m dinkster.serve --library-root <root>`, the host stores accepted
+values in the library through its helper, one record per pack. Packs do not read
+or write these records themselves. Without a library root, values live in memory
+and reset when the server restarts. A pack schema change does not silently
+coerce stored values: incompatible stored data causes GET to fail until a valid
+complete object is PUT.
 
 `dinkster doctor` treats invalid asset or settings declarations as
 `manifest.invalid` publish blockers. It rejects missing, absolute, escaping,
@@ -481,9 +516,9 @@ or none of them.
 Contracts and requirements are checked before execution. A host/API contract
 mismatch, missing or incompatible capability, duplicate capability provider,
 or dependency cycle refuses the candidate composition.
-Dependencies determine provider ordering but do not grant Python imports
-between pack implementations; share behavior through registered ids or a
-deliberately versioned library.
+Pack dependencies determine provider ordering and permit imports of public
+helpers. Capability requirements do not grant Python imports between pack
+implementations.
 
 Every resolved composition has one canonical digest over its mode, pack
 versions, artifact digests, and requirement-to-provider mapping. Production
@@ -579,6 +614,13 @@ Descriptors are paged by `GET /api/templates`. Workflow and thumbnail bytes
 use immutable digest caching at
 `/api/packs/{packId}/templates/{id}` and
 `/api/packs/{packId}/templates/{id}/thumbnail`.
+The workflow file carries its saved `environment` stamp: `nodes` maps every
+instantiated nonvirtual type to its explicit `pack` id and genuine schema
+`signature`, and `packs` records each required pack's `version`. Capture
+these from the producing catalog; never infer ownership from type names.
+This lets a fresh project identify needs before enabling those packs.
+Attribution does not enable packs or authorize model transfer. Stamps are
+part of the immutable file bytes, so changing one changes the template digest.
 
 ## Documentation
 
@@ -687,13 +729,16 @@ manifest. Locale filenames are canonical lowercase tags such as `en`,
   },
   "blueprints": { "starter": { "name": "Starter", "description": "Start here." } },
   "guides": { "getting-started": { "title": "Getting started" } },
-  "searchTerms": { "my-pack.shout": ["uppercase"] }
+  "searchTerms": { "my-pack.shout": ["uppercase"] },
+  "removed": { "PerpNeg": "Perp-Neg is gone. Use the CFG guider." }
 }
 ```
 
 Every section is optional. Node and search-term keys must belong to the
 pack's namespace and resolve to a node the pack publishes. Blueprint and
-guide keys must resolve within the same pack. A node's `messages` table uses
+guide keys must resolve within the same pack. `removed` keys must be a
+`from` name of one of the pack's `[[pack.removed]]` entries, and the value
+translates that entry's note. A node's `messages` table uses
 its declared validation `message` and `fixLabel` strings as keys, with the
 translated strings as values. Both use the same per-string locale lookup;
 no rule numbering or declaration changes are needed. Equal source strings
@@ -721,7 +766,7 @@ You never see envelopes, fingerprints, transports, or placement - the
 worker shim does all of that from your schema (hazard H9).
 
 ```python
-from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr
 
 
 class Shout(Node):
@@ -732,11 +777,11 @@ class Shout(Node):
             display_name="Shout",
             category="text",
             inputs=(
-                InputSpec("text", TypeExpr.concrete("STRING")),
-                InputSpec("times", TypeExpr.concrete("INT"),
+                Input("text", TypeExpr.concrete("STRING")),
+                Input("times", TypeExpr.concrete("INT"),
                           required=False, default=1),
             ),
-            outputs=(OutputSpec("shouted", TypeExpr.concrete("STRING")),),
+            outputs=(Output("shouted", TypeExpr.concrete("STRING")),),
         )
 
     @classmethod
@@ -768,20 +813,28 @@ Facts that matter:
   signature + input fingerprints, never by node id or process (hazard H4).
   A side-effecting node opts out with `NodeSchema(idempotent=False)` - it
   then re-executes every run and is exempt from result reuse.
-- **Absence (optional outputs)**: declare `OutputSpec(..., optional=True)`
+- **Absence (optional outputs)**: declare `Output(..., optional=True)`
   and return `cls.outputs(vae=ABSENT)` (or `AbsentOutput("reason")`) when
   there is deliberately no value. Inputs declare what happens when a linked
-  value arrives absent via `InputSpec(on_absent=...)`: `"skip"` (default
+  value arrives absent via `Input(on_absent=...)`: `"skip"` (default
   for required inputs - your node becomes absent too), `"omit"` (default
   for optional inputs), `"accept"` (you receive `None`), or `"fail"`.
 - **occupies** declares abstract resource kinds (`occupies=("gpu",)`) so
   the scheduler limits concurrency; it is a declaration, never code, and
   never joins cache keys.
-- **Dynamic interfaces** (variable-arity ports) go through
-  `InputFamilySpec`/`OutputFamilySpec`; membership is document state,
+- **Dynamic interfaces** (variable-arity ports) go through a body
+  `Group`; membership is document state,
   elaborated once before execution. Most packs never need them - a
   data-dependent number of results is a `list<T>` value on one static
   output, not variable ports.
+- **host_role** marks the one node the frontend inserts for a job, and the
+  rows it wires: `host_role=HostRoleSpec("get-item", {"list": "list",
+  "item": "item", "index": "index"})` for taking one item from a list, and
+  `HostRoleSpec("make-list", {"items": "inputs", "list": "list"})` for
+  making a list, where a part names a top-level input, output or input
+  group. Composition refuses two served nodes with one role, as it refuses
+  two packs declaring one node type. It is not `editor_role`, which picks
+  the editor that draws a node and may repeat; neither joins the signature.
 
 ### Deprecation and replacement
 
@@ -795,16 +848,35 @@ from signatures:
   workflows.
 - `NodeSchema(replacements=(ReplacementRule(...),))` on the *successor*
   schema ships declarative migration rules (guarded cases, copy/value/link/
-  constant mappings, enumRename/scale transforms). Rules are closed data,
+  constant mappings, enumRename/scale/field/prefix transforms). `enumRename`
+  maps saved strings to strings or booleans. For a combo becoming a toggle,
+  declare the old input in `ReplacementMigration` and give the same type one
+  unconditional case mapping that input to itself by value with boolean targets.
+  This updates only saved strings, including promoted overrides in the editor.
+  Links stay wired and must supply a boolean. `prefix` prepends
+  its fixed `text` string to a copied string and refuses non-text values. Rules are closed data,
   never code; the frontend auto-applies unambiguous ordinary replacements and
   offers ambiguous ones for review. `slot_variants` maps materialized combo or
   slot construct paths to literal declared keys. Source-dependent selections
   use guarded cases; ordinary input mappings carry slot connections. The
   planner resolves choices before elaborating the target, so `inputs` can
-  address only paths active in the selected shape. A same-type rule can attach
-  `ReplacementMigration` with retired flat input IDs for one-shot stored-
-  workflow migration. Doctor and the server validate all source and target
-  references.
+  address only paths active in the selected shape. A rule can attach
+  `ReplacementMigration` with its historical inputs: source inputs that no
+  installed schema declares, such as retired flat input IDs or the inputs of a
+  foreign node it replaces. Doctor and the server validate all source and
+  target references.
+- A node type with no successor, one you removed or a ComfyUI node you do not
+  port, gets a `[[pack.removed]]` entry with only `from` and `note`. The note
+  tells the user what to use instead, and clients show it where the saved node
+  cannot load. Declare one entry per name, so a ComfyUI name and your own
+  removed id are two entries. The server ignores an entry, with a warning, when
+  a pack serves that name or another rule already claims it.
+
+  ```toml
+  [[pack.removed]]
+  from = "PerpNeg"
+  note = "Perp-Neg was removed. Use the CFG guider with a negative prompt."
+  ```
 
 ## Value types and codecs
 
@@ -829,9 +901,27 @@ in the install lock and receives no first-party privileges.
 A shared type has one definition and one owner. Request promotion of a
 widely shared concept to a bare built-in with an official codec in
 `dinkster-values`. For a niche concept, one pack owns the prefixed type and
-other packs declare that pack in their manifest `dependencies` and reference
-its type in their schemas. A small shared types pack can own the definition
-when neither consuming pack should own it. Ownership restricts registration,
+other packs list it in `[pack] uses-types` and reference it in their
+schemas, without requiring the owning pack. A pack may register its own
+storing for a listed type in `register_types` with `registry.register`; a
+listed type it does not register uses the default codec (JSON for
+JSON-shaped values, pickle otherwise). When the owning pack is installed,
+its registration stores the type in every worker that uses it, and the
+listing packs' registrations are set aside. Without the owner, the listing
+pack whose canonical name sorts first stores the type for all of them, so
+the choice is the same on every start. Only that pack's types registration
+is loaded into the other packs' workers; if it cannot load there, values of
+the type fail at that worker with both pack names and the error. Both packs
+then share one module namespace, so if both put a top-level module of the
+same name on the import path, values of the type fail the same way, naming
+the module. A published pack exposes only its one import package, so this
+can happen only with loose modules in a local source checkout. The storing
+pack is chosen when a worker starts: after adding, removing or reloading a
+pack that stores a listed type during development, restart the server. A
+value stored by one pack's codec and read where another pack's codec is in
+force fails before the reading node runs, naming both packs. Listing a type
+claims nothing: only an id under another pack's name may be listed, and the
+owner can be installed later at any time. Ownership restricts registration,
 not reference: any pack may reference a registered type.
 
 Built-in identities are reserved to the foundation pack by the shared type
@@ -841,7 +931,7 @@ ownership; removing the provider does not retract the built-in identity.
 Import built-in type constants from `dinkster_values.builtin_types` (or the
 public `dinkster_api.v1` exports) rather than spelling socket ids in schemas,
 validators, codecs or generators. Dinkster-specific built-ins use bare
-uppercase names, for example `ASSET`, `CURVE` and `VIDEO_DOCUMENT`. Node ids,
+uppercase names, for example `ASSET`, `CURVE` and `VIDEO`. Node ids,
 widget tags and external ComfyUI protocol labels keep their own identities.
 `core.absent` remains an internal execution envelope, not a socket type.
 
@@ -1178,14 +1268,14 @@ expressions, required/default handling, `list<T>` sockets for
 IS_LIST/`is_input_list` nodes, category/display name, and `output_node`.
 V3-specific declarations carry over to their Dinkster
 equivalents: MatchType templates become type variables, Autogrow inputs
-become input families, `is_api_node` becomes `io_bound`,
+become input groups, `is_api_node` becomes `io_bound`,
 `is_deprecated`/`is_dev_only` become deprecation metadata and hidden
 search visibility, and per-socket tooltips become doc strings. Opaque
 types are registered by the generated `register_types` only when their ids
 are prefixed by the generated pack's name. Shared types retain their ids
-and must come from built-ins or an owning pack dependency. Doctor reports
-unresolved shared types and missing codecs for owned types as warnings
-until the port declares those dependencies and codecs.
+and must be built-ins or listed in `uses-types`. Doctor reports unresolved
+shared types and missing codecs for owned types as warnings until the port
+lists those types and declares those codecs.
 
 What you do NOT get is behavior: every generated `execute()` raises
 `NotImplementedError` with a `TODO(port)` marker and carries the source

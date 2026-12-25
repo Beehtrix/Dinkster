@@ -33,10 +33,16 @@ from dinkster_inference_wire import (
     GenerationTerminalEvent,
     GenerationTokenEvent,
 )
-from dinkster_server import principal_for
-from dinkster_values import MEBIBYTE
+from dinkster_server import Principal, principal_for
+from dinkster_server.routes.generation import (
+    CONTROLS_KEY,
+    GenerationControls,
+    ModelBody,
+    SessionParams,
+    routes,
+)
+from dinkster_store.http_endpoints import EndpointError, JsonBody, install_routes
 
-_MAX_REQUEST_BYTES = MEBIBYTE
 _END = object()
 
 
@@ -87,6 +93,9 @@ class _ModelState:
 @dataclass(frozen=True, slots=True)
 class _OwnedSession:
     owner: str
+    """Who opened the session, and the only one who may continue it."""
+    authority: str
+    """Whose authority opened it: that agent or its owner may close it."""
     model: str
     handle: GenerationSessionHandle
 
@@ -107,6 +116,7 @@ class _ManagedGenerationStream:
         stream: GenerationStream,
         *,
         owner: str,
+        authority: str,
         input_session_id: str | None,
         input_session_handle: GenerationSessionHandle | None,
         open_session: bool,
@@ -117,6 +127,7 @@ class _ManagedGenerationStream:
         self._state = state
         self._stream = stream
         self._owner = owner
+        self._authority = authority
         self._input_session_id = input_session_id
         self._input_session_handle = input_session_handle
         self._open_session = open_session
@@ -183,7 +194,7 @@ class _ManagedGenerationStream:
         if session_id is None:
             return
         try:
-            self._service.close_session(session_id, owner=self._owner)
+            self._service.close_session(session_id, authority=self._authority)
         finally:
             self.public_session_id = None
 
@@ -230,6 +241,7 @@ class GenerationService:
         model: str,
         *,
         owner: str,
+        authority: str,
         prompt: str | None,
         messages: tuple[GenerationMessage, ...],
         sampler: GenerationSamplerChain,
@@ -276,6 +288,7 @@ class GenerationService:
                 state,
                 stream,
                 owner=owner,
+                authority=authority,
                 input_session_id=session_id,
                 input_session_handle=handle,
                 open_session=open_session,
@@ -330,15 +343,15 @@ class GenerationService:
             state.provider = None
             state.model_identity = None
 
-    def close_session(self, session_id: str, *, owner: str) -> None:
+    def close_session(self, session_id: str, *, authority: str) -> None:
         with self._lock:
             claimed = self._claimed_sessions.get(session_id)
             if claimed is not None:
-                if claimed.owner != owner:
+                if claimed.authority != authority:
                     raise GenerationSessionClosedError("unknown generation session")
                 raise GenerationSessionBusyError("generation session is active")
             owned = self._sessions.pop(session_id, None)
-            if owned is None or owned.owner != owner:
+            if owned is None or owned.authority != authority:
                 if owned is not None:
                     self._sessions[session_id] = owned
                 raise GenerationSessionClosedError("unknown generation session")
@@ -531,6 +544,7 @@ class GenerationService:
                     raise RuntimeError("generation stream lost ownership of its input session")
             owned = _OwnedSession(
                 stream._owner,
+                stream._authority,
                 state.registration.name,
                 continuation,
             )
@@ -610,20 +624,6 @@ def _only(values: Mapping[str, object], allowed: frozenset[str], subject: str) -
     extras = sorted(set(values) - allowed)
     if extras:
         raise _RequestError(f"{subject} has unsupported fields: {', '.join(extras)}")
-
-
-async def _read_json(request: web.Request) -> dict[str, object]:
-    length = request.content_length
-    if length is not None and length > _MAX_REQUEST_BYTES:
-        raise _RequestError("generation request body exceeds 1 MiB")
-    body = await request.read()
-    if len(body) > _MAX_REQUEST_BYTES:
-        raise _RequestError("generation request body exceeds 1 MiB")
-    try:
-        value: object = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise _RequestError("generation request body must be valid UTF-8 JSON") from error
-    return _object(value, "generation request")
 
 
 def _string(value: object, name: str, *, allow_empty: bool = True) -> str:
@@ -1017,13 +1017,14 @@ async def _collect(
 async def _open_stream(
     service: GenerationService,
     parsed: _ParsedRequest,
-    owner: str,
+    principal: Principal,
     cancelled: threading.Event,
 ) -> _ManagedGenerationStream:
     return await asyncio.to_thread(
         service.open_stream,
         parsed.model,
-        owner=owner,
+        owner=principal.principal_id,
+        authority=principal.authority_id,
         prompt=parsed.prompt,
         messages=parsed.messages,
         sampler=parsed.sampler,
@@ -1034,33 +1035,6 @@ async def _open_stream(
         store_session=parsed.store_session,
         cancelled=cancelled.is_set,
         cancel=cancelled.set,
-    )
-
-
-def _native_error(message: str, status: int) -> web.Response:
-    return web.json_response(
-        {"error": "generation-request-failed", "message": message},
-        status=status,
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-def _openai_error_payload(message: str, status: int) -> dict[str, object]:
-    return {
-        "error": {
-            "message": message,
-            "type": "invalid_request_error" if status < 500 else "server_error",
-            "param": None,
-            "code": "generation_request_failed",
-        }
-    }
-
-
-def _openai_error(message: str, status: int) -> web.Response:
-    return web.json_response(
-        _openai_error_payload(message, status),
-        status=status,
-        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -1152,7 +1126,9 @@ async def _stream_native(
             await _write_sse(
                 response,
                 event="error",
-                data={"error": "generation-stream-failed", "message": _message(error)},
+                data=EndpointError(
+                    _status(error), "generation-stream-failed", _message(error)
+                ).payload(),
             )
             await response.write_eof()
         return response
@@ -1161,14 +1137,16 @@ async def _stream_native(
         await asyncio.to_thread(stream.close)
 
 
-async def _handle_native(request: web.Request, service: GenerationService) -> web.StreamResponse:
+async def _handle_native(
+    request: web.Request, service: GenerationService, body: JsonBody
+) -> web.StreamResponse:
     try:
-        parsed = _parse_native(await _read_json(request))
+        parsed = _parse_native(_object(body.value, "generation request"))
         cancelled = threading.Event()
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         if parsed.stream:
@@ -1176,7 +1154,7 @@ async def _handle_native(request: web.Request, service: GenerationService) -> we
         _, result = await _collect(stream, cancelled)
         return web.json_response(_native_result(result), headers={"Cache-Control": "no-store"})
     except Exception as error:
-        return _native_error(_message(error), _status(error))
+        raise EndpointError(_status(error), "generation-request-failed", _message(error)) from error
 
 
 def _completion_response(
@@ -1308,7 +1286,9 @@ async def _stream_completion(
             await _write_sse(
                 response,
                 event=None,
-                data=_openai_error_payload(_message(error), _status(error)),
+                data=EndpointError(
+                    _status(error), "generation-request-failed", _message(error)
+                ).payload("openai"),
             )
             await _write_sse(response, event=None, data="[DONE]")
             await response.write_eof()
@@ -1321,16 +1301,17 @@ async def _stream_completion(
 async def _handle_completion(
     request: web.Request,
     service: GenerationService,
+    body: JsonBody,
     *,
     chat: bool,
 ) -> web.StreamResponse:
     try:
-        parsed = _parse_openai(await _read_json(request), chat=chat)
+        parsed = _parse_openai(_object(body.value, "generation request"), chat=chat)
         cancelled = threading.Event()
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         request_id = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
@@ -1352,7 +1333,7 @@ async def _handle_completion(
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _openai_error(_message(error), _status(error))
+        raise EndpointError(_status(error), "generation-request-failed", _message(error)) from error
 
 
 def _response_payload(
@@ -1577,7 +1558,9 @@ async def _stream_response(
         failed = {
             **initial,
             "status": "failed",
-            "error": {"code": "server_error", "message": _message(error)},
+            "error": EndpointError(_status(error), "server-error", _message(error)).payload(
+                "openai"
+            )["error"],
         }
         with contextlib.suppress(ConnectionError, RuntimeError):
             await emit("response.failed", response=failed)
@@ -1588,14 +1571,16 @@ async def _stream_response(
         await asyncio.to_thread(stream.close)
 
 
-async def _handle_responses(request: web.Request, service: GenerationService) -> web.StreamResponse:
+async def _handle_responses(
+    request: web.Request, service: GenerationService, body: JsonBody
+) -> web.StreamResponse:
     try:
-        parsed = _parse_responses(await _read_json(request))
+        parsed = _parse_responses(_object(body.value, "generation request"))
         cancelled = threading.Event()
         stream = await _open_stream(
             service,
             parsed,
-            principal_for(request).principal_id,
+            principal_for(request),
             cancelled,
         )
         public_session_id = await asyncio.to_thread(
@@ -1628,25 +1613,22 @@ async def _handle_responses(request: web.Request, service: GenerationService) ->
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _openai_error(_message(error), _status(error))
+        raise EndpointError(_status(error), "generation-request-failed", _message(error)) from error
 
 
 async def _model_action(
-    request: web.Request,
-    service: GenerationService,
+    body: ModelBody,
     action: Callable[[str], None],
 ) -> web.Response:
     try:
-        values = await _read_json(request)
-        _only(values, frozenset({"model"}), "generation model request")
-        model = _string(values.get("model"), "model", allow_empty=False)
+        model = body.model
         await asyncio.to_thread(action, model)
         return web.json_response(
             {"model": model, "status": "ok"},
             headers={"Cache-Control": "no-store"},
         )
     except Exception as error:
-        return _native_error(_message(error), _status(error))
+        raise EndpointError(_status(error), "generation-request-failed", _message(error)) from error
 
 
 def add_generation_routes(
@@ -1659,17 +1641,17 @@ def add_generation_routes(
     if type(service) is not GenerationService:
         raise TypeError("generation routes require a GenerationService")
 
-    async def native(request: web.Request) -> web.StreamResponse:
-        return await _handle_native(request, service)
+    async def native(request: web.Request, body: JsonBody) -> web.StreamResponse:
+        return await _handle_native(request, service, body)
 
-    async def completions(request: web.Request) -> web.StreamResponse:
-        return await _handle_completion(request, service, chat=False)
+    async def completions(request: web.Request, body: JsonBody) -> web.StreamResponse:
+        return await _handle_completion(request, service, body, chat=False)
 
-    async def chat_completions(request: web.Request) -> web.StreamResponse:
-        return await _handle_completion(request, service, chat=True)
+    async def chat_completions(request: web.Request, body: JsonBody) -> web.StreamResponse:
+        return await _handle_completion(request, service, body, chat=True)
 
-    async def responses(request: web.Request) -> web.StreamResponse:
-        return await _handle_responses(request, service)
+    async def responses(request: web.Request, body: JsonBody) -> web.StreamResponse:
+        return await _handle_responses(request, service, body)
 
     async def models(_: web.Request) -> web.Response:
         return web.json_response(
@@ -1677,37 +1659,29 @@ def add_generation_routes(
             headers={"Cache-Control": "no-store"},
         )
 
-    async def load(request: web.Request) -> web.Response:
-        return await _model_action(request, service, service.load_model)
+    async def load(request: web.Request, body: ModelBody) -> web.Response:
+        return await _model_action(body, service.load_model)
 
-    async def unload(request: web.Request) -> web.Response:
-        return await _model_action(request, service, service.unload_model)
+    async def unload(request: web.Request, body: ModelBody) -> web.Response:
+        return await _model_action(body, service.unload_model)
 
-    async def close_session(request: web.Request) -> web.Response:
+    async def close_session(request: web.Request, params: SessionParams) -> web.Response:
         try:
-            session_id = _string(
-                request.match_info["session_id"],
-                "session_id",
-                allow_empty=False,
-            )
             await asyncio.to_thread(
                 service.close_session,
-                session_id,
-                owner=principal_for(request).principal_id,
+                params.session_id,
+                authority=principal_for(request).authority_id,
             )
             return web.Response(status=204)
         except Exception as error:
-            return _native_error(_message(error), _status(error))
+            raise EndpointError(
+                _status(error), "generation-request-failed", _message(error)
+            ) from error
 
-    app.router.add_post("/api/generation", native)
-    app.router.add_get("/api/generation/models", models)
-    app.router.add_post("/api/generation/models/load", load)
-    app.router.add_post("/api/generation/models/unload", unload)
-    app.router.add_delete("/api/generation/sessions/{session_id}", close_session)
-    app.router.add_get("/v1/models", models)
-    app.router.add_post("/v1/completions", completions)
-    app.router.add_post("/v1/chat/completions", chat_completions)
-    app.router.add_post("/v1/responses", responses)
+    app[CONTROLS_KEY] = GenerationControls(
+        native, models, load, unload, close_session, completions, chat_completions, responses
+    )
+    install_routes(app, routes)
 
     async def close_generation(_: web.Application) -> None:
         await asyncio.to_thread(service.close)

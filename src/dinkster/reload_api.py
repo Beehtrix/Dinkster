@@ -24,12 +24,13 @@ behind an unchanged signature would stale-hit forever.
 
 from __future__ import annotations
 
-import json
 import traceback
 
 from aiohttp import web
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, PathRedactor, ServerState
+from dinkster_server.routes.packs import RELOAD_KEY, PackParams, ReloadControls, reload_routes
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .compose import PackSpec, ServingComposer, UnknownPackError
 
@@ -187,57 +188,45 @@ def add_reload_routes(
     def _clean(text: str) -> str:
         return text if debug_errors else active_redactor.redact_text(text)
 
-    async def handle_reload(request: web.Request) -> web.Response:
-        name = request.match_info["pack_id"]
+    async def handle_reload(request: web.Request, params: PackParams) -> web.Response:
+        name = params.pack_id
         state = request.app[STATE_KEY]
         try:
             payload = await apply_reload(state, composer, name)
         except UnknownPackError as exc:
-            raise web.HTTPNotFound(
-                text=json.dumps({"error": "unknown-pack", "detail": _clean(str(exc))}),
-                content_type="application/json",
-            ) from exc
+            raise EndpointError(404, "unknown-pack", _clean(str(exc))) from exc
         except Exception as exc:
             # The old worker keeps serving; nothing changed server-side.
             _log.exception("pack %s reload failed", name)
-            body = {
-                "error": "reload-failed",
-                "type": type(exc).__name__,
-                "detail": _clean(str(exc)),
-                "traceback": _clean(traceback.format_exc()),
-            }
-            raise web.HTTPConflict(
-                text=json.dumps(body),
-                content_type="application/json",
+            raise EndpointError(
+                409,
+                "reload-failed",
+                _clean(str(exc)),
+                type=type(exc).__name__,
+                traceback=_clean(traceback.format_exc()),
             ) from exc
         return web.json_response(payload)
 
-    async def handle_remove(request: web.Request) -> web.Response:
-        name = request.match_info["pack_id"]
+    async def handle_remove(request: web.Request, params: PackParams) -> web.Response:
+        name = params.pack_id
         state = request.app[STATE_KEY]
         try:
             payload = await apply_remove(state, composer, name)
         except UnknownPackError as exc:
-            raise web.HTTPNotFound(
-                text=json.dumps({"error": "unknown-pack", "detail": _clean(str(exc))}),
-                content_type="application/json",
-            ) from exc
+            raise EndpointError(404, "unknown-pack", _clean(str(exc))) from exc
         except Exception as exc:
             # No validation phase exists on removal, so anything here is
             # host wiring trouble; the surface may be partially retracted
             # only if state.replace itself refused - loud either way.
             _log.exception("pack %s removal failed", name)
-            body = {
-                "error": "remove-failed",
-                "type": type(exc).__name__,
-                "detail": _clean(str(exc)),
-                "traceback": _clean(traceback.format_exc()),
-            }
-            raise web.HTTPConflict(
-                text=json.dumps(body),
-                content_type="application/json",
+            raise EndpointError(
+                409,
+                "remove-failed",
+                _clean(str(exc)),
+                type=type(exc).__name__,
+                traceback=_clean(traceback.format_exc()),
             ) from exc
         return web.json_response(payload)
 
-    app.router.add_post("/api/packs/{pack_id}/reload", handle_reload)
-    app.router.add_delete("/api/packs/{pack_id}", handle_remove)
+    app[RELOAD_KEY] = ReloadControls(handle_reload, handle_remove)
+    install_routes(app, reload_routes)

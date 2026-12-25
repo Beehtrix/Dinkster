@@ -15,6 +15,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import weakref
 from collections.abc import Mapping
 from dataclasses import replace
@@ -26,25 +27,40 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetRef
 from dinkster_assets.scratch import claim_inactive_produced_job
-from dinkster_caches import LayeredCache, MemoryLRUCache
-from dinkster_engine import EngineEvent
-from dinkster_graph import Graph, GraphNode, Link, TypedLiteral, graph_to_wire
+from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
+from dinkster_engine import EngineEvent, ExecutionError, GraphValidationError
+from dinkster_graph import (
+    Graph,
+    GraphNode,
+    Link,
+    TypedLiteral,
+    graph_from_wire,
+    graph_to_wire,
+    migrate_node_replacements,
+)
 from dinkster_memory import (
     GovernorReservationService,
     MeasuredMemory,
     MemoryGovernor,
     ReportedTelemetry,
 )
-from dinkster_memory.resident import ResidentPool
 from dinkster_registry import LockedPack, Lockfile
-from dinkster_schema import build_schemas
+from dinkster_schema import build_schemas, schema_signature
 from dinkster_server import PackInfo, create_app
-from dinkster_values import EncodedPayload, TypeRegistry, Value, ValueMeta, default_encode
+from dinkster_values import (
+    EncodedPayload,
+    TypeRegistry,
+    Value,
+    ValueMeta,
+    default_encode,
+    is_absent,
+)
 from dinkster_workers import ManifestError
 from dinkster_workers.doctor import prepare_catalog
 
 from dinkster.compose import (
     CompositionError,
+    ExecutionCacheMode,
     PackSpec,
     ServingComposer,
     compose_serving,
@@ -131,9 +147,12 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
         '[pack]\nname = "dinkster-text"\npublisher = "dinkster"\n'
         'version = "1.2.3"\nengine = ">=0.0.2.dev0,<2"\n'
         'namespaces = ["official"]\n'
+        '[[pack.blueprints]]\nid = "starter"\nname = "Starter"\nfile = "starter.json"\n'
+        'replaces = "official.source"\nunless_nodes = ["native.loader"]\n'
         '[pack.entry]\nnodes = "dinkster_text:NODES"\n',
         encoding="utf-8",
     )
+    (pack / "starter.json").write_text("{}", encoding="utf-8")
     module = pack / "dinkster_text"
     module.mkdir()
     origin = module / "__init__.py"
@@ -169,6 +188,9 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
         assert spec.packs["dinkster-text"].version == "1.2.3"
         assert spec.packs["dinkster-text"].artifact_digest == digest
         assert spec.packs["dinkster-text"].source == "registry:https://registry.invalid"
+        descriptor = spec.packs["dinkster-text"].blueprints[0].descriptor()
+        assert descriptor["replaces"] == "official.source"
+        assert descriptor["unlessNodes"] == ["native.loader"]
         assert Path(spec.manifest).parent == pack
 
         async def catalog_is_required() -> None:
@@ -189,13 +211,6 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
     finally:
         compose.default_pack_specs.cache_clear()
         compose._default_pack_lock.cache_clear()
-
-
-@pytest.fixture
-def isolated_full_free_pool(monkeypatch: pytest.MonkeyPatch) -> ResidentPool:
-    pool = ResidentPool()
-    monkeypatch.setattr("dinkster.compose.default_pool", lambda: pool)
-    return pool
 
 
 def write_iso_manifest(
@@ -500,12 +515,12 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
         graph = Graph(nodes={"g": GraphNode("dev.image.gradient", {"width": 8, "height": 4})})
         cache_dir = tmp_path / "execution-cache"
 
-        async def compose():
+        async def compose(cache_mode: ExecutionCacheMode = "layered"):
             return await compose_serving(
                 [PackSpec(DEV_PACK_MANIFEST, trust_reserved=True)],
                 include_default_packs=False,
                 dev=True,
-                cache_mode="layered",
+                cache_mode=cache_mode,
                 cache_memory_entries=1,
                 cache_dir=cache_dir,
                 cache_disk_budget=1024**2,
@@ -537,12 +552,27 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
         finally:
             await restarted.close()
 
+        # Starting with the disk layer off removes what it held and keeps
+        # it empty.
+        disk_off = await compose("memory")
+        try:
+            engine = disk_off.make_engine(lambda _event: None)
+            disk = next(
+                layer
+                for layer in cast(LayeredCache, engine.cache).layers
+                if isinstance(layer, DiskCacheStore)
+            )
+            assert disk.used_bytes() == 0
+            assert (await engine.run(graph, ["g"])).executed == ("g",)
+            await disk_off.flush_caches()
+            assert disk.used_bytes() == 0
+        finally:
+            await disk_off.close()
+
     run_scenario(scenario())
 
 
-def test_full_free_clears_memory_execution_cache_but_preserves_disk(
-    tmp_path: Path, isolated_full_free_pool: ResidentPool
-) -> None:
+def test_full_free_clears_memory_execution_cache_but_preserves_disk(tmp_path: Path) -> None:
     async def scenario() -> None:
         composer = ServingComposer(
             dev=True,
@@ -587,9 +617,7 @@ def test_full_free_clears_memory_execution_cache_but_preserves_disk(
     run_scenario(scenario())
 
 
-def test_full_free_releases_tensors_held_by_memory_execution_cache(
-    isolated_full_free_pool: ResidentPool,
-) -> None:
+def test_full_free_releases_tensors_held_by_memory_execution_cache() -> None:
     torch = pytest.importorskip("torch")
 
     async def scenario() -> None:
@@ -676,23 +704,23 @@ def test_authored_inputs_execute_dependencies_and_invalidate_cache(
     module = f"authored_inputs_{in_process}"
     (tmp_path / f"{module}.py").write_text(
         "from dinkster_schema import "
-        "ComboWidget, InputSpec, Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "ComboWidget, Input, Node, NodeSchema, Output, TypeExpr\n"
         "INT = TypeExpr.concrete('INT')\n"
         "STRING = TypeExpr.concrete('STRING')\n"
         "class Index(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='authored.index', inputs=(InputSpec('value', INT),), "
-        "outputs=(OutputSpec('value', INT),))\n"
+        "        return NodeSchema(node_type='authored.index', body=(Input('value', INT), "
+        "Output('value', INT),))\n"
         "    @classmethod\n"
         "    def execute(cls, value):\n"
         "        return cls.outputs(value=value)\n"
         "class Choice(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='authored.choice', inputs=(InputSpec('choice', "
-        "TypeExpr.concrete('COMBO'), widget=ComboWidget(options=(), editable_options=True)),), "
-        "outputs=(OutputSpec('result', STRING),), additional_inputs=TypeExpr.wildcard())\n"
+        "        return NodeSchema(node_type='authored.choice', body=(Input('choice', "
+        "TypeExpr.concrete('COMBO'), widget=ComboWidget(options=(), editable_options=True)), "
+        "Output('result', STRING),), additional_inputs=TypeExpr.wildcard())\n"
         "    @classmethod\n"
         "    def execute(cls, choice, **kwargs):\n"
         "        selected = kwargs[str(kwargs['index'])]\n"
@@ -745,6 +773,464 @@ def test_authored_inputs_execute_dependencies_and_invalidate_cache(
             assert changed_option.outputs["choice"]["result"].resolve() == "outside-menu|changed|13"
             assert changed_option.executed == ("choice",)
             assert changed_option.cached == ("index",)
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("attributed", [False, True])
+def test_host_record_helpers_execute_and_survive_pack_reload(
+    tmp_path: Path, attributed: bool
+) -> None:
+    def manifest(
+        version: str,
+        name: str,
+        *,
+        collision: bool = False,
+        added_default: int | None = None,
+        migration_from: str | None = None,
+        migration_note: str = "Saved Make nodes gain iterations=23 and retain seed and guidance.",
+    ) -> Path:
+        root = tmp_path / version
+        root.mkdir()
+        module = f"record_maker_{version}"
+        (root / f"{module}.py").write_text(
+            "from dinkster_schema import Input, Node, NodeSchema, Output, RecordField, TypeExpr\n"
+            "from dinkster_schema import MappingSource, ReplacementCase, ReplacementRule\n"
+            "INT = TypeExpr.concrete('INT')\n"
+            "TEXT = TypeExpr.concrete('STRING')\n"
+            "INNER_FIELDS = ["
+            f"RecordField('1-seed', '{name}', INT), "
+            "RecordField('optional', 'guidance', INT, optional=True)]\n"
+            + (
+                f"INNER_FIELDS.append(RecordField('added', 'iterations', INT, "
+                f"default={added_default!r}))\n"
+                if version in ("defaults", "updated_defaults", "required")
+                or migration_from is not None
+                else ""
+            )
+            + "INNER = TypeExpr.record_of('recordtest.inner', "
+            + ("*reversed(INNER_FIELDS))\n" if version == "second" else "*INNER_FIELDS)\n")
+            + "OUTER = TypeExpr.record_of('recordtest.outer', "
+            "RecordField('settings', 'settings', INNER), RecordField('label', 'prompt', TEXT))\n"
+            "class Consume(Node):\n"
+            "    @classmethod\n"
+            "    def define_schema(cls):\n"
+            "        return NodeSchema('recordtest.consume', body=("
+            "Input('seed_only', TypeExpr.record_of('recordtest.inner', INNER_FIELDS[0])), "
+            "Input('guidance_only', TypeExpr.record_of('recordtest.inner', INNER_FIELDS[1]), "
+            "required=False), "
+            "Input('value', OUTER), "
+            "Input('foreign', TypeExpr.record_of('recordtest.foreign', "
+            f"RecordField('other-seed', '{name}', INT), "
+            "RecordField('other-guidance', 'guidance', INT, optional=True), "
+            "RecordField('extra', 'extra', TEXT, optional=True)), required=False), "
+            "Output('text', TEXT)), replacements=("
+            + (
+                "ReplacementRule(from_type='recordtest.inner.make', "
+                f"from_signature={migration_from!r}, "
+                f"note={migration_note!r}, "
+                "cases=(ReplacementCase.build('recordtest.inner.make', inputs={"
+                "'field_312d73656564': MappingSource.copy('field_312d73656564'), "
+                "'field_6f7074696f6e616c': MappingSource.copy('field_6f7074696f6e616c'), "
+                "'field_6164646564': MappingSource.constant(23)}, "
+                "outputs={'record': 'record'}),)),"
+                if migration_from is not None
+                else ""
+            )
+            + "))\n"
+            "    @classmethod\n"
+            "    def execute(cls, value, seed_only):\n"
+            f"        count = value['settings']['{name}']\n"
+            f"        return cls.outputs(text=str(count+seed_only['{name}'])+'|'+value['prompt'])\n"
+            + (
+                "class Collision(Consume):\n"
+                "    @classmethod\n"
+                "    def define_schema(cls):\n"
+                "        return NodeSchema('recordtest.inner.make', body=(Output('value', INT),))\n"
+                "NODES = (Consume, Collision)\n"
+                if collision
+                else "NODES = (Consume,)\n"
+            ),
+            encoding="ascii",
+        )
+        path = root / "dinkster-pack.toml"
+        path.write_text(
+            '[pack]\nname = "record-test"\npublisher = "dinkster"\n'
+            'namespaces = ["recordtest"]\n'
+            f'[pack.entry]\nnodes = "{module}:NODES"\n',
+            encoding="ascii",
+        )
+        return path
+
+    first_manifest = manifest("first", "seed")
+    second_manifest = manifest("second", "noise")
+    collision_manifest = manifest("collision", "seed", collision=True)
+    defaults_manifest = manifest("defaults", "noise", added_default=0)
+    updated_defaults_manifest = manifest("updated_defaults", "noise", added_default=13)
+    required_manifest = manifest("required", "noise")
+
+    def pack_spec(path: Path) -> PackSpec:
+        return PackSpec(
+            path,
+            packs={
+                "records-library": PackInfo(display_name="Records Library"),
+                "inner-library": PackInfo(display_name="Inner Library"),
+            }
+            if attributed
+            else None,
+            attribute=(
+                lambda node_type: (
+                    "inner-library"
+                    if node_type.startswith("recordtest.inner.")
+                    else "records-library"
+                )
+            )
+            if attributed
+            else None,
+        )
+
+    async def scenario() -> None:
+        composer = ServingComposer(worker_env=WORKER_ENV)
+        try:
+            with pytest.raises(CompositionError, match="generated record node.*collides"):
+                await composer.add_pack(pack_spec(collision_manifest))
+            if attributed:
+                with pytest.raises(CompositionError, match="not among this spec's pack entries"):
+                    await composer.add_pack(
+                        replace(
+                            pack_spec(first_manifest),
+                            attribute=lambda node_type: (
+                                "missing-library"
+                                if node_type.endswith(".make")
+                                else "records-library"
+                            ),
+                        )
+                    )
+            delta = await composer.add_pack(pack_spec(first_manifest))
+            graph = Graph(
+                nodes={
+                    "inner": GraphNode("recordtest.inner.make", {"field_312d73656564": 29}),
+                    "outer": GraphNode(
+                        "recordtest.outer.make",
+                        {
+                            "field_73657474696e6773": Link("inner", "record"),
+                            "field_6c6162656c": "seven",
+                        },
+                    ),
+                    "consume": GraphNode(
+                        "recordtest.consume",
+                        {"value": Link("outer", "record"), "seed_only": Link("whole", "value")},
+                    ),
+                    "whole": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["settings"]'},
+                    ),
+                    "nested": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["settings", "1-seed"]'},
+                    ),
+                    "chained": GraphNode(
+                        "recordtest.inner.read",
+                        {"record": Link("whole", "value"), "field": '["1-seed"]'},
+                    ),
+                    "foreign": GraphNode(
+                        "recordtest.foreign.make",
+                        {"field_6f746865722d73656564": 53, "field_6578747261": "keep me"},
+                    ),
+                    "foreign_read": GraphNode(
+                        "recordtest.inner.read",
+                        {"record": Link("foreign", "record"), "field": '["1-seed"]'},
+                    ),
+                    "optional": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["settings", "optional"]'},
+                    ),
+                    "change": GraphNode(
+                        "recordtest.inner.change",
+                        {"record": Link("foreign", "record"), "field": '["optional"]', "value": 11},
+                    ),
+                    "change_again": GraphNode(
+                        "recordtest.inner.change",
+                        {"record": Link("change", "record"), "field": '["optional"]', "value": 17},
+                    ),
+                    "changed_read": GraphNode(
+                        "recordtest.foreign.read",
+                        {"record": Link("change_again", "record"), "field": '["other-guidance"]'},
+                    ),
+                    "nested_change": GraphNode(
+                        "recordtest.outer.change",
+                        {
+                            "record": Link("outer", "record"),
+                            "field": '["settings", "1-seed"]',
+                            "value": 41,
+                        },
+                    ),
+                    "text_change": GraphNode(
+                        "recordtest.outer.change",
+                        {"record": Link("outer", "record"), "field": '["label"]', "value": "eight"},
+                    ),
+                }
+            )
+            assert delta.schema_owners["recordtest.inner.make"] == "record-test"
+            client = TestClient(
+                TestServer(
+                    create_app(
+                        composer.composition.make_engine,
+                        composer.composition.schemas,
+                        packs=composer.composition.packs,
+                        node_packs=composer.composition.node_packs,
+                    )
+                )
+            )
+            await client.start_server()
+            try:
+                catalog = await (await client.get("/api/nodes")).json()
+                pack_id = "records-library" if attributed else "record-test"
+                for record in ("inner", "outer", "foreign"):
+                    for operation in ("make", "read", "change"):
+                        assert catalog["nodes"][f"recordtest.{record}.{operation}"]["pack"] == (
+                            "inner-library" if attributed and record == "inner" else pack_id
+                        )
+                assert pack_id in catalog["packs"]
+                assert ("inner-library" in catalog["packs"]) == attributed
+                assert ("record-test" in catalog["packs"]) != attributed
+            finally:
+                await client.close()
+            engine = composer.composition.make_engine(lambda _event: None)
+            result = await engine.run(graph, list(graph.nodes))
+            assert result.outputs["consume"]["text"].resolve() == "58|seven"
+            assert result.outputs["inner"]["record"].resolve() == {"seed": 29}
+            assert result.outputs["whole"]["value"].resolve() == {"seed": 29}
+            assert result.outputs["nested"]["value"].resolve() == 29
+            assert result.outputs["chained"]["value"].resolve() == 29
+            assert result.outputs["foreign_read"]["value"].resolve() == 53
+            assert is_absent(result.outputs["optional"]["value"])
+            assert result.outputs["change"]["record"].type_id == "recordtest.foreign"
+            assert result.outputs["change"]["record"].resolve() == {
+                "seed": 53,
+                "guidance": 11,
+                "extra": "keep me",
+            }
+            assert result.outputs["changed_read"]["value"].resolve() == 17
+            assert result.outputs["nested_change"]["record"].resolve() == {
+                "settings": {"seed": 41},
+                "prompt": "seven",
+            }
+            assert result.outputs["text_change"]["record"].resolve() == {
+                "settings": {"seed": 29},
+                "prompt": "eight",
+            }
+            invalid_replacement = Graph(
+                nodes={
+                    **graph.nodes,
+                    "change": GraphNode(
+                        "recordtest.inner.change",
+                        {
+                            "record": Link("foreign", "record"),
+                            "field": '["optional"]',
+                            "value": Link("whole_text", "value"),
+                        },
+                    ),
+                    "whole_text": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["label"]'},
+                    ),
+                }
+            )
+            with pytest.raises(ExecutionError, match="guidance.*INT.*STRING"):
+                await engine.run(invalid_replacement, ["change"])
+            text_selection = Graph(
+                nodes={
+                    **graph.nodes,
+                    "nested": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["label"]'},
+                    ),
+                }
+            )
+            selected = await engine.run(text_selection, ["nested"])
+            assert selected.outputs["nested"]["value"].resolve() == "seven"
+            unknown_identity = Graph(
+                nodes={
+                    **graph.nodes,
+                    "nested": GraphNode(
+                        "recordtest.outer.read",
+                        {"record": Link("outer", "record"), "field": '["settings", "seed"]'},
+                    ),
+                }
+            )
+            with pytest.raises(GraphValidationError, match="record field 'seed' is not declared"):
+                await engine.run(unknown_identity, ["nested"])
+            graph = Graph(
+                nodes={
+                    **graph.nodes,
+                    "inner": GraphNode(
+                        "recordtest.inner.make",
+                        {"field_312d73656564": 97, "field_6f7074696f6e616c": 11},
+                    ),
+                }
+            )
+            changed = await engine.run(graph, list(graph.nodes))
+            assert changed.outputs["consume"]["text"].resolve() == "194|seven"
+            assert changed.outputs["inner"]["record"].resolve() == {"seed": 97, "guidance": 11}
+            assert changed.outputs["nested"]["value"].resolve() == 97
+            assert changed.outputs["chained"]["value"].resolve() == 97
+            assert changed.outputs["optional"]["value"].resolve() == 11
+            if attributed:
+                with pytest.raises(CompositionError, match="not among this spec's pack entries"):
+                    await composer.reload_pack(
+                        "record-test",
+                        replace(
+                            pack_spec(second_manifest),
+                            attribute=lambda node_type: (
+                                "missing-library"
+                                if node_type.endswith(".read")
+                                else "records-library"
+                            ),
+                        ),
+                    )
+                unchanged = await engine.run(graph, ["consume"])
+                assert unchanged.outputs["consume"]["text"].resolve() == "194|seven"
+            reload = await composer.reload_pack("record-test", pack_spec(second_manifest))
+            assert "recordtest.inner.make" in reload.delta.schemas
+            assert reload.delta.node_packs["recordtest.inner.read"] == (
+                "inner-library" if attributed else "record-test"
+            )
+            renamed = await engine.run(graph, list(graph.nodes))
+            assert renamed.outputs["consume"]["text"].resolve() == "194|seven"
+            assert renamed.outputs["inner"]["record"].resolve() == {"noise": 97, "guidance": 11}
+            assert "inner" in renamed.cached
+            assert "outer" in renamed.cached
+            assert renamed.outputs["nested"]["value"].resolve() == 97
+            assert renamed.outputs["chained"]["value"].resolve() == 97
+            assert renamed.outputs["foreign_read"]["value"].resolve() == 53
+            assert renamed.outputs["whole"]["value"].resolve() == {"noise": 97, "guidance": 11}
+            assert {"whole", "nested", "chained", "optional"}.issubset(renamed.cached)
+            assert {"change", "change_again", "changed_read"}.issubset(renamed.cached)
+            assert renamed.outputs["change_again"]["record"].resolve() == {
+                "noise": 53,
+                "guidance": 17,
+                "extra": "keep me",
+            }
+            assert renamed.outputs["nested_change"]["record"].resolve() == {
+                "settings": {"noise": 41, "guidance": 11},
+                "prompt": "seven",
+            }
+            assert {"nested_change", "text_change"}.issubset(renamed.cached)
+            saved_make = Graph(
+                nodes={key: graph.nodes[key] for key in ("inner", "outer", "whole", "consume")}
+            )
+            old_signature = schema_signature(composer.composition.schemas["recordtest.inner.make"])
+            saved_make = Graph(
+                nodes={
+                    **saved_make.nodes,
+                    "seed_source": GraphNode(
+                        "recordtest.foreign.make", {"field_6f746865722d73656564": 97}
+                    ),
+                    "seed_value": GraphNode(
+                        "recordtest.foreign.read",
+                        {"record": Link("seed_source", "record"), "field": '["other-seed"]'},
+                    ),
+                    "inner": replace(
+                        saved_make.nodes["inner"],
+                        inputs={
+                            **saved_make.nodes["inner"].inputs,
+                            "field_312d73656564": Link("seed_value", "value"),
+                        },
+                        schema_signature=old_signature,
+                    ),
+                }
+            )
+            saved_make = graph_from_wire(json.loads(json.dumps(graph_to_wire(saved_make))))
+            with pytest.raises(CompositionError, match="adds required fields.*iterations"):
+                await composer.reload_pack("record-test", pack_spec(required_manifest))
+            for version, signature, note in (
+                ("unexplained", old_signature, ""),
+                ("unsigned", "", "Set iterations on saved Make nodes."),
+                ("unrelated", "other-interface", "Set iterations on saved Make nodes."),
+            ):
+                invalid = manifest(version, "noise", migration_from=signature, migration_note=note)
+                with pytest.raises(CompositionError, match="migration|adds required fields"):
+                    await composer.reload_pack("record-test", pack_spec(invalid))
+            unchanged = await engine.run(saved_make, ["consume"])
+            assert unchanged.outputs["consume"]["text"].resolve() == "194|seven"
+            migrated_manifest = manifest("migrated", "noise", migration_from=old_signature)
+            await composer.reload_pack("record-test", pack_spec(migrated_manifest))
+            migrated_live = await engine.run(saved_make, ["inner"])
+            assert migrated_live.outputs["inner"]["record"].resolve() == {
+                "noise": 97,
+                "guidance": 11,
+                "iterations": 23,
+            }
+            await composer.reload_pack("record-test", pack_spec(defaults_manifest))
+            added = await engine.run(saved_make, ["inner", "consume"])
+            assert added.outputs["inner"]["record"].resolve() == {
+                "noise": 97,
+                "guidance": 11,
+                "iterations": 0,
+            }
+            assert added.outputs["consume"]["text"].resolve() == "194|seven"
+            await composer.reload_pack("record-test", pack_spec(updated_defaults_manifest))
+            updated_default = await engine.run(saved_make, ["inner", "consume"])
+            assert updated_default.outputs["inner"]["record"].resolve() == {
+                "noise": 97,
+                "guidance": 11,
+                "iterations": 13,
+            }
+            assert "inner" in updated_default.executed
+            explicit = Graph(
+                nodes={
+                    "inner": GraphNode(
+                        "recordtest.inner.make",
+                        {"field_312d73656564": 29, "field_6164646564": 7},
+                    )
+                }
+            )
+            supplied = await engine.run(explicit, ["inner"])
+            assert supplied.outputs["inner"]["record"].resolve() == {"noise": 29, "iterations": 7}
+            await composer.reload_pack("record-test", pack_spec(required_manifest))
+            with pytest.raises(GraphValidationError, match=r"Missing required input: iterations\."):
+                await engine.run(saved_make, ["inner"])
+            supplied = await engine.run(explicit, ["inner"])
+            assert supplied.outputs["inner"]["record"].resolve() == {"noise": 29, "iterations": 7}
+            cold = ServingComposer(worker_env=WORKER_ENV)
+            try:
+                await cold.add_pack(pack_spec(migrated_manifest))
+                cold_engine = cold.composition.make_engine(lambda _event: None)
+                migrated = await cold_engine.run(saved_make, ["inner", "consume"])
+                assert migrated.outputs["inner"]["record"].resolve() == {
+                    "noise": 97,
+                    "guidance": 11,
+                    "iterations": 23,
+                }
+                assert migrated.outputs["consume"]["text"].resolve() == "194|seven"
+                reopened = migrate_node_replacements(saved_make, cold.composition.schemas)
+                reopened = graph_from_wire(json.loads(json.dumps(graph_to_wire(reopened))))
+                assert reopened.nodes["outer"].inputs == saved_make.nodes["outer"].inputs
+                assert migrate_node_replacements(reopened, cold.composition.schemas) == reopened
+                again = await cold_engine.run(reopened, ["inner"])
+                assert again.outputs["inner"]["record"].resolve() == {
+                    "noise": 97,
+                    "guidance": 11,
+                    "iterations": 23,
+                }
+                for signature in ("", "unrelated-interface"):
+                    unsigned = Graph(
+                        nodes={
+                            **saved_make.nodes,
+                            "inner": replace(saved_make.nodes["inner"], schema_signature=signature),
+                        }
+                    )
+                    with pytest.raises(GraphValidationError, match="Missing required input"):
+                        await cold_engine.run(unsigned, ["inner"])
+            finally:
+                await cold.close()
+            removed = await composer.remove_pack("record-test")
+            assert "recordtest.inner.make" in removed.removed_types
+            with pytest.raises(KeyError, match="recordtest.inner.make"):
+                await engine.run(graph, ["consume"])
         finally:
             await composer.close()
 
@@ -852,6 +1338,60 @@ def test_compose_rejects_separator_equivalent_pack_names(tmp_path: Path) -> None
         with pytest.raises(CompositionError, match="one identity"):
             await compose_serving(
                 [first, second], include_default_packs=False, worker_env=WORKER_ENV
+            )
+
+    run_scenario(scenario())
+
+
+def _role_pack(root: Path, name: str, host_role: str | None, editor_role: str) -> Path:
+    root.mkdir()
+    (root / f"{name}_nodes.py").write_text(
+        "from dinkster_schema import HostRoleSpec,Input,Node,NodeSchema,Output,TypeExpr\n"
+        "T=TypeExpr.wildcard()\n"
+        "class Pick(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        f"        return NodeSchema(node_type='{name}.pick', editor_role='{editor_role}',\n"
+        + (
+            f"            host_role=HostRoleSpec('{host_role}',{{'list':'items','item':'item'}}),\n"
+            if host_role
+            else ""
+        )
+        + "            body=(Input('items',T),Output('item',T)))\n"
+        "    @classmethod\n"
+        "    def execute(cls,*,items): return cls.outputs(item=items)\n"
+        "NODES=[Pick]\n"
+    )
+    manifest = root / "dinkster-pack.toml"
+    manifest.write_text(
+        f'[pack]\nname = "{name}"\npublisher = "dinkster"\n'
+        f'namespaces = ["{name}"]\n[pack.entry]\nnodes = "{name}_nodes:NODES"\n'
+    )
+    return manifest
+
+
+def test_compose_gives_a_host_role_one_node_and_lets_editor_roles_repeat(tmp_path: Path) -> None:
+    """The host inserts the one node that serves a role, so two served nodes
+    declaring a role is the same startup error as two packs declaring a node
+    type. Sharing an editor role, which only picks the editor, still composes."""
+
+    async def scenario() -> None:
+        first = _role_pack(tmp_path / "a", "rolea", "get-item", "shared")
+        second = _role_pack(tmp_path / "b", "roleb", None, "shared")
+        composition = await compose_serving(
+            [first, second], include_default_packs=False, worker_env=WORKER_ENV
+        )
+        try:
+            assert composition.schemas["rolea.pick"].host_role is not None
+        finally:
+            await composition.close()
+        third = _role_pack(tmp_path / "c", "rolec", "get-item", "other")
+        with pytest.raises(
+            CompositionError,
+            match="host role 'get-item' is declared by both 'rolea.pick' .* and 'rolec.pick'",
+        ):
+            await compose_serving(
+                [first, third], include_default_packs=False, worker_env=WORKER_ENV
             )
 
     run_scenario(scenario())
@@ -966,8 +1506,8 @@ def test_composed_server_end_to_end(tmp_path: Path) -> None:
             assert data["nodes"]["dev.util.delay"]["pack"] == "dinkster-nodes-dev"
             blob_size = next(
                 item
-                for item in data["nodes"]["iso.blob_out"]["interface"]
-                if item["role"] == "input" and item["id"] == "size"
+                for item in data["nodes"]["iso.blob_out"]["body"]
+                if item["kind"] == "input" and item["id"] == "size"
             )
             assert blob_size["widget"] == {
                 "type": "isopack.size",
@@ -1124,28 +1664,28 @@ def test_dependent_pack_references_shared_type_without_claiming_it(tmp_path: Pat
     owner.mkdir()
     consumer.mkdir()
     (owner / "shared_type_owner.py").write_text(
-        "from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
         "def register_types(registry):\n"
         "    registry.register('owner.thing')\n"
         "class Produce(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='owner.produce', outputs=(\n"
-        "            OutputSpec('thing', TypeExpr.concrete('owner.thing')),))\n"
+        "        return NodeSchema(node_type='owner.produce', body=(\n"
+        "            Output('thing', TypeExpr.concrete('owner.thing')),))\n"
         "    @classmethod\n"
         "    def execute(cls):\n"
         "        return cls.outputs(thing={'width': 11, 'height': 29})\n"
         "NODES = [Produce]\n"
     )
     (consumer / "shared_type_consumer.py").write_text(
-        "from dinkster_api.v1 import Node, NodeSchema, InputSpec, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Input, Output, TypeExpr\n"
         "from dinkster_values import CORE_INT\n"
         "class Consume(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='consumer.consume', inputs=(\n"
-        "            InputSpec('thing', TypeExpr.concrete('owner.thing')),), outputs=(\n"
-        "            OutputSpec('difference', TypeExpr.concrete(CORE_INT)),))\n"
+        "        return NodeSchema(node_type='consumer.consume', body=(\n"
+        "            Input('thing', TypeExpr.concrete('owner.thing')), \n"
+        "            Output('difference', TypeExpr.concrete(CORE_INT)),))\n"
         "    @classmethod\n"
         "    def execute(cls, *, thing):\n"
         "        return cls.outputs(difference=thing['height'] - thing['width'])\n"
@@ -1206,7 +1746,7 @@ def test_selected_execution_part_runs_without_importing_main(tmp_path: Path, hos
     (root / f"{module}.py").write_text(
         "import asyncio, os\n"
         "from pathlib import Path\n"
-        "from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
         "async def wait_for_schema():\n"
         "    signal = Path(os.environ['RELOAD_SIGNAL'])\n"
         "    while not signal.exists():\n"
@@ -1215,9 +1755,9 @@ def test_selected_execution_part_runs_without_importing_main(tmp_path: Path, hos
         "class Part(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='multipart.value', outputs=(\n"
-        "            OutputSpec('value', TypeExpr.concrete('INT')),\n"
-        "            OutputSpec('pid', TypeExpr.concrete('INT'))))\n"
+        "        return NodeSchema(node_type='multipart.value', body=(\n"
+        "            Output('value', TypeExpr.concrete('INT')),\n"
+        "            Output('pid', TypeExpr.concrete('INT'))))\n"
         "    @classmethod\n"
         "    def execute(cls): return cls.outputs(value=41, pid=os.getpid())\n"
         "class Alternate(Part):\n"
@@ -1327,23 +1867,23 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     module = "sibling_entries_" + hosting
     (tmp_path / f"{module}.py").write_text(
         "import os\n"
-        "from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
         "def main_types(registry): registry.register('multipart.main_value')\n"
         "def plain_types(registry): registry.register('multipart.plain_value')\n"
         "class Main(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='multipart.main', outputs=(\n"
-        "            OutputSpec('value', TypeExpr.concrete('INT')),\n"
-        "            OutputSpec('pid', TypeExpr.concrete('INT'))))\n"
+        "        return NodeSchema(node_type='multipart.main', body=(\n"
+        "            Output('value', TypeExpr.concrete('INT')),\n"
+        "            Output('pid', TypeExpr.concrete('INT'))))\n"
         "    @classmethod\n"
         "    def execute(cls): return cls.outputs(value=17, pid=os.getpid())\n"
         "class Plain(Main):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='multipart.plain', outputs=(\n"
-        "            OutputSpec('value', TypeExpr.concrete('INT')),\n"
-        "            OutputSpec('pid', TypeExpr.concrete('INT'))))\n"
+        "        return NodeSchema(node_type='multipart.plain', body=(\n"
+        "            Output('value', TypeExpr.concrete('INT')),\n"
+        "            Output('pid', TypeExpr.concrete('INT'))))\n"
         "    @classmethod\n"
         "    def execute(cls): return cls.outputs(value=47, pid=os.getpid())\n"
         "MAIN=(Main,)\nPLAIN=(Plain,)\n",
@@ -1416,6 +1956,17 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
                     composer.composition._registry.type_owners()["multipart.plain_value"]
                     == "multipart~plain"
                 )
+                async with TestClient(
+                    TestServer(
+                        create_app(
+                            composer.composition.make_engine,
+                            composer.composition.schemas,
+                        )
+                    )
+                ) as client:
+                    owners = (await (await client.get("/api/nodes")).json())["typeOwners"]
+                    assert owners["multipart.main_value"] == "multipart"
+                    assert owners["multipart.plain_value"] == "multipart"
                 engine = composer.composition.make_engine(lambda _event: None)
                 result = await engine.run(
                     Graph(
@@ -1449,6 +2000,152 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group"])
+def test_killed_catalog_worker_starts_again_for_the_next_run(
+    tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    broken = tmp_path / "broken"
+    module = "respawn_" + hosting
+    (pack / f"{module}.py").write_text(
+        "import os\n"
+        "from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr\n"
+        "if os.path.exists(os.environ['RESPAWN_BROKEN']):\n"
+        "    raise RuntimeError('respawn pack refuses to import')\n"
+        "INT = TypeExpr.concrete('INT')\n"
+        "class Main(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.main',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "    @classmethod\n"
+        "    def execute(cls, run): return cls.outputs(pid=os.getpid())\n"
+        "class Plain(Main):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.plain',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "MAIN = (Main,)\nPLAIN = (Plain,)\n",
+        encoding="ascii",
+    )
+    manifest = pack / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname="respawn"\npublisher="example"\nnamespaces=["respawn"]\n'
+        '[pack.contracts]\nhost="dinkster-pack-host/1"\napi="dinkster-api/v1"\n'
+        f'[pack.entry]\nnodes="{module}:MAIN"\n'
+        f'[[pack.parts]]\nname="plain"\n[pack.parts.entry]\nnodes="{module}:PLAIN"\n',
+        encoding="ascii",
+    )
+    environment = {"PYTHONPATH": str(pack), "RESPAWN_BROKEN": str(broken)}
+    for part in (None, "plain"):
+        assert prepare_catalog(manifest, part=part, environment=environment).ok
+    grouped = hosting != "isolated"
+    specs = tuple(
+        PackSpec(
+            manifest,
+            part=part,
+            env=environment,
+            require_catalog=True,
+            worker_group="respawn" if grouped else None,
+            group_manifests=(manifest, manifest) if grouped else (),
+            group_parts=(None, "plain") if grouped else (),
+        )
+        for part in (None, "plain")
+    )
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        try:
+            for spec in composer.order_pack_entries(specs):
+                await composer.add_pack(spec)
+            engine = composer.composition.make_engine(lambda _event: None)
+
+            async def run(number: int) -> tuple[int, int]:
+                result = await engine.run(
+                    Graph(
+                        nodes={
+                            "main": GraphNode("respawn.main", {"run": number}),
+                            "plain": GraphNode("respawn.plain", {"run": number}),
+                        }
+                    ),
+                    ["main", "plain"],
+                )
+                return (
+                    cast("int", result.outputs["main"]["pid"].resolve()),
+                    cast("int", result.outputs["plain"]["pid"].resolve()),
+                )
+
+            async def kill(pid: int) -> None:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                dead = composer._records["respawn"].worker
+                async with asyncio.timeout(10):
+                    while dead.alive:
+                        await asyncio.sleep(0.01)
+
+            if hosting == "warming_group":
+                owner = composer._group_owners["respawn"]
+                start = owner.start
+                plain = composer._records["respawn~plain"].worker
+                start_plain = plain._start
+                sessions_ready = asyncio.Event()
+                finish_activation = asyncio.Event()
+                plain_requested = asyncio.Event()
+
+                async def blocked_start() -> None:
+                    await start()
+                    sessions_ready.set()
+                    await finish_activation.wait()
+
+                async def observe_plain_start() -> object:
+                    plain_requested.set()
+                    return await start_plain()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(owner, "start", blocked_start)
+                    patch.setattr(plain, "_start", observe_plain_start)
+                    warm = asyncio.create_task(composer.prewarm_worker_groups())
+                    try:
+                        async with asyncio.timeout(10):
+                            await sessions_ready.wait()
+                            first_run = asyncio.create_task(
+                                engine.run(
+                                    Graph(nodes={"plain": GraphNode("respawn.plain", {"run": 0})}),
+                                    ["plain"],
+                                )
+                            )
+                            await plain_requested.wait()
+                            assert plain.cold
+                            finish_activation.set()
+                            first_result = await first_run
+                            assert first_result.outputs["plain"]["pid"].resolve() != os.getpid()
+                    finally:
+                        finish_activation.set()
+                        await warm
+            main_pid, plain_pid = await run(1)
+            assert (main_pid == plain_pid) == grouped
+            await kill(main_pid)
+            restarted_main, restarted_plain = await run(2)
+            assert restarted_main not in (main_pid, os.getpid())
+            # One replacement process for the group; an unrelated pack keeps its process.
+            assert restarted_plain == (restarted_main if grouped else plain_pid)
+
+            broken.touch()
+            await kill(restarted_main)
+            with pytest.raises(
+                ExecutionError, match="'respawn' failed to start: exited with code 1"
+            ):
+                await run(3)
+            broken.unlink()
+            recovered_main, recovered_plain = await run(4)
+            assert recovered_main not in (main_pid, restarted_main)
+            assert recovered_plain == (recovered_main if grouped else plain_pid)
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("offline", [False, True])
 def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     tmp_path: Path,
@@ -1476,7 +2173,6 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
                 manifest,
                 require_catalog=True,
                 env={**environment, "REFUSE_REMOTE": "1"},
-                replica_cuda_indices=(0, 1) if offline else (),
             )
             await composer.add_pack(spec)
             assert "remote-catalog" in composer.composition.packs
@@ -1523,24 +2219,14 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     run_scenario(scenario())
 
 
-@pytest.mark.usefixtures("unrestricted_cuda_devices")
-@pytest.mark.parametrize("replica_cuda_indices", [(), (0, 1)], ids=["lazy", "replica-pool"])
-def test_cold_catalog_pack_renditions_relay_through_composed_registry(
-    tmp_path: Path, replica_cuda_indices: tuple[int, ...]
-) -> None:
+def test_cold_catalog_pack_renditions_relay_through_composed_registry(tmp_path: Path) -> None:
     async def scenario() -> None:
         manifest = write_iso_manifest(tmp_path)
         environment = {**os.environ, **WORKER_ENV}
         assert prepare_catalog(manifest, environment=environment).ok
         composer = ServingComposer(worker_env=WORKER_ENV)
         try:
-            await composer.add_pack(
-                PackSpec(
-                    manifest,
-                    require_catalog=True,
-                    replica_cuda_indices=replica_cuda_indices,
-                )
-            )
+            await composer.add_pack(PackSpec(manifest, require_catalog=True))
             worker = composer._records["isopack"].worker
             assert worker.cold
 
@@ -1920,9 +2606,14 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
             assert await governor.shed("ram", 300) == 300
             recomputed = await engine.run(graph, ["load"])
             assert recomputed.executed == ("load",)
+            from dinkster_values import RESOURCE_ID_META_KEY
+
+            assert recomputed.outputs["load"]["model"].meta.get(
+                RESOURCE_ID_META_KEY
+            ) != result.outputs["load"]["model"].meta.get(RESOURCE_ID_META_KEY)
             assert (
                 recomputed.outputs["load"]["model"].fingerprint
-                != result.outputs["load"]["model"].fingerprint
+                == result.outputs["load"]["model"].fingerprint
             )
         finally:
             await composer.close()
@@ -1932,7 +2623,6 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
 
 def test_serving_composer_full_free_releases_live_worker_without_startup_guard(
     tmp_path: Path,
-    isolated_full_free_pool: ResidentPool,
 ) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 1000})
@@ -1959,6 +2649,9 @@ def test_serving_composer_full_free_releases_live_worker_without_startup_guard(
                 nodes={"g": GraphNode("dev.image.gradient", {"width": 8, "height": 4})}
             )
             assert (await engine.run(gradient, ["g"])).executed == ("g",)
+            # Full free preserves persisted entries; run completion only
+            # admits this result to RAM and queues its disk write.
+            await composer.composition.flush_caches()
             graph = Graph(
                 nodes={
                     "load": GraphNode(
@@ -2077,10 +2770,10 @@ def test_compose_serving_delivers_pack_telemetry(tmp_path: Path) -> None:
 def test_authored_input_worker_validates_its_own_declaration(drift: str) -> None:
     from dinkster_protocol import Invocation
     from dinkster_schema import (
-        InputSpec,
+        Input,
         Node,
         NodeSchema,
-        OutputSpec,
+        Output,
         TypeExpr,
         elaborate,
     )
@@ -2090,8 +2783,10 @@ def test_authored_input_worker_validates_its_own_declaration(drift: str) -> None
     calls: list[dict[str, object]] = []
     declaration = NodeSchema(
         node_type="authored.inputs",
-        inputs=(InputSpec("choice", TypeExpr.concrete("STRING")),),
-        outputs=(OutputSpec("result", TypeExpr.concrete("STRING")),),
+        body=(
+            Input("choice", TypeExpr.concrete("STRING")),
+            Output("result", TypeExpr.concrete("STRING")),
+        ),
         additional_inputs=TypeExpr.wildcard(),
     )
 
@@ -2125,8 +2820,8 @@ def test_authored_input_worker_validates_its_own_declaration(drift: str) -> None
         elif drift == "presentation":
             choice = replace(
                 choice,
-                display_name="Authored choice",
-                doc="Choose the authored value.",
+                label="Authored choice",
+                tooltip="Choose the authored value.",
             )
         effective = replace(effective, inputs=(choice, index))
         if drift == "missing":

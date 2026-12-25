@@ -63,7 +63,7 @@ _COMMANDS: dict[str, _Command] = {
     "workflow": _Command(
         "dinkster.workflow_requirements",
         passes_argv=True,
-        summary="print a read-only plan for saved workflow requirements",
+        summary="check or run a saved workflow, or plan its requirements",
     ),
     "installs": _Command(
         "dinkster_supervisor.install_manager",

@@ -26,6 +26,7 @@ from .release import (
     FullReleaseResult,
     ReleaseCandidate,
 )
+from .reservations import planning_holds
 
 log = logging.getLogger("dinkster.memory.resident")
 
@@ -57,13 +58,47 @@ def _declared_cost(meta: Mapping[str, object]) -> dict[str, int]:
 
 
 class _PoolEntry:
-    __slots__ = ("cost", "display_name", "last_used", "loaded")
+    __slots__ = ("declared", "display_name", "last_used", "loaded", "patcher", "pooled", "park")
 
-    def __init__(self, cost: dict[str, int], *, loaded: bool = True) -> None:
-        self.cost = cost
+    def __init__(self, cost: dict[str, int]) -> None:
+        self.declared = cost
+        self.patcher: Any = None
         self.display_name: str | None = None
+        self.pooled: Mapping[str, int] = {}
+        self.park: Callable[[str], int] | None = None
         self.last_used = 0
-        self.loaded = loaded
+        self.loaded = True
+
+    def can_offload(self, device: str) -> bool:
+        patcher = self.patcher
+        if patcher is None or device != f"vram:{patcher.load_device}":
+            return False
+        # A clone can have different patches on the same backing module.
+        current = getattr(patcher.model, "current_weight_patches_uuid", None)
+        return (
+            callable(getattr(patcher, "partially_unload", None))
+            and getattr(patcher, "offload_device", None) not in (None, patcher.load_device)
+            and (current is None or current == getattr(patcher, "patches_uuid", None))
+        )
+
+    @property
+    def cost(self) -> dict[str, int]:
+        # Match inference model_management: dynamic host pages can coexist
+        # with device weights; classic offload moves the weights instead.
+        if self.patcher is None:
+            return self.declared
+        try:
+            gpu = max(0, int(self.patcher.loaded_size()))
+            if getattr(self.patcher, "is_dynamic", lambda: False)():
+                ram = max(0, int(self.patcher.loaded_ram_size()))
+            else:
+                ram = max(0, self.declared["ram"] - gpu)
+        except Exception:  # noqa: BLE001 - foreign counters may be unavailable during placement
+            return self.declared
+        cost = {"ram": ram} if ram else {}
+        if gpu:
+            cost[f"vram:{self.patcher.load_device}"] = gpu
+        return cost
 
 
 class ResidentPool(ResidencyTable):
@@ -71,9 +106,8 @@ class ResidentPool(ResidencyTable):
 
     Registration paths pass this wherever they would pass a table; the
     codec's rid_for/get calls become admission and use-tracking for free.
-    Costs are read once at admission - models do not move their
-    load_device mid-life, and footprint() runs on every admission so it
-    must stay a dictionary walk, never a device probe.
+    Read declared sizes once. Patcher placement counters can change between
+    invocations, so read them without walking tensors or moving weights.
     """
 
     def __init__(
@@ -88,6 +122,7 @@ class ResidentPool(ResidencyTable):
         self._unload = unload
         self._terminal_release = terminal_release
         self._entries: dict[str, _PoolEntry] = {}
+        self._aliases: dict[str, str] = {}
         self._dependent_owners: dict[str, set[str]] = {}
         self._owner_dependents: dict[str, set[str]] = {}
         self._clock = itertools.count(1)
@@ -96,6 +131,39 @@ class ResidentPool(ResidencyTable):
         self._coordination_lock = threading.RLock()
         self._keyed: dict[str, str] = {}
         self._loading: dict[str, Future[object]] = {}
+
+    def pin_for_invocation(self, key: str) -> bool:
+        """After checking asset access, skip a load reservation only on a pinned hit.
+
+        A lookup outside worker planning cannot guarantee a lifetime. Treat it
+        like a miss, as with a pending load or an unloaded owner.
+        """
+        holds = planning_holds.get()
+        if holds is None:
+            return False
+        with self._coordination_lock:
+            rid = self._keyed.get(key)
+            if rid is None:
+                return False
+            pending = [rid]
+            seen: set[str] = set()
+            pins = ResourcePins()
+            while pending:
+                owner = pending.pop()
+                if owner in seen:
+                    continue
+                seen.add(owner)
+                pending.extend(self._dependent_owners.get(owner, ()))
+                entry = self._entries.get(owner)
+                if entry is None:  # A view has only its owners' storage.
+                    continue
+                if not entry.loaded:
+                    return False
+                resource = resident_resource_id(owner)
+                pins.pin(resource)
+                holds.callback(pins.unpin, resource)
+            self.register_pins(pins)
+            return True
 
     def obtain[T](
         self,
@@ -127,8 +195,8 @@ class ResidentPool(ResidencyTable):
                 raise ValueError("resident RAM cost must be a nonnegative integer")
             with self._coordination_lock:
                 rid = self.rid_for(value)
-                owner_rid = self.rid_for(resident_owners(value)[0])
-                self._entries[owner_rid].cost["ram"] = nbytes
+                owner_rid = self.resource_rid_for(resident_owners(value)[0])
+                self._entries[owner_rid].declared["ram"] = nbytes
                 self._keyed[key] = rid
                 self._loading.pop(key)
         except BaseException as exc:
@@ -156,19 +224,50 @@ class ResidentPool(ResidencyTable):
                 self._invalidators.append(invalidate)
 
     def register_pins(self, pins: ResourcePins) -> None:
-        """Register one engine's live-run resource gate without retaining it."""
+        """Register a run or invocation gate without retaining it."""
         with self._coordination_lock:
-            if any(reference() is pins for reference in self._pin_registries):
+            if pins in self._live_pins():
                 return
             self._pin_registries.append(weakref.ref(pins))
 
     # -- table surface (admission and use-tracking) ----------------------
+
+    def resource_rid_for(self, obj: object) -> str:
+        with self._coordination_lock:
+            rid = self.rid_for(obj)
+            return self._aliases.get(rid, rid)
+
+    def _admit(self, rid: str, obj: object) -> None:
+        cost = self._read_cost(obj)
+        entry = _PoolEntry(cost)
+        if self._cost_of is comfy_resident_meta and cost:
+            entry.display_name = f"{type(obj).__name__} (estimated)"
+            patcher = getattr(obj, "patcher", obj)
+            model = getattr(patcher, "model", None)
+            if (
+                getattr(obj, "_dinkster_resident_cost", None) is None
+                and model is not None
+                and callable(getattr(patcher, "loaded_size", None))
+                and set(cost) == {"ram", f"vram:{getattr(patcher, 'load_device', None)}"}
+            ):
+                # ModelPatcher.is_clone compares the backing module by identity.
+                for key, existing in self._entries.items():
+                    if existing.patcher is not None and existing.patcher.model is model:
+                        self._aliases[rid] = key
+                        return
+                entry.patcher = patcher
+                entry.display_name = f"{type(model).__name__} (estimated weights)"
+        self._entries[rid] = entry
 
     def rid_for(self, obj: object) -> str:
         with self._coordination_lock:
             rid = super().rid_for(obj)
             owners = resident_owners(obj)
             owner_rids = {self.rid_for(owner) for owner in owners if owner is not obj}
+            if owners[0] is obj and rid not in self._entries and rid not in self._aliases:
+                self._admit(rid, obj)
+            if rid in self._aliases:
+                owner_rids.add(self._aliases[rid])
             if owner_rids:
                 previous = self._dependent_owners.get(rid)
                 if previous is not None and previous != owner_rids:
@@ -178,9 +277,7 @@ class ResidentPool(ResidencyTable):
                     self._owner_dependents.setdefault(owner_rid, set()).add(rid)
             if owners[0] is not obj:
                 return rid
-            entry = self._entries.get(rid)
-            if entry is None:
-                entry = self._entries[rid] = _PoolEntry(self._read_cost(obj))
+            entry = self._entries[self._aliases.get(rid, rid)]
             entry.last_used = next(self._clock)
             return rid
 
@@ -191,7 +288,7 @@ class ResidentPool(ResidencyTable):
             if owner is not obj:
                 self.rid_for(owner)
                 return obj
-            entry = self._entries.get(rid)
+            entry = self._entries.get(self._aliases.get(rid, rid))
             if entry is not None:
                 entry.last_used = next(self._clock)
                 entry.loaded = True
@@ -207,7 +304,7 @@ class ResidentPool(ResidencyTable):
             rid = self._ids_by_identity.get(id(obj))
             if rid is None or self._objects.get(rid) is not obj:
                 return
-            entry = self._entries.get(rid)
+            entry = self._entries.get(self._aliases.get(rid, rid))
             if entry is not None:
                 entry.loaded = loaded
 
@@ -229,13 +326,10 @@ class ResidentPool(ResidencyTable):
         for dependent_rid in tuple(self._owner_dependents.pop(rid, set())):
             self._remove_tree(dependent_rid, removing)
         obj = super().remove(rid)
+        self._aliases.pop(rid, None)
         self._entries.pop(rid, None)
         self._keyed = {key: value for key, value in self._keyed.items() if value != rid}
-        self._removed(rid, obj)
         return obj
-
-    def _removed(self, rid: str, obj: object | None) -> None:
-        """Let subclasses discard state attached to every removed resident."""
 
     def release_resident(self, obj: object, *, honor_pins: bool = True) -> bool:
         """Invalidate references and terminally release one admitted resident."""
@@ -243,7 +337,10 @@ class ResidentPool(ResidencyTable):
             rid = self._ids_by_identity.get(id(obj))
             if rid is None or self._objects.get(rid) is not obj:
                 return False
-            return self._release_entry(rid, "ram", honor_pins=honor_pins) is not None
+            return (
+                self._release_entry(self._aliases.get(rid, rid), "ram", honor_pins=honor_pins)
+                is not None
+            )
 
     def _live_invalidators(self) -> tuple[InvalidateFn, ...]:
         live: list[InvalidateFn] = []
@@ -269,12 +366,26 @@ class ResidentPool(ResidencyTable):
         self._pin_registries = retained
         return tuple(live)
 
-    def label(self, obj: object, display_name: str) -> str:
-        """Name a resident for humans (the loader knows the asset's name);
-        admits the object if it is not yet resident. Returns its rid."""
+    def label(
+        self,
+        obj: object,
+        display_name: str,
+        *,
+        pooled: Mapping[str, int] | None = None,
+        park: Callable[[str], int] | None = None,
+    ) -> str:
+        """Attribute bytes charged by a separate pool without billing them twice.
+
+        The physical pool handles general pressure. Only an explicit item request
+        can park the named model, subject to the same pins and use clock.
+        """
         with self._coordination_lock:
-            rid = self.rid_for(obj)
-            self._entries[rid].display_name = display_name
+            rid = self.resource_rid_for(obj)
+            entry = self._entries[rid]
+            entry.display_name = display_name
+            if pooled is not None:
+                entry.pooled = pooled
+                entry.park = park
             return rid
 
     def _read_cost(self, obj: object) -> dict[str, int]:
@@ -384,6 +495,16 @@ class ResidentPool(ResidencyTable):
                     continue
                 entry = self._entries[rid]
                 nbytes = entry.cost.get(pressure.device, 0)
+                if advisory and entry.park is not None:
+                    nbytes = entry.pooled.get(pressure.device, 0)
+                    if pressure.items is None or not nbytes:
+                        continue
+                elif (
+                    advisory
+                    and self._unload is None
+                    and (not entry.loaded or not nbytes or not entry.can_offload(pressure.device))
+                ):
+                    continue
                 candidates.append(
                     ReleaseCandidate(
                         item_id=rid,
@@ -456,9 +577,7 @@ class ResidentPool(ResidencyTable):
             return outcome
 
     def _unload_entry(self, rid: str, device: str, *, failures: list[str] | None = None) -> int:
-        """Evict one resident's device state; freed bytes are the declared
-        cost - the same number footprint() reported, so the governor's
-        ledger stays consistent. Already-unloaded entries free nothing."""
+        """Count only the device weight drop when a patcher can offload partially."""
         with self._coordination_lock:
             entry = self._entries.get(rid)
             if entry is None or not entry.loaded:
@@ -467,20 +586,30 @@ class ResidentPool(ResidencyTable):
                 obj = ResidencyTable.get(self, rid)  # not a use: no last_used touch
             except Exception:  # noqa: BLE001 - entry raced away
                 return 0
-            if self._unload is not None:
-                try:
-                    self._unload(obj)
-                except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
-                    if failures is not None:
-                        failures.append(f"resident {rid} unload failed")
-                    log.warning(
-                        "DINKSTER_COMPAT_UNLOAD_FAILED: resident %s remains loaded",
-                        rid,
-                        exc_info=True,
-                    )
-                    return 0
+            freed = entry.cost.get(device, 0)
+            try:
+                if device.startswith("vram:") and entry.park is not None:
+                    return entry.park(device) if entry.pooled.get(device, 0) else 0
+                if self._unload is None:
+                    if not freed or not entry.can_offload(device):
+                        return 0
+                    patcher = entry.patcher
+                    reported = patcher.partially_unload(patcher.offload_device, freed)
+                    remaining = max(0, int(patcher.loaded_size()))
+                    entry.loaded = remaining > 0
+                    return max(0, min(int(reported), freed - remaining))
+                self._unload(obj)
+            except Exception:  # noqa: BLE001 - backend code may fail arbitrarily
+                if failures is not None:
+                    failures.append(f"resident {rid} unload failed")
+                log.warning(
+                    "DINKSTER_COMPAT_UNLOAD_FAILED: resident %s remains loaded",
+                    rid,
+                    exc_info=True,
+                )
+                return 0
             entry.loaded = False
-            return entry.cost.get(device, 0)
+            return freed
 
     def _release_entry(
         self,
@@ -520,6 +649,7 @@ class ResidentPool(ResidencyTable):
                             accepted.absolve(resource_id)
                         return None
                     condemned.append(pins)
+            freed = entry.cost.get(device, 0)
             terminal_handled = False
             if self._terminal_release is not None:
                 try:
@@ -543,7 +673,7 @@ class ResidentPool(ResidencyTable):
                         pins.absolve(resource_id)
                     return None
             self.remove(rid)
-            return entry.cost.get(device, 0)
+            return freed
 
     def details(self) -> list[ConsumerItem]:
         with self._coordination_lock:
@@ -552,6 +682,7 @@ class ResidentPool(ResidencyTable):
             for rid, entry in sorted(self._entries.items(), key=lambda kv: -kv[1].last_used):
                 if entry.loaded:
                     nbytes = dict(entry.cost)
+                    nbytes.update(entry.pooled)
                 else:
                     # Unloaded: the GPU lanes are free; only the host-side
                     # lanes ("ram", the offload copy) are still held.

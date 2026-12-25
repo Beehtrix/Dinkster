@@ -27,6 +27,7 @@ from dinkster_supervisor import (
     InstallDef,
     start_station,
 )
+from dinkster_supervisor import supervisor as supervisor_module
 
 import dinkster.installer as installer_module
 from dinkster.installer import Installer, lock_local_pack
@@ -56,18 +57,27 @@ async def wait_for(predicate, timeout: float = 60.0) -> None:  # type: ignore[no
 
 
 # A stand-in engine that accepts the full station-injected argv
-# (--install-root from engine_command, --host/--port from the supervisor
-# protocol) and can prove which root it was given.
+# and announces its held listener using the supervisor protocol.
 STUB_ENGINE = textwrap.dedent(
     """
     import argparse
+    import json
+    import socket
+    from pathlib import Path
     from aiohttp import web
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--install-root", required=True)
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--bound-endpoint", type=Path, required=True)
     args = parser.parse_args()
+    listener = socket.create_server((args.host, args.port))
+    pending = args.bound_endpoint.with_suffix(".tmp")
+    pending.write_text(json.dumps({
+        "format": "dinkster.bound-endpoint/1", "port": listener.getsockname()[1],
+    }))
+    pending.replace(args.bound_endpoint)
 
     async def health(request):
         return web.json_response({"ok": True})
@@ -78,7 +88,7 @@ STUB_ENGINE = textwrap.dedent(
     app = web.Application()
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/root", root)
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    web.run_app(app, sock=listener, print=None)
     """
 )
 
@@ -329,16 +339,30 @@ def test_station_two_real_engines_share_one_store(
         "",
     )
     installs = tuple(
-        InstallDef(name=name, root=roots[name], port=free_port(), autostart=True, engine=engine)
+        InstallDef(name=name, root=roots[name], port=free_port(), engine=engine)
         for name in ("a", "b")
     )
 
     management = free_port()
 
     async def scenario() -> None:
+        # A released port guess can be recycled before either child binds.
+        private_port = free_port()
+        monkeypatch.setattr(supervisor_module, "_free_port", lambda _host: private_port)
         station = await start_station(installs, port=management)
         try:
             async with aiohttp.ClientSession() as session:
+                starts = await asyncio.gather(
+                    *(
+                        session.post(
+                            f"http://127.0.0.1:{management}/supervisor/installs/{install.name}/start"
+                        )
+                        for install in installs
+                    )
+                )
+                for response in starts:
+                    async with response:
+                        assert response.status == 200
 
                 async def packs_of(port: int) -> set[str] | None:
                     try:

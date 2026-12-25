@@ -3,7 +3,32 @@
 import pytest
 import torch
 from dinkster_api.v1 import LatentStream, MultiStreamLatent, materialize_latent
-from dinkster_values import decode_latent, encode_latent
+from dinkster_values import (
+    LATENT_TYPE,
+    EncodedLatentTensor,
+    decode_latent,
+    encode_latent,
+    latent_fingerprint,
+)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int64, torch.bool])
+def test_latent_strides_and_writable_reads(dtype: torch.dtype) -> None:
+    fingerprint = latent_fingerprint(LATENT_TYPE)
+    source = torch.arange(24).reshape(4, 6).to(dtype)
+    for samples in (source[:, 1::2].T, source[:0], source[2, 3]):
+        value = {"samples": samples}
+        raw = samples.contiguous().reshape(-1).view(torch.uint8).tolist()
+        record = EncodedLatentTensor(
+            str(dtype).removeprefix("torch."), tuple(samples.shape), bytes(raw)
+        )
+        assert fingerprint(value) == fingerprint({"samples": record})
+        portable = decode_latent(encode_latent(value))
+        assert portable == {"samples": record}
+        first = materialize_latent(portable)["samples"]
+        first.zero_()
+        second = materialize_latent(portable)["samples"]
+        assert second.dtype == dtype and torch.equal(second, samples)
 
 
 @pytest.mark.parametrize("roles", (("video", "audio"), ("audio", "video")))

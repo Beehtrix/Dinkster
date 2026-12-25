@@ -1,0 +1,41 @@
+name: Seal an isolated development selection
+on:
+  push:
+    branches: [feature/node-declaration]
+    paths: [scripts/staging/selection.json]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  seal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Sign only the reviewed snapshot with a disposable key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv sync --locked --only-group release-publication
+          uv run --no-project --python .venv python - <<'PY'
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from dinkster_supervisor.security.signatures import sign_envelope
+          from scripts.staging.inventory import landed_selection
+          plan = landed_selection()
+          key = Ed25519PrivateKey.generate()
+          Path('seal').mkdir()
+          Path('seal/staging.pub').write_bytes(key.public_key().public_bytes_raw())
+          Path('seal/selection.signed.json').write_bytes(sign_envelope(plan, key))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seal
+          path: seal/
+          if-no-files-found: error

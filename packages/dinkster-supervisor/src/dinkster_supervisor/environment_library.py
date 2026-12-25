@@ -24,6 +24,28 @@ from .environment_state import (
     read_document,
 )
 
+_PASSTHROUGH_LIBRARY_CODES = frozenset(
+    {"moved", "recovery", "busy", "locking", "migration", "cutover"}
+)
+
+
+def _admit_without_database(library: Path, *, wait_notice: bool = True) -> bool:
+    if (library / "records-format.lock").is_file():
+        import os
+
+        from dinkster_library._helper_locks import Coordination
+
+        coord = Coordination(
+            library,
+            environment=(
+                {**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"} if wait_notice else os.environ
+            ),
+        )
+        with coord.admission():
+            pass
+        return coord.wait_noticed
+    return False
+
 
 def library_list(
     root: Path,
@@ -35,6 +57,8 @@ def library_list(
 ) -> dict[str, object]:
     """Read one library page and reap the tools helper before returning."""
     from dinkster_library import LibraryClient, LibraryError
+
+    from .environment_tools import library_command
 
     operations = {"projects": "projects.list", "workflows": "records.list", "assets": "assets.list"}
     keys = {"projects": "items", "workflows": "records", "assets": "assets"}
@@ -51,16 +75,29 @@ def library_list(
     if kind == "workflows":
         arguments["mediaType"] = "application/x-dinkster-workflow+json"
     try:
-        try:
-            (Path(configured) / "records.sqlite").stat()
-        except FileNotFoundError:
-            try:
-                (Path(configured) / "library.sqlite").stat()
-            except FileNotFoundError:
+        library_path = Path(configured)
+        already_noticed = False
+        if not any(
+            (library_path / name).is_file() for name in ("records.sqlite", "library.sqlite")
+        ):
+            already_noticed = _admit_without_database(library_path)
+            if not any(
+                (library_path / name).is_file() for name in ("records.sqlite", "library.sqlite")
+            ):
                 return {"kind": kind, keys[kind]: [], "cursor": None}
-        with LibraryClient(Path(configured)) as helper:
+        with LibraryClient(
+            library_path,
+            command=library_command(root, {}, acquire=False),
+            wait_notice=not already_noticed,
+        ) as helper:
             return {"kind": kind, **helper.call(operations[kind], **arguments)}
-    except (LibraryError, OSError, ValueError) as error:
+    except LibraryError as error:
+        if error.code in _PASSTHROUGH_LIBRARY_CODES:
+            raise EnvironmentError(str(error)) from error
+        raise EnvironmentError(
+            "By the way, these projects and files cannot be shown with the installed tools."
+        ) from error
+    except (OSError, ValueError) as error:
         raise EnvironmentError(
             "By the way, these projects and files cannot be shown with the installed tools."
         ) from error
@@ -88,7 +125,7 @@ def project_software_review(root: Path, identifier: str, revision: int) -> dict[
     manifest = root / "builds" / str(read_current(root)) / "engine-manifest.json"
     command = library_command(root, read_document(manifest), acquire=False)
     try:
-        with LibraryClient(Path(configured), command=command) as helper:
+        with LibraryClient(Path(configured), command=command, wait_notice=True) as helper:
             if "projects.needs.workflows" not in cast("list[str]", helper.hello["capabilities"]):
                 raise EnvironmentError("update library tools before reviewing project software")
             selected = cast(
@@ -143,6 +180,7 @@ def project_environment(
     preflight: bool = False,
     revision: int | None = None,
     apply: bool = False,
+    wait_notice: bool = True,
 ) -> dict[str, object]:
     """Read authoritative project ownership or select a preflighted local environment."""
     from dinkster_library import LibraryClient, LibraryError
@@ -152,6 +190,17 @@ def project_environment(
     from .environment_tools import library_command
 
     configured = library_root(root)
+    already_noticed = not wait_notice
+    if configured and not any(
+        (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
+    ):
+        try:
+            already_noticed = (
+                _admit_without_database(Path(configured), wait_notice=wait_notice)
+                or already_noticed
+            )
+        except LibraryError as error:
+            raise EnvironmentError(str(error)) from error
     if not configured or not any(
         (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
     ):
@@ -182,7 +231,9 @@ def project_environment(
         acquire=False,
     )
     try:
-        with LibraryClient(Path(configured), command=command) as helper:
+        with LibraryClient(
+            Path(configured), command=command, wait_notice=not already_noticed
+        ) as helper:
             raw = helper.call("projects.get", id=identifier)["project"]
             if raw is None or cast("dict[str, object]", raw)["deleted"]:
                 raise EnvironmentError("project is unavailable")
@@ -212,15 +263,23 @@ def project_environment(
                         "update library tools before selecting a project environment"
                     )
                 if apply and (previous is None or previous["id"] != identity):
-                    project = cast(
-                        "dict[str, object]",
-                        helper.call(
-                            "projects.patch",
-                            id=identifier,
-                            revision=revision,
-                            patch={"environment": {"id": identity}},
-                        )["project"],
-                    )
+                    try:
+                        project = cast(
+                            "dict[str, object]",
+                            helper.call(
+                                "projects.patch",
+                                id=identifier,
+                                revision=revision,
+                                patch={"environment": {"id": identity}},
+                            )["project"],
+                        )
+                    except LibraryError as error:
+                        if error.code in {"disconnected", "timeout"}:
+                            raise EnvironmentError(
+                                "Lost the library connection. Your last change may have saved; "
+                                "check it before trying again."
+                            ) from error
+                        raise
             return {"project": project, "environment": candidate}
     except LibraryError as error:
         raise EnvironmentError(str(error)) from error
@@ -230,14 +289,29 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
     """List local restoration losses before an authorized helper API removal."""
     from dinkster_library import LibraryClient, LibraryError
 
+    from .environment_tools import library_command
+
     if not 0 < low <= high:
         raise EnvironmentError("supported API range must be positive and ordered")
     configured = library_root(root)
-    if not configured or not (Path(configured) / "records.sqlite").is_file():
+    if not configured:
         return []
+    if not (Path(configured) / "records.sqlite").is_file():
+        try:
+            _admit_without_database(Path(configured))
+        except LibraryError as error:
+            if error.code in _PASSTHROUGH_LIBRARY_CODES:
+                raise EnvironmentError(str(error)) from error
+            raise EnvironmentError(
+                f"Cannot check snapshots before updating tools: {error}"
+            ) from error
+        if not (Path(configured) / "records.sqlite").is_file():
+            return []
     messages: list[str] = []
     try:
-        with LibraryClient(Path(configured)) as helper:
+        with LibraryClient(
+            Path(configured), command=library_command(root, {}, acquire=False), wait_notice=True
+        ) as helper:
             cursor: object = None
             while True:
                 page = helper.call("compatibility.affected", apiMin=low, apiMax=high, cursor=cursor)
@@ -257,6 +331,10 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
                 if cursor is None:
                     break
     except LibraryError as error:
+        if error.code in _PASSTHROUGH_LIBRARY_CODES:
+            raise EnvironmentError(str(error)) from error
+        raise EnvironmentError(f"Cannot check snapshots before updating tools: {error}") from error
+    except EnvironmentError as error:
         raise EnvironmentError(f"Cannot check snapshots before updating tools: {error}") from error
     return messages
 
@@ -292,15 +370,9 @@ def library_plan(
         prospective, _ = engine_readers(source, python=python)
         revisions = tuple(sorted(set(revisions) | set(prospective)))
     release = minimum_release(revisions, hidden)
-    if release is None:
-        return [
-            "library compatibility: earliest release is unknown for schema "
-            + ", ".join(sorted(revisions))
-            + "; retained snapshot compatibility cannot be established"
-        ]
-    minimum = Version(release)
+    minimum = Version(release) if release is not None else None
     unknown_target = False
-    if target_version is not None and source is None and python is None:
+    if minimum is not None and target_version is not None and source is None and python is None:
         try:
             target = Version(target_version)
         except InvalidVersion:
@@ -317,7 +389,13 @@ def library_plan(
             elif target >= Version("0.0.2"):
                 minimum = max(minimum, Version("0.0.2"))
                 revisions = (*revisions, "0002_asset_observations")
-    plan = [f"library after apply requires Dinkster {minimum} or newer"]
+    plan = (
+        [f"library after apply requires Dinkster {minimum} or newer"]
+        if minimum is not None
+        else [
+            "library compatibility: earliest release is unknown for schema " + ", ".join(revisions)
+        ]
+    )
     if unknown_target:
         plan = [
             f"current library requires Dinkster {minimum} or newer; "
@@ -360,7 +438,15 @@ def library_plan(
             ):
                 uncertain.append(f"history entry {entry['id']} (Dinkster {version})")
                 continue
-            older = parsed < minimum
+            if minimum is None:
+                # Released readers through 0.0.23 predate grant provenance. Inspect
+                # actual readers above whenever the snapshot is still installed.
+                if "0014_asset_grant_sources" not in revisions or parsed > Version("0.0.23"):
+                    uncertain.append(f"history entry {entry['id']} (Dinkster {version})")
+                    continue
+                older = True
+            else:
+                older = parsed < minimum
         if older:
             excluded.append(f"history entry {entry['id']} (Dinkster {version})")
     plan.append(

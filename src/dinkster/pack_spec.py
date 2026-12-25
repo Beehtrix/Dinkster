@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_server import PackInfo, validate_comfy_args
 from dinkster_values import TypeRegistry
+
+if TYPE_CHECKING:
+    from dinkster_workers import PackManifest
 
 
 @dataclass(frozen=True)
@@ -103,40 +107,14 @@ class PackSpec:
     """Exact torch/comfy-aimdo baseline recorded by the install generation."""
     asset_vault_write: bool = False
     """Allow this trusted isolated pack to ingest verified assets into the host vault."""
-    replica_cuda_indices: tuple[int, ...] = ()
-    """Parent-visible CUDA indices for homogeneous process replicas."""
-    single_job_cuda_indices: tuple[int, ...] = ()
-    """Parent-visible CUDA indices for one process-isolated sampling workgroup."""
-    single_job_mode: str = "auto"
     part: str | None = None
     """Execution selector within one published pack; absent selects its main entry."""
 
     def __post_init__(self) -> None:
         if self.aimdo not in ("off", "auto", "on"):
             raise ValueError(f"PackSpec aimdo must be 'off', 'auto', or 'on', got {self.aimdo!r}")
-        if self.replica_cuda_indices and (
-            len(self.replica_cuda_indices) < 2
-            or any(type(index) is not int or index < 0 for index in self.replica_cuda_indices)
-            or len(set(self.replica_cuda_indices)) != len(self.replica_cuda_indices)
-        ):
-            raise ValueError(
-                "PackSpec replica_cuda_indices must contain at least two unique non-negative ints"
-            )
-        if self.single_job_cuda_indices and (
-            len(self.single_job_cuda_indices) < 2
-            or any(type(index) is not int or index < 0 for index in self.single_job_cuda_indices)
-            or len(set(self.single_job_cuda_indices)) != len(self.single_job_cuda_indices)
-        ):
-            raise ValueError(
-                "PackSpec single_job_cuda_indices must contain at least two unique "
-                "non-negative ints"
-            )
-        if self.replica_cuda_indices and self.single_job_cuda_indices:
-            raise ValueError("replica and single-job CUDA indices are mutually exclusive")
         if self.in_process and self.asset_vault_write:
             raise ValueError("an in-process PackSpec cannot request asset vault write access")
-        if self.single_job_mode not in ("auto", "guidance", "sequence"):
-            raise ValueError("PackSpec single_job_mode is invalid")
         budgets: dict[str, int] = {}
         for residency, nbytes in self.vram_budgets.items():
             prefix = "vram:cuda:"
@@ -168,3 +146,31 @@ class PackSpec:
         ):
             raise ValueError("PackSpec execution_config must map non-empty strings to strings")
         object.__setattr__(self, "execution_config", MappingProxyType(execution_config))
+
+
+def shared_process_refusal(
+    spec: PackSpec,
+    manifest: PackManifest,
+    *,
+    sandbox_packs: bool,
+    isolated: Collection[str] = (),
+) -> str | None:
+    """Why this pack must keep its own process, or None when it may share one.
+
+    This is the only statement of the hosting rule. A shared process has one
+    set of authorities, so a pack whose launch needs a different process
+    placement or a wider grant than its neighbors stays out. Writable mounts
+    are a sandbox grant: without pack sandboxing no process is confined, and
+    the request no longer distinguishes the pack.
+    """
+    if manifest.name in isolated:
+        return "kept isolated by the per-pack inference switch"
+    if spec.in_process:
+        return "selected for in-process hosting, not the shared inference process"
+    if spec.asset_vault_write:
+        return "requests asset-vault write authority"
+    if manifest.sandbox.network:
+        return "requests pack.sandbox.network"
+    if sandbox_packs and manifest.sandbox.writable_mounts:
+        return "requests pack.sandbox.writable-mounts"
+    return None

@@ -475,7 +475,7 @@ def test_composer_blocks_import_and_stops_pinned_execution_with_unaffected_contr
         manifest.write_text(f'[pack]\nname = "{name}"\n[pack.entry]\nnodes = "{module}:NODES"\n')
         (root / f"{module}.py").write_text(
             "import asyncio\nfrom pathlib import Path\n"
-            "from dinkster_schema import Node, NodeSchema, OutputSpec, TypeExpr\n"
+            "from dinkster_schema import Node, NodeSchema, Output, TypeExpr\n"
             "from dinkster_values import CORE_STRING\n"
             f"ROOT = Path({str(marker)!r})\n"
             "(ROOT / 'imported').write_text('imported')\n"
@@ -483,7 +483,7 @@ def test_composer_blocks_import_and_stops_pinned_execution_with_unaffected_contr
             "    @classmethod\n"
             "    def define_schema(cls):\n"
             f"        return NodeSchema(node_type='{name}.run', display_name='Marker', "
-            "category='test', inputs=(), outputs=(OutputSpec('value', "
+            "category='test',  body=(Output('value', "
             "TypeExpr.concrete(CORE_STRING)),), io_bound=True)\n"
             "    @classmethod\n"
             "    async def execute(cls):\n"
@@ -657,7 +657,7 @@ def execution_artifacts(
         manifest.write_text(f'[pack]\nname = "{name}"\n[pack.entry]\nnodes = "{module}:NODES"\n')
         (source / f"{module}.py").write_text(
             "import asyncio\nfrom pathlib import Path\n"
-            "from dinkster_schema import Node, NodeSchema, InputSpec, OutputSpec, TypeExpr\n"
+            "from dinkster_schema import Node, NodeSchema, Input, Output, TypeExpr\n"
             "from dinkster_values import CORE_STRING\n"
             f"ROOT = Path({str(marker)!r})\n"
             "(ROOT / 'imported').touch()\n"
@@ -665,8 +665,8 @@ def execution_artifacts(
             "    @classmethod\n"
             "    def define_schema(cls):\n"
             f"        return NodeSchema(node_type='{name}.run', display_name='Marker', "
-            "category='test', inputs=(InputSpec('nonce', TypeExpr.concrete(CORE_STRING)),), "
-            "outputs=(OutputSpec('value', "
+            "category='test', body=(Input('nonce', TypeExpr.concrete(CORE_STRING)), "
+            "Output('value', "
             "TypeExpr.concrete(CORE_STRING)),), io_bound=True)\n"
             "    @classmethod\n"
             "    async def execute(cls, nonce):\n"
@@ -1114,7 +1114,7 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                         nodes={
                             **graph.nodes,
                             "unused": RegionNode(
-                                kind="map",
+                                kind="repeat",
                                 body=Graph(
                                     nodes={"nested": GraphNode("control-pack.run", {"nonce": job})}
                                 ),
@@ -1202,12 +1202,16 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                         headers={"Authorization": "Bearer agent-token"},
                     ) as result:
                         assert result.status == 403, await result.text()
+                        assert (await result.json())["error"] == "capability-required"
                     assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     for invalid in ({**answer, "revision": 2}, {**answer, "approved": "false"}):
                         async with client.post(
                             link.base_url + "/api/security/answers", json=invalid
                         ) as result:
                             assert result.status == 400, await result.text()
+                            error = await result.json()
+                            assert error["error"] == "invalid-request"
+                            assert isinstance(error["message"], str) and error["message"]
                         assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     async with client.post(
                         link.base_url + "/api/security/answers", json=answer

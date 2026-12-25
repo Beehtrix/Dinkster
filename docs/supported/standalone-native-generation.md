@@ -29,8 +29,7 @@
   translated import aliases. Unsupported imports report missing node IDs.
 - Fleet ingress exposes native job submission, not compatibility prompt routes,
   even when an engine member offers a legacy endpoint.
-- Same-host NVIDIA single-job execution supports guidance-lane splitting and
-  explicit two- or four-rank H3 Ulysses sequence sharding. Automatic sequence
-  selection remains two-rank.
+- MultiGPUWorkUnits can split guidance inside one worker with multiple visible
+  GPUs. The server does not launch a separate pack process per sampling rank.
 - Unmodified legacy custom packs still require a ComfyUI installation and
   run in the compatibility quarantine.

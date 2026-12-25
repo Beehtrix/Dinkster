@@ -28,7 +28,7 @@ from dinkster_values.audio_codec import (
     render_audio_window,
     validate_audio_encoded,
 )
-from dinkster_values.audio_lazy import LazyAudio
+from dinkster_values.audio_lazy import AudioSource, LazyAudio
 from dinkster_values.storage import audio_input
 
 from .declared import produced_output_scratch, resolver_from_env
@@ -96,6 +96,11 @@ def register_audio_value_type(
         input_convert=audio_input,
         validate_encoded_buffer=validate_audio_encoded,
         asset_references_complete=True,
+    )
+    registry.register_asset_decoder(
+        type_id,
+        provider_id="dinkster.audio-file@1",
+        decode=lambda obj: audio_from_source(cast(AudioSource, obj)),
     )
     registry.register_rendition(type_id, "wav", mime="audio/wav", render=render_audio_wav)
     registry.register_rendition(

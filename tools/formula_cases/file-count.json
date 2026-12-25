@@ -1,0 +1,68 @@
+[
+  {
+    "id": "counts-up-to-the-bound",
+    "formula": "file_count(place, recursive, 3)",
+    "scope": {"inputs": ["place"], "names": {"place": "text", "recursive": "bool"}},
+    "values": {"values": {"recursive": {"bool": false}}, "file_counts": [["place", false, 7], ["place", true, 1]]},
+    "expect": {"outcome": "value", "value": {"int": "0x3"}}
+  },
+  {
+    "id": "subfolders-pick-their-own-count",
+    "formula": "file_count(place, recursive, 3)",
+    "scope": {"inputs": ["place"], "names": {"place": "text", "recursive": "bool"}},
+    "values": {"values": {"recursive": {"bool": true}}, "file_counts": [["place", false, 7], ["place", true, 1]]},
+    "expect": {"outcome": "value", "value": {"int": "0x1"}}
+  },
+  {
+    "id": "empty-batch-folder",
+    "formula": "load_as != \"batch\" or file_count(place, include_subfolders, start + 1) > start",
+    "scope": {"inputs": ["place"], "names": {"place": "text", "include_subfolders": "bool", "start": "int", "load_as": "choice"}},
+    "values": {"values": {"include_subfolders": {"bool": false}, "start": {"int": "0x2"}, "load_as": {"text": "batch"}}, "file_counts": [["place", false, 2]]},
+    "expect": {"outcome": "value", "value": {"bool": false}}
+  },
+  {
+    "id": "enough-files-past-start",
+    "formula": "load_as != \"batch\" or file_count(place, include_subfolders, start + 1) > start",
+    "scope": {"inputs": ["place"], "names": {"place": "text", "include_subfolders": "bool", "start": "int", "load_as": "choice"}},
+    "values": {"values": {"include_subfolders": {"bool": false}, "start": {"int": "0x2"}, "load_as": {"text": "batch"}}, "file_counts": [["place", false, 3]]},
+    "expect": {"outcome": "value", "value": {"bool": true}}
+  },
+  {
+    "id": "unknown-without-a-count",
+    "formula": "file_count(place, False, 1)",
+    "scope": {"inputs": ["place"], "names": {"place": "text"}},
+    "expect": {"outcome": "unknown"}
+  },
+  {
+    "id": "known-of-a-missing-count",
+    "formula": "known(file_count(place, False, 1))",
+    "scope": {"inputs": ["place"], "names": {"place": "text"}},
+    "expect": {"outcome": "value", "value": {"bool": false}}
+  },
+  {
+    "id": "subfolders-must-be-yes-or-no",
+    "formula": "file_count(place, 1, 1)",
+    "scope": {"inputs": ["place"], "names": {"place": "text"}},
+    "values": {"file_counts": [["place", false, 2]]},
+    "expect": {"outcome": "failed"}
+  },
+  {
+    "id": "bound-must-not-be-negative",
+    "formula": "file_count(place, False, -1)",
+    "scope": {"inputs": ["place"], "names": {"place": "text"}},
+    "values": {"file_counts": [["place", false, 2]]},
+    "expect": {"outcome": "failed"}
+  },
+  {
+    "id": "takes-an-input-name",
+    "formula": "file_count(start, False, 1)",
+    "scope": {"inputs": ["place"], "names": {"place": "text", "start": "int"}},
+    "expect": {"outcome": "refused"}
+  },
+  {
+    "id": "takes-three-arguments",
+    "formula": "file_count(place, False)",
+    "scope": {"inputs": ["place"], "names": {"place": "text"}},
+    "expect": {"outcome": "refused"}
+  }
+]

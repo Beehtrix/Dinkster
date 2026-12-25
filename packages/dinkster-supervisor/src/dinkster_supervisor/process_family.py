@@ -11,6 +11,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING
 
+from dinkster_store.primitives import read_text
+
 if TYPE_CHECKING:
     from .macos_process_family import MacOSProcessFamily
 
@@ -110,7 +112,7 @@ class ProcessFamily:
                 children: set[int] = set()
                 for task in Path("/proc/self/task").iterdir():
                     try:
-                        children.update(int(pid) for pid in (task / "children").read_text().split())
+                        children.update(int(pid) for pid in read_text(task / "children").split())
                     except FileNotFoundError:
                         continue
                 for pid in children:

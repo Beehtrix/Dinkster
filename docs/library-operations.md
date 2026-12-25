@@ -31,7 +31,7 @@ identity at their respective boundaries. In particular:
   membership is not permission to read a scoped asset. Inventory and verify
   vault files on the host before excluding already-recorded digests in bounded
   calls. Ingest history and provenance leads grant no byte access.
-- Enforce delegation expiry, owner permissions, human-session freshness and
+- Enforce delegation expiry, owner permissions, owner authority and
   principal administration outside the storage lookup.
 - Read verified workflow bytes to compute current requirements rather than
   trusting cached attribution from a different document digest.

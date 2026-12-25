@@ -22,7 +22,7 @@ from dinkster_assets import (
     classify_media_handle,
 )
 from dinkster_assets.identity import new_hasher
-from dinkster_assets.integrity import verification_record
+from dinkster_assets.integrity import AssetVerificationRecord, verification_record
 from dinkster_assets.library import append_write_record
 from dinkster_protocol import SavedArtifact, SavedArtifactCandidate
 from dinkster_schema.reporting import attach_saved_artifact, capture_saved_artifacts
@@ -161,16 +161,22 @@ class SavedArtifactAuthority:
                 attach_saved_artifact(claim)
         artifacts: dict[str, SavedArtifact] = {}
         for claim in validated:
-            with self._open_mounted(claim, started_at_ns) as (ref, _handle):
+            with self._open_mounted(claim, started_at_ns) as (ref, _handle, proof):
                 artifacts[ref.virtual_path] = SavedArtifact(
-                    node_id, ref.digest, ref.name, ref.size, ref.media_type, ref.virtual_path
+                    node_id,
+                    ref.digest,
+                    ref.name,
+                    ref.size,
+                    ref.media_type,
+                    ref.virtual_path,
+                    publication=proof.to_json() if proof else None,
                 )
         return tuple(artifacts.values())
 
     @contextmanager
     def _open_mounted(
         self, claim: Mapping[str, object], started_at_ns: int
-    ) -> Generator[tuple[AssetRef, BinaryIO]]:
+    ) -> Generator[tuple[AssetRef, BinaryIO, AssetVerificationRecord | None]]:
         """Read an exact fresh publication under its existing mounted-save authority."""
         with capture_saved_artifacts() as validated:
             attach_saved_artifact(claim)
@@ -195,7 +201,8 @@ class SavedArtifactAuthority:
                 if _digest_handle(handle) != ref.digest:
                     raise AssetError("saved artifact digest does not match file bytes")
                 handle.seek(0)
-                yield ref, handle
+                proof = AssetVerificationRecord.from_json(ref.digest, record.get("verification"))
+                yield ref, handle, proof if proof and proof.matches(before) else None
                 after = os.fstat(handle.fileno())
                 path_stat = restat_path()
         except OSError as exc:
@@ -219,7 +226,7 @@ class SavedArtifactAuthority:
         for claim in claims:
             if claim.get("mediaType") != DOCUMENT_RENDITION_MIME:
                 continue
-            with self._open_mounted(claim, started_at_ns) as (ref, handle):
+            with self._open_mounted(claim, started_at_ns) as (ref, handle, _proof):
                 # The closed document format admits at most 16 MiB of JSON.
                 data = handle.read(16 * MEBIBYTE + 1)
                 if len(data) != ref.size:

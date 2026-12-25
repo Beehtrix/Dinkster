@@ -15,6 +15,7 @@ from typing import cast
 from dinkster_assets import MountConfiguration, MountDef, MountsError
 from dinkster_assets.mounts import MOUNT_ID_PATTERN
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import read_text, replace_file
 from dinkster_values.asset_folders import AssetFolderContext
 
 
@@ -38,6 +39,8 @@ class ProjectFolders:
         self._helper = path if isinstance(path, LibraryClient) else None
         self._shared_grants = shared_grants
         self._grants: MountConfiguration | None = None
+        self._grants_revision: int | None = None
+        self.names: dict[str, str] = {}
         if shared_grants and (
             self._helper is None
             or "folders.transactions" not in cast("list[str]", self._helper.hello["capabilities"])
@@ -50,6 +53,7 @@ class ProjectFolders:
         self._projects: dict[str, list[str]] = {}
         self._excluded: dict[str, list[str]] = {}
         self._outputs: dict[str, str | None] = {}
+        self._inputs: dict[str, str] = {}
         self._hidden_models: dict[str, list[HiddenModelPreference]] = {}
         self._initialized = self._path is not None and self._path.exists()
         if self._helper is not None:
@@ -58,7 +62,7 @@ class ProjectFolders:
             self._sync()
         elif self._path is not None and self._path.exists():
             try:
-                self._load(json.loads(self._path.read_text("utf-8")))
+                self._load(json.loads(read_text(self._path, "utf-8")))
             except (OSError, UnicodeError, ValueError) as exc:
                 raise MountsError(f"cannot load project asset folders: {exc}") from exc
 
@@ -68,6 +72,7 @@ class ProjectFolders:
         self._projects = {}
         self._excluded = {}
         self._outputs = {}
+        self._inputs = {}
         self._hidden_models = {}
         try:
             if (
@@ -75,10 +80,7 @@ class ProjectFolders:
                 or not {"version", "shared", "projects", "excluded", "outputs"} <= set(raw)
                 or self._helper is None
                 and set(raw)
-                not in (
-                    {"version", "shared", "projects", "excluded", "outputs"},
-                    {"version", "shared", "projects", "excluded", "outputs", "hiddenModels"},
-                )
+                - {"version", "shared", "projects", "excluded", "outputs", "inputs", "hiddenModels"}
                 or raw["version"] != 1
             ):
                 raise ValueError("invalid project folders document")
@@ -96,6 +98,13 @@ class ProjectFolders:
                 if mount_id is not None:
                     self._mount_ids([mount_id])
                 self._outputs[project] = mount_id
+            inputs = raw.get("inputs", {})
+            if not isinstance(inputs, dict):
+                raise ValueError("inputs must be an object")
+            for project, mount_id in inputs.items():
+                self.validate_project(project)
+                self._mount_ids([mount_id])
+                self._inputs[project] = mount_id
             hidden = raw.get("hiddenModels", {})
             if not isinstance(hidden, dict):
                 raise ValueError("hidden models must be an object")
@@ -128,9 +137,14 @@ class ProjectFolders:
             ):
                 self._persist(self._state())
         except (OSError, UnicodeError, ValueError, MountsError) as exc:
-            (self._shared, self._projects, self._excluded, self._outputs, self._hidden_models) = (
-                previous
-            )
+            (
+                self._shared,
+                self._projects,
+                self._excluded,
+                self._outputs,
+                self._inputs,
+                self._hidden_models,
+            ) = previous
             raise MountsError(f"cannot load project asset folders: {exc}") from exc
 
     def _sync(self) -> None:
@@ -139,7 +153,18 @@ class ProjectFolders:
         try:
             if self._shared_grants:
                 state = self._helper.call("folders.get")
-                grants = MountConfiguration.from_record(self._helper, state["grants"])
+                self.names = cast("dict[str, str]", state.get("names", {}))
+                grants_record = cast("dict[str, object]", state["grants"])
+                grants_rev = grants_record.get("revision")
+                if (
+                    self._grants is not None
+                    and isinstance(grants_rev, int)
+                    and grants_rev == self._grants_revision
+                ):
+                    grants = self._grants
+                else:
+                    grants = MountConfiguration.from_record(self._helper, grants_record)
+                    self._grants_revision = grants_rev if isinstance(grants_rev, int) else None
                 record = cast("dict[str, object]", state["projects"])
             else:
                 grants = None
@@ -175,14 +200,23 @@ class ProjectFolders:
             raise MountsError("mount ids must be unique")
         return list(raw)
 
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def sync(self) -> None:
+        self._sync()
+
     def ordered(
         self,
         project: str,
         available: tuple[str, ...],
         *,
         modes: Mapping[str, str] | None = None,
+        sync: bool = True,
     ) -> tuple[str, ...]:
-        self._sync()
+        if sync:
+            self._sync()
         self.validate_project(project)
         modes = modes or {}
         known = set(available)
@@ -205,10 +239,17 @@ class ProjectFolders:
             )
         )
 
-    def output(self, project: str, fallback: str | None) -> str | None:
-        self._sync()
+    def output(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return self._outputs.get(project, fallback)
+
+    def input(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
+        self.validate_project(project)
+        return self._inputs.get(project, fallback)
 
     @property
     def grants(self) -> MountConfiguration:
@@ -251,6 +292,7 @@ class ProjectFolders:
             for owner, ids in memberships.items():
                 memberships[owner] = [item for item in ids if item != mount_id]
         self._outputs = {key: value for key, value in self._outputs.items() if value != mount_id}
+        self._inputs = {key: value for key, value in self._inputs.items() if value != mount_id}
         if shared:
             self._shared.append(mount_id)
         else:
@@ -280,11 +322,7 @@ class ProjectFolders:
                 excluded = self._excluded.get(project, [])
                 for group in groups:
                     if set(group).intersection(selected):
-                        selected.extend(
-                            mount_id
-                            for mount_id in group
-                            if mount_id in mount_ids and mount_id not in selected
-                        )
+                        selected.extend(mount_id for mount_id in group if mount_id not in selected)
                         excluded[:] = [mount_id for mount_id in excluded if mount_id not in group]
                     elif set(group).intersection(excluded):
                         excluded.extend(mount_id for mount_id in group if mount_id not in excluded)
@@ -306,8 +344,10 @@ class ProjectFolders:
         *,
         available: tuple[str, ...],
         output: str | None,
+        input_mount: str | None = None,
         required: tuple[str, ...] = (),
         groups: tuple[tuple[str, ...], ...] = (),
+        group_choice: tuple[tuple[str, ...], bool] | None = None,
         grant_revision: int | None = None,
         preserve_output: bool = False,
     ) -> None:
@@ -322,7 +362,7 @@ class ProjectFolders:
         ordered = self._mount_ids(mounts)
         for group in groups:
             included = set(group).intersection(ordered)
-            if included and included != set(group):
+            if included and included != set(group).intersection(available):
                 raise MountsError("enable or disable the complete model location")
         if set(required) - set(ordered):
             raise MountsError("always-on model folders cannot be disabled for a project")
@@ -330,16 +370,37 @@ class ProjectFolders:
             raise MountsError("project refers to an unknown mount")
         if output is not None and output not in ordered:
             raise MountsError("project output must be included in its folders")
+        selected_input = input_mount if input_mount is not None else self._inputs.get(project)
+        if selected_input is not None and selected_input not in ordered:
+            raise MountsError("select an enabled input folder for the project")
         if preserve_output and output is None and self._outputs.get(project) is not None:
             raise MountsError("select a replacement output folder for the project")
         state = self._state()
+        # Remember whole-location choices even while some category folders are absent.
+        excluded = [mount_id for mount_id in self._shared if mount_id not in ordered]
+        for group in groups:
+            if set(group).intersection(ordered):
+                ordered.extend(mount_id for mount_id in group if mount_id not in ordered)
+            elif not set(group).intersection(available):
+                ordered.extend(
+                    mount_id for mount_id in group if mount_id in self._projects.get(project, ())
+                )
+        excluded = [mount_id for mount_id in excluded if mount_id not in ordered]
+        if group_choice is not None:
+            group, enabled = group_choice
+            ordered = [mount_id for mount_id in ordered if mount_id not in group]
+            excluded = [mount_id for mount_id in excluded if mount_id not in group]
+            (ordered if enabled else excluded).extend(group)
         self._projects[project] = ordered
-        self._excluded[project] = [mount_id for mount_id in self._shared if mount_id not in ordered]
+        self._excluded[project] = excluded
         self._outputs[project] = output
+        if selected_input is not None:
+            self._inputs[project] = selected_input
         self._persist(state)
 
-    def hidden_models(self, project: str) -> tuple[str, ...]:
-        self._sync()
+    def hidden_models(self, project: str, *, sync: bool = True) -> tuple[str, ...]:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return tuple(
             dict.fromkeys(
@@ -383,6 +444,7 @@ class ProjectFolders:
         dict[str, list[str]],
         dict[str, list[str]],
         dict[str, str | None],
+        dict[str, str],
         dict[str, list[HiddenModelPreference]],
     ]:
         return (
@@ -390,6 +452,7 @@ class ProjectFolders:
             {key: list(value) for key, value in self._projects.items()},
             {key: list(value) for key, value in self._excluded.items()},
             dict(self._outputs),
+            dict(self._inputs),
             {key: list(value) for key, value in self._hidden_models.items()},
         )
 
@@ -400,6 +463,7 @@ class ProjectFolders:
             dict[str, list[str]],
             dict[str, list[str]],
             dict[str, str | None],
+            dict[str, str],
             dict[str, list[HiddenModelPreference]],
         ],
         *,
@@ -412,6 +476,7 @@ class ProjectFolders:
                 "projects": self._projects,
                 "excluded": self._excluded,
                 "outputs": self._outputs,
+                "inputs": self._inputs,
                 "hiddenModels": {
                     project: [row.to_wire() for row in rows]
                     for project, rows in self._hidden_models.items()
@@ -477,11 +542,13 @@ class ProjectFolders:
                     self._projects,
                     self._excluded,
                     self._outputs,
+                    self._inputs,
                     self._hidden_models,
                 ) = previous
                 raise MountsError(f"cannot save project asset folders: {exc}") from exc
             return
         if self._path is None:
+            self._revision += 1
             return
         temporary: str | None = None
         try:
@@ -503,6 +570,7 @@ class ProjectFolders:
                         "excluded": self._excluded,
                         "outputs": self._outputs,
                         # Releases through 0.0.14 reject even an empty unknown field.
+                        **({"inputs": self._inputs} if self._inputs else {}),
                         **({"hiddenModels": hidden_models} if hidden_models else {}),
                     },
                     file,
@@ -512,11 +580,17 @@ class ProjectFolders:
                 file.write("\n")
                 file.flush()
                 os.fsync(file.fileno())
-            os.replace(temporary, self._path)
+            replace_file(Path(temporary), self._path, durable=False)
+            self._revision += 1
         except OSError:
-            (self._shared, self._projects, self._excluded, self._outputs, self._hidden_models) = (
-                previous
-            )
+            (
+                self._shared,
+                self._projects,
+                self._excluded,
+                self._outputs,
+                self._inputs,
+                self._hidden_models,
+            ) = previous
             raise
         finally:
             if temporary is not None:

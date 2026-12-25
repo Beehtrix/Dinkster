@@ -12,6 +12,7 @@ from typing import cast
 from zipfile import BadZipFile, ZipFile
 
 from dinkster_assets import AssetRef, AssetSource, PackagedSource, RemoteSource
+from dinkster_store.primitives import open_read, read_bytes, read_text
 from dinkster_workers import PackManifest
 from packaging.version import Version
 
@@ -188,14 +189,14 @@ class WorkflowPlan:
 
 def generation_device(generation: Path, variant: str) -> str:
     """Read a custom target's device family from its verified base, not its name or host."""
-    record = _object(json.loads((generation / "build.json").read_bytes()), "snapshot")
+    record = _object(json.loads(read_bytes(generation / "build.json")), "snapshot")
     if record.get("format") != "dinkster.generation/1":
         raise RequirementError("unsupported snapshot format")
     if record.get("variant") != variant:
         raise RequirementError("snapshot variant differs from workflow target")
     files = _object(record.get("files"), "snapshot files")
     base_path = generation / "base-manifest.json"
-    base_data = base_path.read_bytes()
+    base_data = read_bytes(base_path)
     if base_path.is_symlink() or "sha256:" + hashlib.sha256(base_data).hexdigest() != files.get(
         "base-manifest.json"
     ):
@@ -220,7 +221,7 @@ def generation_device(generation: Path, variant: str) -> str:
     )
     name = f"python/{library}/torch/version.py"
     path = generation / name
-    data = path.read_bytes()
+    data = read_bytes(path)
     if path.is_symlink() or "sha256:" + hashlib.sha256(data).hexdigest() != files.get(name):
         raise RequirementError("snapshot torch build metadata differs from its inventory")
     return _torch_device(data, version=cast("str", torch["version"]), system=cast("str", system))
@@ -240,7 +241,7 @@ def acquired_base_device(base: Mapping[str, object], wheel: Path) -> str:
         or wheel.stat().st_size != row["size"]
     ):
         raise RequirementError("acquired torch wheel differs from its manifest")
-    with wheel.open("rb") as stream:
+    with open_read(wheel, "rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]:
             raise RequirementError("acquired torch wheel differs from its manifest")
         stream.seek(0)
@@ -385,6 +386,10 @@ def main(argv: list[str] | None = None) -> int:
     from zipfile import BadZipFile
 
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] in (["check"], ["run"]):
+        from .workflow_cli import saved_workflow
+
+        return saved_workflow(arguments)
     if arguments[:1] in (["project-plan"], ["project-apply"]):
         from dinkster_assets import AssetError
         from dinkster_assets.vault import AssetPublicationError
@@ -460,14 +465,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"project plan failed: {exc}", file=sys.stderr)
             return 1
 
-    parser = argparse.ArgumentParser(description="Print workflow requirements without installing")
+    parser = argparse.ArgumentParser(
+        description="Print workflow requirements without installing",
+        epilog="workflow {check,run} FILE --engine URL --project ID [--target OCCURRENCE]",
+    )
     parser.add_argument("workflows", nargs="+", type=Path)
     parser.add_argument("--server", default="http://127.0.0.1:3639")
     parser.add_argument("--variant", required=True)
     parser.add_argument("--project")
     args = parser.parse_args(arguments)
     try:
-        documents = [json.loads(path.read_text("utf-8")) for path in args.workflows]
+        documents = [json.loads(read_text(path, "utf-8")) for path in args.workflows]
         body = {"workflows": documents, "variant": args.variant}
         if args.project is not None:
             body["project"] = args.project

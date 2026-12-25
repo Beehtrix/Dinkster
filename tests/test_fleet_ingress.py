@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from collections.abc import AsyncIterator
+from importlib.resources import files
 from pathlib import Path
 from typing import cast
 
@@ -9,29 +12,36 @@ import aiohttp
 import pytest
 from aiohttp import WSCloseCode, WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_supervisor import (
     EngineLink,
     IngressMember,
     LeaseStore,
     LeaseStoreError,
     create_ingress_app,
+    create_supervisor_app,
     parse_station_config,
 )
 from dinkster_supervisor import ingress as ingress_module
 from dinkster_supervisor.install_manager import _write_config
 from dinkster_supervisor.installs import InstallsError
 from dinkster_supervisor.limits import (
+    INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES,
     INGRESS_CLIENT_MAX_SIZE_BYTES,
     INGRESS_EVENT_FRAME_LIMIT_BYTES,
-    INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
+from dinkster_supervisor.routes.ingress import routes as ingress_routes
 from multidict import CIMultiDict
 
 from tests.async_scenarios import run_scenario
 
 
 async def _fleet(
-    tmp_path: Path, apps: dict[str, web.Application], *, primary: str | None = None
+    tmp_path: Path,
+    apps: dict[str, web.Application],
+    *,
+    primary: str | None = None,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
 ) -> tuple[TestClient, LeaseStore, list[TestServer]]:
     servers: list[TestServer] = []
     members: dict[str, IngressMember] = {}
@@ -44,7 +54,13 @@ async def _fleet(
         )
     store = LeaseStore(tmp_path / "fleet.sqlite3")
     await store.initialize()
-    client = TestClient(TestServer(create_ingress_app(members, primary or next(iter(apps)), store)))
+    client = TestClient(
+        TestServer(
+            create_ingress_app(
+                members, primary or next(iter(apps)), store, workflow_body_limit=workflow_body_limit
+            )
+        )
+    )
     await client.start_server()
     return client, store, servers
 
@@ -109,6 +125,24 @@ def test_install_writer_preserves_ingress_and_rejects_member_removal(tmp_path: P
     with pytest.raises(InstallsError, match="unknown members"):
         _write_config(path, (beta,))
     assert parse_station_config(path.read_text()) == written
+
+
+def test_install_writer_keeps_previous_config_when_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "installs.toml"
+    original = '[installs.alpha]\nroot="/alpha"\nport=8200\n'
+    path.write_text(original)
+    config = parse_station_config(original)
+    beta = type(config.installs[0])("beta", Path("/beta"), 8201)
+
+    def fail_sync(fd: int) -> None:
+        raise OSError("cannot sync staged configuration")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="cannot sync staged configuration"):
+        _write_config(path, (*config.installs, beta))
+    assert path.read_text() == original
 
 
 @pytest.mark.parametrize(
@@ -273,6 +307,7 @@ def test_legacy_by_ref_fallback_unknown_assignment_and_owner_down_state(tmp_path
             assert response.status == 503
             assert await response.json() == {
                 "error": "engine-not-ready",
+                "message": "The engine that owns this is not ready.",
                 "engine": "alpha",
                 "state": "crashed",
             }
@@ -284,20 +319,14 @@ def test_legacy_by_ref_fallback_unknown_assignment_and_owner_down_state(tmp_path
     run_scenario(scenario())
 
 
-def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_path: Path) -> None:
+def test_history_merge_fails_closed_on_bad_member(tmp_path: Path) -> None:
     def aggregate_engine(marker: str, order: float, malformed: bool = False) -> web.Application:
         app = web.Application()
 
         async def reply(request: web.Request) -> web.Response:
             if malformed:
                 return web.json_response({"wrong": []})
-            if request.path == "/api/jobs":
-                return web.json_response({"jobs": [{"jobRef": marker, "submittedAt": order}]})
-            if request.path == "/api/history":
-                return web.json_response({"records": [{"jobRef": marker, "finishedAt": order}]})
-            return web.json_response(
-                {"queued": [marker], "running": [], "maxRunningJobs": 1, "paused": True}
-            )
+            return web.json_response({"records": [{"jobRef": marker, "finishedAt": order}]})
 
         app.router.add_get("/{tail:.*}", reply)
         return app
@@ -308,16 +337,6 @@ def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_pat
             {"alpha": aggregate_engine("a", 1), "beta": aggregate_engine("b", 2)},
         )
         try:
-            assert [
-                item["jobRef"] for item in (await (await client.get("/api/jobs")).json())["jobs"]
-            ] == ["a", "b"]
-            queue = await (await client.get("/api/queue")).json()
-            assert queue == {
-                "queued": ["a", "b"],
-                "running": [],
-                "maxRunningJobs": 2,
-                "paused": True,
-            }
             assert {
                 item["jobRef"]
                 for item in (await (await client.get("/api/history?scope=local")).json())["records"]
@@ -333,10 +352,9 @@ def test_aggregates_complete_merge_history_and_fail_closed_on_bad_member(tmp_pat
             },
         )
         try:
-            for route in ("/api/jobs", "/api/queue", "/api/history?scope=local"):
-                response = await bad.get(route)
-                assert response.status == 503
-                assert (await response.json())["error"] == "fleet-incomplete"
+            response = await bad.get("/api/history?scope=local")
+            assert response.status == 503
+            assert (await response.json())["error"] == "fleet-incomplete"
         finally:
             await _close(bad, bad_servers)
 
@@ -443,6 +461,19 @@ def test_exact_primary_and_local_route_matrix(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_ingress_routes_are_engine_routes() -> None:
+    # A client calls the ingress at the engine's own paths; a route the engine
+    # moved or renamed would otherwise stop being routed by job ownership.
+    catalog = json.loads(files("dinkster_protocol").joinpath("http_routes.json").read_text())
+    engine = {
+        (entry["method"], entry["path"])
+        for entry in catalog["routes"]
+        if entry["listener"] == "engine"
+    }
+    declared = {(endpoint.method, endpoint.path) for endpoint in ingress_routes}
+    assert declared - engine == set()
+
+
 def test_malformed_accepted_wire_and_removed_owner_fail_closed(tmp_path: Path) -> None:
     async def scenario() -> None:
         app = web.Application()
@@ -477,6 +508,7 @@ def test_malformed_accepted_wire_and_removed_owner_fail_closed(tmp_path: Path) -
             assert response.status == 503
             assert await response.json() == {
                 "error": "engine-not-ready",
+                "message": "The engine that owns this is not ready.",
                 "engine": "removed-member",
                 "state": "not-configured",
             }
@@ -504,7 +536,10 @@ def test_accepted_job_store_failure_is_structured_503(tmp_path: Path) -> None:
         try:
             response = await client.post("/api/jobs", json={"clientId": "c", "jobId": "j"})
             assert response.status == 503
-            assert await response.json() == {"error": "ownership-store-unavailable"}
+            assert await response.json() == {
+                "error": "ownership-store-unavailable",
+                "message": "The fleet's job ownership store is unavailable.",
+            }
             assert await store.lookup_key("default", "c", "j") == "alpha"
         finally:
             await client.close()
@@ -688,7 +723,8 @@ def test_streams_large_bodies_and_strips_hop_headers(tmp_path: Path) -> None:
 
 
 def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
-    limit = INGRESS_JOB_SUBMISSION_LIMIT_BYTES
+    request_limit = 2 * 1024 * 1024 + 137
+    response_limit = INGRESS_ACCEPTED_RESPONSE_LIMIT_BYTES
 
     def request_body(job_id: str, size: int) -> bytes:
         prefix = f'{{"clientId":"c","jobId":"{job_id}","padding":"'.encode()
@@ -711,7 +747,7 @@ def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
     async def submit(request: web.Request) -> web.Response:
         body = await request.json()
         job_id = cast("str", body["jobId"])
-        size = limit + 1 if job_id == "response-over" else limit
+        size = response_limit + 1 if job_id == "response-over" else response_limit
         response = web.Response(
             body=accepted_body(job_id, size),
             status=202,
@@ -724,23 +760,28 @@ def test_submit_request_and_accepted_response_body_caps(tmp_path: Path) -> None:
     app.router.add_post("/api/jobs", submit)
 
     async def scenario() -> None:
-        client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        client, _, servers = await _fleet(
+            tmp_path, {"alpha": app}, workflow_body_limit=request_limit
+        )
         try:
             exact_request = await client.post(
-                "/api/jobs", data=request_body("request-exact", limit)
+                "/api/jobs", data=request_body("request-exact", request_limit)
             )
             assert exact_request.status == 202
             over_request = await client.post(
-                "/api/jobs", data=request_body("request-over", limit + 1)
+                "/api/jobs", data=request_body("request-over", request_limit + 1)
             )
             assert over_request.status == 413
-            assert (await over_request.json())["error"] == "job-body-too-large"
+            assert await over_request.json() == {
+                "error": "request-entity-too-large",
+                "message": f"The request body is larger than {request_limit} bytes.",
+            }
 
             exact_response = await client.post(
                 "/api/jobs", data=request_body("response-exact", 128)
             )
             assert exact_response.status == 202
-            assert len(await exact_response.read()) == limit
+            assert len(await exact_response.read()) == response_limit
             assert "Connection" not in exact_response.headers
             assert "X-Buffered-Hop" not in exact_response.headers
             assert "X-Buffered-Hop-Two" not in exact_response.headers
@@ -792,23 +833,99 @@ def test_upstream_failure_after_prepare_truncates_downstream(
     run_scenario(scenario())
 
 
-def test_oversized_upstream_ws_frame_loudly_closes_downstream(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fleet", [False, True])
+@pytest.mark.parametrize("binary", [False, True])
+def test_upstream_event_frame_boundaries_and_refusal(
+    tmp_path: Path, fleet: bool, binary: bool
+) -> None:
+    from dinkster_server.events import encode_binary_event
+
     app = web.Application()
+    sizes = (
+        4 * 1024 * 1024 + 137,
+        INGRESS_EVENT_FRAME_LIMIT_BYTES - 1,
+        INGRESS_EVENT_FRAME_LIMIT_BYTES,
+    )
+    acknowledgements = [asyncio.Event() for _ in sizes]
+
+    def payload(size: int) -> str | bytes:
+        if binary:
+            event: dict[str, object] = {
+                "type": "node_event",
+                "event": "preview",
+                "jobRef": "r",
+                "data": {"mime": "image/png"},
+                "_blob": b"",
+            }
+            event["_blob"] = b"x" * (size - len(encode_binary_event(event)))
+            return encode_binary_event(event)
+        event = {"type": "node_finished", "jobRef": "r", "resultOffers": {"out": ""}}
+        empty = json.dumps(event)
+        return empty.replace('"out": ""', '"out": "' + "x" * (size - len(empty.encode())) + '"')
 
     async def events(request: web.Request) -> web.WebSocketResponse:
+        if request.query.get("oversized"):
+            return await oversized(request)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
-        await ws.send_bytes(b"x" * (INGRESS_EVENT_FRAME_LIMIT_BYTES + 1))
+        for size, acknowledged in zip(sizes, acknowledgements, strict=True):
+            frame = payload(size)
+            if isinstance(frame, bytes):
+                await ws.send_bytes(frame)
+            else:
+                await ws.send_str(frame)
+            await acknowledged.wait()
+        # Protected-only pressure must drain accepted frames before refusing.
+        for index in range(96):
+            await ws.send_json({"type": "node_finished", "jobRef": "r", "nodeId": str(index)})
+        await ws.close(code=WSCloseCode.TRY_AGAIN_LATER)
+        return ws
+
+    async def oversized(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        frame = payload(INGRESS_EVENT_FRAME_LIMIT_BYTES + 1)
+        if isinstance(frame, bytes):
+            await ws.send_bytes(frame)
+        else:
+            await ws.send_str(frame)
         await ws.close()
         return ws
 
     app.router.add_get("/api/events", events)
 
     async def scenario() -> None:
-        client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        if fleet:
+            client, _, servers = await _fleet(tmp_path, {"alpha": app})
+        else:
+            server = TestServer(app)
+            await server.start_server()
+            servers = [server]
+            client = TestClient(
+                TestServer(
+                    create_supervisor_app(
+                        EngineLink(state="ready", base_url=str(server.make_url("")))
+                    )
+                )
+            )
+            await client.start_server()
         try:
             ws = await client.ws_connect("/api/events", max_msg_size=0)
-            message = await asyncio.wait_for(ws.receive(), 2)
+            for size, acknowledged in zip(sizes, acknowledgements, strict=True):
+                message = await ws.receive(timeout=10)
+                assert message.type == (WSMsgType.BINARY if binary else WSMsgType.TEXT)
+                assert message.data == payload(size)
+                acknowledged.set()
+            for index in range(96):
+                assert await ws.receive_json(timeout=10) == {
+                    "type": "node_finished",
+                    "jobRef": "r",
+                    "nodeId": str(index),
+                }
+            assert (await ws.receive(timeout=10)).type == WSMsgType.CLOSE
+            assert ws.close_code == WSCloseCode.TRY_AGAIN_LATER
+            ws = await client.ws_connect("/api/events?oversized=1", max_msg_size=0)
+            message = await ws.receive(timeout=10)
             assert message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED}
             assert ws.close_code == WSCloseCode.MESSAGE_TOO_BIG
         finally:
@@ -817,7 +934,7 @@ def test_oversized_upstream_ws_frame_loudly_closes_downstream(tmp_path: Path) ->
     run_scenario(scenario())
 
 
-def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
+def test_history_fanout_is_concurrent_and_times_out_by_member(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     release = asyncio.Event()
@@ -827,7 +944,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
     def engine(*, hangs: bool = False, prove_concurrency: bool = False) -> web.Application:
         app = web.Application()
 
-        async def jobs(_: web.Request) -> web.Response:
+        async def history(_: web.Request) -> web.Response:
             nonlocal concurrent_requests
             if hangs:
                 await release.wait()
@@ -836,9 +953,9 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
                 if concurrent_requests == 2:
                     concurrent_release.set()
                 await concurrent_release.wait()
-            return web.json_response({"jobs": []})
+            return web.json_response({"records": []})
 
-        app.router.add_get("/api/jobs", jobs)
+        app.router.add_get("/api/history", history)
         return app
 
     async def scenario() -> None:
@@ -850,7 +967,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
             },
         )
         try:
-            response = await asyncio.wait_for(client.get("/api/jobs"), 2)
+            response = await asyncio.wait_for(client.get("/api/history?scope=local"), 2)
             assert response.status == 200
             assert concurrent_requests == 2
         finally:
@@ -859,7 +976,7 @@ def test_aggregate_fanout_is_concurrent_and_times_out_by_member(
         monkeypatch.setattr(ingress_module, "_FANOUT_TIMEOUT", 0.15)
         client, _, servers = await _fleet(tmp_path, {"alpha": engine(), "beta": engine(hangs=True)})
         try:
-            response = await asyncio.wait_for(client.get("/api/jobs"), 2)
+            response = await asyncio.wait_for(client.get("/api/history?scope=local"), 2)
             assert response.status == 503
             assert not release.is_set()
             assert (await response.json())["members"] == [

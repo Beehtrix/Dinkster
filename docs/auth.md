@@ -1,15 +1,38 @@
 # Inbound authentication and capabilities
 
 Inbound authentication is off by default. Without static or identity-service
-authentication configuration, every request receives an implicit `local`
-principal with the `local` scope and all capabilities. Existing local
-deployments therefore retain their prior HTTP and WebSocket behavior.
+authentication configuration, requests without a bound native account session
+receive an implicit `local` principal with the `local` scope and all capabilities.
+Existing local deployments retain their authentication default.
+
+## Native browser accounts
+
+Starting native account sign-in binds the initiating browser with a host-only,
+HttpOnly, SameSite=Strict `dinkster_account` cookie (Secure on HTTPS). The random
+capability exists only in engine memory and the cookie, not in workflow data,
+URLs or browser-readable storage. Account-status polling cannot acquire it.
+The engine obtains the subject from authenticated `/userinfo` at its configured
+identity issuer; it never trusts a browser-supplied subject or the project gateway
+token. Older sessions lacking `openid` retain local identity.
+
+The account subject replaces only the initiating principal's identity. Its
+existing installation grants and operator/agent restrictions are not elevated;
+explicit Bearer credentials retain their own principals and grants. Requests
+using the account cookie reject foreign Origin and cross-site fetches. Account
+mutations also enforce this rule before starting native consent.
+
+Sign-out, native-session replacement, expiry and engine restart revoke the
+binding. Invalid cookies refuse ordinary requests; account status and sign-in/out
+controls remain available to recover without granting account authority. WebSocket
+tickets carry the binding revision, and live authorization checks withdraw grants
+when that binding ends. `/api/account` exposes only a non-secret
+`principalRevision` for dropping client account-bound caches.
 
 ## Static credentials
 
 Pass `--auth PATH` to accept v1 static Bearer credentials. The conventional
-operator-managed location is `<library-root>/auth.toml`, beside `memory.toml`
-and `settings.json`, but the file is loaded only when explicitly named. It is
+operator-managed location is `<library-root>/auth.toml`, beside `memory.toml`,
+but the file is loaded only when explicitly named. It is
 not a runtime setting and neither tokens nor the file contents appear in
 `/api/settings`, API responses, or logs. Missing, malformed, or semantically
 invalid files refuse startup.
@@ -65,9 +88,13 @@ Cookie: <identity session>
 
 The identity service compiles current roles into the signed `grants` claim.
 Dinkster verifies the token through one long-lived `TokenVerifier` and passes the
-verified principal id, immutable grants, and principal kind directly into its
-normal capability and agent-permission checks. Dinkster never derives grants from
-organization, billing-account, project, or local role data.
+verified principal id, grants, and principal kind into its normal capability and
+agent-permission checks. Because every account administers its own Personal
+Project, `settings:write`, `principals:manage` and `secrets:use` count only in
+the scope named by `--identity-owner-scope` (for example `project:019...`), the
+identity project or organization the engine belongs to; without it no identity
+token administers the engine or uses its deployment secrets. Dinkster never
+derives grants from organization, billing-account, project, or local role data.
 
 When `--auth` and identity-service configuration are both present, static
 credentials are tried first and identity-service JWTs second. A failed static
@@ -79,26 +106,97 @@ across requests.
 
 Human users mint scoped agent credentials through `POST /api/auth/delegations`.
 The server persists only credential hashes and delegation metadata in
-`<library-root>/principals.sqlite`, with the owner's permission toggles. Tokens
+the library's `records.sqlite` through the library helper, with the
+permission switches. Tokens
 have no default expiry and survive restart; optional `expiresInSeconds` is
 independent of the minting JWT's expiry. Revocation is persisted. Unrevoked
 records are capped transactionally at 32 per owner and 4096 overall.
+A delegation minted with a `sessionId` reaches only routes whose declared path
+model carries that session (`sessionId`), plus `POST /api/auth/ws-ticket`;
+every other route answers 403 `{"error":"delegation-session-required"}`.
 
-Using a delegation requires a recently verified human JWT for that owner.
-`--user-session-freshness-seconds` defaults to 600. Any request authenticated
-with a valid human JWT refreshes an in-memory monotonic timestamp and replaces
-the owner's role ceiling with that JWT's grants. Static credentials, agent
-traffic and merely keeping a socket open do not refresh this window. Clients
-must keep sending authenticated requests with current human JWTs while signed
-in. Identity authority changes arrive in subsequent JWTs or through freshness
-expiry; no live identity introspection or identity extension is involved.
+Minting needs sign-in: without `--auth` or an identity service every local
+caller already has full access, so `POST /api/auth/delegations` returns 403
+`{"error":"sign-in-required"}`.
 
-After restart or window expiry, agent HTTP requests return 403 with
+A delegation acts with its owner's current grants, minus `principals:manage`,
+for as long as the owner holds authority. Each record keeps how the owner
+signed in when it was minted:
+
+- A static `--auth` credential holds authority at any time. If a later start
+  no longer configures that principal, agent requests return 403
+  `{"error":"delegation-owner-unknown"}`.
+- A native account holds authority while that account is signed in on this
+  engine. The browser sign-in lives in memory, so signing out or a restart
+  suspends its agents until the account signs in again.
+- An identity-service JWT holds authority until the expiry of the last JWT the
+  owner presented to this engine. That record is kept in memory, so after a
+  restart the owner's next request resumes its agents. A fresher JWT also
+  replaces the owner's role ceiling with its grants.
+
+The `agent-presence-seconds` runtime setting (default unset) adds one more
+condition: the owner must have sent an authenticated request within that many
+seconds. Agent traffic and merely keeping a socket open do not count.
+
+While the owner holds no authority, agent HTTP requests return 403 with
 `{"error":"user-session-required"}`; both collab and job-event sockets close
 with code 1008 and the same reason within the one-second authorization recheck.
-The next verified user request reactivates the same unrevoked delegation.
+The owner's next qualifying request reactivates the same unrevoked delegation.
 Permission, role and revocation refusals remain definitive. Auth-off local
-agents do not require JWT freshness.
+agents send `X-Dinkster-Actor-Kind: agent` and need no delegation; they act as
+the built-in agent `agent:local`, owned by `local`.
+
+### Who an agent is, and whose authority it uses
+
+Each delegation is its own principal, `agent:<delegationId>`, and its owner is
+the human who minted it. Each owner also has one built-in agent, for an agent
+that says so on the owner's own requests (`X-Dinkster-Actor-Kind: agent`, or a
+socket ticket minted that way): `agent:local` for the local operator and
+`agent:built-in:<ownerId>` for a signed-in account. No two owners share an
+agent id, and principal ids starting with `agent:` are reserved for these: a
+static `--auth` principal named that way is refused at startup, and an
+identity-service JWT or native account whose subject starts with it is not
+signed in. What the
+agent does is recorded and owned under the agent's id: collaboration ops and
+actor bindings, job and history attribution (`submittedBy.principalId`),
+generation sessions it may continue, uploads and asset cursors. An agent
+cannot bind or write through an actor its owner or another agent holds.
+
+Whose authority it draws on is its owner's: session roles and ACLs (a session
+an agent creates is owned by its owner), secrets, model-license approvals,
+machine-trust approvals, job-key admission (an agent and its owner resubmit the
+same job key as one submitter), and rate limits. The collaboration op and
+presence limiters charge an owner's bucket for its agents' traffic, plus a
+half-rate bucket per agent, and the pack-function and lookup call budgets
+(8 under way, 60 per minute) are per owner, so adding agents (up to 32 per
+owner) never raises an owner's total. An owner may close a generation session
+its agent opened.
+
+Each agent has its own permission switches (`edit`, `execute`, `read`,
+`assets`, `settings`, `queue`, `operate`, `share`). A new agent starts with
+`settings`, `queue`, `operate` and `share` off and the rest on. Its owner may turn any of them on
+or off for that one agent. An agent starts from its owner's own row, which
+holds the switches for all of that owner's agents, and its own row overrides
+them. `GET /api/principals` lists the caller's agents, including its built-in
+agent (and, without sign-in, the local built-in agent for an operator), with
+`ownerId` and `displayName`; the caller changes them through
+`PUT /api/principals/{principalId}/permissions`. An agent never changes
+switches. Revoking a delegation removes its agent's row; an expired delegation
+keeps its row until its owner revokes it.
+
+Routes declared `operator` administer the whole engine (mounts, model
+downloads and locations, storage cleanup, account projects) and need an
+operator: a person with `settings:write`. `operate` grants no capability of its
+own; it lets an agent pass that check while its owner is an operator, and the
+route's capability still has to come through the agent's other switches. Routes
+declared `personOnly` in the route catalog refuse every agent with 403
+`{"error":"person-required"}`, whatever its switches: changing secrets and
+machine trust, answering security questions, and signing in to or out of an
+account or Hugging Face. Accepting model licenses is an operator route: an
+agent with `operate` (and `settings`) may do it, and the license rules record
+the acceptance under the agent's id with its owner (`changedBy`). `principals:manage` is the
+one capability no switch covers, so changing switches and minting delegations
+also stay with people.
 
 See [collaboration integration](collaboration-integration.md#delegated-agents)
 for client credentials, actor attribution and refusal recovery.
@@ -142,16 +240,17 @@ router-generated 404 and 405 responses remain available after authentication.
 | Capability | Routes |
 | --- | --- |
 | `jobs:submit` | `POST /api/jobs` |
-| `jobs:read` | job list/status/event replay, `/api/values`, and `/api/events` |
-| `jobs:cancel` | job `DELETE` routes, keyed or by `jobRef` |
-| `history:read` | all `/api/history` routes, including delete; v1 has no separate history mutation verb |
+| `jobs:read` | job status/event replay, `/api/values`, `/api/events`, and run journals |
+| `jobs:cancel` | job `DELETE` routes, keyed or by `jobRef`, and history `DELETE` routes (one run or a filtered clear) |
+| `history:read` | history list and record reads |
 | `assets:read` | asset/library/mount reads, `POST /api/assets/guess`, `POST /api/models/presence`, and peer `/assets` reads |
 | `assets:write` | asset upload, library/mount/source mutations |
 | `settings:read` | settings reads and `GET /api/install/activation` |
 | `settings:write` | settings writes, install activation, and dev pack reload/removal |
 | `sessions:read` | session GET and session WebSocket routes |
 | `sessions:write` | session create, op, snapshot, and close routes |
-| `queue:control` | queue status, pause, resume, and clear |
+| `sessions:share` | replace a session's sharing policy (owner role required, independent of editing) |
+| `queue:control` | queue idle, pause, and resume |
 | `memory:read` | all `/memory` routes, including shed and lease mutation; v1 has no separate memory control verb |
 | `cache:read` | all `/cache` routes, including trim; v1 has no separate cache control verb |
 
@@ -191,7 +290,8 @@ WebSocket events are filtered by that rule; instance events still reach every
 principal admitted to the stream.
 
 History retains its `?scope=` filter. With auth enabled, omission selects the
-sole `history:read` scope and is a `scope-required` 400 when several qualify. An
+sole `history:read` scope (`jobs:cancel` for deletes) and is a `scope-required`
+400 when several qualify. An
 explicit unauthorized scope behaves like an unknown scope: lists are empty and
 single-record routes return the existing 404. Auth-off history keeps the
 existing explicit `scope=local` contract.
@@ -212,8 +312,10 @@ but no capability and returns:
 ```
 
 The opaque ticket is held only in process, expires against a monotonic clock,
-and is consumed at the first upgrade attempt. Only `/api/events` and
-`/api/sessions/{sessionId}/events` accept it as `?ticket=`. Unknown, expired, or
+and is consumed at the first upgrade attempt. Only WebSocket routes declared
+with `socket_ticket=True` accept it as `?ticket=`: `/api/events` and
+`/api/sessions/{sessionId}/events`, marked `"socketTicket": true` in the route
+catalog. Unknown, expired, or
 reused tickets receive the standard 401 before upgrade. Plain HTTP routes never
 accept tickets. Bearer header authentication remains supported for non-browser
 WebSocket clients. Long-lived Bearer credentials must never be placed in URLs;

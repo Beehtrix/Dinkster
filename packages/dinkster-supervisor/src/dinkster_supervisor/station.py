@@ -33,10 +33,12 @@ management port on top narrates and drives the fleet:
 Engine command per install: the config's ``engine`` list (or the
 station's default, ``<this python> -m dinkster.serve``) plus
 ``--install-root <root>``; the supervisor protocol appends
-``--host/--port``. Different installs may name different interpreters -
-different Dinkster versions in different venvs - which is the whole point:
-this layer never imports engine code, so it can manage engines it could
-not import.
+``--host <host> --port 0 --bound-endpoint <path>``. Station engines must
+announce their held listener with bound-endpoint/1 before admission;
+legacy fixed-port engines are not supported. Different installs may name
+different interpreters - different Dinkster versions in different venvs -
+which is the whole point: this layer never imports engine code, so it can
+manage engines it could not import.
 """
 
 from __future__ import annotations
@@ -48,9 +50,16 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from aiohttp import web
+from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    install_fallback,
+    install_routes,
+)
 
 from .ingress import IngressMember, create_ingress_app
 from .installs import (
@@ -61,13 +70,16 @@ from .installs import (
     load_station_config,
 )
 from .leases import LeaseStore
+from .routes.station import INSTALL_ACTION_KEY, INSTALLS_KEY, InstallAction
+from .routes.station import routes as station_routes
+from .routes.supervisor import STATUS_KEY, status_routes
 from .supervisor import (
     PROTOCOL_VERSION,
-    STATUS_PATH,
     EngineLink,
     EngineProcess,
     create_supervisor_app,
     install_cors,
+    install_gates,
     install_host_validation,
 )
 
@@ -78,8 +90,8 @@ log = logging.getLogger("dinkster.station")
 
 def engine_command(install: InstallDef, default: list[str] | None = None) -> list[str]:
     """The full engine argv for an install: its configured command (or the
-    default engine) plus the install root. ``--host/--port`` ride the
-    supervisor protocol, appended at spawn."""
+    default engine) plus the install root. Listener arguments ride the
+    bound-endpoint/1 supervisor protocol, appended at spawn."""
     base = list(install.engine) if install.engine else (default or _default_engine())
     return [*base, "--install-root", str(install.root)]
 
@@ -113,65 +125,47 @@ MANAGED_KEY: web.AppKey[dict[str, ManagedInstall]] = web.AppKey("station_managed
 RUNNING_STATES = frozenset({"starting", "ready"})
 
 
-async def _handle_station_status(request: web.Request) -> web.Response:
-    managed = request.app[MANAGED_KEY]
-    return web.json_response(
-        {
-            "protocol": PROTOCOL_VERSION,
-            "state": "ready",
-            "role": "station",
-            "installs": len(managed),
-        }
-    )
+async def _status(request: web.Request, project: str | None) -> dict[str, object]:
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "state": "ready",
+        "role": "station",
+        "installs": len(request.app[MANAGED_KEY]),
+    }
 
 
-async def _handle_installs(request: web.Request) -> web.Response:
-    managed = request.app[MANAGED_KEY]
-    return web.json_response(
-        {
-            "protocol": PROTOCOL_VERSION,
-            "installs": {name: entry.wire() for name, entry in managed.items()},
-        }
-    )
+def _installs_wire(managed: dict[str, ManagedInstall]) -> dict[str, object]:
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "installs": {name: entry.wire() for name, entry in managed.items()},
+    }
 
 
-def _managed_or_none(request: web.Request) -> ManagedInstall | None:
-    return request.app[MANAGED_KEY].get(request.match_info["name"])
-
-
-async def _handle_start(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
+async def _install_action(
+    managed: dict[str, ManagedInstall], name: str, action: InstallAction
+) -> dict[str, object]:
+    entry = managed.get(name)
     if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
+        raise EndpointError(404, "unknown-install", "The station has no install with that name.")
     async with entry.lock:
-        if entry.link.state in RUNNING_STATES:
-            return web.json_response(
-                {"error": "already-running", "state": entry.link.state}, status=409
+        if action == "start" and entry.link.state in RUNNING_STATES:
+            raise EndpointError(
+                409,
+                "already-running",
+                "The install's engine is already running.",
+                state=entry.link.state,
             )
-        # restart(), not start(): it resets the process wrapper's closing
-        # flag, so an engine stopped earlier starts cleanly again.
-        await entry.engine.restart()
-    return web.json_response({"ok": True, "state": entry.link.state})
-
-
-async def _handle_stop(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
-    if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
-    async with entry.lock:
-        if entry.link.state == "stopped":
-            return web.json_response({"error": "not-running", "state": "stopped"}, status=409)
-        await entry.engine.close()
-    return web.json_response({"ok": True, "state": entry.link.state})
-
-
-async def _handle_restart_install(request: web.Request) -> web.Response:
-    entry = _managed_or_none(request)
-    if entry is None:
-        return web.json_response({"error": "unknown-install"}, status=404)
-    async with entry.lock:
-        await entry.engine.restart()
-    return web.json_response({"ok": True, "state": entry.link.state})
+        if action == "stop" and entry.link.state == "stopped":
+            raise EndpointError(
+                409, "not-running", "The install's engine is not running.", state="stopped"
+            )
+        if action == "stop":
+            await entry.engine.close()
+        else:
+            # restart(), not start(): it resets the process wrapper's closing
+            # flag, so an engine stopped earlier starts cleanly again.
+            await entry.engine.restart()
+    return {"ok": True, "state": entry.link.state}
 
 
 async def _handle_station_unknown(request: web.Request) -> web.Response:
@@ -196,15 +190,16 @@ def create_station_app(
     their own ports through the ordinary supervisor app."""
     app = web.Application()
     app[MANAGED_KEY] = managed
+    app[STATUS_KEY] = _status
+    app[INSTALLS_KEY] = partial(_installs_wire, managed)
+    app[INSTALL_ACTION_KEY] = partial(_install_action, managed)
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
-    app.router.add_get(STATUS_PATH, _handle_station_status)
-    app.router.add_get("/supervisor/installs", _handle_installs)
-    app.router.add_post("/supervisor/installs/{name}/start", _handle_start)
-    app.router.add_post("/supervisor/installs/{name}/stop", _handle_stop)
-    app.router.add_post("/supervisor/installs/{name}/restart", _handle_restart_install)
-    app.router.add_route("*", "/supervisor/{tail:.*}", _handle_station_unknown)
-    app.router.add_route("*", "/{tail:.*}", _handle_not_engine)
+    install_routes(app, status_routes)
+    install_routes(app, station_routes)
+    install_gates(app)
+    install_fallback(app, _handle_station_unknown, "/supervisor")
+    install_fallback(app, _handle_not_engine)
     return app
 
 
@@ -232,6 +227,7 @@ async def start_station(
     startup_timeout: float = 600.0,
     default_engine: list[str] | None = None,
     ingress: IngressDef | None = None,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
@@ -259,7 +255,10 @@ async def start_station(
     for install in installs:
         link = EngineLink(state="stopped")
         engine = EngineProcess(
-            engine_command(install, default_engine), link, startup_timeout=startup_timeout
+            engine_command(install, default_engine),
+            link,
+            startup_timeout=startup_timeout,
+            bound_endpoint=True,
         )
         managed[install.name] = ManagedInstall(install, link, engine, asyncio.Lock())
 
@@ -303,6 +302,7 @@ async def start_station(
                     host=host,
                     allow_hosts=allow_hosts,
                     allow_origins=allow_origins,
+                    workflow_body_limit=workflow_body_limit,
                 ),
                 ingress.port,
             )
@@ -327,6 +327,7 @@ async def _run_forever(
     allow_origins: tuple[str, ...],
     startup_timeout: float,
     ingress: IngressDef | None,
+    workflow_body_limit: int,
 ) -> None:
     station = await start_station(
         installs,
@@ -336,6 +337,7 @@ async def _run_forever(
         allow_origins=allow_origins,
         startup_timeout=startup_timeout,
         ingress=ingress,
+        workflow_body_limit=workflow_body_limit,
     )
     names = ", ".join(sorted(station.managed)) or "none configured"
     print(f"dinkster station on http://{host}:{port} (installs: {names})")
@@ -359,6 +361,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3649)
     parser.add_argument(
+        "--workflow-body-limit",
+        type=int,
+        default=WORKFLOW_BODY_LIMIT.size,
+        metavar="BYTES",
+        help="maximum whole-workflow request bytes at the ingress (default: 104857600)",
+    )
+    parser.add_argument(
         "--allow-host",
         action="append",
         default=[],
@@ -381,6 +390,8 @@ def main() -> None:
         help="how long each engine may take to become healthy (default: 600)",
     )
     args = parser.parse_args()
+    if args.workflow_body_limit < 1:
+        parser.error("--workflow-body-limit must be positive")
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     config = Path(args.installs) if args.installs else DEFAULT_INSTALLS_FILE
     try:
@@ -398,6 +409,7 @@ def main() -> None:
                 allow_origins=tuple(args.allow_origin),
                 startup_timeout=args.startup_timeout,
                 ingress=station_config.ingress,
+                workflow_body_limit=args.workflow_body_limit,
             )
         )
 

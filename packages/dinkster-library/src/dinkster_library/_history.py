@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 from typing import TYPE_CHECKING, cast
 
@@ -51,6 +50,8 @@ def _validate(document: dict[str, object]) -> None:
         source and re.fullmatch(r"blake3:[0-9a-f]{64}", source) is None
     ):
         raise LibraryError("invalid", "history sourceDocument must be a digest")
+    if "workflowName" in document:
+        text(document["workflowName"], "history workflowName")
     if "assetDigests" not in document:
         raise LibraryError("invalid", "history must state whether asset references are known")
     digests = document["assetDigests"]
@@ -88,10 +89,6 @@ def _validate(document: dict[str, object]) -> None:
 
 
 def history(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
-    if os.path.lexists(records.root / "history.sqlite"):
-        raise LibraryError(
-            "migration", "Finish the complete library migration before using history"
-        )
     scope = text(arguments.get("scope"), "history scope")
     if operation == "history.append":
         document = object_value(arguments.get("record"), "history record")
@@ -99,10 +96,13 @@ def history(records: Records, operation: str, arguments: dict[str, object]) -> d
         if document["scope"] != scope:
             raise LibraryError("invalid", "history scope must match the record")
         project = project_id(arguments.get("project", "default"))
-        if records.get_project(project) is None:
-            raise LibraryError("missing", "history project is unavailable")
         with records.db:
             records.db.execute("BEGIN IMMEDIATE")
+            owner = records.get_project(project)
+            if owner is None or owner["deleted"]:
+                raise LibraryError("missing", "history project is unavailable")
+            if "projectUid" in arguments and arguments["projectUid"] != owner["uid"]:
+                raise LibraryError("missing", "history project is unavailable")
             inserted = records.db.execute(
                 "INSERT INTO finished_history(run_id,scope,project,finished,document) "
                 "VALUES (?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING",

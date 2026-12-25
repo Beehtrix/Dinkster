@@ -1,4 +1,4 @@
-"""Resolve registry defaults and run the registry scanner against this engine."""
+"""Run registry admission against published or commit-bound source defaults."""
 
 from __future__ import annotations
 
@@ -266,6 +266,8 @@ def check_defaults(
     engine_version: str,
     prepare_output: Path | None = None,
     prepared_sources: Path | None = None,
+    source_wheels: Path | None = None,
+    nodes_commit: str | None = None,
     test_packs: tuple[str, ...] = (),
     generation_python: Path | None = None,
     base_id: str | None = None,
@@ -283,6 +285,13 @@ def check_defaults(
         )
     if prepare_output is not None and prepared_sources is not None:
         raise ValueError("cannot prepare sources from a prepared selection")
+    if source_wheels is not None:
+        if prepared_sources is not None or prepare_output is None:
+            raise ValueError("source wheels require a new prepared selection")
+        if nodes_commit is None or re.fullmatch(r"[0-9a-f]{40}", nodes_commit) is None:
+            raise ValueError("source wheels require an exact nodes commit")
+    elif nodes_commit is not None:
+        raise ValueError("nodes commit requires source wheels")
     if any(value is not None for value in (generation_python, base_id, constraints)):
         if generation_python is None or base_id is None or constraints is None:
             raise ValueError("locked admission requires generation_python, base_id and constraints")
@@ -301,7 +310,32 @@ def check_defaults(
         engine_context: dict[str, str] = {"engineVersion": engine_version}
         if base_id is not None:
             engine_context.update(baseId=base_id, variant=variant)
-        if prepared_sources is not None:
+        if source_wheels is not None:
+            selected = Lockfile.from_record_json(
+                (source_wheels / "official-packs.lock").read_text()
+            )
+            for pack in selected.packs:
+                if pack.source != f"git:Kosinkadink/dinkster-nodes@{nodes_commit}":
+                    raise ValueError("source wheel catalog differs from the selected nodes commit")
+                archive = source_wheels / (
+                    f"{pack.pack.replace('-', '_')}-{pack.version}-py3-none-any.whl"
+                )
+                data = archive.read_bytes()
+                if (
+                    not 1 <= len(data) <= ARCHIVE_LIMIT
+                    or artifact_digest(data) != pack.artifact_digest
+                ):
+                    raise ValueError(f"source wheel {pack.pack} size or digest mismatch")
+                target = pack_archive_path(artifacts, pack.artifact_digest)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            if generation_python is not None:
+                for path in sorted(source_wheels.glob(f"*-{variant}.pack-lock.json")):
+                    lock = PackLock.read(path)
+                    if lock.execution_id in locks:
+                        raise ValueError("source dependency lock repeats an execution")
+                    locks[lock.execution_id] = lock
+        elif prepared_sources is not None:
             metadata = json.loads((prepared_sources / "engine.json").read_text())
             head = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=root, text=True
@@ -316,9 +350,14 @@ def check_defaults(
                     if path.stem != lock.execution_id or lock.execution_id in locks:
                         raise ValueError("prepared dependency lock identity differs")
                     locks[lock.execution_id] = lock
-        if prepared_sources is not None:
+        if prepared_sources is not None or source_wheels is not None:
             if missing := set(minimums) - {pack.pack for pack in selected.packs}:
                 raise ValueError(f"prepared sources omit defaults: {sorted(missing)}")
+            for name, minimum in minimums.items():
+                pack = selected.get(name)
+                assert pack is not None
+                if Version(pack.version) < Version(minimum):
+                    raise ValueError(f"prepared default {name} is below its minimum version")
             catalog = selected
         else:
             with admission_timing("defaults", "registry-resolution-download"):
@@ -346,7 +385,7 @@ def check_defaults(
             raise ValueError("engine admission requires a nonempty default set")
         if generation_python is not None:
             assert base_id is not None
-            if prepared_sources is None:
+            if prepared_sources is None and source_wheels is None:
                 with admission_timing("defaults", "published-dependency-locks"):
                     published_locks = read_registry_pack_locks(
                         RegistryConfig((registry,)),
@@ -561,9 +600,14 @@ def check_defaults(
                             _require_accepted(probe, subject)
                     with admission_timing(identity, "fast-security"):
                         _require_accepted(run_fast_security(data), identity)
-                results.append(
-                    {"pack": name, "version": pack.version, "artifactDigest": pack.artifact_digest}
-                )
+                result = {
+                    "pack": name,
+                    "version": pack.version,
+                    "artifactDigest": pack.artifact_digest,
+                }
+                if pack.source.startswith("git:Kosinkadink/dinkster-nodes@"):
+                    result["nodesCommit"] = pack.source.partition("@")[2]
+                results.append(result)
         return {"engineVersion": engine_version, "packs": results}
 
 
@@ -573,6 +617,8 @@ if __name__ == "__main__":
     parser.add_argument("--engine-version", required=True)
     parser.add_argument("--prepared-sources", type=Path)
     parser.add_argument("--prepare-output", type=Path)
+    parser.add_argument("--source-wheels", type=Path)
+    parser.add_argument("--nodes-commit")
     parser.add_argument("--pack", action="append", default=[])
     parser.add_argument("--generation-python", type=Path, metavar="SNAPSHOT_PYTHON")
     parser.add_argument("--base-id")
@@ -587,6 +633,8 @@ if __name__ == "__main__":
                 engine_version=args.engine_version,
                 prepare_output=args.prepare_output,
                 prepared_sources=args.prepared_sources,
+                source_wheels=args.source_wheels,
+                nodes_commit=args.nodes_commit,
                 test_packs=tuple(args.pack),
                 generation_python=args.generation_python,
                 base_id=args.base_id,

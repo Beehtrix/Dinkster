@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import time
 from collections.abc import Iterator
@@ -23,8 +24,10 @@ from typing import BinaryIO, Protocol, cast
 
 import pytest
 from dinkster_assets import (
+    MOUNT_TYPE,
     AssetError,
     AssetRef,
+    AssetVault,
     AssetWriter,
     IndexedAssetResolver,
     LocalAssetLibrary,
@@ -33,8 +36,10 @@ from dinkster_assets import (
     MountTable,
     SaveTarget,
     digest_bytes,
+    register_mount_type,
     register_save_target_type,
 )
+from dinkster_assets.privacy import protect_secret_outputs
 from dinkster_protocol import AssetFolderContext
 from dinkster_values import TypeRegistry
 from dinkster_values.asset_folders import use_asset_folders
@@ -76,6 +81,57 @@ def test_save_target_rejects_unsafe(mount: str, prefix: str) -> None:
         codec.decode(wire, blobs, [])
 
 
+def test_mount_boundary_preserves_selection_without_granting_writes(tmp_path: Path) -> None:
+    from dinkster_workers.boundary import EncodedPayloadValidationError, ValueCodec
+
+    registry = TypeRegistry()
+    register_mount_type(registry)
+    codec = ValueCodec(registry)
+    default_root, selected_root = tmp_path / "default", tmp_path / "selected"
+    default_root.mkdir()
+    selected_root.mkdir()
+    snapshot = tmp_path / "mounts.json"
+    mounts = [
+        {"id": "default", "root": str(default_root), "mode": "readwrite"},
+        {"id": "renders-7", "root": str(selected_root), "mode": "readwrite"},
+    ]
+    snapshot.write_text(json.dumps({"mounts": mounts, "outputMount": "default"}))
+    writer = AssetWriter(MountSnapshotWriter(snapshot))
+    fingerprints = set()
+    for selection, root in ((None, default_root), ("renders-7", selected_root)):
+        wrapped = registry.wrap(MOUNT_TYPE, selection)
+        fingerprints.add(wrapped.fingerprint)
+        blobs, segments = [], []
+        wire, _ = codec.encode(wrapped, blobs, segments)
+        received, _ = codec.decode(wire, blobs, [])
+        mount = cast("str | None", registry.input_object(MOUNT_TYPE, received))
+        assert mount == selection
+        assert received.fingerprint == wrapped.fingerprint
+        for name, content in (("left/first", b"left-37"), ("right/second", b"right-91")):
+            writer.save_bytes(writer.output_target(name, mount), content, suffix=".bin")
+            assert (root / f"{name}_00001.bin").read_bytes() == content
+        with pytest.raises(AssetError):
+            writer.save_bytes(writer.output_target("../escape", mount), b"no", suffix=".bin")
+    assert len(fingerprints) == 2
+    for invalid in ("", "../outside", "UPPER", "-leading", 37, {"root": "/tmp"}):
+        with pytest.raises(AssetError):
+            registry.wrap(MOUNT_TYPE, invalid)
+        with pytest.raises(AssetError):
+            registry.input_object(MOUNT_TYPE, invalid)
+        blobs, segments = [], []
+        wire, _ = codec.encode(registry.wrap(MOUNT_TYPE, "renders-7"), blobs, segments)
+        payload = cast("dict[str, object]", wire["payload"])
+        blobs[cast(int, payload["blob"])] = json.dumps(invalid).encode()
+        with pytest.raises(EncodedPayloadValidationError):
+            codec.decode(wire, blobs, [])
+    mounts[1]["mode"] = "read"
+    snapshot.write_text(json.dumps({"mounts": mounts, "outputMount": "default"}))
+    with pytest.raises(AssetError, match="read-only"):
+        writer.save_bytes(writer.output_target("refused", "renders-7"), b"no", suffix=".bin")
+    assert not (default_root / "refused_00001.bin").exists()
+    assert not (selected_root / "refused_00001.bin").exists()
+
+
 # ---------------------------------------------------------------------------
 # Write authority: who may write where, live
 
@@ -91,7 +147,8 @@ def one_mount_snapshot(tmp_path: Path, root: Path, mode: str = "readwrite") -> P
 
 def test_snapshot_writer_sees_live_grant_and_revoke(tmp_path: Path) -> None:
     """The snapshot is re-read per call: a revoke lands on the NEXT save
-    with no restart - the runtime-mounts contract, held for writes."""
+    with no restart - the runtime-mounts contract, held for writes. With no
+    default output mount to fall back to, that save refuses."""
     root = tmp_path / "root"
     root.mkdir()
     snapshot = one_mount_snapshot(tmp_path, root)
@@ -101,7 +158,7 @@ def test_snapshot_writer_sees_live_grant_and_revoke(tmp_path: Path) -> None:
     assert ref.digest == digest_bytes(b"first")
     # Revoke: rewrite the snapshot without the mount.
     snapshot.write_text(json.dumps({"mounts": []}), "utf-8")
-    with pytest.raises(AssetError, match="no ready mount"):
+    with pytest.raises(AssetError, match="'out' is not on this machine"):
         writer.save_bytes({"mount": "out", "prefix": "a"}, b"second", suffix=".bin")
     # Re-grant: the next save works again, counter continues.
     one_mount_snapshot(tmp_path, root)
@@ -344,9 +401,24 @@ def test_separate_prefix_and_mount_write_to_selected_grant(tmp_path: Path) -> No
     with pytest.raises(AssetError, match="read-only"):
         writer.save_bytes(writer.output_target("blocked", "readonly"), b"no", suffix=".png")
     snapshot.write_text(json.dumps({"mounts": mounts[:1], "outputMount": "default"}), "utf-8")
-    with pytest.raises(AssetError, match="no ready mount"):
-        writer.save_bytes(selected_target, b"revoked", suffix=".png")
+    warnings: list[str] = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = lambda record: warnings.append(record.getMessage())
+    assets_logger = logging.getLogger("dinkster.assets")
+    assets_logger.addHandler(handler)
+    try:
+        revoked = writer.save_bytes(selected_target, b"revoked", suffix=".png")
+        again = writer.save_bytes(selected_target, b"again", suffix=".png")
+    finally:
+        assets_logger.removeHandler(handler)
+    assert revoked.virtual_path == "mounts/default/other/selected_00001.png"
+    assert again.virtual_path == "mounts/default/other/selected_00002.png"
     assert len(list(roots["selected"].rglob("*.png"))) == 1
+    # A node saving a batch through one writer warns once, not per file.
+    assert warnings == [
+        "mount 'selected' is not on this machine; "
+        "saving to the default output mount 'default' instead"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -449,6 +521,55 @@ def test_save_bytes_rejects_hardlinked_writer_lock(tmp_path: Path) -> None:
         writer.save_bytes({"mount": "out", "prefix": "probe"}, b"payload", suffix=".bin")
     assert outside.read_bytes() == b""
     assert not (root / "probe_00001.bin").exists()
+
+
+@pytest.mark.parametrize("destination", ["mount", "vault", "vault-exclusive"])
+def test_secret_guard_refuses_content_before_managed_file_write(
+    tmp_path: Path, destination: str
+) -> None:
+    secret = "synthetic-private-service-key"
+    root = tmp_path / "output"
+    root.mkdir()
+    writer = AssetWriter(MountSnapshotWriter(one_mount_snapshot(tmp_path, root)))
+    vault = AssetVault(tmp_path / "vault")
+
+    class ChunkedSource(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            return super().read(min(size, 7) if size is not None and size >= 0 else 7)
+
+    def save(data: bytes) -> None:
+        if destination == "mount":
+            writer.save_stream(
+                SaveTarget("out", "result"), ChunkedSource(data), suffix=".bin", limit=len(data)
+            )
+        else:
+            with vault.writer(digest_bytes(data)) as ingest:
+                for offset in range(0, len(data), 7):
+                    ingest.write(data[offset : offset + 7])
+                if destination == "vault-exclusive":
+                    ingest.commit_with_result()
+                else:
+                    ingest.commit()
+
+    content = b"before-" + secret.encode() + b"-after"
+    with protect_secret_outputs([secret]):
+        with pytest.raises(AssetError, match="Secret-bearing content cannot be saved"):
+            save(content)
+        assert not [p for p in root.rglob("*") if p.is_file() and p.name.endswith(".bin")]
+        assert vault.digests() == []
+        assert not list(root.glob(".dinkster-save-*"))
+        assert not list(vault.root.glob(".ingest-*"))
+        safe = b"ordinary generated result with no credential"
+        save(safe)
+    save(content)
+    if destination != "mount":
+        safe_path = vault.resolve(digest_bytes(safe))
+        content_path = vault.resolve(digest_bytes(content))
+        assert safe_path is not None and safe_path.read_bytes() == safe
+        assert content_path is not None and content_path.read_bytes() == content
+    else:
+        assert (root / "result_00001.bin").read_bytes() == safe
+        assert (root / "result_00002.bin").read_bytes() == content
 
 
 def test_save_stream_rewinds_and_publishes_exact_bounded_bytes(tmp_path: Path) -> None:

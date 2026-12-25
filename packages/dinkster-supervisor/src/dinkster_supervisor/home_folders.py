@@ -3,27 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import ntpath
 import os
 import re
 import stat
 import sys
 from pathlib import Path
-from typing import cast
 
 from aiohttp import web
+from dinkster_store.http_endpoints import EndpointError
+from dinkster_store.primitives import read_text
 
 from .home_sources import destination_space
-
-
-def _local(request: web.Request) -> bool:
-    if request.remote is None:
-        return False
-    try:
-        return ipaddress.ip_address(request.remote).is_loopback
-    except ValueError:
-        return False
+from .routes.folders import CreateFolderBody, FolderControls, FolderQuery
+from .supervisor import is_loopback
 
 
 def _disks() -> list[Path]:
@@ -35,7 +28,7 @@ def _disks() -> list[Path]:
             roots.extend(root for root in Path("/Volumes").iterdir() if root.is_mount())
         elif sys.platform.startswith("linux"):
             # mountinfo escapes whitespace and backslashes as octal sequences.
-            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            for line in read_text(Path("/proc/self/mountinfo")).splitlines():
                 fields = line.split()
                 separator = fields.index("-")
                 source = fields[separator + 2]
@@ -115,11 +108,9 @@ def _listing(value: str, nearest: bool) -> dict[str, object]:
     }
 
 
-def _create(parent: object, name: object) -> dict[str, str]:
+def _create(parent: str, name: str) -> dict[str, str]:
     if (
-        not isinstance(parent, str)
-        or not isinstance(name, str)
-        or not name.strip()
+        not name.strip()
         or name in {".", ".."}
         or (sys.platform == "win32" and not name.rstrip(" ."))
         or any(character in name for character in ("/", "\\", "\0"))
@@ -131,35 +122,29 @@ def _create(parent: object, name: object) -> dict[str, str]:
     return {"path": str(child.resolve(strict=True))}
 
 
-async def handle_places(request: web.Request) -> web.Response:
-    if not _local(request):
+def folder_controls() -> FolderControls:
+    return FolderControls(places=_places_answer, listing=_listing_answer, create=_create_answer)
+
+
+async def _places_answer(request: web.Request) -> web.Response:
+    if not is_loopback(request):
         return web.json_response({"places": []})
     return web.json_response(await asyncio.to_thread(_places))
 
 
-async def handle_folders(request: web.Request) -> web.Response:
-    if not _local(request):
-        return web.json_response({"error": "cannot-open"}, status=403)
+async def _listing_answer(query: FolderQuery) -> web.Response:
     try:
-        listing = await asyncio.to_thread(
-            _listing, request.query.get("path", ""), request.query.get("nearest") == "true"
-        )
-    except FileNotFoundError:
-        return web.json_response({"error": "not-found"}, status=404)
-    except (OSError, ValueError, RuntimeError):
-        return web.json_response({"error": "cannot-open"}, status=403)
+        listing = await asyncio.to_thread(_listing, query.path, query.nearest)
+    except FileNotFoundError as error:
+        raise EndpointError(404, "not-found", "The folder does not exist.") from error
+    except (OSError, ValueError, RuntimeError) as error:
+        raise EndpointError(403, "cannot-open", "The folder cannot be opened.") from error
     return web.json_response(listing)
 
 
-async def handle_create_folder(request: web.Request) -> web.Response:
-    if not _local(request):
-        return web.json_response({"error": "cannot-create"}, status=403)
+async def _create_answer(body: CreateFolderBody) -> web.Response:
     try:
-        value: object = await request.json()
-        if not isinstance(value, dict):
-            raise ValueError("object required")
-        body = cast("dict[str, object]", value)
-        result = await asyncio.to_thread(_create, body.get("parent"), body.get("name"))
-    except (OSError, ValueError, RuntimeError):
-        return web.json_response({"error": "cannot-create"}, status=409)
+        result = await asyncio.to_thread(_create, body.parent, body.name)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise EndpointError(409, "cannot-create", "The folder cannot be made.") from error
     return web.json_response(result, status=201)

@@ -16,9 +16,10 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal
+from dinkster_api.v1 import InvocationView, device_reclaimer, granted_bytes
+from dinkster_memory import FullReleaseResult, MeasuredMemory, PressureSignal, ReservationRequest
 from dinkster_memory.resident import ResidentPool
-from dinkster_schema import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
 from dinkster_values import (
     CORE_INT,
     CORE_STRING,
@@ -38,6 +39,7 @@ class FakeModel:
     def __init__(self, name: str, vram: int, ram: int, device: str) -> None:
         self.name = name
         self.cost = {f"vram:{device}": vram, "ram": ram}
+        self.device_state = object()
 
 
 def _cost_of(obj: object) -> Mapping[str, object]:
@@ -45,12 +47,21 @@ def _cost_of(obj: object) -> Mapping[str, object]:
     return {COST_META_KEY: dict(obj.cost)}
 
 
-POOL = ResidentPool(cost_of=_cost_of)
+def _unload(obj: object) -> None:
+    assert isinstance(obj, FakeModel)
+    obj.device_state = None
+
+
+POOL = ResidentPool(cost_of=_cost_of, unload=_unload)
 
 
 class ZeroCostConsumer:
     def __init__(self) -> None:
         self.released = False
+
+    def unmeasured_process_devices(self) -> tuple[str, ...]:
+        device = "vram:cuda:0"
+        return (device,) if not self.released and POOL.footprint(device) else ()
 
     def footprint(self, device: str) -> int:
         del device
@@ -66,6 +77,20 @@ class ZeroCostConsumer:
 
 
 ZERO_COST_CONSUMERS: list[ZeroCostConsumer] = []
+
+
+def reserve_stream(invocation: InvocationView) -> tuple[ReservationRequest, ...]:
+    return (
+        ReservationRequest(
+            "vram:cuda:0", 1000, 0, reusable_bytes=0, device_capacity=1000, working_set=200
+        ),
+    )
+
+
+def reserve_load(invocation: InvocationView) -> tuple[ReservationRequest, ...]:
+    if invocation.node_type == "mem.hold":
+        return (ReservationRequest("ram", 700, minimum_bytes=400),)
+    return (ReservationRequest("ram", 500),)
 
 
 def register_types(registry: TypeRegistry) -> None:
@@ -159,13 +184,13 @@ class MemLoad(Node):
             node_type="mem.load",
             display_name="Fake Model Load",
             category="test",
-            inputs=(
-                InputSpec("name", STRING, default="fake.safetensors"),
-                InputSpec("vram", INT, default=400),
-                InputSpec("ram", INT, default=300),
-                InputSpec("device", STRING, default="cuda:0"),
+            body=(
+                Input("name", STRING, default="fake.safetensors"),
+                Input("vram", INT, default=400),
+                Input("ram", INT, default=300),
+                Input("device", STRING, default="cuda:0"),
+                Output("model", MODEL),
             ),
-            outputs=(OutputSpec("model", MODEL),),
         )
 
     @classmethod
@@ -193,8 +218,7 @@ class MemExit(Node):
             node_type="mem.exit",
             display_name="Worker Exit",
             category="test",
-            inputs=(InputSpec("code", INT, default=3),),
-            outputs=(OutputSpec("never", STRING),),
+            body=(Input("code", INT, default=3), Output("never", STRING)),
         )
 
     @classmethod
@@ -209,8 +233,7 @@ class MemUse(Node):
             node_type="mem.use",
             display_name="Fake Model Use",
             category="test",
-            inputs=(InputSpec("model", MODEL),),
-            outputs=(OutputSpec("name", STRING),),
+            body=(Input("model", MODEL), Output("name", STRING)),
         )
 
     @classmethod
@@ -225,14 +248,24 @@ class MemHold(Node):
             node_type="mem.hold",
             display_name="Hold Worker",
             category="test",
-            inputs=(InputSpec("milliseconds", INT, default=100),),
-            outputs=(OutputSpec("done", STRING),),
+            body=(
+                Input("milliseconds", INT, default=100),
+                Output("done", STRING),
+                Output("grant", INT),
+            ),
         )
 
     @classmethod
     async def execute(cls, *, milliseconds: int) -> Mapping[str, object]:
         await asyncio.sleep(milliseconds / 1000)
-        return cls.outputs(done="done")
+        device = "vram:cuda:0"
+        if granted_bytes(device):
+            reclaim = device_reclaimer()
+            assert reclaim is not None
+            assert reclaim(device, 500) == 0
+            freed = await asyncio.to_thread(reclaim, device, 500)
+            return cls.outputs(done=str(freed), grant=granted_bytes(device))
+        return cls.outputs(done="done", grant=granted_bytes("ram"))
 
 
 class MemConsumerState(Node):
@@ -240,7 +273,7 @@ class MemConsumerState(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="mem.consumer_state",
-            outputs=(OutputSpec("created", INT), OutputSpec("live", INT)),
+            body=(Output("created", INT), Output("live", INT)),
         )
 
     @classmethod
@@ -256,8 +289,7 @@ class MemThreadHold(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="mem.thread_hold",
-            inputs=(InputSpec("entered", STRING), InputSpec("finish", STRING)),
-            outputs=(OutputSpec("done", STRING),),
+            body=(Input("entered", STRING), Input("finish", STRING), Output("done", STRING)),
         )
 
     @classmethod

@@ -16,7 +16,10 @@ To run a supervised engine from the contributor runtime:
 python scripts/develop.py run -- dinkster-supervisor -- dinkster-serve
 ```
 
-The station reads the installations file managed by `dinkster-installs`.
+The station reads the installations file managed by `dinkster-installs` and
+requires each engine to support `bound-endpoint/1`: the engine binds port 0
+and announces its held listener before the station probes or proxies it.
+Legacy fixed-port engines cannot be managed by the station.
 An optional fleet-facing listener can be configured beside its install tables:
 
 ```toml

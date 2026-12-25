@@ -1,7 +1,7 @@
 {
-  "source_commit": "bc5f880dbdd43e426077f42ccec53bb577ffee9f",
+  "source_commit": "d57b9d0ab8a695304490d90afdad026af1cabfe1",
   "environment": {
-    "python": "3.12.13",
+    "python": "3.13.14",
     "platform": "linux",
     "device_policy": "cpu",
     "cuda_visible_devices": "",
@@ -10,24 +10,30 @@
       "--cpu",
       "--disable-auto-launch"
     ],
-    "torch_version": "2.14.1+cpu",
+    "torch_version": "2.15.0+cpu",
     "cuda_available": false,
     "device_count": 1,
     "packages": {
       "comfy-angle": "0.1.1",
-      "kornia": "0.9.0",
-      "comfy-aimdo": "0.6.0",
       "spandrel": "0.4.2",
+      "comfy-aimdo": "0.6.0",
+      "kornia": "0.9.2",
       "PyOpenGL": "3.1.10",
-      "comfy-kitchen": "0.2.40"
+      "comfy-kitchen": "0.2.42"
     }
   },
   "builtin_import_failures": [],
   "count_nodes_py": 65,
-  "count_total": 683,
+  "count_total": 705,
   "engine_exclusions": {
     "ComfySwitchNode": [
       "lazy inputs"
+    ],
+    "BranchNode": [
+      "lazy inputs"
+    ],
+    "SenseNovaInterleaveDecode": [
+      "ExecutionBlocker"
     ],
     "StartLoop": [
       "GraphBuilder expansion",
@@ -1957,7 +1963,8 @@
               "yue2",
               "flux3",
               "moss_image",
-              "fibo2"
+              "fibo2",
+              "pan2"
             ]
           ]
         },
@@ -4083,14 +4090,20 @@
       "class_name": "ImageBlur",
       "file": "comfy_extras/nodes_post_processing.py",
       "source": "comfy_extras",
-      "display_name": "Blur Image",
+      "display_name": "Blur Image/Mask",
       "file_inputs": [],
       "engine_semantics": [],
       "input_types": {
         "required": {
           "image": [
-            "IMAGE",
-            {}
+            "COMFY_MATCHTYPE_V3",
+            {
+              "display_name": "image or mask",
+              "template": {
+                "template_id": "input_type",
+                "allowed_types": "IMAGE,MASK"
+              }
+            }
           ],
           "blur_radius": [
             "INT",
@@ -4113,10 +4126,10 @@
         }
       },
       "return_types": [
-        "IMAGE"
+        "COMFY_MATCHTYPE_V3"
       ],
       "return_names": [
-        null
+        "blurred"
       ],
       "output_is_list": [
         false
@@ -4138,7 +4151,12 @@
         }
       ],
       "v3_outputs": [
-        {}
+        {
+          "template": {
+            "template_id": "input_type",
+            "allowed_types": "IMAGE,MASK"
+          }
+        }
       ]
     },
     {
@@ -4803,11 +4821,13 @@
           "method": [
             "COMBO",
             {
+              "tooltip": "reinhard_lab: match Lab mean and spread. mkl_lab: match Lab covariance. histogram: match RGB histograms. wavelet: take low frequencies from the reference, keeping fine detail. Needs the same picture as reference (e.g. the input before upscaling) and ignores source_stats.",
               "multiselect": false,
               "options": [
                 "reinhard_lab",
                 "mkl_lab",
-                "histogram"
+                "histogram",
+                "wavelet"
               ]
             }
           ],
@@ -5817,6 +5837,56 @@
         }
       ],
       "v3_outputs": [
+        {},
+        {}
+      ]
+    },
+    {
+      "class_name": "SplitImageChannels",
+      "file": "comfy_extras/nodes_compositing.py",
+      "source": "comfy_extras",
+      "display_name": "Split Image Channels",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "image": [
+            "IMAGE",
+            {}
+          ]
+        }
+      },
+      "return_types": [
+        "IMAGE",
+        "IMAGE",
+        "IMAGE",
+        "MASK"
+      ],
+      "return_names": [
+        "red",
+        "green",
+        "blue",
+        "alpha"
+      ],
+      "output_is_list": [
+        false,
+        false,
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "image/compositing",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "image"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {},
         {},
         {}
       ]
@@ -10127,6 +10197,62 @@
       "api_node": null
     },
     {
+      "class_name": "VAEComputeDtype",
+      "file": "comfy_extras/nodes_model_advanced.py",
+      "source": "comfy_extras",
+      "display_name": "VAE Compute Dtype",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "vae": [
+            "VAE",
+            {}
+          ],
+          "dtype": [
+            "COMBO",
+            {
+              "tooltip": "Default keeps the input VAE's compute dtype.",
+              "advanced": true,
+              "default": "default",
+              "multiselect": false,
+              "options": [
+                "default",
+                "fp32",
+                "fp16",
+                "bf16"
+              ]
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "VAE"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "advanced/debug",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "vae"
+        },
+        {
+          "id": "dtype"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
       "class_name": "ModelAttentionBackend",
       "file": "comfy_extras/nodes_model_advanced.py",
       "source": "comfy_extras",
@@ -11197,6 +11323,22 @@
                           "multiselect": false,
                           "options": [
                             "sRGB"
+                          ]
+                        }
+                      ]
+                    },
+                    "optional": {
+                      "channels": [
+                        "COMBO",
+                        {
+                          "tooltip": "Auto preserves the input channels. Grayscale converts RGB to brightness and discards alpha. RGB saves color without alpha. RGBA preserves alpha, or adds fully opaque alpha if absent. Applies to the saved PNG only.",
+                          "default": "auto",
+                          "multiselect": false,
+                          "options": [
+                            "auto",
+                            "grayscale (1 channel)",
+                            "RGB (3 channels)",
+                            "RGBA (4 channels)"
                           ]
                         }
                       ]
@@ -23283,6 +23425,492 @@
       "api_node": null
     },
     {
+      "class_name": "ModelMergeMOSSImage",
+      "file": "comfy_extras/nodes_model_merging_model_specific.py",
+      "source": "comfy_extras",
+      "display_name": null,
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model1": [
+            "MODEL"
+          ],
+          "model2": [
+            "MODEL"
+          ],
+          "video_embedder.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "text_embedder.proj.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "text_embedder.blocks.0.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "text_embedder.blocks.1.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "time_embedding.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "shared_block_modulation.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.0.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.1.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.2.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.3.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.4.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.5.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.6.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.7.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.8.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.9.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.10.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.11.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.12.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.13.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.14.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.15.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.16.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.17.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.18.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.19.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.20.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.21.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.22.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.23.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.24.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.25.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.26.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.27.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.28.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.29.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.30.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.31.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.32.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.33.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.34.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.35.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.36.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.37.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.38.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.39.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.40.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "layers.41.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_norm_video.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_linear_video.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "video_head_modulation.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "MODEL"
+      ],
+      "return_names": null,
+      "output_is_list": null,
+      "input_is_list": null,
+      "category": "model/merging/model specific",
+      "output_node": null,
+      "api_node": null
+    },
+    {
       "class_name": "PerturbedAttentionGuidance",
       "file": "comfy_extras/nodes_pag.py",
       "source": "comfy_extras",
@@ -24750,13 +25378,17 @@
       "file": "comfy_extras/nodes_audio.py",
       "source": "comfy_extras",
       "display_name": "Record Audio",
-      "file_inputs": [],
+      "file_inputs": [
+        "audio"
+      ],
       "engine_semantics": [],
       "input_types": {
         "required": {
           "audio": [
             "AUDIO_RECORD",
-            {}
+            {
+              "file_input": true
+            }
           ]
         }
       },
@@ -29475,6 +30107,783 @@
       ]
     },
     {
+      "class_name": "ModelMergeMiniMaxH3",
+      "file": "comfy_extras/nodes_minimax_h3.py",
+      "source": "comfy_extras",
+      "display_name": "Model Merge MiniMax H3",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model1": [
+            "MODEL",
+            {}
+          ],
+          "model2": [
+            "MODEL",
+            {}
+          ],
+          "video_patch_proj.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "audio_patch_proj.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "condition_proj.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "time_embedder.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "token_refiner.blocks.0.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "token_refiner.blocks.1.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "token_refiner.final_norm.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.0.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.1.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.2.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.3.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.4.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.5.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.6.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.7.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.8.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.9.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.10.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.11.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.12.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.13.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.14.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.15.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.16.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.17.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.18.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.19.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.20.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.21.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.22.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.23.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.24.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.25.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.26.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.27.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.28.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.29.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.30.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.31.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.32.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.33.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.34.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.35.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.36.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.37.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.38.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.39.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.40.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.41.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.42.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.43.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.44.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.45.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.46.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.47.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.48.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "blocks.49.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_layer.norm.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_layer.adaln_proj.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_layer.video_out.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ],
+          "final_layer.audio_out.": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "MODEL"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/merging/model specific",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "model1"
+        },
+        {
+          "id": "model2"
+        },
+        {
+          "id": "video_patch_proj."
+        },
+        {
+          "id": "audio_patch_proj."
+        },
+        {
+          "id": "condition_proj."
+        },
+        {
+          "id": "time_embedder."
+        },
+        {
+          "id": "token_refiner.blocks.0."
+        },
+        {
+          "id": "token_refiner.blocks.1."
+        },
+        {
+          "id": "token_refiner.final_norm."
+        },
+        {
+          "id": "blocks.0."
+        },
+        {
+          "id": "blocks.1."
+        },
+        {
+          "id": "blocks.2."
+        },
+        {
+          "id": "blocks.3."
+        },
+        {
+          "id": "blocks.4."
+        },
+        {
+          "id": "blocks.5."
+        },
+        {
+          "id": "blocks.6."
+        },
+        {
+          "id": "blocks.7."
+        },
+        {
+          "id": "blocks.8."
+        },
+        {
+          "id": "blocks.9."
+        },
+        {
+          "id": "blocks.10."
+        },
+        {
+          "id": "blocks.11."
+        },
+        {
+          "id": "blocks.12."
+        },
+        {
+          "id": "blocks.13."
+        },
+        {
+          "id": "blocks.14."
+        },
+        {
+          "id": "blocks.15."
+        },
+        {
+          "id": "blocks.16."
+        },
+        {
+          "id": "blocks.17."
+        },
+        {
+          "id": "blocks.18."
+        },
+        {
+          "id": "blocks.19."
+        },
+        {
+          "id": "blocks.20."
+        },
+        {
+          "id": "blocks.21."
+        },
+        {
+          "id": "blocks.22."
+        },
+        {
+          "id": "blocks.23."
+        },
+        {
+          "id": "blocks.24."
+        },
+        {
+          "id": "blocks.25."
+        },
+        {
+          "id": "blocks.26."
+        },
+        {
+          "id": "blocks.27."
+        },
+        {
+          "id": "blocks.28."
+        },
+        {
+          "id": "blocks.29."
+        },
+        {
+          "id": "blocks.30."
+        },
+        {
+          "id": "blocks.31."
+        },
+        {
+          "id": "blocks.32."
+        },
+        {
+          "id": "blocks.33."
+        },
+        {
+          "id": "blocks.34."
+        },
+        {
+          "id": "blocks.35."
+        },
+        {
+          "id": "blocks.36."
+        },
+        {
+          "id": "blocks.37."
+        },
+        {
+          "id": "blocks.38."
+        },
+        {
+          "id": "blocks.39."
+        },
+        {
+          "id": "blocks.40."
+        },
+        {
+          "id": "blocks.41."
+        },
+        {
+          "id": "blocks.42."
+        },
+        {
+          "id": "blocks.43."
+        },
+        {
+          "id": "blocks.44."
+        },
+        {
+          "id": "blocks.45."
+        },
+        {
+          "id": "blocks.46."
+        },
+        {
+          "id": "blocks.47."
+        },
+        {
+          "id": "blocks.48."
+        },
+        {
+          "id": "blocks.49."
+        },
+        {
+          "id": "final_layer.norm."
+        },
+        {
+          "id": "final_layer.adaln_proj."
+        },
+        {
+          "id": "final_layer.video_out."
+        },
+        {
+          "id": "final_layer.audio_out."
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
       "class_name": "MiniMaxH3SigmaShift",
       "file": "comfy_extras/nodes_minimax_h3.py",
       "source": "comfy_extras",
@@ -29650,6 +31059,307 @@
         }
       ],
       "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "MiniMaxH3LatentUpscaleWithModel",
+      "file": "comfy_extras/nodes_minimax_h3.py",
+      "source": "comfy_extras",
+      "display_name": "MiniMax H3 Latent Upscale With Model",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model": [
+            "LATENT_UPSCALE_MODEL",
+            {}
+          ],
+          "samples": [
+            "LATENT",
+            {}
+          ],
+          "width": [
+            "INT",
+            {
+              "default": 2560,
+              "min": 32,
+              "max": 16384,
+              "step": 32
+            }
+          ],
+          "height": [
+            "INT",
+            {
+              "default": 1440,
+              "min": 32,
+              "max": 16384,
+              "step": 32
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "LATENT"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/latent/minimax",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "model"
+        },
+        {
+          "id": "samples"
+        },
+        {
+          "id": "width"
+        },
+        {
+          "id": "height"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "MiniMaxH3ImageConditioning",
+      "file": "comfy_extras/nodes_minimax_h3.py",
+      "source": "comfy_extras",
+      "display_name": "MiniMax H3 Image Conditioning",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "prompt": [
+            "STRING",
+            {
+              "multiline": true,
+              "dynamicPrompts": true
+            }
+          ],
+          "width": [
+            "INT",
+            {
+              "tooltip": "0 uses the width of image_1 after its reference scaling, or 2048 without images. The model is tuned for 2048x2048 pixels of area",
+              "default": 0,
+              "min": 0,
+              "max": 16384,
+              "step": 32
+            }
+          ],
+          "height": [
+            "INT",
+            {
+              "tooltip": "0 uses the height of image_1 after its reference scaling, or 2048 without images.",
+              "default": 0,
+              "min": 0,
+              "max": 16384,
+              "step": 32
+            }
+          ]
+        },
+        "optional": {
+          "vae": [
+            "VAE",
+            {
+              "tooltip": "The MiniMax-H3-Image VAE. With it the pictures are also anchored as reference latents, without it they only condition the text encoder."
+            }
+          ],
+          "images": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "image": [
+                      "IMAGE",
+                      {
+                        "tooltip": "Reference picture, <Picture n> in the prompt; image_1 is the picture to edit."
+                      }
+                    ]
+                  }
+                },
+                "prefix": "image_",
+                "min": 0,
+                "max": 100
+              }
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "CONDITIONING",
+        "LATENT"
+      ],
+      "return_names": [
+        "positive",
+        null
+      ],
+      "output_is_list": [
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/conditioning/minimax",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "vae"
+        },
+        {
+          "id": "prompt"
+        },
+        {
+          "id": "width"
+        },
+        {
+          "id": "height"
+        },
+        {
+          "id": "images"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {}
+      ]
+    },
+    {
+      "class_name": "PH3ImageConditioning",
+      "file": "comfy_extras/nodes_minimax_h3.py",
+      "source": "comfy_extras",
+      "display_name": "p-h3-image Conditioning",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "prompt": [
+            "STRING",
+            {
+              "tooltip": "With images a short instruction gets \"Edit <Picture 1>. \" in front; an instruction that starts with \"Edit <Picture\" and an edit brief from the prompt upsampler are used as they are.",
+              "multiline": true,
+              "dynamicPrompts": true
+            }
+          ],
+          "width": [
+            "INT",
+            {
+              "tooltip": "0 uses the width of image_1 after scaling, or 2912 without images.",
+              "default": 0,
+              "min": 0,
+              "max": 16384,
+              "step": 32
+            }
+          ],
+          "height": [
+            "INT",
+            {
+              "tooltip": "0 uses the height of image_1 after scaling, or 2912 without images.",
+              "default": 0,
+              "min": 0,
+              "max": 16384,
+              "step": 32
+            }
+          ]
+        },
+        "optional": {
+          "vae": [
+            "VAE",
+            {
+              "tooltip": "The p-h3-image VAE. With it the pictures are also anchored as reference latents, without it they only condition the text encoder."
+            }
+          ],
+          "images": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "image": [
+                      "IMAGE",
+                      {}
+                    ]
+                  }
+                },
+                "names": [
+                  "image_1",
+                  "image_2",
+                  "image_3",
+                  "image_4",
+                  "image_5",
+                  "image_6",
+                  "image_7",
+                  "image_8",
+                  "image_9"
+                ],
+                "min": 0
+              }
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "CONDITIONING",
+        "LATENT"
+      ],
+      "return_names": [
+        "positive",
+        null
+      ],
+      "output_is_list": [
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/conditioning/minimax",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "vae"
+        },
+        {
+          "id": "prompt"
+        },
+        {
+          "id": "width"
+        },
+        {
+          "id": "height"
+        },
+        {
+          "id": "images"
+        }
+      ],
+      "v3_outputs": [
+        {},
         {}
       ]
     },
@@ -33610,7 +35320,7 @@
           "format": [
             "COMFY_DYNAMICCOMBO_V3",
             {
-              "tooltip": "The output container. Auto uses MP4 for Auto/H.264 and WebM for AV1. MP4, MKV, and WebM select a specific container.",
+              "tooltip": "Auto uses MOV for ProRes, WebM for AV1, and MP4 otherwise.",
               "options": [
                 {
                   "key": "auto",
@@ -33705,6 +35415,12 @@
                                     }
                                   ]
                                 }
+                              }
+                            },
+                            {
+                              "key": "prores",
+                              "inputs": {
+                                "required": {}
                               }
                             }
                           ]
@@ -33908,6 +35624,12 @@
                                   ]
                                 }
                               }
+                            },
+                            {
+                              "key": "prores",
+                              "inputs": {
+                                "required": {}
+                              }
                             }
                           ]
                         }
@@ -33968,6 +35690,27 @@
                                     }
                                   ]
                                 }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "mov",
+                  "inputs": {
+                    "required": {
+                      "codec": [
+                        "COMFY_DYNAMICCOMBO_V3",
+                        {
+                          "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ.",
+                          "options": [
+                            {
+                              "key": "prores",
+                              "inputs": {
+                                "required": {}
                               }
                             }
                           ]
@@ -34071,6 +35814,12 @@
                         }
                       ]
                     }
+                  }
+                },
+                {
+                  "key": "prores",
+                  "inputs": {
+                    "required": {}
                   }
                 }
               ]
@@ -34176,6 +35925,21 @@
               ]
             }
           ],
+          "chroma_subsampling": [
+            "COMBO",
+            {
+              "tooltip": "444 keeps full color resolution, 422 halves horizontal color resolution, and 420 halves both axes. Auto uses the codec default. Unsupported choices use the closest supported mode and print a console warning.",
+              "default": "auto",
+              "multiselect": false,
+              "options": [
+                "auto",
+                "444",
+                "422",
+                "420",
+                "none"
+              ]
+            }
+          ],
           "codec": [
             "COMBO",
             {
@@ -34187,7 +35951,8 @@
                 "none",
                 "auto",
                 "h264",
-                "av1"
+                "av1",
+                "prores"
               ]
             }
           ]
@@ -34222,6 +35987,9 @@
         },
         {
           "id": "color_space"
+        },
+        {
+          "id": "chroma_subsampling"
         },
         {
           "id": "codec"
@@ -34271,7 +36039,8 @@
               "options": [
                 "auto",
                 "h264",
-                "av1"
+                "av1",
+                "prores"
               ]
             }
           ]
@@ -37191,6 +38960,124 @@
         {},
         {},
         {},
+        {}
+      ]
+    },
+    {
+      "class_name": "RelayVSRConditioning",
+      "file": "comfy_extras/nodes_wan.py",
+      "source": "comfy_extras",
+      "display_name": null,
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model": [
+            "MODEL",
+            {}
+          ],
+          "images": [
+            "IMAGE",
+            {
+              "tooltip": "The low-quality video at its native resolution, the model decides the upscale factor."
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "CONDITIONING",
+        "LATENT"
+      ],
+      "return_names": [
+        "positive",
+        "latent"
+      ],
+      "output_is_list": [
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/conditioning/wan",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "model"
+        },
+        {
+          "id": "images"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {}
+      ]
+    },
+    {
+      "class_name": "VSRDecode",
+      "file": "comfy_extras/nodes_wan.py",
+      "source": "comfy_extras",
+      "display_name": "VSR Decode",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "vae": [
+            "VAE",
+            {}
+          ],
+          "samples": [
+            "LATENT",
+            {}
+          ],
+          "images": [
+            "IMAGE",
+            {
+              "tooltip": "The same low-quality video given to the conditioning node."
+            }
+          ],
+          "detail": [
+            "FLOAT",
+            {
+              "tooltip": "How much of the detail the decoder adds to the bicubic upscale of each frame is kept, 1 is the full model output.",
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "IMAGE"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "latent",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "vae"
+        },
+        {
+          "id": "samples"
+        },
+        {
+          "id": "images"
+        },
+        {
+          "id": "detail"
+        }
+      ],
+      "v3_outputs": [
         {}
       ]
     },
@@ -41098,6 +42985,110 @@
       ]
     },
     {
+      "class_name": "MiniMaxH3ContextWindows",
+      "file": "comfy_extras/nodes_context_windows.py",
+      "source": "comfy_extras",
+      "display_name": "MiniMax H3 Context Windows",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model": [
+            "MODEL",
+            {
+              "tooltip": "The model to apply context windows to during sampling."
+            }
+          ],
+          "context_length": [
+            "INT",
+            {
+              "tooltip": "The length of the context window in real frames. Must be 17*n + 5.",
+              "default": 124,
+              "min": 22,
+              "max": 16384,
+              "step": 17
+            }
+          ],
+          "context_overlap": [
+            "INT",
+            {
+              "tooltip": "The overlap of the context window in real frames. Must be 17*n + 5.",
+              "default": 39,
+              "min": 5,
+              "step": 17
+            }
+          ],
+          "fuse_method": [
+            "COMBO",
+            {
+              "tooltip": "The method to use to fuse the context windows.",
+              "default": "pyramid",
+              "multiselect": false,
+              "options": [
+                "pyramid",
+                "relative",
+                "flat",
+                "overlap-linear"
+              ]
+            }
+          ],
+          "freenoise": [
+            "BOOLEAN",
+            {
+              "tooltip": "Whether to apply FreeNoise noise shuffling, improves window blending.",
+              "advanced": true,
+              "default": true
+            }
+          ],
+          "split_conds_to_windows": [
+            "BOOLEAN",
+            {
+              "tooltip": "Whether to split multiple conditionings (created by ConditionCombine) to each window based on region index.",
+              "advanced": true,
+              "default": false
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "MODEL"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/patch/minimax",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "model"
+        },
+        {
+          "id": "context_length"
+        },
+        {
+          "id": "context_overlap"
+        },
+        {
+          "id": "fuse_method"
+        },
+        {
+          "id": "freenoise"
+        },
+        {
+          "id": "split_conds_to_windows"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
       "class_name": "TextEncodeQwenImageEdit",
       "file": "comfy_extras/nodes_qwen.py",
       "source": "comfy_extras",
@@ -42163,10 +44154,6 @@
               "dynamicPrompts": true
             }
           ],
-          "vae": [
-            "VAE",
-            {}
-          ],
           "edit_format": [
             "COMBO",
             {
@@ -42195,6 +44182,25 @@
                 "min": 1,
                 "max": 10
               }
+            }
+          ],
+          "image_strength": [
+            "FLOAT",
+            {
+              "tooltip": "Scales how much the model attends to the images the text encoder sees (ai-toolkit formats, or no VAE): 0 ignores them, 1 is unchanged, above 1 emphasizes them.",
+              "advanced": true,
+              "default": 1.0,
+              "min": 0.0,
+              "max": 100.0,
+              "step": 0.05
+            }
+          ]
+        },
+        "optional": {
+          "vae": [
+            "VAE",
+            {
+              "tooltip": "Encodes the images as reference latents for the edit LoRA."
             }
           ]
         }
@@ -42228,6 +44234,9 @@
         },
         {
           "id": "images"
+        },
+        {
+          "id": "image_strength"
         }
       ],
       "v3_outputs": [
@@ -43966,6 +45975,92 @@
       ]
     },
     {
+      "class_name": "BranchNode",
+      "file": "comfy_extras/nodes_logic.py",
+      "source": "comfy_extras",
+      "display_name": "Branch",
+      "file_inputs": [],
+      "engine_semantics": [
+        "lazy inputs"
+      ],
+      "input_types": {
+        "required": {
+          "autogrow": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {},
+                  "optional": {
+                    "branch": [
+                      "COMFY_MATCHTYPE_V3",
+                      {
+                        "lazy": true,
+                        "template": {
+                          "template_id": "switch",
+                          "allowed_types": "*"
+                        }
+                      }
+                    ]
+                  }
+                },
+                "prefix": "branch",
+                "min": 1,
+                "max": 32
+              }
+            }
+          ],
+          "branch": [
+            "STRING",
+            {
+              "widgetType": "COMFY_BRANCH_SELECTOR",
+              "multiline": false
+            }
+          ],
+          "branch_names": [
+            "ARRAY",
+            {
+              "widgetType": "COMFY_BRANCH_INPUT_NAMES",
+              "socketless": true
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "COMFY_MATCHTYPE_V3"
+      ],
+      "return_names": [
+        "output"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "utilities/logic",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "autogrow"
+        },
+        {
+          "id": "branch"
+        },
+        {
+          "id": "branch_names"
+        }
+      ],
+      "v3_outputs": [
+        {
+          "template": {
+            "template_id": "switch",
+            "allowed_types": "*"
+          }
+        }
+      ]
+    },
+    {
       "class_name": "ResolutionSelector",
       "file": "comfy_extras/nodes_resolution.py",
       "source": "comfy_extras",
@@ -43999,7 +46094,7 @@
               "default": 1.0,
               "min": 0.1,
               "max": 16.0,
-              "step": 0.1
+              "step": 0.01
             }
           ],
           "multiple": [
@@ -45600,10 +47695,552 @@
       "api_node": null
     },
     {
-      "class_name": "TextGenerate",
+      "class_name": "TextGenerateV2",
       "file": "comfy_extras/nodes_textgen.py",
       "source": "comfy_extras",
       "display_name": "Generate Text",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "prompt": [
+            "STRING",
+            {
+              "default": "",
+              "multiline": true,
+              "dynamicPrompts": true
+            }
+          ],
+          "max_length": [
+            "INT",
+            {
+              "default": 512,
+              "min": 1,
+              "max": 32768
+            }
+          ],
+          "sampling_mode": [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+              "display_name": "Sampling Mode",
+              "options": [
+                {
+                  "key": "on",
+                  "inputs": {
+                    "required": {
+                      "temperature": [
+                        "FLOAT",
+                        {
+                          "default": 0.7,
+                          "min": 0.01,
+                          "max": 2.0,
+                          "step": 1e-06
+                        }
+                      ],
+                      "top_k": [
+                        "INT",
+                        {
+                          "default": 64,
+                          "min": 0,
+                          "max": 1000
+                        }
+                      ],
+                      "top_p": [
+                        "FLOAT",
+                        {
+                          "default": 0.95,
+                          "min": 0.0,
+                          "max": 1.0,
+                          "step": 0.01
+                        }
+                      ],
+                      "min_p": [
+                        "FLOAT",
+                        {
+                          "default": 0.05,
+                          "min": 0.0,
+                          "max": 1.0,
+                          "step": 0.01
+                        }
+                      ],
+                      "repetition_penalty": [
+                        "FLOAT",
+                        {
+                          "default": 1.05,
+                          "min": 0.0,
+                          "max": 5.0,
+                          "step": 0.01
+                        }
+                      ],
+                      "presence_penalty": [
+                        "FLOAT",
+                        {
+                          "default": 0.0,
+                          "min": 0.0,
+                          "max": 5.0,
+                          "step": 0.01
+                        }
+                      ],
+                      "seed": [
+                        "INT",
+                        {
+                          "default": 0,
+                          "min": 0,
+                          "max": 18446744073709551615
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "off",
+                  "inputs": {
+                    "required": {}
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "optional": {
+          "images": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "image": [
+                      "IMAGE",
+                      {}
+                    ]
+                  }
+                },
+                "names": [
+                  "image1",
+                  "image2",
+                  "image3",
+                  "image4",
+                  "image5",
+                  "image6",
+                  "image7",
+                  "image8",
+                  "image9",
+                  "image10",
+                  "image11",
+                  "image12",
+                  "image13",
+                  "image14",
+                  "image15",
+                  "image16",
+                  "image17",
+                  "image18",
+                  "image19",
+                  "image20",
+                  "image21",
+                  "image22",
+                  "image23",
+                  "image24",
+                  "image25",
+                  "image26",
+                  "image27",
+                  "image28",
+                  "image29",
+                  "image30",
+                  "image31",
+                  "image32",
+                  "image33",
+                  "image34",
+                  "image35",
+                  "image36",
+                  "image37",
+                  "image38",
+                  "image39",
+                  "image40",
+                  "image41",
+                  "image42",
+                  "image43",
+                  "image44",
+                  "image45",
+                  "image46",
+                  "image47",
+                  "image48",
+                  "image49",
+                  "image50"
+                ],
+                "min": 0
+              }
+            }
+          ],
+          "videos": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "video": [
+                      "IMAGE",
+                      {
+                        "tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
+                      }
+                    ]
+                  }
+                },
+                "names": [
+                  "video1",
+                  "video2",
+                  "video3",
+                  "video4",
+                  "video5",
+                  "video6",
+                  "video7",
+                  "video8",
+                  "video9",
+                  "video10",
+                  "video11",
+                  "video12",
+                  "video13",
+                  "video14",
+                  "video15",
+                  "video16",
+                  "video17",
+                  "video18",
+                  "video19",
+                  "video20",
+                  "video21",
+                  "video22",
+                  "video23",
+                  "video24",
+                  "video25",
+                  "video26",
+                  "video27",
+                  "video28",
+                  "video29",
+                  "video30",
+                  "video31",
+                  "video32",
+                  "video33",
+                  "video34",
+                  "video35",
+                  "video36",
+                  "video37",
+                  "video38",
+                  "video39",
+                  "video40",
+                  "video41",
+                  "video42",
+                  "video43",
+                  "video44",
+                  "video45",
+                  "video46",
+                  "video47",
+                  "video48",
+                  "video49",
+                  "video50",
+                  "video51",
+                  "video52",
+                  "video53",
+                  "video54",
+                  "video55",
+                  "video56",
+                  "video57",
+                  "video58",
+                  "video59",
+                  "video60",
+                  "video61",
+                  "video62",
+                  "video63",
+                  "video64",
+                  "video65",
+                  "video66",
+                  "video67",
+                  "video68",
+                  "video69",
+                  "video70",
+                  "video71",
+                  "video72",
+                  "video73",
+                  "video74",
+                  "video75",
+                  "video76",
+                  "video77",
+                  "video78",
+                  "video79",
+                  "video80",
+                  "video81",
+                  "video82",
+                  "video83",
+                  "video84",
+                  "video85",
+                  "video86",
+                  "video87",
+                  "video88",
+                  "video89",
+                  "video90",
+                  "video91",
+                  "video92",
+                  "video93",
+                  "video94",
+                  "video95",
+                  "video96",
+                  "video97",
+                  "video98",
+                  "video99",
+                  "video100"
+                ],
+                "min": 0
+              }
+            }
+          ],
+          "audios": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "audio": [
+                      "AUDIO",
+                      {}
+                    ]
+                  }
+                },
+                "names": [
+                  "audio1",
+                  "audio2",
+                  "audio3",
+                  "audio4",
+                  "audio5",
+                  "audio6",
+                  "audio7",
+                  "audio8",
+                  "audio9",
+                  "audio10",
+                  "audio11",
+                  "audio12",
+                  "audio13",
+                  "audio14",
+                  "audio15",
+                  "audio16",
+                  "audio17",
+                  "audio18",
+                  "audio19",
+                  "audio20",
+                  "audio21",
+                  "audio22",
+                  "audio23",
+                  "audio24",
+                  "audio25",
+                  "audio26",
+                  "audio27",
+                  "audio28",
+                  "audio29",
+                  "audio30",
+                  "audio31",
+                  "audio32",
+                  "audio33",
+                  "audio34",
+                  "audio35",
+                  "audio36",
+                  "audio37",
+                  "audio38",
+                  "audio39",
+                  "audio40",
+                  "audio41",
+                  "audio42",
+                  "audio43",
+                  "audio44",
+                  "audio45",
+                  "audio46",
+                  "audio47",
+                  "audio48",
+                  "audio49",
+                  "audio50",
+                  "audio51",
+                  "audio52",
+                  "audio53",
+                  "audio54",
+                  "audio55",
+                  "audio56",
+                  "audio57",
+                  "audio58",
+                  "audio59",
+                  "audio60",
+                  "audio61",
+                  "audio62",
+                  "audio63",
+                  "audio64",
+                  "audio65",
+                  "audio66",
+                  "audio67",
+                  "audio68",
+                  "audio69",
+                  "audio70",
+                  "audio71",
+                  "audio72",
+                  "audio73",
+                  "audio74",
+                  "audio75",
+                  "audio76",
+                  "audio77",
+                  "audio78",
+                  "audio79",
+                  "audio80",
+                  "audio81",
+                  "audio82",
+                  "audio83",
+                  "audio84",
+                  "audio85",
+                  "audio86",
+                  "audio87",
+                  "audio88",
+                  "audio89",
+                  "audio90",
+                  "audio91",
+                  "audio92",
+                  "audio93",
+                  "audio94",
+                  "audio95",
+                  "audio96",
+                  "audio97",
+                  "audio98",
+                  "audio99",
+                  "audio100"
+                ],
+                "min": 0
+              }
+            }
+          ],
+          "thinking": [
+            "BOOLEAN",
+            {
+              "tooltip": "Operate in thinking mode if the model supports it.",
+              "default": false
+            }
+          ],
+          "use_default_template": [
+            "BOOLEAN",
+            {
+              "tooltip": "Use the built in system prompt/template if the model has one.",
+              "advanced": true,
+              "default": true
+            }
+          ],
+          "mtp": [
+            "COMBO",
+            {
+              "tooltip": "Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed.",
+              "default": "auto",
+              "multiselect": false,
+              "options": [
+                "auto",
+                "off",
+                "2",
+                "3",
+                "4",
+                "5",
+                "tree2s1",
+                "tree2s2",
+                "tree3s1",
+                "tree4s1m8"
+              ]
+            }
+          ],
+          "system_prompt": [
+            "STRING",
+            {
+              "tooltip": "Replaces the system prompt in the model's chat template. Ignored when the default template is not used.",
+              "forceInput": true,
+              "multiline": false
+            }
+          ],
+          "model_state": [
+            "MODEL_STATE",
+            {
+              "tooltip": "Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."
+            }
+          ]
+        },
+        "hidden": {
+          "unique_id": [
+            "UNIQUE_ID"
+          ],
+          "dynprompt": [
+            "DYNPROMPT"
+          ]
+        }
+      },
+      "return_types": [
+        "STRING",
+        "STRING",
+        "MODEL_STATE"
+      ],
+      "return_names": [
+        "generated_text",
+        "thinking",
+        "model_state"
+      ],
+      "output_is_list": [
+        false,
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "text",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "prompt"
+        },
+        {
+          "id": "images"
+        },
+        {
+          "id": "videos"
+        },
+        {
+          "id": "audios"
+        },
+        {
+          "id": "max_length"
+        },
+        {
+          "id": "sampling_mode"
+        },
+        {
+          "id": "thinking"
+        },
+        {
+          "id": "use_default_template"
+        },
+        {
+          "id": "mtp"
+        },
+        {
+          "id": "system_prompt"
+        },
+        {
+          "id": "model_state"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {},
+        {}
+      ]
+    },
+    {
+      "class_name": "TextGenerate",
+      "file": "comfy_extras/nodes_textgen.py",
+      "source": "comfy_extras",
+      "display_name": "Generate Text (DEPRECATED)",
       "file_inputs": [],
       "engine_semantics": [],
       "input_types": {
@@ -45721,7 +48358,7 @@
           "video": [
             "IMAGE",
             {
-              "tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to 1 FPS internally."
+              "tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
             }
           ],
           "audio": [
@@ -45770,18 +48407,35 @@
               "forceInput": true,
               "multiline": false
             }
+          ],
+          "model_state": [
+            "MODEL_STATE",
+            {
+              "tooltip": "Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."
+            }
+          ]
+        },
+        "hidden": {
+          "unique_id": [
+            "UNIQUE_ID"
+          ],
+          "dynprompt": [
+            "DYNPROMPT"
           ]
         }
       },
       "return_types": [
         "STRING",
-        "STRING"
+        "STRING",
+        "MODEL_STATE"
       ],
       "return_names": [
         "generated_text",
-        "thinking"
+        "thinking",
+        "model_state"
       ],
       "output_is_list": [
+        false,
         false,
         false
       ],
@@ -45823,9 +48477,13 @@
         },
         {
           "id": "system_prompt"
+        },
+        {
+          "id": "model_state"
         }
       ],
       "v3_outputs": [
+        {},
         {},
         {}
       ]
@@ -45952,7 +48610,7 @@
           "video": [
             "IMAGE",
             {
-              "tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to 1 FPS internally."
+              "tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
             }
           ],
           "audio": [
@@ -46001,6 +48659,14 @@
               "forceInput": true,
               "multiline": false
             }
+          ]
+        },
+        "hidden": {
+          "unique_id": [
+            "UNIQUE_ID"
+          ],
+          "dynprompt": [
+            "DYNPROMPT"
           ]
         }
       },
@@ -46058,6 +48724,118 @@
       ],
       "v3_outputs": [
         {},
+        {}
+      ]
+    },
+    {
+      "class_name": "OpenModelState",
+      "file": "comfy_extras/nodes_model_state.py",
+      "source": "comfy_extras",
+      "display_name": "Load or Create Model State",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "filename": [
+            "STRING",
+            {
+              "default": "ComfyUI",
+              "multiline": false
+            }
+          ],
+          "mode": [
+            "COMBO",
+            {
+              "tooltip": "load state continues an existing state or starts empty if missing. create state always starts empty and overwrites the existing state if any.",
+              "default": "load state",
+              "multiselect": false,
+              "options": [
+                "load state",
+                "create state"
+              ]
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "MODEL_STATE"
+      ],
+      "return_names": [
+        "model_state"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "model_state",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "filename"
+        },
+        {
+          "id": "mode"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "SaveModelState",
+      "file": "comfy_extras/nodes_model_state.py",
+      "source": "comfy_extras",
+      "display_name": "Save Model State",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "model_state": [
+            "MODEL_STATE",
+            {}
+          ],
+          "filename": [
+            "STRING",
+            {
+              "default": "ComfyUI",
+              "multiline": false
+            }
+          ]
+        },
+        "hidden": {
+          "prompt": [
+            "PROMPT"
+          ],
+          "extra_pnginfo": [
+            "EXTRA_PNGINFO"
+          ]
+        }
+      },
+      "return_types": [
+        "MODEL_STATE"
+      ],
+      "return_names": [
+        "model_state"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/merging",
+      "output_node": true,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "model_state"
+        },
+        {
+          "id": "filename"
+        }
+      ],
+      "v3_outputs": [
         {}
       ]
     },
@@ -48109,7 +50887,7 @@
           "mode": [
             "COMBO",
             {
-              "tooltip": "What to render. auto: texture if present, else vertex colours, else shaded clay.",
+              "tooltip": "What to render. auto: texture if present, else vertex colours, else shaded clay. normal: view-space normals. world normal: world-space normals turned with the first camera's yaw, as if the mesh turned instead of the camera.",
               "multiselect": false,
               "options": [
                 "auto",
@@ -48117,6 +50895,7 @@
                 "vertex colors",
                 "solid",
                 "normal",
+                "world normal",
                 "depth"
               ]
             }
@@ -48157,7 +50936,13 @@
           "camera_info": [
             "LOAD3D_CAMERA",
             {
-              "tooltip": "Camera from a Load3D / Preview3D viewer or a Create Camera Info node. If none is connected, a default front view is auto-framed."
+              "tooltip": "One camera, or a list from Create Camera Orbit / Batch Cameras. None: an auto-framed front view."
+            }
+          ],
+          "texture": [
+            "IMAGE",
+            {
+              "tooltip": "Shown instead of the mesh's own texture, e.g. a Bake Texture From Views output without Apply Texture to Mesh."
             }
           ]
         }
@@ -48200,6 +50985,119 @@
         },
         {
           "id": "camera_info"
+        },
+        {
+          "id": "texture"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {}
+      ]
+    },
+    {
+      "class_name": "BakeTextureFromViews",
+      "file": "comfy_extras/nodes_mesh_postprocess.py",
+      "source": "comfy_extras",
+      "display_name": "Bake Texture From Views",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "mesh": [
+            "MESH",
+            {
+              "tooltip": "The UV-unwrapped mesh that was rendered."
+            }
+          ],
+          "images": [
+            "IMAGE",
+            {
+              "tooltip": "One image per camera, in camera order (Batch Images). Any resolution with the render's aspect ratio; higher gives a sharper bake."
+            }
+          ],
+          "resolution": [
+            "INT",
+            {
+              "tooltip": "Square texture resolution. 0 = the mesh's current texture size (2048 if it has none); otherwise the current texture is resampled to it.",
+              "default": 0,
+              "min": 0,
+              "max": 8192,
+              "step": 64
+            }
+          ],
+          "blend_exponent": [
+            "FLOAT",
+            {
+              "tooltip": "Views are weighted by cos(view angle)^exponent. Higher favours the most head-on view (sharper, harder seams); lower averages more views (softer).",
+              "advanced": true,
+              "default": 4.0,
+              "min": 0.0,
+              "max": 32.0,
+              "step": 0.5
+            }
+          ],
+          "fill_unseen": [
+            "BOOLEAN",
+            {
+              "tooltip": "Texels no view sees take colour grown from the seen surface instead of the mesh's own texture or vertex colours. For views that replace the whole texture.",
+              "default": false
+            }
+          ]
+        },
+        "optional": {
+          "camera_info": [
+            "LOAD3D_CAMERA",
+            {
+              "tooltip": "The cameras the images were rendered with, as connected to Render Mesh. Join rigs with Batch Cameras. None: Render Mesh's auto-framed front view."
+            }
+          ],
+          "mask": [
+            "MASK",
+            {
+              "tooltip": "Edited areas per view; only masked pixels are projected. A single mask applies to every view."
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "IMAGE",
+        "MASK"
+      ],
+      "return_names": [
+        "image",
+        "confidence"
+      ],
+      "output_is_list": [
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "3d/texturing",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "mesh"
+        },
+        {
+          "id": "images"
+        },
+        {
+          "id": "camera_info"
+        },
+        {
+          "id": "resolution"
+        },
+        {
+          "id": "blend_exponent"
+        },
+        {
+          "id": "fill_unseen"
+        },
+        {
+          "id": "mask"
         }
       ],
       "v3_outputs": [
@@ -48252,6 +51150,146 @@
         },
         {
           "id": "crease_angle"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "UltraTexConditioning",
+      "file": "comfy_extras/nodes_ultratex.py",
+      "source": "comfy_extras",
+      "display_name": "UltraTex Conditioning",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "conditioning": [
+            "CONDITIONING",
+            {
+              "tooltip": "Text conditioning; UltraTex was trained with an empty prompt."
+            }
+          ],
+          "vae": [
+            "VAE",
+            {}
+          ],
+          "normals": [
+            "IMAGE",
+            {
+              "tooltip": "Render Mesh 'world normal' renders: the 6 canonical views, or the 4 side views."
+            }
+          ],
+          "masks": [
+            "MASK",
+            {
+              "tooltip": "Render Mesh masks of the same views."
+            }
+          ],
+          "reference": [
+            "IMAGE",
+            {
+              "tooltip": "The object as it should look, seen from the front camera's side."
+            }
+          ],
+          "extra_views": [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+              "tooltip": "More references: the object seen from the other views, each tied to its view as the reference is to the front.",
+              "options": [
+                {
+                  "key": "off",
+                  "inputs": {
+                    "required": {}
+                  }
+                },
+                {
+                  "key": "on",
+                  "inputs": {
+                    "required": {},
+                    "optional": {
+                      "right": [
+                        "IMAGE",
+                        {
+                          "tooltip": "The object seen from the right view"
+                        }
+                      ],
+                      "back": [
+                        "IMAGE",
+                        {
+                          "tooltip": "The object seen from the back view"
+                        }
+                      ],
+                      "left": [
+                        "IMAGE",
+                        {
+                          "tooltip": "The object seen from the left view"
+                        }
+                      ],
+                      "top": [
+                        "IMAGE",
+                        {
+                          "tooltip": "The object seen from the top view"
+                        }
+                      ],
+                      "bottom": [
+                        "IMAGE",
+                        {
+                          "tooltip": "The object seen from the bottom view"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "optional": {
+          "reference_mask": [
+            "MASK",
+            {
+              "tooltip": "Object mask of the reference (white = object)"
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "CONDITIONING"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "3d/texturing",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "conditioning"
+        },
+        {
+          "id": "vae"
+        },
+        {
+          "id": "normals"
+        },
+        {
+          "id": "masks"
+        },
+        {
+          "id": "reference"
+        },
+        {
+          "id": "reference_mask"
+        },
+        {
+          "id": "extra_views"
         }
       ],
       "v3_outputs": [
@@ -49433,6 +52471,19 @@
               "tooltip": "Input image to remove the background from"
             }
           ]
+        },
+        "optional": {
+          "resolution": [
+            "INT",
+            {
+              "tooltip": "Square size the image is resized to before inference. Use the size the model was trained at, e.g. 1024 for BiRefNet and 2048 for BiRefNet_HR.",
+              "advanced": true,
+              "default": 1024,
+              "min": 256,
+              "max": 4096,
+              "step": 32
+            }
+          ]
         }
       },
       "return_types": [
@@ -49455,6 +52506,9 @@
         },
         {
           "id": "image"
+        },
+        {
+          "id": "resolution"
         }
       ],
       "v3_outputs": [
@@ -49776,6 +52830,105 @@
         },
         {
           "id": "multiplier"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "VideoDeflicker",
+      "file": "comfy_extras/nodes_video_deflicker.py",
+      "source": "comfy_extras",
+      "display_name": "Video Deflicker",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "optical_flow": [
+            "OPTICAL_FLOW",
+            {}
+          ],
+          "images": [
+            "IMAGE",
+            {
+              "tooltip": "Flickering frames, e.g. a video upscaled or processed frame by frame."
+            }
+          ],
+          "strength": [
+            "FLOAT",
+            {
+              "tooltip": "How strongly each frame follows its neighbours. Higher removes more flicker and softens more fine detail.",
+              "default": 1.0,
+              "min": 0.0,
+              "max": 100.0,
+              "step": 0.1
+            }
+          ],
+          "direction": [
+            "COMBO",
+            {
+              "tooltip": "bidirectional averages a forward and a backward pass, which avoids trailing behind motion at twice the time.",
+              "default": "bidirectional",
+              "multiselect": false,
+              "options": [
+                "bidirectional",
+                "forward"
+              ]
+            }
+          ],
+          "threshold": [
+            "FLOAT",
+            {
+              "tooltip": "Changes larger than this between a frame and its motion-compensated neighbour count as real and are smoothed less. 0 smooths every change alike.",
+              "default": 0.1,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01
+            }
+          ]
+        },
+        "optional": {
+          "guide": [
+            "IMAGE",
+            {
+              "tooltip": "Stable source frames to follow the motion of, at any resolution. Defaults to images, which removes less flicker."
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "IMAGE"
+      ],
+      "return_names": [
+        null
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "video",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "optical_flow"
+        },
+        {
+          "id": "images"
+        },
+        {
+          "id": "guide"
+        },
+        {
+          "id": "strength"
+        },
+        {
+          "id": "direction"
+        },
+        {
+          "id": "threshold"
         }
       ],
       "v3_outputs": [
@@ -50163,6 +53316,140 @@
         }
       ],
       "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "WeVisOneDetect",
+      "file": "comfy_extras/nodes_wevisone.py",
+      "source": "comfy_extras",
+      "display_name": "WeVisOne-VL Detect",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {
+              "tooltip": "A WeVisOne-VL text encoder."
+            }
+          ],
+          "image": [
+            "IMAGE",
+            {}
+          ],
+          "task": [
+            "COMBO",
+            {
+              "tooltip": "segmentation: boxes and alpha mattes. detection and point take one label per line.",
+              "default": "segmentation",
+              "multiselect": false,
+              "options": [
+                "segmentation",
+                "detection",
+                "referring",
+                "point",
+                "count_box",
+                "count_point",
+                "ocr",
+                "ocr_grounding",
+                "visual_prompt",
+                "freeform"
+              ]
+            }
+          ],
+          "query": [
+            "STRING",
+            {
+              "tooltip": "What to find. freeform sends it as the whole prompt.",
+              "default": "",
+              "multiline": true
+            }
+          ],
+          "individual_masks": [
+            "BOOLEAN",
+            {
+              "tooltip": "Output one mask per box, in bboxes order with the frames in sequence, instead of one union per frame.",
+              "default": false
+            }
+          ],
+          "max_length": [
+            "INT",
+            {
+              "advanced": true,
+              "default": 4096,
+              "min": 1,
+              "max": 32768
+            }
+          ]
+        },
+        "optional": {
+          "bboxes": [
+            "BOUNDING_BOX",
+            {
+              "tooltip": "Reference boxes for visual_prompt.",
+              "default": {
+                "x": 0,
+                "y": 0,
+                "width": 512,
+                "height": 512
+              },
+              "socketless": true,
+              "forceInput": true
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "MASK",
+        "BOUNDING_BOX",
+        "STRING",
+        "STRING"
+      ],
+      "return_names": [
+        "masks",
+        "bboxes",
+        "points",
+        "text"
+      ],
+      "output_is_list": [
+        false,
+        false,
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "image/detection",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "image"
+        },
+        {
+          "id": "task"
+        },
+        {
+          "id": "query"
+        },
+        {
+          "id": "bboxes"
+        },
+        {
+          "id": "individual_masks"
+        },
+        {
+          "id": "max_length"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {},
+        {},
         {}
       ]
     },
@@ -51621,6 +54908,143 @@
       ]
     },
     {
+      "class_name": "SenseNovaConditioning",
+      "file": "comfy_extras/nodes_sensenova.py",
+      "source": "comfy_extras",
+      "display_name": "SenseNova Conditioning",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "conditioning": [
+            "CONDITIONING",
+            {}
+          ],
+          "task": [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+              "tooltip": "Select the task. Its prompt template and stopping behavior are set automatically.",
+              "options": [
+                {
+                  "key": "image",
+                  "inputs": {
+                    "required": {}
+                  }
+                },
+                {
+                  "key": "image thinking",
+                  "inputs": {
+                    "required": {}
+                  }
+                },
+                {
+                  "key": "interleave",
+                  "inputs": {
+                    "required": {
+                      "thinking": [
+                        "BOOLEAN",
+                        {
+                          "default": true
+                        }
+                      ]
+                    },
+                    "optional": {
+                      "samples": [
+                        "LATENT",
+                        {
+                          "tooltip": "Previous sampler output, connected when continuing after an image request."
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "self-correction",
+                  "inputs": {
+                    "required": {},
+                    "optional": {
+                      "samples": [
+                        "LATENT",
+                        {
+                          "tooltip": "Previous sampler output, connected when continuing after an image request."
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "max_tokens": [
+            "INT",
+            {
+              "tooltip": "Maximum tokens generated during this call.",
+              "advanced": true,
+              "default": 1024,
+              "min": 1,
+              "max": 8192
+            }
+          ]
+        },
+        "optional": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "negative": [
+            "CONDITIONING",
+            {}
+          ]
+        }
+      },
+      "return_types": [
+        "CONDITIONING",
+        "STRING",
+        "CONDITIONING",
+        "BOOLEAN"
+      ],
+      "return_names": [
+        "conditioning",
+        "generated_text",
+        "negative",
+        "image_requested"
+      ],
+      "output_is_list": [
+        false,
+        false,
+        false,
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/sampling/sensenova",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "conditioning"
+        },
+        {
+          "id": "negative"
+        },
+        {
+          "id": "task"
+        },
+        {
+          "id": "max_tokens"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {},
+        {},
+        {}
+      ]
+    },
+    {
       "class_name": "SenseNovaSamplingOptions",
       "file": "comfy_extras/nodes_sensenova.py",
       "source": "comfy_extras",
@@ -51665,6 +55089,72 @@
         }
       ],
       "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "SenseNovaInterleaveDecode",
+      "file": "comfy_extras/nodes_sensenova.py",
+      "source": "comfy_extras",
+      "display_name": "SenseNova Interleave Decode",
+      "file_inputs": [],
+      "engine_semantics": [
+        "ExecutionBlocker"
+      ],
+      "input_types": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "conditioning": [
+            "CONDITIONING",
+            {}
+          ]
+        },
+        "optional": {
+          "samples": [
+            "LATENT",
+            {
+              "tooltip": "Last KSampler pixel latent, if the loop ended on an image request."
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "STRING",
+        "IMAGE",
+        "STRING"
+      ],
+      "return_names": [
+        "text",
+        "images",
+        "thinking"
+      ],
+      "output_is_list": [
+        false,
+        true,
+        false
+      ],
+      "input_is_list": false,
+      "category": "model/sampling/sensenova",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "clip"
+        },
+        {
+          "id": "conditioning"
+        },
+        {
+          "id": "samples"
+        }
+      ],
+      "v3_outputs": [
+        {},
+        {},
         {}
       ]
     },
@@ -53521,7 +57011,7 @@
           "camera_info": [
             "LOAD3D_CAMERA",
             {
-              "tooltip": "Camera to render from - a Load3D / Preview3D camera or a Create Camera Info node. If empty, the splat is auto-framed from a default 3/4 view."
+              "tooltip": "Camera to render from - a Load3D / Preview3D camera, Create Camera Info, or a camera list (one image per camera, each turned by frames). If empty, the splat is auto-framed from a default 3/4 view."
             }
           ]
         }
@@ -53848,7 +57338,7 @@
             "INT",
             {
               "tooltip": "Density-grid resolution along the longest axis. Higher = finer surface, more VRAM/time (grows with resolution^3).",
-              "default": 384,
+              "default": 512,
               "min": 64,
               "max": 768,
               "step": 16
@@ -53868,7 +57358,7 @@
             {
               "tooltip": "Taubin mesh-smoothing iterations. Smooths the surface without shrinking it (volume-preserving), unlike blurring the density. 0 = raw surface.",
               "advanced": true,
-              "default": 0,
+              "default": 3,
               "min": 0,
               "max": 60
             }
@@ -53915,6 +57405,26 @@
               "step": 0.5
             }
           ]
+        },
+        "optional": {
+          "solid": [
+            "BOOLEAN",
+            {
+              "tooltip": "Fill the inside from the gaussians' orientation, for a single closed surface. Off: the raw density contour, which keeps a hidden inner wall behind the surface.",
+              "default": true
+            }
+          ],
+          "fill": [
+            "FLOAT",
+            {
+              "tooltip": "Solid only. Cost of closing an opening relative to following the surface. Lower closes larger openings: around 3 seals hollow objects, but also puts lids on cups and collars.",
+              "advanced": true,
+              "default": 20.0,
+              "min": 0.0,
+              "max": 1000.0,
+              "step": 1.0
+            }
+          ]
         }
       },
       "return_types": [
@@ -53955,6 +57465,12 @@
         },
         {
           "id": "color_sharpen"
+        },
+        {
+          "id": "solid"
+        },
+        {
+          "id": "fill"
         }
       ],
       "v3_outputs": [
@@ -54184,7 +57700,7 @@
           "camera_type": [
             "COMBO",
             {
-              "tooltip": "Projection used by Render Splat: perspective (foreshortening) or orthographic (parallel).",
+              "tooltip": "Projection used by Render Splat and Render Mesh: perspective (foreshortening) or orthographic (parallel).",
               "multiselect": false,
               "options": [
                 "perspective",
@@ -54198,6 +57714,12 @@
             "CAMERA_INFO_STATE",
             {
               "socketless": true
+            }
+          ],
+          "mesh": [
+            "MESH",
+            {
+              "tooltip": "Frame this mesh: positions, target and distance count from its bounding-box centre in units of its bounding-sphere diameter, so the same settings frame any mesh."
             }
           ]
         }
@@ -54243,6 +57765,155 @@
         },
         {
           "id": "camera_info_state"
+        },
+        {
+          "id": "mesh"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "CreateCameraOrbit",
+      "file": "comfy_extras/nodes_camera.py",
+      "source": "comfy_extras",
+      "display_name": "Create Camera Orbit",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "camera_info": [
+            "LOAD3D_CAMERA",
+            {
+              "tooltip": "First camera of the orbit. A camera list orbits every camera in it."
+            }
+          ],
+          "count": [
+            "INT",
+            {
+              "tooltip": "Cameras evenly spaced along the sweep.",
+              "default": 4,
+              "min": 1,
+              "max": 64
+            }
+          ],
+          "yaw": [
+            "FLOAT",
+            {
+              "tooltip": "Total turn around the target, in Create Camera Info's yaw direction. Whole turns stop one step short of the first camera; other sweeps end on the last camera.",
+              "default": 360.0,
+              "min": -720.0,
+              "max": 720.0,
+              "step": 1.0
+            }
+          ],
+          "pitch": [
+            "FLOAT",
+            {
+              "tooltip": "Total tilt over the target, positive rising like Create Camera Info's pitch; past 90 the cameras pass over the top. Whole turns loop like yaw.",
+              "default": 0.0,
+              "min": -720.0,
+              "max": 720.0,
+              "step": 1.0
+            }
+          ],
+          "poles": [
+            "COMBO",
+            {
+              "tooltip": "Views straight down and/or up at the target, added after the orbit. Their image top points away from the first camera.",
+              "multiselect": false,
+              "options": [
+                "none",
+                "top",
+                "bottom",
+                "top and bottom"
+              ]
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "LOAD3D_CAMERA"
+      ],
+      "return_names": [
+        "camera_info"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "3d",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "camera_info"
+        },
+        {
+          "id": "count"
+        },
+        {
+          "id": "yaw"
+        },
+        {
+          "id": "pitch"
+        },
+        {
+          "id": "poles"
+        }
+      ],
+      "v3_outputs": [
+        {}
+      ]
+    },
+    {
+      "class_name": "BatchCameras",
+      "file": "comfy_extras/nodes_camera.py",
+      "source": "comfy_extras",
+      "display_name": "Batch Cameras",
+      "file_inputs": [],
+      "engine_semantics": [],
+      "input_types": {
+        "required": {
+          "cameras": [
+            "COMFY_AUTOGROW_V3",
+            {
+              "template": {
+                "input": {
+                  "required": {
+                    "camera_info": [
+                      "LOAD3D_CAMERA",
+                      {}
+                    ]
+                  }
+                },
+                "prefix": "camera_info",
+                "min": 1,
+                "max": 50
+              }
+            }
+          ]
+        }
+      },
+      "return_types": [
+        "LOAD3D_CAMERA"
+      ],
+      "return_names": [
+        "camera_info"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "input_is_list": false,
+      "category": "3d",
+      "output_node": false,
+      "api_node": false,
+      "is_v3": true,
+      "v3_inputs": [
+        {
+          "id": "cameras"
         }
       ],
       "v3_outputs": [

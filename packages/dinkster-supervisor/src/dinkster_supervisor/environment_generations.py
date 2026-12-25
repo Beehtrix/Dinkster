@@ -18,6 +18,7 @@ from typing import cast
 
 from blake3 import blake3
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
+from dinkster_store.primitives import filesystem_path, open_read, read_bytes, read_text
 
 from .environment_constraints import (
     installed_wheel_origins,
@@ -99,7 +100,7 @@ def link_file(source: str, destination: str) -> str:
         import fcntl
 
         try:
-            with original.open("rb") as source_file, open(destination, "xb") as target_file:
+            with open_read(original, "rb") as source_file, open(destination, "xb") as target_file:
                 fcntl.ioctl(target_file.fileno(), 0x40049409, source_file.fileno())  # FICLONE
             shutil.copymode(original, destination)
             return destination
@@ -371,7 +372,7 @@ def retained_pack_archive(store: Path, identity: str, artifacts: Path | None = N
         if not archive.is_file():
             continue
         retained = blake3()
-        with archive.open("rb") as source:
+        with open_read(archive, "rb") as source:
             for chunk in iter(lambda: source.read(ENVIRONMENT_STREAM_CHUNK_BYTES), b""):
                 retained.update(chunk)
         if retained.hexdigest() == identity[7:]:
@@ -640,7 +641,7 @@ def prepare_engine_interpreter(
     base_python = source / python.relative_to(destination / "python")
     link_mode = "hardlink" if python.samefile(base_python) else "clone"
     wheels = store / "wheels"
-    hashes = requirement_hashes(constraints.read_text(encoding="utf-8"))
+    hashes = requirement_hashes(read_text(constraints, encoding="utf-8"))
     links = [
         wheels,
         *sorted(
@@ -670,7 +671,7 @@ def prepare_engine_interpreter(
     ]
     # Keep selected local wheel URLs off Windows' bounded command line.
     requirements, selected = selected_wheel_requirements(
-        python, constraints.read_text(encoding="utf-8"), links
+        python, read_text(constraints, encoding="utf-8"), links
     )
     environment = {
         **os.environ,
@@ -1123,6 +1124,8 @@ def build_generation(
                         "inference process preparation failed: "
                         + (result.stderr.strip() or result.stdout.strip())
                     )
+        # Extend before traversal: even is_file() can silently omit a deep wheel member.
+        destination = filesystem_path(destination)
         files = tuple(
             (path.relative_to(destination).as_posix(), content_digest(path))
             for path in sorted(destination.rglob("*"))
@@ -1156,9 +1159,9 @@ def build_generation(
         manifest = destination / "engine-manifest.json"
         capabilities = read_document(manifest).get("capabilities") if manifest.is_file() else None
         if not isinstance(capabilities, list) or "build-metadata/1" not in capabilities:
-            atomic_write(destination / "generation.json", (destination / "build.json").read_bytes())
+            atomic_write(destination / "generation.json", read_bytes(destination / "build.json"))
         return generation
     except BaseException:
         if destination.exists():
-            shutil.rmtree(destination)
+            shutil.rmtree(filesystem_path(destination))
         raise

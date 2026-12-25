@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from dinkster_api.v1 import CLIP_VISION_OUTPUT_TYPE, TypeRegistry, register_inference_types
@@ -51,3 +53,57 @@ def test_vision_output_preserves_all_attributes_and_cache_identity() -> None:
     assert spec.fingerprint(without_optional) != identity
     assert spec.fingerprint({**before, "image_sizes": [(336, 224, 3)]}) != identity
     assert spec.fingerprint({**before, "image_embeds": half}) != identity
+
+
+def test_structural_inference_values_relay_without_model_runtime() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["torch"] = None
+sys.modules["dinkster_inference"] = None
+
+from dinkster_api.v1 import (
+    AUDIO_ENCODER_OUTPUT_TYPE, CLIP_VISION_OUTPUT_TYPE,
+    WAN_CAMERA_EMBEDDING_TYPE, TypeRegistry, register_inference_types,
+)
+from dinkster_inference_wire.wan_wire import register_wan_type
+from dinkster_values import EncodedLatentTensor
+
+registry = TypeRegistry()
+register_inference_types(registry)
+with registry.registering_pack(
+    "cold-relay-fixture", (WAN_CAMERA_EMBEDDING_TYPE,), allow_bare=True
+):
+    register_wan_type(registry, WAN_CAMERA_EMBEDDING_TYPE)
+
+half = EncodedLatentTensor("float16", (1, 2), bytes.fromhex("003c00c0"))
+empty = EncodedLatentTensor("bool", (0, 3), b"")
+values = (
+    (CLIP_VISION_OUTPUT_TYPE, {
+        "image_embeds": half, "image_sizes": [(224, 336, 3)], "mm_projected": None,
+    }),
+    (WAN_CAMERA_EMBEDDING_TYPE, empty),
+    (AUDIO_ENCODER_OUTPUT_TYPE, {
+        "encoded_audio": half, "encoded_audio_all_layers": [empty, half],
+        "audio_samples": 0,
+    }),
+    (AUDIO_ENCODER_OUTPUT_TYPE, {"audio_feature": half, "fps": 15.0}),
+)
+for type_id, source in values:
+    spec = registry.spec(type_id)
+    encoded = spec.encode(source)
+    spec.validate_encoded(encoded, {})
+    decoded = spec.decode(encoded)
+    assert decoded == source, (type_id, decoded)
+    assert spec.fingerprint(decoded) == spec.fingerprint(source), type_id
+""",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

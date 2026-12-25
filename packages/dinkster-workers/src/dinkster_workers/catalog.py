@@ -7,14 +7,18 @@ import json
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
+from dinkster_protocol.lookups import lookup_marks_to_wire
 from dinkster_protocol.pack_surfaces import pack_surfaces_to_wire
 from dinkster_schema import TypeExpr, schema_to_wire
+from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 from .manifest import PackManifest
 from .session import PackDeclarations
@@ -94,21 +98,56 @@ def catalog_path(manifest_path: Path, *, part: str | None = None) -> Path:
     return directory / f"{manifest_path.name}.json"
 
 
+_SOURCE_DIGEST_CACHE: OrderedDict[tuple[str, str | None], tuple[tuple[object, ...], str]] = (
+    OrderedDict()
+)
+_CATALOG_CACHE: OrderedDict[
+    tuple[str, str | None], tuple[tuple[int, int, int], str, PackCatalog]
+] = OrderedDict()
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE_LIMIT = 256
+
+
+def _tree_stat_signature(root: Path) -> tuple[tuple[str, int, int, int], ...]:
+    entries: list[tuple[str, int, int, int]] = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(name for name in dirs if name not in _SKIP)
+        for name in sorted(files):
+            path = Path(current) / name
+            relative = path.relative_to(root).as_posix()
+            st = path.stat()
+            entries.append((relative, st.st_size, st.st_mtime_ns, st.st_ino))
+    return tuple(entries)
+
+
 def source_digest(manifest: PackManifest) -> str:
+    key = (str(manifest.path.resolve()), manifest.part)
+    signature = _tree_stat_signature(manifest.root)
+    with _CATALOG_CACHE_LOCK:
+        cached = _SOURCE_DIGEST_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            _SOURCE_DIGEST_CACHE.move_to_end(key)
+            return cached[1]
     digest = hashlib.sha256(manifest.path.name.encode("utf-8") + b"\0")
     if manifest.part is not None:
         digest.update(b"part\0" + manifest.part.encode("ascii") + b"\0")
-    for root, dirs, files in os.walk(manifest.root):
-        dirs[:] = sorted(name for name in dirs if name not in _SKIP)
-        for name in sorted(files):
-            path = Path(root) / name
-            relative = path.relative_to(manifest.root).as_posix().encode()
-            digest.update(len(relative).to_bytes(8, "big"))
-            digest.update(relative)
-            data = path.read_bytes()
-            digest.update(len(data).to_bytes(8, "big"))
-            digest.update(data)
-    return digest.hexdigest()
+    for relative_str, _size, _mtime, _ino in signature:
+        path = manifest.root / relative_str
+        relative = relative_str.encode()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        data = read_bytes(path)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    computed = digest.hexdigest()
+    after_signature = _tree_stat_signature(manifest.root)
+    if after_signature == signature:
+        with _CATALOG_CACHE_LOCK:
+            _SOURCE_DIGEST_CACHE[key] = (signature, computed)
+            _SOURCE_DIGEST_CACHE.move_to_end(key)
+            while len(_SOURCE_DIGEST_CACHE) > _CATALOG_CACHE_LIMIT:
+                _SOURCE_DIGEST_CACHE.popitem(last=False)
+    return computed
 
 
 def worker_declarations(worker: Any) -> dict[str, Any]:
@@ -121,6 +160,11 @@ def worker_declarations(worker: Any) -> dict[str, Any]:
         "lazyChoiceIds": sorted(worker.lazy_choice_ids),
         "compatSkips": {name: value.to_wire() for name, value in worker.compat_skips.items()},
         "bodyArms": {name: sorted(values) for name, values in arms.items()},
+        **(
+            {"lookups": lookup_marks_to_wire(worker.lookup_marks)}
+            if getattr(worker, "lookup_marks", None)
+            else {}
+        ),
         "extensionContributions": [
             {
                 "scope": scope.value,
@@ -173,18 +217,32 @@ def write_catalog(manifest: PackManifest, declarations: Mapping[str, Any], *, so
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(data, stream, sort_keys=True)
-        os.replace(temporary, destination)
+        replace_file(Path(temporary), destination, durable=False)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
 def read_catalog(manifest: PackManifest) -> PackCatalog | None:
     try:
-        data = json.loads(
-            catalog_path(manifest.path, part=manifest.part).read_text(encoding="utf-8")
-        )
-        if data["version"] != 3 or data["source"] != source_digest(manifest):
+        target = catalog_path(manifest.path, part=manifest.part)
+        st = target.stat()
+        file_sig = (st.st_size, st.st_mtime_ns, st.st_ino)
+        expected_source = source_digest(manifest)
+        key = (str(manifest.path.resolve()), manifest.part)
+        with _CATALOG_CACHE_LOCK:
+            cached = _CATALOG_CACHE.get(key)
+            if cached is not None and cached[0] == file_sig and cached[1] == expected_source:
+                _CATALOG_CACHE.move_to_end(key)
+                return cached[2]
+        data = json.loads(read_text(target, encoding="utf-8"))
+        if data["version"] != 3 or data["source"] != expected_source:
             return None
-        return PackCatalog(data["declarations"], data["source"])
+        catalog = PackCatalog(data["declarations"], data["source"])
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE[key] = (file_sig, expected_source, catalog)
+            _CATALOG_CACHE.move_to_end(key)
+            while len(_CATALOG_CACHE) > _CATALOG_CACHE_LIMIT:
+                _CATALOG_CACHE.popitem(last=False)
+        return catalog
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return None

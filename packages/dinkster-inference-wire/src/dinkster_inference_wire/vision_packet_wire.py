@@ -1,4 +1,4 @@
-"""Structural vision packets retain NumPy arrays, tensors and face topology."""
+"""Structural vision packets retain NumPy arrays and tensors."""
 
 from __future__ import annotations
 
@@ -9,8 +9,7 @@ from functools import partial
 from typing import Any, cast
 
 from dinkster_values import (
-    DA3_GEOMETRY_TYPE,
-    FACE_LANDMARKS_TYPE,
+    GEOMETRY_TYPE,
     KIMODO_POSE_DATA_TYPE,
     MHR_POSE_DATA_TYPE,
     EncodedLatentTensor,
@@ -23,7 +22,41 @@ from dinkster_values import (
 
 from .media_wire import materialize_latent
 
-_PACKET_TYPES = (DA3_GEOMETRY_TYPE, FACE_LANDMARKS_TYPE, MHR_POSE_DATA_TYPE, KIMODO_POSE_DATA_TYPE)
+_PACKET_TYPES = (
+    GEOMETRY_TYPE,
+    MHR_POSE_DATA_TYPE,
+    KIMODO_POSE_DATA_TYPE,
+)
+
+
+def _validate_geometry(packet: dict[str, Any]) -> None:
+    """Pixel-aligned views with pixel-space cameras and optional world-to-camera poses."""
+    image = packet.get("image")
+    shape = tuple(cast("tuple[int, ...]", getattr(image, "shape", ())))
+    if len(shape) != 4 or shape[-1] != 3 or any(n <= 0 for n in shape):
+        raise ValueError("geometry requires a BHWC source image with three channels")
+    batch, height, width, _ = shape
+    fields = {
+        "depth": (batch, height, width),
+        "points": (batch, height, width, 3),
+        "normal": (batch, height, width, 3),
+        "mask": (batch, height, width),
+        "confidence": (batch, height, width),
+        "sky": (batch, height, width),
+        "intrinsics": (batch, 3, 3),
+    }
+    if packet.get("points") is None and not (
+        packet.get("depth") is not None and packet.get("intrinsics") is not None
+    ):
+        raise ValueError("geometry requires points or depth with a camera")
+    for name, expected in fields.items():
+        if packet.get(name) is not None and tuple(getattr(packet[name], "shape", ())) != expected:
+            raise ValueError(f"geometry {name} must have shape {expected}")
+    if packet.get("extrinsics") is not None:
+        if tuple(getattr(packet["extrinsics"], "shape", ())) not in {(batch, 3, 4), (batch, 4, 4)}:
+            raise ValueError("geometry extrinsics must have one 3x4 or 4x4 camera pose per view")
+    if packet.get("coordinates", "opencv") not in {"opencv", "spherical"}:
+        raise ValueError("geometry coordinates must be opencv or spherical")
 
 
 @dataclass(frozen=True)
@@ -108,12 +141,8 @@ def _validate_packet(type_id: str, value: Any) -> dict[str, object]:
     if type(value) is not dict:
         raise ValueError(f"{type_id} requires a packet mapping")
     packet = cast("dict[str, Any]", value)
-    if type_id == DA3_GEOMETRY_TYPE:
-        if not {"depth", "image", "mode"} <= packet.keys() or packet["mode"] not in {
-            "mono",
-            "multiview",
-        }:
-            raise ValueError("DA3_GEOMETRY requires depth, source image and mode")
+    if type_id == GEOMETRY_TYPE:
+        _validate_geometry(packet)
     else:
         if not {"frames", "image_size"} <= packet.keys() or type(packet["frames"]) is not list:
             raise ValueError(f"{type_id} requires frames and image_size")
@@ -129,13 +158,7 @@ def _validate_packet(type_id: str, value: Any) -> dict[str, object]:
             for frame in cast("list[Any]", packet["frames"])
         ):
             raise ValueError(f"{type_id} frames must contain ordered detection mappings")
-        if type_id == FACE_LANDMARKS_TYPE:
-            sets = packet.get("connection_sets")
-            if type(sets) is not dict or any(
-                type(edges) is not frozenset for edges in cast("dict[str, Any]", sets).values()
-            ):
-                raise ValueError("FACE_LANDMARKS requires connection_sets topology")
-        elif "faces" not in packet:
+        if "faces" not in packet:
             raise ValueError(f"{type_id} requires faces")
     return cast("dict[str, object]", value)
 

@@ -7,7 +7,6 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING, cast
 
-from ._legacy_records import legacy_store_exists
 from ._manifests import asset_digest, asset_digests
 from ._records import object_value
 from ._workflows import text
@@ -150,8 +149,6 @@ def _terminal(
 def results(
     records: Records, engine: str, operation: str, arguments: dict[str, object]
 ) -> dict[str, object]:
-    if legacy_store_exists(records.root):
-        raise LibraryError("migration", "Finish the complete library migration first")
     if operation in ("results.terminal.put", "results.terminal.get"):
         return _terminal(records, engine, operation, arguments)
     if operation not in (

@@ -1,6 +1,7 @@
-# dinkster-serve command reference
+# Engine server command reference
 
-`dinkster-serve` runs the native protocol server. It binds a healthy zero-node
+`python -m dinkster.serve` runs the native protocol server directly. The
+managed `dinkster-serve` launcher has its own arguments. The server binds a healthy zero-node
 diagnostic host, then composes the installed default packs with their exact
 artifact provenance, each configured pack, and an optional ComfyUI
 compatibility surface. First-party packs may run in-process in the shared
@@ -8,7 +9,7 @@ Dinkster environment; each `--pack` runs in its own worker process by default.
 The default SD 1.5 workflow runs without a ComfyUI checkout. Its execution
 interpreter must contain PyTorch and the pinned `dinkster_inference` package.
 The bare `dinkster` launcher inherits that interpreter from
-`DINKSTER_EXECUTION_PYTHON`; advanced `dinkster-serve` launches can select it
+`DINKSTER_EXECUTION_PYTHON`; direct server launches can select it
 separately from the host with `--execution-python`.
 This is a complete reference for every command-line argument, grounded in
 `src/dinkster/serve.py`.
@@ -143,6 +144,19 @@ Default: off. Serve only the managed install root and explicitly configured pack
 instead of adding the installed default suite. This also permits an empty
 diagnostic installation and isolates installed-pack-count boot measurements.
 
+### --trusted-installed-pack
+
+Repeat `--trusted-installed-pack NAME` for each first-party wheel to use in
+place of the default suite. Include dependencies that provide nodes. Serve
+prepares missing catalogs and groups compatible packs in one worker so
+resident models can pass between nodes. Use `--strict-packs` to stop on a
+composition failure.
+
+Use only in a dedicated environment with wheels you trust. This grants
+first-party namespaces and does not verify registry signatures. The installed
+distribution and pack must have the same name. Run the server and worker with
+the same interpreter. Managed generations cannot use this option.
+
 ### --pack
 
 Syntax: `--pack PATH` (repeatable).
@@ -215,9 +229,8 @@ collision-safe `comfy-model-<category>-<index>` ids and semantic
 Without this option, the provider uses native implementations.
 The executable catalog is served at `/api/nodes`; compiled native graphs
 are submitted through `/api/jobs`. ComfyUI workflows are imported by the
-frontend, not translated by a separate HTTP submission endpoint. The single-job
-multi-GPU options also work without a ComfyUI install. Legacy quarantine
-still requires this option.
+frontend, not translated by a separate HTTP submission endpoint. Legacy
+quarantine still requires this option.
 
 ### --execution-python
 
@@ -249,7 +262,7 @@ policy before importing its nodes. The server interpreter remains torch-free.
 To force CPU execution, including on a GPU-equipped machine:
 
 ```sh
-DINKSTER_ACCELERATOR=cpu dinkster-serve --comfy-root /path/to/ComfyUI \
+DINKSTER_ACCELERATOR=cpu python -m dinkster.serve --comfy-root /path/to/ComfyUI \
   --execution-python /path/to/ComfyUI/.venv/bin/python
 ```
 
@@ -310,7 +323,8 @@ this flag, fatal) and everything else serves.
 
 ### --remote-workers
 
-Syntax: `--remote-workers PATH`.
+Syntax: `python -m dinkster.serve --remote-workers PATH`. For managed
+engines, use the default file below instead of passing this flag to the launcher.
 
 Default: none on the CLI; when `--library-root` is set,
 `<library-root>/remotes.toml` loads if present (a missing file means no
@@ -447,45 +461,19 @@ returned by the gateway still require explicit grants.
 
 ## Memory and aimdo
 
-### --multi-gpu-devices
+### --device-hints
 
-Syntax: `--multi-gpu-devices INDEX,INDEX[,INDEX...]`.
+Start with `--device-hints off` to ignore workflow device selectors, CFG split
+hints and the native MiniMax loader's device count without editing the graph.
+`--device-hints on` honors supported preferences. The flag overrides
+`DINKSTER_DEVICE_HINTS` (default `on`). Restart the server to change it.
+This does not select a backend or expose hidden GPUs.
 
-Default: disabled.
-
-Runs concurrent native model jobs across one isolated compat worker per
-listed CUDA device. The ordered indices are relative to the server's visible
-CUDA devices, so `CUDA_VISIBLE_DEVICES` can exclude reserved physical GPUs.
-At least two unique non-negative indices are required; three or more devices
-are supported. Unless `--max-running-jobs` is explicit, the queue concurrency
-is raised to at least the replica count. Each job remains on one replica for
-its full execution. This improves aggregate throughput for concurrent jobs;
-one job still runs at single-GPU speed. It does not split CFG/conditioning,
-pool VRAM, or shard one model across GPUs.
-
-### --single-job-multi-gpu-devices / --single-job-multi-gpu-mode
-
-`--single-job-multi-gpu-devices INDEX,INDEX[,INDEX...]` starts two or more
-ordered logical CUDA ranks as the server's allowed single-job pool. Indices are
-relative to `CUDA_VISIBLE_DEVICES`; Dinkster does not discover or add devices.
-It is mutually exclusive with `--multi-gpu-devices`.
-
-The startup mode is `auto`, `guidance`, or `sequence` (default
-`auto`). Guidance splits model-evaluated conditioning lanes, sequence selects
-H3 Ulysses. Auto and guidance
-require exactly two participating ranks. Explicit sequence supports two or four
-ranks.
-
-Every rank is a separate process with one selected GPU and its own model
-residency. Rank 0 owns progress and the final result. A rank failure or
-cancellation terminates the workgroup because a timed-out NCCL communicator
-cannot be reused.
-
-The native and Comfy-compatible job APIs may select a permitted subset and mode
-for one run with `singleJobMultiGpu`, for example
-`{"cudaIndices":[1,3],"mode":"sequence"}`. The indices must belong to the
-startup pool. Mode and ordered device selection are part of execution and cache
-identity; rank-local resources do not cross between different subsets.
+Assign GPUs in the runner, or set `CUDA_VISIBLE_DEVICES` before starting a
+standalone server. First-party sampling can use multiple visible GPUs inside
+one worker. `--max-running-jobs` controls queue concurrency independently;
+it does not pin each job to a different card. The job API rejects
+`singleJobMultiGpu` because the server does not start per-pack rank processes.
 
 ### --memory-budget
 
@@ -509,6 +497,12 @@ live; residency receives the current budget when a worker starts or reloads.
 `GET /memory/status` shows both values and whether a worker restart is pending.
 Unbudgeted devices admit and place freely. Each CLI entry overrides the
 persisted value for that device while other persisted devices remain in effect.
+
+For native CUDA workers, `memoryGovernor` in `GET /memory/status` lists
+`unmeasuredProcessConsumers` on a device when a worker lacks a process VRAM
+reading. The governor still counts managed pages and any last known context
+charge. CUDA can retain additional memory even when the reported footprint
+is zero. Streaming continues; the budget does not guarantee a process limit.
 
 When `--library-root` is set, persisted defaults load from
 `<library-root>/memory.toml`:
@@ -653,8 +647,11 @@ Defaults: `$DINKSTER_IDENTITY_JWKS_URL`, `$DINKSTER_IDENTITY_ISSUER`, and
 `$DINKSTER_IDENTITY_AUDIENCE`, respectively. If one value is configured, all
 three are required. This enables short-lived identity-service JWTs as inbound
 Bearer credentials. When combined with `--auth`, static credentials are tried
-first and identity-service JWTs second. See [auth.md](auth.md) for token minting,
-grant handling, and JWKS cache behavior.
+first and identity-service JWTs second. `--identity-owner-scope SCOPE` (default
+`$DINKSTER_IDENTITY_OWNER_SCOPE`) names the identity scope the engine belongs to;
+only grants in that scope change settings, manage principals or use deployment
+secrets. See [auth.md](auth.md) for token minting, grant handling, and JWKS cache
+behavior.
 
 ### --federated-assets-store, --federated-assets-policy, --federated-assets-cursor-key
 
@@ -711,10 +708,7 @@ Persistence root. When set, the following live under it:
 | `.imports-initialized` | Records one-time imports initialization so removed grants stay removed |
 | `output/` | Default writable output folder initialized by setup, snapshot serving, or serving with mount changes enabled, unless an output is already configured |
 | `.output-initialized` | Records one-time output initialization so removed grants stay removed |
-| `library.sqlite` | Scoped library records |
-| `history.sqlite` | Persistent execution history |
-| `provenance.json` | Acquisition leads |
-| `resolver-indexes.json` | Resolver-index subscriptions and cached documents |
+| `records.sqlite` | Library records, execution history, agent permissions and delegations, acquisition leads and receipts, and resolver-index subscriptions, written only by the library helper |
 | `mounts.toml` | Durable filesystem mount grants |
 | `asset-indexes/<mount-id>.json` | Per-mount digest indexes used to skip unchanged files |
 | `execution-cache/` | Layered execution-result manifests and content-addressed payloads |
@@ -723,7 +717,6 @@ Persistence root. When set, the following live under it:
 | `scratch/packs/<pack>/` | Persistent scratch assigned to one solo pack |
 | `scratch/groups/<group>/` | Persistent scratch shared by one worker group |
 | `memory.toml` | Persisted memory budget defaults |
-| `settings.json` | Atomically persisted runtime settings edits |
 | `auth.toml` | Conventional operator-managed static Bearer credentials (loaded only via `--auth`) |
 
 When disabled (`''`), library persistence is not mounted, the execution cache
@@ -778,12 +771,14 @@ vault or another engine's staging.
 
 ### --execution-cache-mode, --execution-cache-memory-entries, --execution-cache-dir, --execution-cache-disk-budget
 
-The standard server defaults to `--execution-cache-mode layered` when a
-persistent directory is available. The memory LRU fronts a disk store at
-`<library-root>/execution-cache`; a disk hit is promoted so the next lookup in
-the process is a memory hit. Pass `--execution-cache-mode memory` to keep the
-process-local behavior. With `--library-root ''`, the default is memory unless
-`--execution-cache-dir PATH` supplies an independent persistent root.
+The execution cache keeps results in memory only by default. Pass
+`--execution-cache-mode layered`, or turn on the `execution-cache-disk`
+setting, to put a disk store at `<library-root>/execution-cache` (or
+`--execution-cache-dir PATH`) behind the memory LRU; a disk hit is promoted so
+the next lookup in the process is a memory hit. The disk layer needs a
+directory, so with `--library-root ''` it also needs `--execution-cache-dir`.
+Starting with the disk layer off, or turning it off, removes what the
+directory held and logs how many bytes that was.
 
 `--execution-cache-memory-entries N` bounds the memory layer by entry count
 (default `1024`). `--execution-cache-disk-budget BYTES` bounds manifests plus
@@ -795,6 +790,23 @@ without persistable bytes remain memory-only.
 
 `node_cached` event details and benchmark occurrence records include
 `cacheLayer: "memory"` or `cacheLayer: "disk"` for layered-cache hits.
+
+### --execution-cache-ram-headroom, --execution-cache-ram-inactive-headroom, --execution-cache-ram-cap
+
+RAM follows ComfyUI's rule. After each node and before a RAM reservation is
+granted, the memory governor compares the host's effective available RAM
+(cgroup limits included) with two thresholds. Below
+`--execution-cache-ram-inactive-headroom` (default: all of RAM, at most
+`128G`), cached results no running job uses are shed, oldest first. Below
+`--execution-cache-ram-headroom` (default: a tenth of RAM, from `2G` to
+`10G`), results running jobs use are shed too, those of 512 MiB or more first,
+then other consumers such as idle models. A job uses the results of every
+node in its workflow from the moment it starts: each node claims the results
+it produced when it last ran, so a job that is cancelled, fails, or runs part
+of the workflow keeps what the next full run reuses. The last finished job's
+results stay in use until another job finishes.
+`--execution-cache-ram-cap BYTES` optionally limits the RAM cached results may
+cost (default: no cap). All three are the live `execution-cache-ram` setting.
 
 ### --resolver-region
 
@@ -832,7 +844,7 @@ identity-matching export. Missing configuration, invalid identity, or fetch fail
 `official resolver bootstrap refused` diagnostic and leaves ordinary serving
 available.
 
-Bootstrap is recorded once in `resolver-indexes.json`. Unsubscribe choices
+Bootstrap is recorded once in the library helper's resolver subscriptions. Unsubscribe choices
 survive restart; bootstrap never recreates a removed
 subscription. A different configured URL/ID pair is refused rather than
 silently replacing the recorded choice. Refresh rejects provider identity
@@ -847,8 +859,8 @@ writable.
 
 Grant runtime mutation for one category. The v1 categories are
 `memory-budgets`, `memory-headroom`, `aimdo-policy`, `dtype-policy`,
-`fp8-matmul`, `worker-comfy-args`, `jobs`, and `logging`. Repeat the
-flag to grant a union:
+`fp8-matmul`, `worker-comfy-args`, `jobs`, `logging`, `execution-cache-ram`,
+`execution-cache-disk`, and `agent-presence-seconds`. Repeat the flag to grant a union:
 
 ```
 --allow-settings-changes=memory-budgets --allow-settings-changes=jobs
@@ -907,6 +919,11 @@ Existing selections, read-only grants and deliberately removed defaults are
 not replaced. A deliberately unconfigured library can report `outputMount: null`.
 Initialization does not enable runtime mount editing.
 
+Mount route errors use `{"error": "<code>", "message": "<explanation>"}`.
+`DELETE /api/mounts/<id>/removal` takes the required integer `revision` and
+optional `confirmation` in the query, with no request body. Forgetting a known
+folder uses `POST` on the same URL with JSON `revision` and optional `location`.
+
 `POST /api/mounts` accepts `project` (default `default`)
 and `shared` (default `false`): a new grant belongs only to that project unless
 Shared is explicitly requested. `PUT /api/mounts/projects/<project-id>` accepts
@@ -940,8 +957,9 @@ without copying it. HTTP 200 returns either `{"status":"resolved","asset":...}`
 with the five-field mounted AssetRef, or
 `{"status":"refused","reason":"not-resolvable"}` for an outside, excluded,
 revoked, missing, unavailable, unsafe or unstable file. An absolute path for
-another operating system is refused. Malformed requests, empty/NUL/relative
-paths and invalid project IDs return HTTP 400 `invalid-path-request`;
+another operating system is refused. Malformed request shapes return HTTP 400
+`invalid-request`; empty/NUL/relative paths and invalid project IDs return
+HTTP 400 `invalid-path-request`;
 authentication/scope failures remain 401/403; unexpected catalog/storage
 failures return HTTP 500 `mount-resolution-failed`. Responses are no-store and
 never echo the host path. Only an explicit refusal permits the client to fall
