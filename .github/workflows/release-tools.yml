@@ -1,4 +1,4 @@
-name: Supervisor tools publication
+name: Supervisor tools build
 
 on:
   workflow_call:
@@ -6,26 +6,6 @@ on:
       paired:
         type: boolean
         default: false
-  push:
-    branches: [main]
-    # Preview rules and version identity: release-tools.md.
-    tags: ["tools-node-declaration-preview-*"]
-    paths:
-      - .github/workflows/release-tools.yml
-      - scripts/build_tools_release.py
-      - scripts/publish_tools_release.py
-      - scripts/build_native_tools.py
-      - scripts/build_environment_tools.py
-      - scripts/build_release.py
-      - scripts/publish_environment_channel.py
-      - packages/dinkster-supervisor/**
-      - packages/dinkster-library/**
-      - packages/dinkster-values/**
-      - packages/dinkster-assets/**
-      - packages/dinkster-image-document/**
-      - packages/dinkster-video-runtime/**
-      - pyproject.toml
-      - uv.lock
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -259,89 +239,4 @@ jobs:
         with:
           name: supervisor-tools-release
           path: .release/tools/
-          if-no-files-found: error
-      - name: Wait for the first Nightly channel before entering publication serialization
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        timeout-minutes: 31
-        env:
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv run --no-project --python .venv python - <<'PY'
-          import os
-          import time
-          from urllib.error import HTTPError
-          from dinkster_supervisor.environment_channel_signatures import verify_channel
-          from dinkster_supervisor.environment_downloads import DownloadError, read_metadata
-          from dinkster_supervisor.environment_state import Channel
-
-          deadline = time.monotonic() + 1800
-          while True:
-              try:
-                  Channel.parse(verify_channel(read_metadata(os.environ['R2_PUBLIC_BASE_URL'], 'channels/nightly.json'), 'nightly'))
-                  break
-              except DownloadError as error:
-                  cause = error.__cause__
-                  if not isinstance(cause, HTTPError) or cause.code != 404 or time.monotonic() >= deadline:
-                      raise
-                  print('Waiting for the first engine Nightly publication', flush=True)
-                  time.sleep(10)
-          PY
-
-  publish:
-    needs: finalize
-    if: ${{ !cancelled() && !inputs.paired && github.event_name == 'push' && ((needs.finalize.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-'))) || (needs.finalize.result == 'skipped' && startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-'))) }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: environment-channel-publication
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: true
-      - uses: actions/checkout@v4
-        with:
-          repository: Kosinkadink/Dinkster-Environments
-          ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
-          path: .release/retention
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
-        with:
-          version: '0.11.29'
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: supervisor-tools-release
-          path: .release/tools
-      - name: Publish tools and update the verified channel under the publication lock
-        env:
-          DINKSTER_CHANNEL_SIGNING_KEY: ${{ secrets.DINKSTER_CHANNEL_SIGNING_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          uv sync --locked --only-group release-publication
-          uv run --no-project --python .venv python .release/retention/signed_retention.py \
-            --command python -m scripts.publish_tools_release --release .release/tools
-      - name: Report tools retention after verified channel publication
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: uv run --no-project --python .venv python .release/retention/signed_retention.py --scope tools --dry-run --output tools-retention-report.json
-      - uses: actions/upload-artifact@v4
-        if: always() && github.ref == 'refs/heads/main'
-        with:
-          name: tools-release-retention
-          path: tools-retention-report.json
           if-no-files-found: error

@@ -1,11 +1,6 @@
 name: Versioned wheel release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
-      - "!v*.dev*"
-      - "engine-node-declaration-preview-*"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
