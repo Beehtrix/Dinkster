@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import socket
 import ssl
@@ -165,19 +164,18 @@ def _isolate_remote_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    from tests.account_model_settings import save_model_settings
+
     settings = tmp_path / "model-settings"
     settings.mkdir()
     models = tmp_path / "shared-models"
-    (settings / "model-settings.json").write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "downloadLocation": "shared",
-                "locations": [{"id": "shared", "path": str(models), "mode": "readwrite"}],
-            }
-        )
-    )
     monkeypatch.setenv("DINKSTER_HOME", str(settings))
+    save_model_settings(
+        {
+            "downloadLocation": "shared",
+            "locations": [{"id": "shared", "path": str(models), "mode": "readwrite"}],
+        }
+    )
     return {
         "shared-checkpoint": models / "checkpoints",
         "shared-lora": models / "loras",
@@ -185,18 +183,26 @@ def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         "shared-text-encoder": models / "text_encoders",
         "shared-diffusion": models / "diffusion_models",
         "shared-controlnet": models / "controlnet",
-        "shared-upscale": models / "upscale_models",
         "shared-upscaler": models / "upscale_models",
         "shared-embedding": models / "embeddings",
         "shared-clip-vision": models / "clip_vision",
         "shared-clip": models / "clip",
+        "shared-unet": models / "unet",
+        "shared-audio-encoder": models / "audio_encoders",
+        "shared-background-removal": models / "background_removal",
+        "shared-config": models / "configs",
+        "shared-detection": models / "detection",
+        "shared-diffusers": models / "diffusers",
+        "shared-frame-interpolation": models / "frame_interpolation",
+        "shared-geometry-estimation": models / "geometry_estimation",
+        "shared-gligen": models / "gligen",
+        "shared-latent-upscaler": models / "latent_upscale_models",
+        "shared-optical-flow": models / "optical_flow",
+        "shared-patch": models / "model_patches",
+        "shared-style": models / "style_models",
+        "shared-hypernetwork": models / "hypernetworks",
+        "shared-photomaker": models / "photomaker",
     }
-
-
-@pytest.fixture
-def unrestricted_cuda_devices(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Synthetic replica indices must not inherit the runner's GPU visibility mask.
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
 
 @pytest.fixture

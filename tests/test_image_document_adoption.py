@@ -55,7 +55,7 @@ def _corrupt_png_pixels(data: bytes) -> bytes:
 def _document(resource: bytes, digest: str) -> dict[str, object]:
     return {
         "format": "dinkster-image",
-        "formatVersion": 1,
+        "formatVersion": 2,
         "lineage": "lineage-1",
         "canvas": {
             "width": 2,
@@ -210,6 +210,9 @@ def test_adoption_round_trip_is_idempotent_and_persistent(
             await client.close()
         with closing(LibraryStore(tmp_path / "library.sqlite")) as reopened:
             assert reopened.get_dependencies(parent_digest) == adopted["dependencies"]
+            grant = reopened.media_grant("local", parent_digest, "asset/file")
+            assert grant is not None and grant.byte_size == len(body)
+            assert reopened.media_grant("other", parent_digest, "asset/file") is None
 
     run_scenario(scenario())
 
@@ -306,7 +309,7 @@ def test_hostile_json_and_request_contract_are_rejected(tmp_path: Path) -> None:
                     headers={"Content-Type": media_type},
                 )
                 assert response.status == expected
-                assert set(await response.json()) == {"error"}
+                assert set(await response.json()) == {"error", "message"}
             noncanonical = json.dumps(_document(_png(), "blake3:" + "a" * 64)).encode()
             response = await client.post(
                 "/api/assets/image-document?scope=local",
@@ -334,9 +337,7 @@ def test_missing_or_tampered_resources_are_not_adopted(tmp_path: Path) -> None:
                 headers={"Content-Type": MEDIA_TYPE},
             )
             assert missing.status == 409
-            assert (await missing.json())["error"][
-                "code"
-            ] == "asset.image_document.dependency_missing"
+            assert (await missing.json())["error"] == "asset-image-document-dependency-missing"
             await _hold_resource(client, resource)
             library.vault.resolve(missing_digest).write_bytes(b"tampered")  # type: ignore[union-attr]
             tampered = await client.post(
@@ -345,9 +346,7 @@ def test_missing_or_tampered_resources_are_not_adopted(tmp_path: Path) -> None:
                 headers={"Content-Type": MEDIA_TYPE},
             )
             assert tampered.status == 409
-            assert (await tampered.json())["error"][
-                "code"
-            ] == "asset.image_document.resource_integrity"
+            assert (await tampered.json())["error"] == "asset-image-document-resource-integrity"
             assert library.vault.resolve(digest_bytes(body)) is None
         finally:
             await client.close()
@@ -368,9 +367,7 @@ def test_corrupt_raster_pixel_payload_is_not_adopted(tmp_path: Path) -> None:
                 headers={"Content-Type": MEDIA_TYPE},
             )
             assert response.status == 409
-            assert (await response.json())["error"][
-                "code"
-            ] == "asset.image_document.dependency_mismatch"
+            assert (await response.json())["error"] == "asset-image-document-dependency-mismatch"
             assert library.vault.resolve(digest_bytes(body)) is None
         finally:
             await client.close()
@@ -650,9 +647,7 @@ def test_adoption_requires_write_scope_and_scoped_resource_authority(tmp_path: P
                 headers={"Content-Type": MEDIA_TYPE},
             )
             assert cross_scope.status == 409
-            assert (await cross_scope.json())["error"][
-                "code"
-            ] == "asset.image_document.dependency_missing"
+            assert (await cross_scope.json())["error"] == "asset-image-document-dependency-missing"
             assert library.vault.resolve(digest) is not None
             assert library.vault.resolve(digest_bytes(body)) is None
         finally:

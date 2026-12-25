@@ -12,25 +12,24 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
-from collections.abc import Mapping
-from contextlib import ExitStack
+from collections.abc import Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from typing import cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from dinkster_assets import AssetError, AssetRef, digest_bytes
+from dinkster_assets import AssetRef, digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener, ExecutionSelection, PlanExecution, RunResult
-from dinkster_graph import Graph, GraphNode, graph_to_wire
+from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import SavedArtifact
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -61,8 +60,7 @@ class Echo(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.echo",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING), Output("out", STRING)),
         )
 
     @classmethod
@@ -75,8 +73,7 @@ class Boom(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.boom",
-            inputs=(InputSpec("tag", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("tag", STRING), Output("out", STRING)),
         )
 
     @classmethod
@@ -98,6 +95,7 @@ def make_engine(
         registry=registry,
         worker=InProcessWorker(build_node_types(NODES), registry),
         cache=MemoryLRUCache(),
+        resource_capacities={"compute": 2},
         on_event=on_event,
         plan_execution=plan_execution,
     )
@@ -133,8 +131,14 @@ def make_record(
 # -- HistoryStore -------------------------------------------------------------
 
 
-def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
-    store = HistoryStore(tmp_path / "history.sqlite")
+@pytest.fixture
+def helper(tmp_path: Path) -> Iterator[LibraryClient]:
+    with LibraryClient(tmp_path / "library") as client:
+        yield client
+
+
+def test_store_put_get_roundtrip_and_wire(tmp_path: Path, helper: LibraryClient) -> None:
+    store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
     record = make_record(
         "run1",
         principal_id="worker",
@@ -146,6 +150,7 @@ def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
             {"nodeId": "load", "disposition": "executed", "executionArm": "native"},
             {"nodeId": "sample", "disposition": "cached", "executionArm": "comfyui"},
         ),
+        unmade_outputs={"load": ["images", "audio"], "sample": []},
     )
     store.put(record)
     assert store.get("local", "run1") == record
@@ -162,6 +167,7 @@ def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
         {"nodeId": "load", "disposition": "executed", "executionArm": "native"},
         {"nodeId": "sample", "disposition": "cached", "executionArm": "comfyui"},
     ]
+    assert wire["unmadeOutputs"] == {"load": ["images", "audio"], "sample": []}
     # Optional facts are omitted-when-absent, never null.
     bare = make_record("run2", started_at=None)
     store.put(bare)
@@ -176,8 +182,8 @@ def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
     store.close()
 
 
-def test_store_filters_and_keyset_paging(tmp_path: Path) -> None:
-    store = HistoryStore(tmp_path / "history.sqlite")
+def test_store_filters_and_keyset_paging(tmp_path: Path, helper: LibraryClient) -> None:
+    store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
     for index in range(5):
         store.put(
             make_record(
@@ -204,41 +210,9 @@ def test_store_filters_and_keyset_paging(tmp_path: Path) -> None:
     store.close()
 
 
-def test_history_asset_roots_cover_accepted_terminal_and_other_scopes(tmp_path: Path) -> None:
-    path = tmp_path / "history.sqlite"
-    other = "blake3:" + "cd" * 32
-    store = HistoryStore(path)
-    store.put(make_record("finished", scope="private", source_document=SOURCE_DIGEST))
-    store.job_accepted(make_job("queued", scope="another", source_document=other))
-    store.put(make_record("no-document"))
-    store.close()
-    store = HistoryStore(path)
-    try:
-        with store.hold_asset_references() as roots:
-            assert roots == {SOURCE_DIGEST, other}
-            with sqlite3.connect(path, timeout=0) as connection:
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    connection.execute("BEGIN IMMEDIATE")
-        store.recover_interrupted()
-        with pytest.raises(AssetError, match="unavailable"):
-            with store.hold_asset_references():
-                pytest.fail("an interrupted run was assumed to have no output references")
-        assert store.delete("another", "queued")
-        with store.hold_asset_references() as roots:
-            assert roots == {SOURCE_DIGEST}
-        with sqlite3.connect(path) as connection:
-            connection.execute(
-                "UPDATE history SET source_document = 'broken' WHERE run_id = 'finished'"
-            )
-        with pytest.raises(AssetError):
-            with store.hold_asset_references():
-                pytest.fail("unreadable history roots were ignored")
-    finally:
-        store.close()
-
-
-def test_terminal_history_retains_nested_target_and_saved_asset_identities(tmp_path: Path) -> None:
-    path = tmp_path / "history.sqlite"
+def test_terminal_history_retains_nested_target_and_saved_asset_identities(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     media = AssetRef(digest_bytes(b"source clip"), "clip", 11)
     asset = AssetRef(digest_bytes(b"typed asset"), "data", 11)
     saved_digest = digest_bytes(b"saved output")
@@ -257,7 +231,7 @@ def test_terminal_history_retains_nested_target_and_saved_asset_identities(tmp_p
         EncodedPayload("asset<file>", b"opaque identity", None),
     )
     nested = make_tuple_value([make_list_value("VIDEO", [leaf, leaf]), typed])
-    store = HistoryStore(path)
+    store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
     try:
         for run, scope, value in [("one", "private", nested), ("two", "other", leaf)]:
             job = make_job(run, scope=scope, source_document=SOURCE_DIGEST)
@@ -290,42 +264,19 @@ def test_terminal_history_retains_nested_target_and_saved_asset_identities(tmp_p
             job.state = "completed"
             store.job_terminal(job)
         store.close()
-        store = HistoryStore(path)
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         record = store.get("private", "one")
         assert record is not None
         assert record.asset_digests == tuple(
             sorted((media.digest, asset.digest, saved_digest, preview_digest))
         )
         assert "assetDigests" not in record.to_wire()
-        with store.hold_asset_references() as roots:
-            assert roots == {
-                SOURCE_DIGEST,
-                media.digest,
-                asset.digest,
-                saved_digest,
-                preview_digest,
-            }
-        assert store.delete("private", "one")
-        with store.hold_asset_references() as roots:
-            assert roots == {SOURCE_DIGEST, media.digest, saved_digest, preview_digest}
-        assert store.delete_where("other") == 1
-        with store.hold_asset_references() as roots:
-            assert roots == set()
-        store.put(make_record("corrupt"))
-        with sqlite3.connect(path) as connection:
-            connection.execute("UPDATE history SET asset_digests = '[\"broken\"]'")
-        with pytest.raises(AssetError):
-            with store.hold_asset_references():
-                pytest.fail("corrupt output identities were assumed empty")
     finally:
         store.close()
 
 
-@pytest.mark.parametrize("helper_backed", [False, True])
 @pytest.mark.parametrize("media", ["image", "video", "preview", "output", "text", "none"])
-def test_finished_history_lists_thumbnail_after_reopen(
-    tmp_path: Path, helper_backed: bool, media: str
-) -> None:
+def test_finished_history_lists_thumbnail_after_reopen(tmp_path: Path, media: str) -> None:
     image = AssetRef(digest_bytes(b"image"), "result.png", 5, "image/png", "out/result.png")
     video = AssetRef(digest_bytes(b"video"), "result.mp4", 5, "video/mp4", "out/result.mp4")
     text = AssetRef(digest_bytes(b"text"), "result.txt", 4, "text/plain", "out/result.txt")
@@ -383,20 +334,14 @@ def test_finished_history_lists_thumbnail_after_reopen(
                 ),
             ),
         )
-    with ExitStack() as stack:
-        helper = stack.enter_context(LibraryClient(tmp_path / "library")) if helper_backed else None
-        store = HistoryStore(
-            helper or tmp_path / "history.sqlite", accepted_path=tmp_path / "accepted.sqlite"
-        )
+    with LibraryClient(tmp_path / "library") as helper:
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         store.job_accepted(job)
         job.state, job.finished_at = "completed", 23.0
         store.job_terminal(job)
         store.close()
-    with ExitStack() as stack:
-        helper = stack.enter_context(LibraryClient(tmp_path / "library")) if helper_backed else None
-        store = HistoryStore(
-            helper or tmp_path / "history.sqlite", accepted_path=tmp_path / "accepted.sqlite"
-        )
+    with LibraryClient(tmp_path / "library") as helper:
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         record = store.get("local", job.run_id)
         assert record is not None
         assert record.thumbnail == expected
@@ -426,8 +371,8 @@ def test_finished_history_lists_thumbnail_after_reopen(
 # -- HTTP surface + recording -------------------------------------------------
 
 
-async def make_client(tmp_path: Path) -> tuple[TestClient, HistoryStore]:
-    store = HistoryStore(tmp_path / "history.sqlite")
+async def make_client(tmp_path: Path, helper: LibraryClient) -> tuple[TestClient, HistoryStore]:
+    store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
     app = create_app(make_engine, SCHEMAS, history=store)
     client = TestClient(TestServer(app))
     await client.start_server()
@@ -460,7 +405,9 @@ async def wait_for_history(
             await asyncio.sleep(0.01)
 
 
-def test_attention_diagnostic_survives_execution_cache_and_durable_history(tmp_path: Path) -> None:
+def test_attention_diagnostic_survives_execution_cache_and_durable_history(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     async def scenario() -> None:
         diagnostic = f"missing capability evidence at {tmp_path}; using default auto route"
         expected = "missing capability evidence at <library>; using default auto route"
@@ -472,8 +419,7 @@ def test_attention_diagnostic_survives_execution_cache_and_durable_history(tmp_p
                 attention_diagnostic=diagnostic,
             )
 
-        path = tmp_path / "history.sqlite"
-        store = HistoryStore(path)
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         app = create_app(
             partial(make_engine, plan_execution=plan),
             SCHEMAS,
@@ -517,7 +463,7 @@ def test_attention_diagnostic_survives_execution_cache_and_durable_history(tmp_p
                 )
         finally:
             await client.close()
-        reopened = HistoryStore(path)
+        reopened = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         try:
             for run_id in runs:
                 record = reopened.get("local", run_id)
@@ -529,18 +475,95 @@ def test_attention_diagnostic_survives_execution_cache_and_durable_history(tmp_p
     run_scenario(scenario())
 
 
-def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None:
+def test_failure_interrupts_only_unfinished_siblings(
+    tmp_path: Path, helper: LibraryClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        entered = asyncio.Barrier(3)
+        release = asyncio.Event()
+
+        async def echo(*, text: str) -> Mapping[str, object]:
+            if text == "seed":
+                return Echo.outputs(out="shared")
+            await entered.wait()
+            await asyncio.Event().wait()
+            raise AssertionError("sibling should be cancelled")
+
+        async def fail(*, tag: str) -> Mapping[str, object]:
+            await entered.wait()
+            await release.wait()
+            raise ValueError(f"boom: {tag}")
+
+        monkeypatch.setattr(Echo, "execute", staticmethod(echo))
+        monkeypatch.setattr(Boom, "execute", staticmethod(fail))
+        graph = Graph(
+            nodes={
+                "source": GraphNode("test.echo", {"text": "seed"}),
+                "slow": GraphNode("test.echo", {"text": Link("source", "out")}),
+                "bad": GraphNode("test.boom", {"tag": Link("source", "out")}),
+            }
+        )
+        client, _ = await make_client(tmp_path, helper)
+        try:
+            async with asyncio.timeout(10), client.ws_connect("/api/events?clientId=c1") as ws:
+                response = await client.post("/api/jobs", json=submit_body(graph, ["slow", "bad"]))
+                ref = (await response.json())["jobRef"]
+                url = f"/api/jobs/by-ref/{ref}"
+                await entered.wait()
+                live = await (await client.get(url)).json()
+                assert live["nodeStates"] == {
+                    "source": "completed",
+                    "slow": "running",
+                    "bad": "running",
+                }
+                release.set()
+                while True:
+                    event = await ws.receive_json()
+                    if event["type"] == "job_state" and event["state"] == "failed":
+                        break
+                snapshot = await (await client.get(url)).json()
+                replay = await (await client.get(f"{url}/events?after={live['latestSeq']}")).json()
+                history = await (await client.get(f"/api/history/{ref}?scope=local")).json()
+                assert replay["events"][-1] == event
+                assert event["error"] == snapshot["error"] == history["error"]
+                assert event["error"]["nodeId"] == "bad"
+                assert "boom: shared" in event["error"]["message"]
+                assert {r["nodeId"]: r["disposition"] for r in history["nodeReceipts"]} == {
+                    "source": "executed",
+                    "slow": "interrupted",
+                    "bad": "failed",
+                }
+                assert snapshot["nodeStates"] == {
+                    "source": "completed",
+                    "slow": "interrupted",
+                    "bad": "failed",
+                }
+                assert event["nodeStates"] == snapshot["nodeStates"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_terminal_jobs_are_recorded_with_source_document(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     """Every terminal job lands durably: completed runs with their summary
     counts and sourceDocument link, failures with their error payload."""
 
     async def scenario() -> None:
-        client, _store = await make_client(tmp_path)
+        client, _store = await make_client(tmp_path, helper)
         try:
             graph = Graph(nodes={"e": GraphNode("test.echo", {"text": "hi"})})
             body = submit_body(graph, ["e"], sourceDocument=SOURCE_DIGEST)
             assert (await client.post("/api/jobs", json=body)).status == 202
 
-            boom = Graph(nodes={"b": GraphNode("test.boom", {"tag": "t"})})
+            boom = Graph(
+                nodes={
+                    "e": GraphNode("test.echo", {"text": "before failure"}),
+                    "b": GraphNode("test.boom", {"tag": Link("e", "out")}),
+                }
+            )
             body = submit_body(boom, ["b"], jobId="j2")
             assert (await client.post("/api/jobs", json=body)).status == 202
 
@@ -568,6 +591,8 @@ def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None
 
             failed = by_job["j2"]
             assert failed["state"] == "failed"
+            assert failed["executed"] == 1
+            assert failed["cached"] == 0
             assert "sourceDocument" not in failed
             error = failed["error"]
             assert isinstance(error, dict)
@@ -587,12 +612,53 @@ def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None
     run_scenario(scenario())
 
 
-def test_history_endpoint_query_contract(tmp_path: Path) -> None:
+def test_runs_keep_the_workflow_name_they_were_submitted_under(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
+    """The name sent with a run is echoed on the job and kept in its history
+    record; a later run under a new name leaves the earlier record as it was,
+    and a run sent without a name has none."""
+
+    async def scenario() -> None:
+        client, _store = await make_client(tmp_path, helper)
+        try:
+            graph = Graph(nodes={"e": GraphNode("test.echo", {"text": "hi"})})
+            resp = await client.post(
+                "/api/jobs", json=submit_body(graph, ["e"], workflowName="  Portrait pass  ")
+            )
+            assert resp.status == 202
+            assert (await resp.json())["workflowName"] == "Portrait pass"
+            first = (await wait_for_history(client, count=1))[0]
+            assert first["workflowName"] == "Portrait pass"
+
+            # The workflow is renamed and run again: the first run keeps its name.
+            renamed = submit_body(graph, ["e"], jobId="j2", workflowName="Portrait final")
+            assert (await client.post("/api/jobs", json=renamed)).status == 202
+            unnamed = submit_body(graph, ["e"], jobId="j3")
+            resp = await client.post("/api/jobs", json=unnamed)
+            assert resp.status == 202
+            assert "workflowName" not in await resp.json()
+            by_job = {r["jobId"]: r for r in await wait_for_history(client, count=3)}
+            assert by_job["j2"]["workflowName"] == "Portrait final"
+            assert "workflowName" not in by_job["j3"]
+            resp = await client.get(f"/api/history/{first['runId']}", params={"scope": "local"})
+            assert (await resp.json())["workflowName"] == "Portrait pass"
+
+            for bad in (7, "x" * 1025):
+                body = submit_body(graph, ["e"], jobId="bad", workflowName=bad)
+                assert (await client.post("/api/jobs", json=body)).status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_history_endpoint_query_contract(tmp_path: Path, helper: LibraryClient) -> None:
     """Query-first paging: scope required, cursor bound to its query,
     tampering is a loud 400."""
 
     async def scenario() -> None:
-        client, store = await make_client(tmp_path)
+        client, store = await make_client(tmp_path, helper)
         try:
             for index in range(3):
                 store.put(make_record(f"run{index}", finished_at=100.0 + index))
@@ -629,13 +695,13 @@ def test_history_endpoint_query_contract(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_history_delete_endpoints(tmp_path: Path) -> None:
+def test_history_delete_endpoints(tmp_path: Path, helper: LibraryClient) -> None:
     """DELETE mirrors GET's scope discipline: single delete 404s on miss or
     wrong scope, bulk clear takes the list's filters plus before= and
     reports the count, and scope is always required."""
 
     async def scenario() -> None:
-        client, store = await make_client(tmp_path)
+        client, store = await make_client(tmp_path, helper)
         try:
             for index in range(4):
                 store.put(
@@ -680,7 +746,7 @@ def test_history_delete_endpoints(tmp_path: Path) -> None:
 
 
 def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
-    tmp_path: Path,
+    tmp_path: Path, helper: LibraryClient
 ) -> None:
     class Authenticator:
         principals = {
@@ -692,13 +758,14 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
                     "b": frozenset({"history:read"}),
                 },
             ),
+            "canceller": Principal("canceller", {"a": frozenset({"jobs:cancel"})}),
         }
 
         async def authenticate(self, token: str) -> Principal | None:
             return self.principals.get(token)
 
     async def scenario() -> None:
-        store = HistoryStore(tmp_path / "auth-history.sqlite")
+        store = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         store.put(make_record("run-a", scope="a"))
         store.put(make_record("run-b", scope="b"))
         store.put(make_record("run-c", scope="c"))
@@ -719,21 +786,32 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
             assert await hidden_list.json() == {"records": []}
             hidden_get = await client.get("/api/history/run-c?scope=c", headers=multi)
             assert hidden_get.status == 404
-            assert await hidden_get.json() == {"error": "no such run"}
+            assert await hidden_get.json() == {"error": "unknown-run", "message": "no such run"}
+
+            # Reading history does not let a principal delete it.
+            for path in ("/api/history/run-a?scope=a", "/api/history?scope=a"):
+                refused = await client.delete(path, headers=single)
+                assert refused.status == 403
+                assert (await refused.json())["error"] == "capability-required"
+            assert store.get("a", "run-a") is not None
+            canceller = {"Authorization": "Bearer canceller"}
+            deleted = await client.delete("/api/history/run-a?scope=a", headers=canceller)
+            assert deleted.status == 204
+            assert store.get("a", "run-a") is None
         finally:
             await client.close()
 
     run_scenario(scenario())
 
 
-def test_shutdown_drains_history_writes(tmp_path: Path) -> None:
+def test_shutdown_drains_history_writes(tmp_path: Path, helper: LibraryClient) -> None:
     """Cleanup order: queue close emits terminal transitions, their rows
     land, THEN the store closes - a job cancelled by shutdown is still in
     the durable record, and graceful shutdown leaves nothing for the
     interrupted sweep."""
 
     async def scenario() -> None:
-        client, _store = await make_client(tmp_path)
+        client, _store = await make_client(tmp_path, helper)
         graph = Graph(nodes={"e": GraphNode("test.echo", {"text": "hi"})})
         body = submit_body(graph, ["e"], sourceDocument=SOURCE_DIGEST)
         assert (await client.post("/api/jobs", json=body)).status == 202
@@ -746,13 +824,13 @@ def test_shutdown_drains_history_writes(tmp_path: Path) -> None:
         ).status == 202
         await client.close()  # runs on_cleanup: queue close + store close
 
-        reopened = HistoryStore(tmp_path / "history.sqlite")
+        reopened = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
         records = {r.job_id: r for r in reopened.query("local")}
         assert records["j1"].state == "completed"
         assert records["j1"].source_document == SOURCE_DIGEST
         assert records["j2"].state == "cancelled"
         assert reopened.recover_interrupted() == ()
-        assert read_accepted(tmp_path / "history.sqlite") == []
+        assert read_accepted(tmp_path / "accepted.sqlite") == []
         reopened.close()
 
     run_scenario(scenario())
@@ -783,13 +861,15 @@ def read_accepted(path: Path) -> list[sqlite3.Row]:
         conn.close()
 
 
-def test_recover_interrupted_distinguishes_queued_from_running(tmp_path: Path) -> None:
+def test_recover_interrupted_distinguishes_queued_from_running(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     """A dead process's leftovers become interrupted history - never-started
     and was-running distinguishable, nothing re-executed, sweep idempotent."""
-    db = tmp_path / "history.sqlite"
-    store = HistoryStore(db)
+    db = tmp_path / "accepted.sqlite"
+    store = HistoryStore(helper, accepted_path=db)
     execution = make_engine().pin_execution()
-    queued = make_job("r-queued")
+    queued = make_job("r-queued", workflow_name="Queued flow")
     started = make_job("r-started", execution=execution)
     store.job_accepted(queued)
     store.job_accepted(started)
@@ -798,7 +878,7 @@ def test_recover_interrupted_distinguishes_queued_from_running(tmp_path: Path) -
     store.job_started(started)
     store.close()  # simulated crash: no terminal writes ever happen
 
-    reopened = HistoryStore(db)
+    reopened = HistoryStore(helper, accepted_path=db)
     recovered = reopened.recover_interrupted()
     assert {r.run_id for r in recovered} == {"r-queued", "r-started"}
     by_run = {r.run_id: r for r in recovered}
@@ -810,6 +890,8 @@ def test_recover_interrupted_distinguishes_queued_from_running(tmp_path: Path) -
     assert "before this job started" in q.error["message"]
     assert "resubmit" in q.error["message"]
     assert q.error["fingerprint"] == "fp-r-queued"
+    assert q.workflow_name == "Queued flow"
+    assert q.to_wire()["workflowName"] == "Queued flow"
     s = by_run["r-started"]
     assert s.state == "interrupted"
     assert s.started_at == 9.0
@@ -818,6 +900,7 @@ def test_recover_interrupted_distinguishes_queued_from_running(tmp_path: Path) -
     assert "while this job was running" in s.error["message"]
     assert s.error["extensionSnapshotDigest"] == execution.extension_snapshot_digest
     assert "extensionSnapshotDigest" not in q.error  # no pinned execution recorded
+    assert s.workflow_name == "" and "workflowName" not in s.to_wire()
     # Served through the existing query surface, no new API needed.
     listed = reopened.query("local", state="interrupted")
     assert {r.run_id for r in listed} == {"r-queued", "r-started"}
@@ -833,13 +916,12 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
     library = tmp_path / "library"
     first_path, second_path = [tmp_path / name / "accepted.sqlite" for name in ("one", "two")]
     with LibraryClient(library) as first, LibraryClient(library) as second:
-        with pytest.raises(ValueError, match="engine-owned"):
-            HistoryStore(first)
         store = HistoryStore(first, accepted_path=first_path)
         peer = HistoryStore(second, accepted_path=second_path)
         job = make_job("completed", source_document=SOURCE_DIGEST)
         store.job_accepted(job)
         peer.job_accepted(make_job("peer-running"))
+        job.unmade_outputs = {"video": ["images"]}
         job.state, job.finished_at = "completed", 23.0
         store.job_terminal(job)
         original = peer.get("local", job.run_id)
@@ -853,9 +935,6 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
         store.job_accepted(job)
         store.job_terminal(job)
         assert peer.get("local", job.run_id) is None
-        with pytest.raises(AssetError, match="helper-owned"):
-            with store.hold_asset_references():
-                pass
         for identifier, finished, scope in (
             ("a", 31.0, "local"),
             ("z", 31.0, "local"),
@@ -881,7 +960,10 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
             skipped=1,
             node_receipts=({"nodeId": "sample", "disposition": "cached"},),
             asset_digests=(SOURCE_DIGEST,),
+            workflow_name="Rich flow",
+            unmade_outputs={"video": ["images", "audio"]},
         )
+        assert rich.to_wire()["workflowName"] == "Rich flow"
         raw = dict(rich.to_wire(), assetDigests=[SOURCE_DIGEST], futureField={"keep": True})
         first.call("history.append", scope="local", record=raw)
         assert peer.get("local", "rich") == rich
@@ -891,6 +973,34 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
         assert peer.query("local", client_id="other", state="failed") == []
         peer.put(make_record("rich", finished_at=999.0))
         assert first.call("history.get", scope="local", id="rich")["record"] == raw
+        first.call("projects.register", id="film")
+        first.call("projects.register", id="portraits")
+        completed = make_job("film-completed", project="film")
+        late = make_job("film-late", project="film")
+        reused = make_job("film-reused", project="film")
+        interrupted = make_job("film-interrupted", project="film")
+        kept = make_job("portraits-completed", project="portraits")
+        for pending in (completed, late, reused, interrupted, kept):
+            store.job_accepted(pending)
+        completed.state, completed.finished_at = "completed", 35.0
+        store.job_terminal(completed)
+        assert first.call("history.get", scope="local", id=completed.run_id)["project"] == "film"
+        first.call("projects.delete", id="film", revision=1)
+        assert peer.get("local", completed.run_id) is None
+        late.state, late.finished_at = "completed", 36.0
+        store.job_terminal(late)
+        first.call("projects.register", id="film")
+        reused.state, reused.finished_at = "completed", 36.0
+        store.job_terminal(reused)
+        store.close()
+        store = HistoryStore(first, accepted_path=first_path)
+        kept.state, kept.finished_at = "completed", 36.0
+        store.job_terminal(kept)
+        assert first.call("history.get", scope="local", id=kept.run_id)["project"] == "portraits"
+        assert store.recover_interrupted() == ()
+        assert read_accepted(first_path) == []
+        for pending in (late, reused, interrupted):
+            assert peer.get("local", pending.run_id) is None
         lost = make_job("lost-reply")
         store.job_accepted(lost)
         lost.state, lost.finished_at = "completed", 37.0
@@ -926,12 +1036,10 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
             )
         peer.close()
         assert second.call("history.get", scope="local", id="completed") == {"record": None}
-    assert not (library / "history.sqlite").exists()
     assert not (library / "library.sqlite").exists()
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
-def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, failure: str) -> None:
+def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path) -> None:
     async def scenario() -> None:
         root = tmp_path / "library"
         with LibraryClient(root) as helper, LibraryClient(root) as peer:
@@ -975,10 +1083,7 @@ def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, fail
                     "/api/history", params={"scope": "local", "before": "11"}
                 )
                 assert cleared.status == 200 and await cleared.json() == {"deleted": 2}
-                if failure == "disconnected":
-                    helper.close()
-                else:
-                    (root / "history.sqlite").write_bytes(b"legacy history")
+                helper.close()
                 for method, path in (
                     (client.get, "/api/history"),
                     (client.get, "/api/history/run-200"),
@@ -987,24 +1092,24 @@ def test_helper_history_http_paging_peer_edits_and_refusals(tmp_path: Path, fail
                 ):
                     refused = await method(path, params={"scope": "local"})
                     assert refused.status == 503
-                    assert await refused.json() == {"error": "history store unavailable"}
-                if failure == "migration":
-                    assert (root / "history.sqlite").read_bytes() == b"legacy history"
+                    assert await refused.json() == {
+                        "error": "history-unavailable",
+                        "message": "history store unavailable",
+                    }
             finally:
                 await client.close()
-            if failure == "migration":
-                assert helper.call("projects.list")["items"]
             assert peer.call("projects.list")["items"]
 
     run_scenario(scenario())
 
 
-def test_engine_accepted_state_isolated_with_shared_finished_history(tmp_path: Path) -> None:
-    history = tmp_path / "history.sqlite"
+def test_engine_accepted_state_isolated_with_shared_finished_history(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     first_path = tmp_path / "first" / "accepted.sqlite"
     second_path = tmp_path / "second" / "accepted.sqlite"
-    first = HistoryStore(history, accepted_path=first_path)
-    second = HistoryStore(history, accepted_path=second_path)
+    first = HistoryStore(helper, accepted_path=first_path)
+    second = HistoryStore(helper, accepted_path=second_path)
     other_digest = "blake3:" + "cd" * 32
     first.job_accepted(make_job("first-queued", source_document=SOURCE_DIGEST))
     running = make_job("second-running", source_document=other_digest)
@@ -1015,10 +1120,6 @@ def test_engine_accepted_state_isolated_with_shared_finished_history(tmp_path: P
     first.job_accepted(make_job(finished.run_id))
     first.put(finished)
     try:
-        for store in (first, second):
-            with pytest.raises(AssetError, match="requires helper-owned collection"):
-                with store.hold_asset_references():
-                    pytest.fail("one engine's pending work cannot certify library-wide roots")
         recovered = first.recover_interrupted()
         assert [record.run_id for record in recovered] == ["first-queued"]
         assert first.get("local", "second-running") is None
@@ -1028,8 +1129,8 @@ def test_engine_accepted_state_isolated_with_shared_finished_history(tmp_path: P
         first.close()
         second.close()
 
-    first = HistoryStore(history, accepted_path=first_path)
-    second = HistoryStore(history, accepted_path=second_path)
+    first = HistoryStore(helper, accepted_path=first_path)
+    second = HistoryStore(helper, accepted_path=second_path)
     try:
         assert first.recover_interrupted() == ()
         recovered = second.recover_interrupted()
@@ -1056,16 +1157,18 @@ def test_engine_accepted_state_isolated_with_shared_finished_history(tmp_path: P
         second.close()
 
 
-def test_recover_interrupted_never_rewrites_existing_history(tmp_path: Path) -> None:
-    db = tmp_path / "history.sqlite"
-    store = HistoryStore(db)
+def test_recover_interrupted_never_rewrites_existing_history(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
+    db = tmp_path / "accepted.sqlite"
+    store = HistoryStore(helper, accepted_path=db)
     store.put(make_record("r1", state="completed"))
     # A leftover accepted row pointing at an already-recorded run must not
     # overwrite the immutable terminal row.
     store.job_accepted(make_job("r1"))
     store.close()
 
-    reopened = HistoryStore(db)
+    reopened = HistoryStore(helper, accepted_path=db)
     assert reopened.recover_interrupted() == ()
     record = reopened.get("local", "r1")
     assert record is not None
@@ -1074,12 +1177,7 @@ def test_recover_interrupted_never_rewrites_existing_history(tmp_path: Path) -> 
     reopened.close()
 
 
-@pytest.mark.parametrize("helper_backed", [False, True])
-def test_restart_surfaces_interrupted_history_and_empty_queue(
-    tmp_path: Path, helper_backed: bool
-) -> None:
-    from contextlib import ExitStack
-
+def test_restart_surfaces_interrupted_history_and_empty_queue(tmp_path: Path) -> None:
     from dinkster_assets import AssetVault, LibraryStore
     from dinkster_assets.produced import ProducedAssetInventory
     from dinkster_library import EngineLifetime
@@ -1087,41 +1185,32 @@ def test_restart_surfaces_interrupted_history_and_empty_queue(
     from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 
     async def scenario() -> None:
-        if helper_backed:
-            with LibraryClient(tmp_path / "library") as previous:
-                previous.call("references.engine.attach", engine="41" * 16)
-                LibraryStore(previous).publish_terminal_result(
-                    "local",
-                    "r-lost",
-                    1,
-                    [],
-                    state="completed",
-                    identity={"clientId": "c1", "jobId": "job-r-lost"},
-                    artifacts_complete=True,
-                )
-        with ExitStack() as stack:
-            helper = (
-                stack.enter_context(LibraryClient(tmp_path / "library")) if helper_backed else None
+        with LibraryClient(tmp_path / "library") as previous:
+            previous.call("references.engine.attach", engine="41" * 16)
+            LibraryStore(previous).publish_terminal_result(
+                "local",
+                "r-lost",
+                1,
+                [],
+                state="completed",
+                identity={"clientId": "c1", "jobId": "job-r-lost"},
+                artifacts_complete=True,
             )
-            lifetime = (
-                stack.enter_context(EngineLifetime(tmp_path / "library", "41" * 16))
-                if helper is not None
-                else None
-            )
-            db = tmp_path / "state" / "history.sqlite"
-            source = helper if helper is not None else db
-            accepted = tmp_path / "state" / "accepted.sqlite" if helper is not None else None
-            store = HistoryStore(source, accepted_path=accepted)
+        with (
+            LibraryClient(tmp_path / "library") as helper,
+            EngineLifetime(tmp_path / "library", "41" * 16) as lifetime,
+        ):
+            accepted = tmp_path / "state" / "accepted.sqlite"
+            store = HistoryStore(helper, accepted_path=accepted)
             lost = make_job("r-lost")
             store.job_accepted(lost)
             lost.state = "running"
             lost.started_at = time.time()
             store.job_started(lost)
             store.close()
-            reopened = HistoryStore(source, accepted_path=accepted)
+            reopened = HistoryStore(helper, accepted_path=accepted)
 
             def bind_library(engine: Engine) -> ServerLibrary:
-                assert helper is not None and lifetime is not None
                 vault = AssetVault(tmp_path / "vault")
                 ProducedAssetInventory.initialize_vault(vault.root, existing_empty=True)
                 scratch = tmp_path / "scratch"
@@ -1146,17 +1235,16 @@ def test_restart_surfaces_interrupted_history_and_empty_queue(
                 make_engine,
                 SCHEMAS,
                 history=reopened,
-                make_library=bind_library if helper is not None else None,
+                make_library=bind_library,
             )
             client = TestClient(TestServer(app))
             await client.start_server()
             try:
-                if helper is not None:
-                    recovered = reopened.get("local", "r-lost")
-                    assert recovered is not None and recovered.asset_digests == ()
-                    response = await client.post("/api/library/storage/clear", json={})
-                    assert response.status == 200, await response.text()
-                    assert (await response.json())["collectionEnabled"]
+                recovered = reopened.get("local", "r-lost")
+                assert recovered is not None and recovered.asset_digests == ()
+                response = await client.post("/api/library/storage/clear", json={})
+                assert response.status == 200, await response.text()
+                assert (await response.json())["collectionEnabled"]
                 resp = await client.get("/api/history", params={"scope": "local"})
                 assert resp.status == 200
                 records = (await resp.json())["records"]
@@ -1167,9 +1255,7 @@ def test_restart_surfaces_interrupted_history_and_empty_queue(
                 assert error["kind"] == "interrupted"
                 assert error["phase"] == "running"
                 assert "resubmit" in error["message"]
-                status = await (await client.get("/api/queue")).json()
-                assert status["queued"] == []
-                assert status["running"] == []
+                assert await (await client.get("/api/queue/idle")).json() == {"idle": True}
                 graph = Graph(nodes={"e": GraphNode("test.echo", {"text": "after restart"})})
                 response = await client.post("/api/jobs", json=submit_body(graph, ["e"]))
                 assert response.status == 202, await response.text()

@@ -47,15 +47,44 @@ def storage_dtype(array: object) -> str:
     return {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}.get(name, name)
 
 
+def _array_backing(array: Any) -> Any:
+    while getattr(array, "base", None) is not None:
+        array = array.base
+    owner = array.obj if isinstance(array, memoryview) else None
+    return owner if isinstance(owner, (bytes, bytearray)) else cast(Any, array)
+
+
+def array_storage_identity(array: object) -> object | None:
+    """Process-local allocation identity for accounting, never a value or content key."""
+    if not hasattr(array, "untyped_storage") and not hasattr(array, "__array_interface__"):
+        return None
+    backing = _array_backing(array)
+    if hasattr(backing, "untyped_storage"):
+        address = backing.untyped_storage().data_ptr()
+    elif hasattr(backing, "__array_interface__"):
+        address = backing.__array_interface__["data"][0]
+    else:
+        return ("buffer", id(backing))
+    if not address:
+        return None
+    return ("array", str(getattr(backing, "device", "cpu")), address)
+
+
 def array_storage_meta(array: object) -> dict[str, object]:
-    """Describe host storage without copying a device tensor to the host."""
+    """Describe host or device storage without copying a device tensor to the host."""
     obj = cast(Any, array)
     device = str(getattr(obj, "device", "cpu"))
     if device != "cpu":
-        return {"storage_dtype": storage_dtype(array), COST_META_KEY: {}}
+        if hasattr(obj, "untyped_storage"):
+            size = int(obj.untyped_storage().nbytes())
+        elif hasattr(obj, "numel") and hasattr(obj, "element_size"):
+            size = int(obj.numel()) * int(obj.element_size())
+        else:
+            size = 0
+        cost = {f"vram:{device}": size} if size > 0 else {}
+        return {"storage_dtype": storage_dtype(array), COST_META_KEY: cost}
     backing = obj if hasattr(obj, "numel") or not hasattr(obj, "nbytes") else storage_array(obj)
-    while getattr(backing, "base", None) is not None:
-        backing = backing.base
+    backing = _array_backing(backing)
     if hasattr(backing, "untyped_storage"):
         size = int(backing.untyped_storage().nbytes())
     elif hasattr(backing, "numel"):
@@ -92,8 +121,12 @@ def storage_array(obj: object) -> Any:
 
 
 def image_input(obj: object) -> object:
-    """Normalize integer pixels and upcast only at a consumer boundary."""
+    """Normalize integer pixels and materialize recorded edits at a consumer boundary."""
     from .image_codec import copy_media_semantics, media_semantics
+    from .image_edits import EditedMedia, materialize_media
+
+    if isinstance(obj, EditedMedia):
+        return materialize_media(obj, normalize=True, writable=True)
 
     kind = storage_dtype(obj)
     if hasattr(obj, "detach"):
@@ -105,6 +138,8 @@ def image_input(obj: object) -> object:
         np = cast(Any, importlib.import_module("numpy"))
         array = np.asarray(obj)
         if kind == "fp32":
+            if not array.flags.writeable:
+                array = array.copy()
             return copy_media_semantics(obj, array)
         if kind == "bf16":
             result = (array[BFLOAT16_FIELD].astype(np.uint32) << 16).view(np.float32)
@@ -117,6 +152,30 @@ def image_input(obj: object) -> object:
     if kind in ("uint8", "uint16") and media_semantics(obj).get("polarity") == "transparency":
         result = 1.0 - result
     return copy_media_semantics(obj, result)
+
+
+def image_storage_input(obj: object) -> object:
+    """Materialize recorded edits into writable compact storage for accepts_storage-only nodes."""
+    from .image_codec import copy_media_semantics
+    from .image_edits import EditedMedia, materialize_media
+
+    if isinstance(obj, EditedMedia):
+        return materialize_media(obj, normalize=False, writable=True)
+    if isinstance(obj, (list, tuple)):
+        items = cast("list[object] | tuple[object, ...]", obj)
+        converted = [image_storage_input(item) for item in items]
+        if all(a is b for a, b in zip(converted, items, strict=True)):
+            return items
+        return tuple(converted) if isinstance(obj, tuple) else converted
+    if isinstance(obj, dict):
+        mapping = cast("dict[object, object]", obj)
+        converted_map = {k: image_storage_input(v) for k, v in mapping.items()}
+        if all(converted_map[k] is mapping[k] for k in mapping):
+            return mapping
+        return converted_map
+    if hasattr(obj, "flags") and not getattr(cast(Any, obj).flags, "writeable", True):
+        return copy_media_semantics(obj, cast(Any, obj).copy())
+    return obj
 
 
 def audio_input(obj: object) -> object:

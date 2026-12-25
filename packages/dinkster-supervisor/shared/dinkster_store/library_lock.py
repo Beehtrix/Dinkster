@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -14,8 +13,16 @@ import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 from uuid import uuid4
+
+if __name__ == "__main__":
+    # Tools must not shadow the selected engine's package or install modules for it.
+    _primitives = runpy.run_path(str(Path(__file__).with_name("primitives.py")))
+    lock_file, replace_file = _primitives["lock_file"], _primitives["replace_file"]
+    read_text = _primitives["read_text"]
+else:
+    from dinkster_store.primitives import lock_file, read_text, replace_file
 
 _held: set[tuple[int, Path]] = set()
 
@@ -35,41 +42,26 @@ def engine_lock(
         yield
         return
     root.mkdir(parents=True, exist_ok=True)
-    with (root / filename).open("a+b", buffering=0) as handle:
-        if os.name == "nt":
-            import msvcrt
+    started = time.monotonic()
 
-        started = time.monotonic()
-        while True:
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+    def contended(handle: BinaryIO) -> None:
+        if time.monotonic() - started < timeout:
+            return
+        handle.seek(1)
+        holder = "another engine"
+        try:
+            record = json.loads(handle.read(8192))
+            holder = str(record["name"])
+        except (OSError, ValueError, KeyError, TypeError):
+            if time.monotonic() - started < 0.1:
+                return
+        raise LibraryInUse(
+            f"Library {root} is already in use by {holder}. "
+            "Stop that engine before starting another; "
+            "all engine and project records are kept."
+        )
 
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                    raise
-                if time.monotonic() - started < timeout:
-                    time.sleep(0.01)
-                    continue
-                handle.seek(1)
-                holder = "another engine"
-                try:
-                    record = json.loads(handle.read(8192))
-                    holder = str(record["name"])
-                except (OSError, ValueError, KeyError, TypeError):
-                    if time.monotonic() - started < 0.1:
-                        time.sleep(0.01)
-                        continue
-                raise LibraryInUse(
-                    f"Library {root} is already in use by {holder}. "
-                    "Stop that engine before starting another; "
-                    "all engine and project records are kept."
-                ) from exc
+    with lock_file(root / filename, on_contention=contended) as handle:
         try:
             handle.seek(1)
             handle.truncate(1)
@@ -79,11 +71,6 @@ def engine_lock(
         finally:
             _held.discard(owner)
             handle.truncate(1)
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @contextmanager
@@ -115,7 +102,7 @@ def engine_state(
             "library": str(library),
         }
         if marker.exists():
-            previous: object = json.loads(marker.read_text("utf-8"))
+            previous: object = json.loads(read_text(marker, "utf-8"))
             if not isinstance(previous, dict):
                 raise ValueError("invalid engine state selection")
             record = cast("dict[str, object]", previous)
@@ -176,15 +163,7 @@ def engine_state(
         # its selected empty directory without touching the prior working files.
         with pending.open("w", encoding="utf-8") as stream:
             json.dump(record, stream, ensure_ascii=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, marker)
-        if os.name != "nt":
-            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        replace_file(pending, marker)
         working.mkdir(mode=0o700, exist_ok=True)
         selection.close()
         yield working
@@ -202,18 +181,13 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
     else:
         raise ValueError("invalid managed environment identity")
     engine = hashlib.sha256((environment + "\n" + str(state.resolve())).encode()).hexdigest()[:32]
-    account = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
     journal = library / "record-migration.json"
-    publication: object = json.loads(journal.read_text("utf-8")) if journal.is_file() else None
+    publication: object = json.loads(read_text(journal, "utf-8")) if journal.is_file() else None
     complete = (
         isinstance(publication, dict)
         and cast("dict[str, object]", publication).get("complete") is True
     )
-    if (
-        not complete
-        or not (library / "library-format.json").is_file()
-        or (account / "model-settings-migration.json").exists()
-    ):
+    if not complete or not (library / "library-format.json").is_file():
         configured = os.environ.get("DINKSTER_LIBRARY_COMMAND")
         command: object = (
             json.loads(configured)
@@ -228,21 +202,48 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
             )
         ):
             raise ValueError("DINKSTER_LIBRARY_COMMAND must be a JSON command array")
-        subprocess.run(
-            [
-                *cast("list[str]", command),
-                "--migrate-records",
-                "--library",
-                str(library),
-                "--engine",
-                engine,
-                "--engine-state",
-                str(state),
-                "--environment",
-                environment,
-            ],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    *cast("list[str]", command),
+                    "--migrate-records",
+                    "--library",
+                    str(library),
+                    "--engine",
+                    engine,
+                    "--engine-state",
+                    str(state),
+                    "--environment",
+                    environment,
+                ],
+                check=True,
+                stderr=subprocess.PIPE,
+                text=True,
+                # A total bound below managed engine startup's 600 seconds.
+                # A killed publication stays fenced by its migration journal.
+                timeout=300,
+            )
+        except subprocess.CalledProcessError as error:
+            lines = [line.strip() for line in (error.stderr or "").splitlines() if line.strip()]
+            reason = lines[-1] if lines else f"exit status {error.returncode}"
+            if reason.startswith(
+                (
+                    "Library update ",
+                    "Library move ",
+                    "This library cannot be opened",
+                    "This library moved to ",
+                    "The library is still in use",
+                    "The library format is not supported",
+                )
+            ):
+                raise ValueError(reason) from error
+            raise ValueError(
+                f"Library update failed: {reason.rstrip('.')}. Your data and backup are kept."
+            ) from error
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                "Library update failed: migration timed out. Your data and backup are kept."
+            ) from error
     return environment, engine
 
 

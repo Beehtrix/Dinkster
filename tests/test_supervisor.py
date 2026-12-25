@@ -15,6 +15,7 @@ import socket
 import sys
 import textwrap
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +32,7 @@ from dinkster_supervisor import (
     create_ingress_app,
     create_supervisor_app,
 )
+from dinkster_supervisor.home import Home, OpenTarget, create_home_app
 from multidict import CIMultiDict
 
 from tests.async_scenarios import run_scenario
@@ -133,6 +135,75 @@ def test_status_and_gating_before_ready() -> None:
     run_scenario(scenario())
 
 
+def test_move_health_restricts_public_and_internal_listeners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dinkster_server import create_app
+    from test_server import SCHEMAS, make_engine
+
+    async def scenario() -> None:
+        for mode in ("ordinary", "relocated-library", "stationary-library"):
+            prepared = mode != "ordinary"
+            if mode == "relocated-library":
+                monkeypatch.setenv("DINKSTER_LIBRARY_MOVE", "{}")
+            else:
+                monkeypatch.delenv("DINKSTER_LIBRARY_MOVE", raising=False)
+            if prepared:
+                monkeypatch.setenv("DINKSTER_MOVE_HEALTH", "1")
+            else:
+                monkeypatch.delenv("DINKSTER_MOVE_HEALTH", raising=False)
+            engine = TestClient(TestServer(create_app(make_engine, SCHEMAS)))
+            await engine.start_server()
+            link = EngineLink()
+            link.state = "ready"
+            link.base_url = str(engine.make_url("/")).rstrip("/")
+            stopped = asyncio.Event()
+            supervisor = TestClient(
+                TestServer(
+                    create_supervisor_app(
+                        link,
+                        instance="move-health",
+                        shutdown_token="health-stop",
+                        shutdown=stopped.set,
+                    )
+                )
+            )
+            await supervisor.start_server()
+            try:
+                for client in (engine, supervisor):
+                    health = await client.get("/api/health")
+                    assert health.status == 200 and (await health.json())["ok"] is True
+                    nodes = await client.get("/api/nodes")
+                    assert nodes.status == (503 if prepared else 200)
+                    if prepared:
+                        assert await nodes.json() == {"error": "library-move-prepared"}
+                        for method, path in (
+                            ("POST", "/api/jobs"),
+                            ("GET", "/api/events"),
+                            ("OPTIONS", "/api/jobs"),
+                        ):
+                            response = await client.request(method, path)
+                            assert response.status == 503
+                            assert await response.json() == {"error": "library-move-prepared"}
+                assert (await supervisor.get(STATUS_PATH)).status == 200
+                assert (await supervisor.post("/supervisor/shutdown")).status == 403
+                if prepared:
+                    assert (await supervisor.post("/supervisor/engine/restart")).status == 503
+                response = await supervisor.post(
+                    "/supervisor/shutdown",
+                    headers={
+                        "X-Dinkster-Instance": "move-health",
+                        "X-Dinkster-Shutdown-Token": "health-stop",
+                    },
+                )
+                assert response.status == 200 and stopped.is_set()
+            finally:
+                await supervisor.close()
+                await engine.close()
+
+    run_scenario(scenario())
+
+
 def test_shutdown_requires_matching_instance_and_token() -> None:
     async def scenario() -> None:
         stopped = asyncio.Event()
@@ -145,16 +216,17 @@ def test_shutdown_requires_matching_instance_and_token() -> None:
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
-            assert (await client.post("/supervisor/shutdown")).status == 403
-            assert (
-                await client.post(
-                    "/supervisor/shutdown",
-                    headers={
-                        "X-Dinkster-Instance": "launcher-instance",
-                        "X-Dinkster-Shutdown-Token": "wrong-token",
-                    },
-                )
-            ).status == 403
+            for headers in (
+                {},
+                {
+                    "X-Dinkster-Instance": "launcher-instance",
+                    "X-Dinkster-Shutdown-Token": "wrong-token",
+                },
+            ):
+                refused = await client.post("/supervisor/shutdown", headers=headers)
+                assert refused.status == 403
+                assert (await refused.json())["error"] == "shutdown-unauthorized"
+                assert not stopped.is_set()
             response = await client.post(
                 "/supervisor/shutdown",
                 headers={
@@ -209,6 +281,95 @@ def test_shutdown_closes_backpressured_http_response() -> None:
             else:
                 await runner.cleanup()
             await engine_server.close()
+
+    run_scenario(scenario())
+
+
+def test_proxy_retries_disconnections_once_without_replaying_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp.http_writer import StreamWriter
+
+    async def scenario() -> None:
+        attempts: list[tuple[str, bytes, object]] = []
+        remaining = 0
+
+        async def flaky(request: web.Request) -> web.Response:
+            nonlocal remaining
+            body = await request.read()
+            attempts.append((request.method, body, request.transport))
+            if remaining:
+                remaining -= 1
+                assert request.transport is not None
+                request.transport.close()
+                return web.Response()
+            return web.Response(body=b"recovered:" + body)
+
+        async def truncated(request: web.Request) -> web.StreamResponse:
+            attempts.append((request.method, b"", request.transport))
+            response = web.StreamResponse(headers={"Content-Length": "100"})
+            await response.prepare(request)
+            await response.write(b"partial")
+            assert request.transport is not None
+            request.transport.close()
+            return response
+
+        engine = web.Application()
+        engine.router.add_route("*", "/flaky", flaky)
+        engine.router.add_get("/truncated", truncated)
+        async with TestServer(engine) as upstream:
+            link = EngineLink(state="ready", base_url=str(upstream.make_url("")).rstrip("/"))
+            async with TestClient(TestServer(create_supervisor_app(link))) as client:
+                write_headers = StreamWriter.write_headers
+                close_next = True
+
+                async def close_before_write(
+                    writer: StreamWriter, status_line: str, headers: CIMultiDict[str]
+                ) -> None:
+                    nonlocal close_next
+                    transport = writer.transport
+                    if (
+                        close_next
+                        and transport is not None
+                        and transport.get_extra_info("peername")[1] == upstream.port
+                    ):
+                        close_next = False
+                        transport.close()
+                    await write_headers(writer, status_line, headers)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(StreamWriter, "write_headers", close_before_write)
+                    response = await client.get("/flaky")
+                    assert response.status == 200
+                    assert await response.read() == b"recovered:"
+                    assert not close_next
+                # Hold a reusable upstream connection before each simulated disconnect.
+                for method in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE"):
+                    await (await client.get("/flaky")).read()
+                    attempts.clear()
+                    remaining = 1
+                    response = await client.request(method, "/flaky", data=b"original body")
+                    assert response.status == (200 if method in {"GET", "HEAD", "OPTIONS"} else 502)
+                    body = await response.read()
+                    if response.status == 200:
+                        assert body == (b"" if method == "HEAD" else b"recovered:original body")
+                        assert len(attempts) == 2
+                        assert attempts[0][2] is not attempts[1][2]
+                        assert [row[1] for row in attempts] == [b"original body"] * 2
+                    else:
+                        assert len(attempts) == 1
+                attempts.clear()
+                remaining = 10
+                response = await client.get("/flaky")
+                assert response.status == 502
+                assert (await response.json())["error"] == "engine-unreachable"
+                assert len(attempts) == 2
+                attempts.clear()
+                response = await client.get("/truncated")
+                assert response.status == 200
+                with pytest.raises(aiohttp.ClientPayloadError):
+                    await response.read()
+                assert len(attempts) == 1
 
     run_scenario(scenario())
 
@@ -431,7 +592,10 @@ def test_supervisor_cors() -> None:
             # Upstream CORS stripped, supervisor stamp is the only writer.
             resp = await client.get("/api/cors-confused", headers={"Origin": ui})
             assert resp.headers.getall("Access-Control-Allow-Origin") == [ui]
-            assert resp.headers["Access-Control-Expose-Headers"] == "ETag"
+            assert (
+                resp.headers["Access-Control-Expose-Headers"]
+                == "ETag, Accept-Ranges, Content-Range"
+            )
 
             # Unconfigured origin: normal response, no CORS headers.
             resp = await client.get("/api/nodes", headers={"Origin": "https://other.example"})
@@ -634,6 +798,9 @@ STUB_ENGINE = textwrap.dedent(
             await asyncio.gather(task, return_exceptions=True)
             with (Path(__file__).parent / 'closed').open('a') as output:
                 output.write('closed\\n')
+            async with asyncio.timeout(30):
+                while (Path(__file__).parent / 'hold').exists():
+                    await asyncio.sleep(0.01)
 
     app = web.Application()
     app.router.add_get("/api/health", health)
@@ -683,6 +850,52 @@ def test_engine_process_lifecycle(tmp_path: Path, bound_endpoint: bool) -> None:
         assert link.state == "stopped" and link.pid is None
         if bound_endpoint:
             assert (tmp_path / "closed").read_text().splitlines() == ["closed", "closed"]
+
+    run_scenario(scenario())
+
+
+def test_restart_refuses_requests_while_old_listener_is_closed(tmp_path: Path) -> None:
+    script = tmp_path / "stub_engine.py"
+    script.write_text(STUB_ENGINE)
+
+    async def scenario() -> None:
+        link = EngineLink()
+        engine = EngineProcess([sys.executable, str(script)], link, bound_endpoint=True)
+        supervisor = TestServer(create_supervisor_app(link, restart=engine.restart))
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(supervisor.make_url("/"))
+
+        home = Home(installations=lambda: frozenset([tmp_path]), start=start)
+        try:
+            await engine.start()
+            await wait_for(lambda: link.state == "ready")
+            previous = link.instance
+            async with (
+                TestClient(supervisor) as direct,
+                TestClient(TestServer(create_home_app(home, frontend=None))) as client,
+            ):
+                await home.open(tmp_path, "main")
+                await wait_for(lambda: home.link.state == "ready")
+                hold = tmp_path / "hold"
+                hold.touch()
+                restart = asyncio.create_task(client.post("/supervisor/engine/restart"))
+                try:
+                    await wait_for((tmp_path / "closed").exists)
+                    for listener in (direct, client):
+                        status = await (await listener.get(STATUS_PATH)).json()
+                        assert status["state"] == "starting"
+                        refused = await listener.get("/api/projects/film")
+                        assert refused.status == 503
+                        assert (await refused.json())["error"] == "engine-not-ready"
+                finally:
+                    hold.unlink()
+                    assert (await restart).status == 200
+                await wait_for(lambda: home.link.state == "ready")
+                assert link.instance != previous
+                assert (await client.get("/api/health")).status == 200
+        finally:
+            await engine.close()
 
     run_scenario(scenario())
 
@@ -757,6 +970,7 @@ def test_engine_process_startup_failure(tmp_path: Path) -> None:
         await wait_for(lambda: link.state == "failed")
         assert link.exit_code == 3
         assert "exit code 3" in link.detail
+        assert link.status_wire()["reason"] == {"code": "engine-exited-during-startup"}
         await engine.close()
 
     run_scenario(scenario())

@@ -35,8 +35,8 @@
 - `dinkster account login` opens native PKCE consent in the system browser;
   `account projects` lists accessible projects. `account link-project UUID` and
   `account unlink-project` require `--library-root PATH --project ID --revision N`
-  to save a link on an existing library project; `account logout` removes this
-  install's local credentials. There is no install-wide project selection or
+  to save a link on an existing library project; `account logout` revokes this
+  install's session at identity when reachable and removes its local credentials. There is no install-wide project selection or
   manual bearer refresh command; active runs renew their own credentials. The
   identity service must support the `projects:gateway` consent scope and project
   discovery/mint routes.

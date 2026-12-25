@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import stat
@@ -10,7 +11,9 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from dinkster_store.primitives import filesystem_path
 from filelock import FileLock, Timeout
 
 from ._journal import connect_journal
@@ -35,17 +38,38 @@ class ProducedScratchState:
         if is_link_or_junction(self._root) or is_link_or_junction(self._path):
             raise AssetError("produced scratch state must not be a symlink")
 
-    def bind(self, job: str, attempt: int) -> None:
+    def bind_managed(self, job: str, attempt: int) -> None:
+        """Expose a job directory to sibling publishers only after its journal commits."""
+        if not self._root.exists():
+            folder = _lease_directory(self._root)
+            # Inventory excludes .leases. Keep staging outside the per-root lock inventory too.
+            with TemporaryDirectory(dir=folder.parent) as staging:
+                candidate = Path(staging) / self._root.name
+                candidate.mkdir()
+                ProducedScratchState(candidate).bind(job, attempt)
+                # Another creator may have published the same root while we initialized.
+                try:
+                    with _lock(folder / "gate.lock").acquire(timeout=5):
+                        if not self._root.exists() and not is_link_or_junction(self._root):
+                            candidate.rename(self._root)
+                            return
+                except Timeout:
+                    raise AssetError("produced scratch is busy with reconciliation") from None
+        self.bind(job, attempt, create=False)
+
+    def bind(self, job: str, attempt: int, *, create: bool = True) -> None:
         if not job or type(attempt) is not int or attempt < 1:
             raise AssetError("produced scratch requires a job and positive attempt")
+        if is_link_or_junction(self._root) or is_link_or_junction(self._path):
+            raise AssetError("produced scratch state must not be a symlink")
         try:
-            with closing(connect_journal(self._path)) as db, db:
+            with closing(connect_journal(self._path, mode="rwc" if create else "rw")) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 tables = {
                     row[0]
                     for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 }
-                if not tables:
+                if not tables and create:
                     metadata = {
                         self._path.name + suffix for suffix in ("", "-journal", "-wal", "-shm")
                     }
@@ -63,7 +87,8 @@ class ProducedScratchState:
                     db.execute("INSERT INTO owner VALUES (1, ?, ?)", (job, attempt))
                 elif tables != {"owner", "publications"}:
                     raise AssetError("produced scratch ownership state is incomplete")
-                if db.execute("SELECT job, attempt FROM owner").fetchall() != [(job, attempt)]:
+                owners = db.execute("SELECT singleton, job, attempt FROM owner").fetchall()
+                if owners != [(1, job, attempt)]:
                     raise AssetError("produced scratch job ownership is unavailable or changed")
         except sqlite3.Error as exc:
             raise AssetError("produced scratch state is unavailable") from exc
@@ -215,6 +240,7 @@ def produced_job_scratch_root(scratch: Path, job: str, attempt: int) -> Path:
 
 
 def _lease_directory(root: Path, *, create: bool = True) -> Path:
+    root = filesystem_path(root)
     if is_link_or_junction(root):
         raise AssetError("produced scratch root must not be a symlink")
     # The gate must survive removal of the claimed data directory.
@@ -244,12 +270,13 @@ class ProducedScratchLease:
     """Keep managed directories busy until their owner explicitly releases them."""
 
     def __init__(self, root: Path, *additional_roots: Path) -> None:
-        self._locks: list[FileLock] = []
+        self._locks: list[tuple[Path, Path, FileLock]] = []
         try:
             for directory in (root, *additional_roots):
                 folder = _lease_directory(directory)
-                lock = _lock(folder / f"owner-{uuid.uuid4().hex}.lock")
-                self._locks.append(lock)
+                owner_path = folder / f"owner-{uuid.uuid4().hex}.lock"
+                lock = _lock(owner_path)
+                self._locks.append((folder, owner_path, lock))
                 # Other producers briefly hold this gate while registering too.
                 # Only reconciliation attempts must be strictly nonblocking.
                 with _lock(folder / "gate.lock").acquire(timeout=5):
@@ -262,7 +289,11 @@ class ProducedScratchLease:
 
     def close(self) -> None:
         while self._locks:
-            self._locks.pop().release()
+            folder, owner_path, lock = self._locks.pop()
+            lock.release()
+            with contextlib.suppress(Timeout, OSError):
+                with _lock(folder / "gate.lock").acquire(timeout=0):
+                    owner_path.unlink(missing_ok=True)
 
 
 def hold_produced_vault(root: Path) -> ProducedScratchLease:
@@ -385,9 +416,11 @@ def claim_inactive_produced_scratch(root: Path) -> Generator[bool]:
                 ):
                     raise AssetError("produced scratch has unknown lease state")
                 # The gate excludes new owners; a released owner never reuses its
-                # UUID. Probe one at a time so historical owners consume no FDs.
+                # UUID. Probe one at a time so historical owners consume no FDs,
+                # and unlink proven-released owner files while gate.lock is held.
                 with _lock(path).acquire(timeout=0):
-                    pass
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
         except Timeout:
             yield False
         else:

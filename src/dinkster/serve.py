@@ -6,13 +6,9 @@ concrete workers or caches for you. Each ``--pack`` runs out-of-process as an
 IsolatedWorker by default. Trusted installed first-party packs may run in-process
 in the shared Dinkster environment.
 
-Startup is PROGRESSIVE: the port binds on a zero-node diagnostic surface,
-then installed catalogs are announced without starting their workers, and
-each announcement grows /api/nodes, bumps the surface epoch, and emits
-{"type": "schema_changed", "epoch": N} - clients interact immediately
-instead of waiting for every pack import (the ComfyUI startup-delta
-failure). /api/health narrates in-flight composition ("composition":
-{"done", "total", "phase"}) for the supervisor to mirror.
+The port binds on a zero-node diagnostic surface. /api/health reports
+progress while packs stage privately. One schema_changed announces the
+validated survivors, followed by composition_complete at the same epoch.
 
 Pack failures are RECORDED, not fatal (unless --strict-packs): a pack
 that fails to compose - bad manifest, worker death, schema refusal,
@@ -39,7 +35,6 @@ import os
 import platform
 import re
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -50,7 +45,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from uuid import UUID
 
 from aiohttp import web
 from dinkster_assets import (
@@ -65,27 +59,26 @@ from dinkster_assets import (
     PublicAcquisitionReceiptStore,
     ResolverIndexError,
     ResolverSubscriptionStore,
+    is_digest,
     load_mounts,
     load_output_mount,
     require_region,
 )
 from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_assets.resolution import ResolutionStore
-from dinkster_caches import DEFAULT_DISK_CACHE_BYTES, BudgetedDiskCAS
+from dinkster_caches import BudgetedDiskCAS
 from dinkster_engine import Engine
-from dinkster_graph import GraphNode
 from dinkster_inference_wire import (
     OpenAICompatibility,
     OpenAIGenerationProvider,
 )
-from dinkster_inference_wire.devices import nvidia_compute_dtypes
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_memory import (
     BudgetsError,
     GovernorReservationService,
     MemoryGovernor,
     ReportedTelemetry,
-    load_budgets,
+    parse_budgets,
     parse_size,
 )
 from dinkster_protocol import AttentionPolicy, validate_attention_policy
@@ -100,6 +93,7 @@ from dinkster_schema import (
 )
 from dinkster_security.host import SecurityHost
 from dinkster_server import (
+    SETTING_DEFAULTS,
     SETTINGS_CATEGORIES,
     STATE_KEY,
     AuthError,
@@ -120,31 +114,49 @@ from dinkster_server import (
     load_authenticator,
     load_settings,
     principal_for,
+    ram_headroom,
     resolve_scope,
     validate_comfy_args,
     write_node_table_record,
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
-from dinkster_server.image_document import InvalidDocument, validate_document
-from dinkster_server.library import run_owned_thread
+from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
+from dinkster_server.output_trash import OutputTrash
+from dinkster_server.workflow_facts import (
+    is_node_number,
+    node_shape_refusal,
+    number_write_refusal,
+)
+from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
+from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
+from dinkster_store.primitives import (
+    LockIdentityError,
+    filesystem_path,
+    open_read,
+    read_bytes,
+    read_text,
+    replace_file,
+)
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
     PackManifest,
+    RemoteWorker,
     SandboxPolicy,
-    SingleJobMultiGpuConfig,
     ensure_pack_venv,
     load_manifest,
     normalize_egress_origin,
     resolve_accelerator,
 )
 from dinkster_workers.catalog import read_catalog
+from dinkster_workers.device_memory import cuda_free_bytes
 from dinkster_workers.doctor import prepare_catalog
+from dinkster_workers.manifest import add_pack_root_to_import_path
 from dinkster_workers.provision import workspace_packages_for
 
 from .account import AccountSession
 from .account_api import add_account_routes
-from .activation import add_activation_routes
+from .activation import add_activation_routes, startup_generation
 from .benchmark import (
     BenchmarkAssembler,
     HardwareSampler,
@@ -153,9 +165,8 @@ from .benchmark import (
 )
 from .compose import (
     CompositionError,
-    PackDelta,
+    ExecutionCacheMode,
     PackSpec,
-    RemoveResult,
     ServingComposer,
     cuda_vram_budgets,
     default_pack_ids,
@@ -168,10 +179,13 @@ from .generation_api import GenerationModel, GenerationService, add_generation_r
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
 from .installer import Installer
+from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
+from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
+from .pack_spec import shared_process_refusal
 from .reload_api import add_reload_routes, apply_reload
 from .remote_reconnect import RemoteReconnectSupervisor
 from .remotes import RemotesError, RemoteSpec, load_remotes
@@ -183,23 +197,8 @@ from .template_model_sources import TemplateModelSources
 from .watch import PackWatcher
 from .workflow_requirements_api import add_workflow_requirement_routes
 
-_PERMISSIVE_COMPUTE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _SERVING_PYTHON_ENV = "DINKSTER_SERVING_PYTHON"
 _PACK_VENV_LOCK_TIMEOUT = 600.0
-
-
-def _validate_collaboration_snapshot(
-    document_kind: str, document_id: str, snapshot: object
-) -> str | None:
-    if document_kind in ("workflow", "board"):
-        return None
-    try:
-        validate_document(snapshot)
-    except InvalidDocument as error:
-        return f"snapshot is not a valid ImageDocument: {error}"
-    if not isinstance(snapshot, dict) or snapshot.get("lineage") != document_id:
-        return "ImageDocument lineage must match documentId"
-    return None
 
 
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
@@ -211,12 +210,78 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             raise
         return False
 
+    class WorkflowWrites:
+        def remembers(self, document_kind: str, path: tuple[str | int, ...], value: object) -> bool:
+            return document_kind == "workflow" and is_node_number(path, value)
+
+        def refusal(
+            self,
+            document_kind: str,
+            before: object,
+            after: object,
+            held: Callable[[tuple[str | int, ...], object], bool],
+        ) -> dict[str, object] | None:
+            if document_kind != "workflow":
+                return None
+            return node_shape_refusal(before, after) or number_write_refusal(
+                before, after, app[STATE_KEY].schemas, held
+            )
+
+    def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
+        if not isinstance(document, dict) or kind != "workflow":
+            return
+        document = cast("dict[str, object]", document)
+        values: list[object] = []
+        graphs = document.get("graphs")
+        if isinstance(graphs, dict):
+            # The same semantic values derive_workflow_requirements collects:
+            # node values and shared value sources, never view or extension data.
+            for graph in cast("dict[str, object]", graphs).values():
+                if not isinstance(graph, dict):
+                    continue
+                graph = cast("dict[str, object]", graph)
+                nodes = graph.get("nodes")
+                if isinstance(nodes, dict):
+                    for node in cast("dict[str, object]", nodes).values():
+                        if isinstance(node, dict):
+                            node_values = cast("dict[str, object]", node).get("values")
+                            if isinstance(node_values, dict):
+                                values.extend(cast("dict[str, object]", node_values).values())
+                sources = graph.get("valueSources")
+                if isinstance(sources, dict):
+                    for source in cast("dict[str, object]", sources).values():
+                        if isinstance(source, dict) and "value" in source:
+                            values.append(cast("dict[str, object]", source)["value"])
+        digests: set[str] = set()
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                fields = cast("dict[str, object]", value)
+                digest = fields.get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+                values.extend(fields.values())
+            elif isinstance(value, list):
+                values.extend(cast("list[object]", value))
+        if not digests:
+            return
+        resolve_scope(principal_for(request), "assets:read", scope)
+        store = app.get(ASSET_GRANTS_KEY)
+        # Admission and session mutation are synchronous, with no await between them.
+        if store is None or any(not store.has_asset_grant(scope, digest) for digest in digests):
+            raise web.HTTPNotFound(
+                text='{"error": "asset not held here"}',
+                content_type="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
+
     collab.install_session_extension(
         app,
         database=database,
-        snapshot_validator=_validate_collaboration_snapshot,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
+        write_check=WorkflowWrites(),
+        document_admission=admit_document,
     )
     return True
 
@@ -339,11 +404,15 @@ def _prepare_stale_catalogs(
     runtime_offline: bool = False,
 ) -> None:
     stale_by_spec: list[tuple[PackSpec, tuple[Path, ...]]] = []
+    seen: set[Path] = set()
     for entry in specs:
         if not isinstance(entry, PackSpec) or not entry.require_catalog:
             continue
         stale_paths: list[Path] = []
         for path in (resolve_manifest_path(entry.manifest), *entry.group_manifests):
+            if path in seen:
+                continue
+            seen.add(path)
             manifest = load_manifest(path)
             if read_catalog(manifest) is not None:
                 continue
@@ -390,103 +459,6 @@ def _prepare_stale_catalogs(
     print(f"Prepared {total} pack catalogs in {elapsed:.1f}s", flush=True)
 
 
-def detect_native_compute_dtypes(executing_cuda_indices: Sequence[int] = ()) -> frozenset[str]:
-    """Compute dtypes supported by every NVIDIA device that executes native jobs.
-
-    Each device's capability comes from driver-reported facts through the
-    pinned-reference gates (should_use_fp16 / should_use_bf16 @ b78cec87);
-    the answer is the intersection across the executing devices, because
-    replica lanes are interchangeable - a selected dtype must run on
-    whichever lane takes the job. ``executing_cuda_indices`` index into the
-    CUDA_VISIBLE_DEVICES pool exactly as replica lane launch does; empty
-    means the default single worker on the pool's first device. Without an
-    explicit CUDA_VISIBLE_DEVICES list the CUDA runtime's device order is
-    unknowable here (CUDA_DEVICE_ORDER defaults to fastest-first while
-    nvidia-smi reports PCI bus order), so a multi-GPU host answers with the
-    intersection across all devices. Probe failure or an unclassifiable
-    device selector keeps the permissive answer: absence of nvidia-smi does
-    not identify the accelerator, and refusing dtypes on a guess would
-    wrongly slow non-NVIDIA hosts.
-    """
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,uuid,compute_cap,name",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        windows = any(platform.win32_ver())
-        indexed: list[tuple[str, str, frozenset[str]]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            index, uuid, capability, name = (part.strip() for part in line.split(",", 3))
-            major = int(capability.split(".", 1)[0])
-            indexed.append((index, uuid, nvidia_compute_dtypes(major, name, windows=windows)))
-        if not indexed:
-            return _PERMISSIVE_COMPUTE_DTYPES
-    except (FileNotFoundError, IndexError, OSError, subprocess.SubprocessError, ValueError):
-        return _PERMISSIVE_COMPUTE_DTYPES
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if visible is None:
-        if len(indexed) > 1:
-            return frozenset.intersection(*(capabilities for _, _, capabilities in indexed))
-        pool = [index for index, _, _ in indexed]
-    else:
-        pool = [part.strip() for part in visible.split(",")]
-    by_selector: dict[str, frozenset[str]] = {}
-    for index, uuid, capabilities in indexed:
-        by_selector[index] = capabilities
-        by_selector[uuid] = capabilities
-    executing: list[frozenset[str]] = []
-    for position in executing_cuda_indices or (0,):
-        if position < 0 or position >= len(pool):
-            return _PERMISSIVE_COMPUTE_DTYPES
-        capabilities = by_selector.get(pool[position])
-        if capabilities is None:
-            return _PERMISSIVE_COMPUTE_DTYPES
-        executing.append(capabilities)
-    return frozenset.intersection(*executing)
-
-
-def detect_native_runtime_versions(interpreter: str) -> Mapping[str, str]:
-    """Read behavior-bearing package versions from the native worker interpreter."""
-
-    script = """
-import json
-from importlib.metadata import PackageNotFoundError, version
-result = {}
-for name in ("torch", "comfy-kitchen"):
-    try:
-        result[name] = version(name)
-    except PackageNotFoundError:
-        pass
-print(json.dumps(result, sort_keys=True))
-"""
-    try:
-        completed = subprocess.run(
-            [interpreter, "-I", "-c", script],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        raw = json.loads(completed.stdout)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        raise RuntimeError("could not inspect native runtime package versions") from error
-    if not isinstance(raw, dict) or any(
-        not isinstance(name, str) or not isinstance(value, str) or not value
-        for name, value in raw.items()
-    ):
-        raise RuntimeError("native runtime package versions are malformed")
-    return raw
-
-
 _OPENAI_API_KEY_ENV = "DINKSTER_OPENAI_API_KEY"
 _OPENAI_BASE_URL_ENV = "DINKSTER_OPENAI_BASE_URL"
 _OPENAI_MODEL_ENV = "DINKSTER_OPENAI_MODEL"
@@ -503,6 +475,7 @@ _REMOTE_FAKE_OUTCOME_ENV = "DINKSTER_REMOTE_FAKE_OUTCOME"
 _IDENTITY_JWKS_URL_ENV = "DINKSTER_IDENTITY_JWKS_URL"
 _IDENTITY_ISSUER_ENV = "DINKSTER_IDENTITY_ISSUER"
 _IDENTITY_AUDIENCE_ENV = "DINKSTER_IDENTITY_AUDIENCE"
+_IDENTITY_OWNER_SCOPE_ENV = "DINKSTER_IDENTITY_OWNER_SCOPE"
 _FEDERATED_ASSET_PATHS = {
     "catalog": "/api/catalog",
     "candidates": "/api/catalog/candidates",
@@ -594,7 +567,7 @@ def _load_federated_asset_config(
             "--federated-assets-cursor-key must be provided together"
         )
     assert store_path is not None and policy_path is not None and cursor_key_path is not None
-    with Path(policy_path).open("rb") as handle:
+    with open_read(Path(policy_path), "rb") as handle:
         document = tomllib.load(handle)
     if set(document) != {"version", "scopes"}:
         raise ValueError("federated asset policy must contain exactly version and scopes")
@@ -623,7 +596,7 @@ def _load_federated_asset_config(
         policy[scope] = frozenset(providers)
     if not auth_enabled and "local" not in policy:
         raise ValueError("federated asset policy requires a local scope when auth is absent")
-    cursor_key = Path(cursor_key_path).read_bytes()
+    cursor_key = read_bytes(Path(cursor_key_path))
     if len(cursor_key) < 32:
         raise ValueError("federated asset cursor key must contain at least 32 bytes")
     return Path(store_path), policy, cursor_key
@@ -662,6 +635,17 @@ async def _schedule_legacy_checkpoint_conversion(
         return "transport-failure", None
 
 
+def _load_memory_budgets(path: Path) -> dict[str, int]:
+    """Load memory budgets; a missing file means no persisted defaults."""
+    if not path.exists():
+        return {}
+    try:
+        data = tomllib.loads(read_text(path, "utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise BudgetsError(f"{path}: invalid TOML: {exc}") from exc
+    return parse_budgets(data, str(path))
+
+
 def parse_memory_budget(entry: str) -> tuple[str, int]:
     """Parse one ``--memory-budget DEVICE=SIZE`` entry.
 
@@ -693,24 +677,6 @@ def merge_remote_budgets(budgets: dict[str, int], remotes: Sequence[RemoteSpec])
     for spec in remotes:
         for device, nbytes in spec.memory_budgets.items():
             budgets[f"{device}@{spec.name}"] = nbytes
-
-
-def parse_cuda_devices(value: str) -> tuple[int, ...]:
-    """Parse an explicit ordered CUDA device set for native jobs."""
-    parts = value.split(",")
-    try:
-        indices = tuple(int(part) for part in parts)
-    except ValueError:
-        indices = ()
-    if (
-        len(indices) < 2
-        or any(str(index) != part or index < 0 for index, part in zip(indices, parts, strict=True))
-        or len(set(indices)) != len(indices)
-    ):
-        raise argparse.ArgumentTypeError(
-            "CUDA devices must be at least two unique comma-separated non-negative indices"
-        )
-    return indices
 
 
 def parse_positive_float(value: str) -> float:
@@ -913,10 +879,18 @@ def main(argv: list[str] | None = None) -> None:
         metavar="HOST",
         help="accept this HTTP Host in addition to the bind address and loopback IPs (repeatable)",
     )
-    parser.add_argument(
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument(
         "--no-default-packs",
         action="store_true",
         help="serve only the managed install root and explicitly configured packs",
+    )
+    suite.add_argument(
+        "--trusted-installed-pack",
+        action="append",
+        metavar="NAME",
+        help="trust a locally installed first-party wheel instead of the default suite "
+        "(repeat for each pack)",
     )
     parser.add_argument(
         "--pack",
@@ -989,6 +963,11 @@ def main(argv: list[str] | None = None) -> None:
         "--account-identity-base",
         default=os.environ.get("DINKSTER_ACCOUNT_IDENTITY_BASE"),
         help="custom account identity service URL",
+    )
+    parser.add_argument(
+        "--account-machine-client-id",
+        default=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
+        help="admin-registered native client that may trust this machine with account secrets",
     )
     parser.add_argument(
         "--remote-catalog-base",
@@ -1064,26 +1043,10 @@ def main(argv: list[str] | None = None) -> None:
         "--comfy-arg=--flag when ARG begins with '--'; a bare flag clears "
         "persisted arguments",
     )
-    gpu_group = parser.add_mutually_exclusive_group()
-    gpu_group.add_argument(
-        "--multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="run native model jobs across an ordered set of at least two CUDA devices",
-    )
-    gpu_group.add_argument(
-        "--single-job-multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="fixed ordered logical CUDA ranks for single-job execution",
-    )
     parser.add_argument(
-        "--single-job-multi-gpu-mode",
-        choices=("auto", "guidance", "sequence"),
-        default="auto",
-        help="single-job rank recipe selection (default: auto)",
+        "--device-hints",
+        choices=("on", "off"),
+        help="honor or ignore workflow device preferences and CFG split hints (default: on)",
     )
     parser.add_argument(
         "--aimdo",
@@ -1202,13 +1165,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--library-root",
-        default=os.environ.get("DINKSTER_LIBRARY_ROOT", "dinkster-library"),
+        default=default_library_root(Path(".")),
         metavar="PATH",
         help="persistence root: uploaded bytes land in PATH/vault "
         "(content-addressed), shared records and finished history use the "
         "library helper; engine working state stays outside the library; "
         "pass '' to disable persistence "
-        "(default: $DINKSTER_LIBRARY_ROOT, else ./dinkster-library)",
+        f"(default: $DINKSTER_LIBRARY_ROOT, else ./{DEFAULT_LIBRARY_DIRECTORY})",
     )
     parser.add_argument(
         "--engine-state-root",
@@ -1229,8 +1192,9 @@ def main(argv: list[str] | None = None) -> None:
         "--execution-cache-mode",
         choices=("memory", "layered"),
         default=None,
-        help="execution result cache: memory only, or memory in front of persistent disk "
-        "(default: layered when a cache directory is available, else memory)",
+        help="execution result cache: memory only, or memory in front of persistent disk; "
+        "starting with memory removes what the cache directory held "
+        "(default: the persisted setting, else memory)",
     )
     parser.add_argument(
         "--execution-cache-memory-entries",
@@ -1248,10 +1212,33 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--execution-cache-disk-budget",
         type=parse_positive_size,
-        default=DEFAULT_DISK_CACHE_BYTES,
+        default=None,
         metavar="BYTES",
         help="maximum persistent execution cache bytes, with an optional binary suffix "
-        "(default: 10G)",
+        "(default: the persisted setting, else 10G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-headroom",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="available RAM below which cached results a running job uses are shed, then "
+        "other memory (default: a tenth of RAM, 2G to 10G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-inactive-headroom",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="available RAM below which cached results no running job uses are shed "
+        "(default: all of RAM up to 128G)",
+    )
+    parser.add_argument(
+        "--execution-cache-ram-cap",
+        type=parse_positive_size,
+        default=None,
+        metavar="BYTES",
+        help="maximum RAM the execution cache keeps results in (default: no cap)",
     )
     parser.add_argument(
         "--resolver-region",
@@ -1292,6 +1279,19 @@ def main(argv: list[str] | None = None) -> None:
         help="drop execution logs of runs that finished more than DAYS ago (default: 30)",
     )
     parser.add_argument(
+        "--workflow-body-limit",
+        type=parse_positive_int,
+        default=WORKFLOW_BODY_LIMIT.size,
+        metavar="BYTES",
+        help="maximum whole-workflow request bytes (default: 104857600)",
+    )
+    parser.add_argument(
+        "--no-upload-size-limit",
+        action="store_true",
+        help="disable upload size limits on a standalone engine (off by default); "
+        "managed environments use dinkster-env uploads",
+    )
+    parser.add_argument(
         "--allow-mount-changes",
         action="store_true",
         help="enable POST/DELETE /api/mounts: grant and revoke filesystem "
@@ -1326,16 +1326,18 @@ def main(argv: list[str] | None = None) -> None:
         "(default: off; <library-root>/auth.toml is the conventional location)",
     )
     parser.add_argument(
+        "--trusted-upload-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="exact trusted frontend origin eligible for same-computer upload proof; "
+        "independent of API CORS grants (repeatable)",
+    )
+    parser.add_argument(
         "--identity-jwks-url",
         default=os.environ.get(_IDENTITY_JWKS_URL_ENV, ""),
         metavar="URL",
         help="identity-service JWKS endpoint (default: $DINKSTER_IDENTITY_JWKS_URL)",
-    )
-    parser.add_argument(
-        "--user-session-freshness-seconds",
-        type=parse_positive_float,
-        default=600,
-        help="how long a verified human JWT keeps delegations usable (default: 600 seconds)",
     )
     parser.add_argument(
         "--identity-issuer",
@@ -1348,6 +1350,14 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get(_IDENTITY_AUDIENCE_ENV, ""),
         metavar="AUDIENCE",
         help="expected identity-service token audience (default: $DINKSTER_IDENTITY_AUDIENCE)",
+    )
+    parser.add_argument(
+        "--identity-owner-scope",
+        default=os.environ.get(_IDENTITY_OWNER_SCOPE_ENV, ""),
+        metavar="SCOPE",
+        help="identity scope this engine belongs to, such as project:<id>; only its "
+        "administrators change settings and deployment secrets "
+        "(default: $DINKSTER_IDENTITY_OWNER_SCOPE; unset means no identity account does)",
     )
     parser.add_argument(
         "--federated-assets-store",
@@ -1418,6 +1428,17 @@ def main(argv: list[str] | None = None) -> None:
         "and Python thread stacks",
     )
     args = parser.parse_args(argv)
+    try:
+        inherited_upload_origins = json.loads(
+            os.environ.get("DINKSTER_FRONTEND_LISTENER_ORIGINS", "[]")
+        )
+        if not isinstance(inherited_upload_origins, list) or not all(
+            isinstance(origin, str) for origin in inherited_upload_origins
+        ):
+            raise ValueError("expected an origin list")
+    except ValueError as error:
+        parser.error(f"invalid trusted upload origin configuration: {error}")
+    args.frontend_listener_origins = inherited_upload_origins
     from contextlib import ExitStack
 
     from dinkster_store.library_compatibility import LibraryCompatibilityError, check_library
@@ -1470,7 +1491,7 @@ def main(argv: list[str] | None = None) -> None:
                     if owner.is_symlink() or owner.is_junction():
                         raise ValueError("engine state identity must not be linked")
                     if owner.exists():
-                        binding = json.loads(owner.read_text("utf-8"))
+                        binding = json.loads(read_text(owner, "utf-8"))
                         if (
                             not isinstance(binding, dict)
                             or binding.get("format") != "dinkster.engine-state/1"
@@ -1506,7 +1527,7 @@ def main(argv: list[str] | None = None) -> None:
                             )
                             stream.flush()
                             os.fsync(stream.fileno())
-                        os.replace(staged, owner)
+                        replace_file(staged, owner, durable=False)
                         if os.name != "nt":
                             descriptor = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
                             try:
@@ -1530,6 +1551,17 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(exc)) from exc
 
 
+def _setting_with_flags(
+    persisted: Mapping[str, object], category: str, flags: Mapping[str, object | None]
+) -> tuple[dict[str, object], SettingsSource]:
+    """A field-object setting: its persisted or default fields, then the flags given."""
+    value = dict(cast("Mapping[str, object]", persisted.get(category, SETTING_DEFAULTS[category])))
+    given = {name: flag for name, flag in flags.items() if flag is not None}
+    value.update(given)
+    source: SettingsSource = "cli" if given else "persisted" if category in persisted else "default"
+    return value, source
+
+
 def _serve(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -1548,9 +1580,8 @@ def _serve(
         parser.error(
             "helper startup requires private engine state, environment and engine lifetime"
         )
-    engine_root: Path | None = args.engine_state_root or (
-        Path(args.library_root) if args.library_root else None
-    )
+    # main() derives engine state for every library root and attaches its helper.
+    engine_root: Path | None = args.engine_state_root
     upload_staging_root: Path | None = None
     try:
         services = resolve_services(
@@ -1558,25 +1589,60 @@ def _serve(
             identity_base=args.account_identity_base,
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
+            machine_client_id=args.account_machine_client_id,
         )
     except ValueError as exc:
         parser.error(str(exc))
     if args.generation is not None:
         if not args.generation.is_absolute():
             parser.error("--generation requires an absolute path")
-        if args.install_root or args.pack or args.watch_packs:
+        if args.install_root or args.pack or args.watch_packs or args.trusted_installed_pack:
             parser.error("--generation cannot be combined with other pack sources or --watch-packs")
         args.no_default_packs = True
     if args.selected_packs and args.generation is None:
         parser.error("--selected-packs requires --generation")
+    if args.trusted_installed_pack and args.execution_python not in ("", sys.executable):
+        parser.error("--trusted-installed-pack requires the serving interpreter for execution")
+    if args.no_upload_size_limit and args.generation is not None:
+        parser.error("managed upload limits are configured with dinkster-env uploads")
     pack_selection: Mapping[str, object] | None = None
-    upload_limits: dict[str, int] = {}
+    upload_limits: dict[str, int] | None = None if args.no_upload_size_limit else {}
     response_compression = False
     runtime_offline = False
     excluded_nodes: list[str] = []
     scratch_root: Path | None = None
     preview_root: Path | None = None
     previous_preview_roots: tuple[Path, ...] = ()
+    secret_base_available = True
+    if args.generation is not None:
+        secret_base_available = False
+        try:
+            record = json.loads(read_bytes(args.generation / "build.json"))
+            if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
+                raise ValueError("unsupported snapshot format")
+            base_path = args.generation / "base-manifest.json"
+            if base_path.exists() or base_path.is_symlink():
+                base_data = read_bytes(base_path)
+                files = record.get("files", {})
+                if (
+                    base_path.is_symlink()
+                    or not isinstance(files, dict)
+                    or "sha256:" + hashlib.sha256(base_data).hexdigest()
+                    != files.get("base-manifest.json")
+                ):
+                    raise ValueError("snapshot base manifest differs from its inventory")
+                base = json.loads(base_data)
+                if not isinstance(base, dict) or (
+                    base.get("format") != "dinkster.base/1"
+                    or base.get("variant") != record.get("variant")
+                    or base.get("id") != record.get("base")
+                    or type(base.get("workerProtocol")) is not int
+                    or base["workerProtocol"] < 1
+                ):
+                    raise ValueError("snapshot base identity or worker protocol is invalid")
+                secret_base_available = base["workerProtocol"] >= 15
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid snapshot secret policy: {exc}")
     if args.generation is not None:
         from dinkster_supervisor.environment_listener import (
             read_response_compression,
@@ -1603,7 +1669,10 @@ def _serve(
                     settings.get("responseCompression", False)
                 )
                 runtime_offline = read_runtime_offline(settings.get("runtimeOffline", False))
-                upload_limits = read_upload_limits(settings.get("uploadLimits", {}))
+                upload_limits = read_upload_limits(
+                    settings.get("uploadLimits"),
+                    no_upload_size_limit=settings.get("noUploadSizeLimit", False),
+                )
                 excluded_nodes = read_node_exclusions(settings.get("excludedNodeTypes", []))
                 scratch_directory = read_scratch_storage(settings.get("scratchStorage", {}))
                 if scratch_directory is not None:
@@ -1656,6 +1725,7 @@ def _serve(
         "DINKSTER_SERVICES",
         "DINKSTER_ACCOUNT_ROOT",
         "DINKSTER_ACCOUNT_IDENTITY_BASE",
+        "DINKSTER_ACCOUNT_MACHINE_CLIENT_ID",
         _REMOTE_CATALOG_BASE_ENV,
         _REMOTE_GATEWAY_BASE_ENV,
         _REMOTE_AUTH_TOKEN_FILE_ENV,
@@ -1664,6 +1734,7 @@ def _serve(
         _IDENTITY_JWKS_URL_ENV,
         _IDENTITY_ISSUER_ENV,
         _IDENTITY_AUDIENCE_ENV,
+        _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
     identity_values = (
@@ -1676,11 +1747,17 @@ def _serve(
             "identity token authentication requires --identity-jwks-url, "
             "--identity-issuer, and --identity-audience"
         )
+    if args.identity_owner_scope and not all(identity_values):
+        parser.error("--identity-owner-scope requires identity token authentication")
     try:
         static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
     except AuthError as exc:
         raise SystemExit(str(exc)) from exc
-    token_authenticator = TokenAuthenticator(*identity_values) if all(identity_values) else None
+    token_authenticator = (
+        TokenAuthenticator(*identity_values, owner_scope=args.identity_owner_scope or None)
+        if all(identity_values)
+        else None
+    )
     if static_authenticator is not None and token_authenticator is not None:
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
@@ -1707,7 +1784,6 @@ def _serve(
         if not sep or not name or not level:
             parser.error(f"--log expects NAME=LEVEL, got {entry!r}")
         overrides[name.strip()] = level.strip()
-    settings_path = Path(args.library_root) / "settings.json" if args.library_root else None
     cache_dir = (
         Path(args.execution_cache_dir)
         if args.execution_cache_dir is not None
@@ -1715,18 +1791,10 @@ def _serve(
         if args.library_root
         else None
     )
-    cache_mode = args.execution_cache_mode or ("layered" if cache_dir is not None else "memory")
-    if cache_mode == "layered" and cache_dir is None:
-        parser.error(
-            "--execution-cache-mode layered requires --execution-cache-dir "
-            "when --library-root is disabled"
-        )
     try:
         persisted_settings = (
             load_settings(library_helper, environment=environment)
             if library_helper is not None
-            else load_settings(settings_path)
-            if settings_path is not None
             else {}
         )
     except SettingsError as exc:
@@ -1737,7 +1805,7 @@ def _serve(
 
     if args.library_root:
         try:
-            memory_budgets = load_budgets(Path(args.library_root) / "memory.toml")
+            memory_budgets = _load_memory_budgets(Path(args.library_root) / "memory.toml")
         except BudgetsError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -1762,7 +1830,7 @@ def _serve(
     remote_asset_token: str | None = None
     if args.advertise_assets_token_file:
         try:
-            remote_asset_token = Path(args.advertise_assets_token_file).read_text("utf-8").strip()
+            remote_asset_token = read_text(Path(args.advertise_assets_token_file), "utf-8").strip()
         except OSError as exc:
             parser.error(f"--advertise-assets-token-file: {exc}")
         if not remote_asset_token:
@@ -1772,6 +1840,7 @@ def _serve(
     # Each remote's budgets land on its qualified devices before persisted
     # and CLI entries apply, so those still win on collision.
     merge_remote_budgets(memory_budgets, remote_specs)
+    default_memory_budgets = dict(memory_budgets)
     memory_source: SettingsSource = "config" if memory_budgets else "default"
     persisted_budgets = persisted_settings.get("memory-budgets")
     if persisted_budgets is not None:
@@ -1824,6 +1893,32 @@ def _serve(
         )
         dtype_policy_source = "cli"
 
+    cache_ram, cache_ram_source = _setting_with_flags(
+        persisted_settings,
+        "execution-cache-ram",
+        {
+            "activeHeadroomBytes": args.execution_cache_ram_headroom,
+            "inactiveHeadroomBytes": args.execution_cache_ram_inactive_headroom,
+            "capBytes": args.execution_cache_ram_cap,
+        },
+    )
+    cache_disk, cache_disk_source = _setting_with_flags(
+        persisted_settings,
+        "execution-cache-disk",
+        {
+            "enabled": None
+            if args.execution_cache_mode is None
+            else args.execution_cache_mode == "layered",
+            "budgetBytes": args.execution_cache_disk_budget,
+        },
+    )
+    cache_mode: ExecutionCacheMode = "layered" if cache_disk["enabled"] else "memory"
+    if cache_mode == "layered" and cache_dir is None:
+        parser.error(
+            "the execution cache disk layer requires --execution-cache-dir "
+            "when --library-root is disabled"
+        )
+
     reserve_vram = cast("int", persisted_settings.get("memory-headroom", 256 * MEBIBYTE))
     reserve_source: SettingsSource = (
         "persisted" if "memory-headroom" in persisted_settings else "default"
@@ -1847,11 +1942,6 @@ def _serve(
             parser.error(f"--comfy-arg: {exc}")
         comfy_args_source = "cli"
     effective_comfy_args = comfy_args + comfy_dtype_args(dtype_policy)
-    single_job_multi_gpu = (
-        SingleJobMultiGpuConfig(args.single_job_multi_gpu_devices, args.single_job_multi_gpu_mode)
-        if args.single_job_multi_gpu_devices
-        else None
-    )
 
     persisted_jobs = persisted_settings.get("jobs", {"maxRunningJobs": 1})
     max_running_jobs = int(dict(persisted_jobs)["maxRunningJobs"])  # type: ignore[arg-type]
@@ -1860,9 +1950,6 @@ def _serve(
         if args.max_running_jobs < 1:
             parser.error("--max-running-jobs must be >= 1")
         max_running_jobs = args.max_running_jobs
-        jobs_source = "cli"
-    elif args.multi_gpu_devices:
-        max_running_jobs = max(max_running_jobs, len(args.multi_gpu_devices))
         jobs_source = "cli"
 
     persisted_logging = persisted_settings.get("logging", {"level": "info", "overrides": {}})
@@ -1884,6 +1971,8 @@ def _serve(
     # Worker subprocesses inherit the environment; exporting the resolved
     # config here is how --log-level/--log reach pack processes.
     os.environ[LOG_LEVEL_ENV] = log_level
+    if args.device_hints is not None:
+        os.environ["DINKSTER_DEVICE_HINTS"] = args.device_hints
     if effective_overrides:
         os.environ[LOG_OVERRIDES_ENV] = ",".join(
             f"{name}={level}" for name, level in effective_overrides.items()
@@ -1901,6 +1990,9 @@ def _serve(
             "worker-comfy-args": comfy_args,
             "jobs": {"maxRunningJobs": max_running_jobs},
             "logging": {"level": log_level, "overrides": effective_overrides},
+            "execution-cache-ram": cache_ram,
+            "execution-cache-disk": cache_disk,
+            "agent-presence-seconds": persisted_settings.get("agent-presence-seconds"),
         },
         {
             "memory-budgets": memory_source,
@@ -1911,12 +2003,17 @@ def _serve(
             "worker-comfy-args": comfy_args_source,
             "jobs": jobs_source,
             "logging": logging_source,
+            "execution-cache-ram": cache_ram_source,
+            "execution-cache-disk": cache_disk_source,
+            "agent-presence-seconds": "persisted"
+            if "agent-presence-seconds" in persisted_settings
+            else "default",
         },
         granted=granted_settings,
-        path=library_helper if library_helper is not None else settings_path,
-        persisted_values=None if library_helper is not None else persisted_settings,
+        helper=library_helper,
         features=features,
         environment=environment if library_helper is not None else None,
+        defaults={"memory-budgets": default_memory_budgets},
     )
 
     if args.allow_mount_changes and not args.library_root:
@@ -1995,6 +2092,7 @@ def _serve(
         mount_table = MountTable(
             mounts_snapshot,
             index_root=mounts_snapshot.parent / "asset-indexes",
+            private_root=library_root.resolve() / ".trash",
             output_mount=grants.output_mount
             if grants is not None
             else load_output_mount(mounts_config),
@@ -2097,12 +2195,12 @@ def _serve(
         target = Path(args.remote_auth_token_file)
         pending = target.with_suffix(".tmp")
         try:
-            bearer = external_token_source.read_bytes()
-            if target.is_file() and target.read_bytes() == bearer:
+            bearer = read_bytes(external_token_source)
+            if target.is_file() and read_bytes(target) == bearer:
                 return
             pending.write_bytes(bearer)
             pending.chmod(0o600)
-            pending.replace(target)
+            replace_file(pending, target, durable=False)
         except OSError:
             # Never keep a retired bearer when the selected source becomes unavailable.
             target.unlink(missing_ok=True)
@@ -2122,12 +2220,27 @@ def _serve(
         assert session is not None
         await run_owned_thread(lambda: session.finish_run(job_ref))
 
+    def with_inference_settings(spec: PackSpec) -> PackSpec:
+        return replace(
+            spec,
+            aimdo=aimdo,
+            vram_budgets=cuda_vram_budgets(memory_budgets),
+            reserve_vram=reserve_vram,
+            comfy_args=effective_comfy_args,
+            runtime_settings=True,
+        )
+
     default_pack_failures: dict[str, Exception] = {}
     specs: list[PackSpec | str] = []
     live_pack_names: set[str] = set()
-    for pack_id in () if args.no_default_packs else default_pack_ids():
+    suite_ids = args.trusted_installed_pack or (() if args.no_default_packs else default_pack_ids())
+    for pack_id in dict.fromkeys(suite_ids):
         try:
             spec = replace(default_pack_spec(pack_id), require_catalog=True)
+            if args.trusted_installed_pack and (
+                not spec.packs or not spec.packs[pack_id].source.startswith(f"python:{pack_id}==")
+            ):
+                parser.error(f"expected an installed wheel named {pack_id!r}")
             if pack_id == "dinkster-nodes-remote":
                 spec = _with_remote_config(
                     spec,
@@ -2140,24 +2253,13 @@ def _serve(
                     fake_outcome=remote_fake_outcome,
                 )
             else:
-                spec = replace(
-                    spec,
-                    python=args.execution_python or sys.executable,
-                    aimdo=aimdo,
-                    vram_budgets=cuda_vram_budgets(memory_budgets),
-                    reserve_vram=reserve_vram,
-                    comfy_args=effective_comfy_args,
-                    runtime_settings=True,
-                    replica_cuda_indices=args.multi_gpu_devices,
-                    single_job_cuda_indices=(
-                        () if single_job_multi_gpu is None else single_job_multi_gpu.cuda_indices
-                    ),
-                    single_job_mode=(
-                        "auto" if single_job_multi_gpu is None else single_job_multi_gpu.mode
-                    ),
+                spec = with_inference_settings(
+                    replace(spec, python=args.execution_python or sys.executable)
                 )
             specs.append(spec)
         except Exception as exc:
+            if args.trusted_installed_pack:
+                parser.error(f"cannot load requested pack {pack_id!r}: {exc}")
             # Distribution corruption is a pack failure, not a host-kernel
             # failure. Resolve defaults independently so one broken pack
             # cannot hide another pack's nodes.
@@ -2168,6 +2270,7 @@ def _serve(
                 args.generation,
                 selection=pack_selection,
                 staging_root=scratch_root / "staging" if scratch_root else None,
+                sandbox_packs=bool(args.sandbox_packs),
             )
             if args.engine_variant is not None and args.engine_variant != selected_variant:
                 raise CompositionError("--engine-variant differs from selected snapshot variant")
@@ -2191,6 +2294,8 @@ def _serve(
                         partner_mode=remote_partner_mode,
                         fake_outcome=remote_fake_outcome,
                     )
+                elif spec.worker_group is not None:
+                    spec = with_inference_settings(spec)
                 specs.append(spec)
         except (
             OSError,
@@ -2251,6 +2356,18 @@ def _serve(
 
     async def build_app() -> web.Application:
         nonlocal preview_root, previous_preview_roots
+        frontend_bundle = (
+            Path(args.frontend_root)
+            if args.frontend_root
+            else None
+            if args.frontend_dev
+            else discover_frontend_bundle()
+        )
+        frontend_listener_origins = (
+            (*listener_origins((args.host,), args.port), *args.frontend_listener_origins)
+            if frontend_bundle is not None or args.frontend_dev
+            else ()
+        )
         # Publish installed declarations without activating pack runtimes.
         # Explicit development packs use live discovery.
         # One governor per serving instance (DESIGN 3.10): declared budgets
@@ -2258,16 +2375,18 @@ def _serve(
         # reservations; everything else is observability (footprints,
         # /memory/status, manual shed, leases).
         # Always constructed, so the memory surface exists even with no
-        # budgets - an unbudgeted device admits every reservation.
+        # budgets. Streaming workers also supply their device capacity.
         # Worker-reported measurements land in one ReportedTelemetry store,
         # feeding the governor's probe/enumeration seats: /memory/status
         # shows measured beside declared (and discovers measured-only
-        # devices). Informational only - admission stays declared math.
+        # devices). Only a fresh local reading can constrain admission.
         reported = ReportedTelemetry()
         governor = MemoryGovernor(
             memory_budgets,
             telemetry=reported.probe,
             telemetry_devices=reported.devices,
+            free_vram=cuda_free_bytes,
+            ram_headroom=ram_headroom(cache_ram),
         )
         selected_upload_staging = upload_staging_root
         vault: AssetVault | None = None
@@ -2303,6 +2422,7 @@ def _serve(
                     str(engine_root.resolve()).encode("utf-8")
                 ).hexdigest()
                 temporary_root = preview_root / "engines" / state_identity / "temporary"
+            temporary_root = filesystem_path(temporary_root)
             preview_root = temporary_root / "vault"
             for directory in (temporary_root, preview_root):
                 if any(
@@ -2358,6 +2478,7 @@ def _serve(
                 if mount.mode == "readwrite":
                     sandbox_writable_mounts.append(str(mount.path))
             sandbox_policy = SandboxPolicy(
+                env_passthrough=("DINKSTER_DEVICE_HINTS",),
                 ro_binds=tuple(dict.fromkeys(sandbox_ro_binds)),
                 protected_roots=tuple(dict.fromkeys(protected_roots)),
                 protected_ro_exceptions=tuple(dict.fromkeys(protected_ro_exceptions)),
@@ -2372,6 +2493,13 @@ def _serve(
                 schema_reload_pending.add(name)
                 schema_reload_requests.put_nowait(name)
 
+        pack_scratch = (
+            filesystem_path(scratch_root / "packs")
+            if scratch_root
+            else filesystem_path(engine_root / "scratch")
+            if engine_root is not None
+            else None
+        )
         composer = ServingComposer(
             saved_preview_vault=preview_vault,
             security=security,
@@ -2382,13 +2510,7 @@ def _serve(
             sandbox_network_grants=sandbox_network_grants,
             sandbox_network_policy=sandbox_network_policy,
             sandbox_writable_mounts=sandbox_writable_mounts,
-            pack_scratch_root=(
-                scratch_root / "packs"
-                if scratch_root
-                else engine_root / "scratch"
-                if engine_root is not None
-                else None
-            ),
+            pack_scratch_root=pack_scratch,
             worker_temporary_root=scratch_root / "workers" if scratch_root else None,
             dev=args.watch_packs,
             on_diagnostic=(assembler.on_boundary_diagnostic if assembler is not None else None),
@@ -2407,13 +2529,19 @@ def _serve(
             remote_asset_token=remote_asset_token,
             # Bulk boundary values land once and later runs cross as digest references.
             remote_value_store=(
-                BudgetedDiskCAS(engine_root / "value-store") if engine_root is not None else None
+                BudgetedDiskCAS(filesystem_path(engine_root / "value-store"))
+                if engine_root is not None
+                else None
+            ),
+            machine_issuer=(
+                IdentityMachineIssuer(services.identity_base) if services.identity_base else None
             ),
             on_schema_reload=request_schema_reload,
             cache_mode=cache_mode,
             cache_memory_entries=args.execution_cache_memory_entries,
-            cache_dir=cache_dir,
-            cache_disk_budget=args.execution_cache_disk_budget,
+            cache_memory_bytes=cast("int | None", cache_ram["capBytes"]),
+            cache_dir=filesystem_path(cache_dir) if cache_dir is not None else None,
+            cache_disk_budget=cast(int, cache_disk["budgetBytes"]),
             composition_mode="development" if development else "production",
         )
         specs[:resolved_default_pack_count] = list(
@@ -2421,10 +2549,70 @@ def _serve(
             if pack_selection is not None
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
+        if args.generation is None and not args.sandbox_packs:
+            group_candidates: list[int] = []
+            for idx in range(resolved_default_pack_count):
+                candidate = specs[idx]
+                if (
+                    not isinstance(candidate, PackSpec)
+                    or candidate.worker_group is not None
+                    or not candidate.trust_reserved
+                    or candidate.part is not None
+                    or _is_standard_vision_pack(candidate)
+                ):
+                    continue
+                manifest = load_manifest(resolve_manifest_path(candidate.manifest))
+                if (
+                    manifest.parts
+                    or shared_process_refusal(candidate, manifest, sandbox_packs=False) is not None
+                ):
+                    continue
+                group_candidates.append(idx)
+            if len(group_candidates) >= 2:
+                first = cast(PackSpec, specs[group_candidates[0]])
+                group_manifests = tuple(
+                    resolve_manifest_path(cast(PackSpec, specs[i]).manifest)
+                    for i in group_candidates
+                )
+                merged_paths: list[str] = []
+                for i in group_candidates:
+                    member_spec = cast(PackSpec, specs[i])
+                    raw_pp = member_spec.env.get("PYTHONPATH", "")
+                    for p in raw_pp.split(os.pathsep):
+                        if p and p not in merged_paths:
+                            merged_paths.append(p)
+                    add_pack_root_to_import_path(
+                        load_manifest(resolve_manifest_path(member_spec.manifest)),
+                        merged_paths,
+                    )
+                merged_env = dict(first.env)
+                if merged_paths:
+                    merged_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(merged_paths))
+                require_cat = all(
+                    cast(PackSpec, specs[i]).require_catalog for i in group_candidates
+                )
+                for i in group_candidates:
+                    specs[i] = replace(
+                        cast(PackSpec, specs[i]),
+                        python=first.python,
+                        env=merged_env,
+                        worker_group="dinkster-first-party",
+                        group_manifests=group_manifests,
+                        group_parts=(None,) * len(group_candidates),
+                        require_catalog=require_cat,
+                    )
         composer.validate_specs(specs)
-        if args.prepare_stale_catalogs or (
-            args.generation is None
-            and Path(__file__).with_name("official_packs").joinpath("official-packs.lock").is_file()
+        composer.plan_pack_entries(specs)
+        if (
+            args.prepare_stale_catalogs
+            or args.trusted_installed_pack
+            or (
+                args.generation is None
+                and Path(__file__)
+                .with_name("official_packs")
+                .joinpath("official-packs.lock")
+                .is_file()
+            )
         ):
             _prepare_stale_catalogs(
                 specs if args.prepare_stale_catalogs else specs[:resolved_default_pack_count],
@@ -2447,29 +2635,17 @@ def _serve(
         training_sessions = None
         execution_journal = None
         resolver_indexes = None
-        principal_permissions = PrincipalPermissionStore(
-            library_helper
-            if library_helper is not None
-            else Path(args.library_root) / "principals.sqlite"
-            if args.library_root
-            else None
-        )
+        principal_permissions = PrincipalPermissionStore(library_helper)
         if args.library_root:
             root = Path(args.library_root)
             assert vault is not None
             assert engine_root is not None
-            provenance = ProvenanceStore(
-                library_helper if library_helper is not None else root / "provenance.json"
-            )
-            receipts = PublicAcquisitionReceiptStore(
-                library_helper
-                if library_helper is not None
-                else root / "public-acquisition-receipts.json"
-            )
+            # A library root always publishes and attaches its helper before serving.
+            assert library_helper is not None
+            provenance = ProvenanceStore(library_helper)
+            receipts = PublicAcquisitionReceiptStore(library_helper)
             resolver_indexes = ResolverSubscriptionStore(
-                library_helper if library_helper is not None else root / "resolver-indexes.json",
-                provenance,
-                region=args.resolver_region,
+                library_helper, region=args.resolver_region
             )
             import_mount = "imports"
             if mount_service is not None:
@@ -2482,24 +2658,30 @@ def _serve(
             model_downloads = ModelDownloads(mount_service, provenance) if mount_service else None
             library = ServerLibrary(
                 vault=vault,
+                trash=OutputTrash(root, mount_service.trash_grant, mount_service.table)
+                if mount_service
+                else None,
                 preview_vaults=preview_vaults,
                 temporary_vaults=(preview_vault,) if preview_vault is not None else (),
                 keep_temporary_files=args.keep_temporary_files,
-                store=LibraryStore(
-                    library_helper if library_helper is not None else root / "library.sqlite"
-                ),
+                store=LibraryStore(library_helper),
                 upload_limits=upload_limits,
-                scratch_root=scratch_root / "packs" if scratch_root else engine_root / "scratch",
+                scratch_root=pack_scratch,
                 upload_staging_root=selected_upload_staging,
                 # Digest GETs fall through to ready mounts so a browsed
                 # file previews without ever being copied into the vault.
                 resolver=(mount_service.table if mount_service is not None else None),
                 local_resolver=(mount_service.table if mount_service is not None else None),
+                mount_access=(mount_service.table.asset_access if mount_service else None),
                 project_folders_for=(mount_service.project_context if mount_service else None),
                 upload_writer=AssetWriter(mount_service.table) if mount_service else None,
-                import_mount=import_mount,
-                acquire_model=model_downloads.acquire if model_downloads else None,
-                model_destination=model_downloads.destination if model_downloads else None,
+                import_mount=(
+                    lambda project: (
+                        (mount_service.projects.input(project, import_mount) or import_mount)
+                        if mount_service
+                        else import_mount
+                    )
+                ),
                 model_sources_for_name=TemplateModelSources().for_name,
                 disabled_model_name_locations=(
                     model_downloads.disabled_name_locations if model_downloads else None
@@ -2509,6 +2691,9 @@ def _serve(
                 ),
                 hidden_model_name=model_downloads.hidden_name if model_downloads else None,
                 hidden_model=model_downloads.hidden_digest if model_downloads else None,
+                model_license_review=(
+                    model_downloads.licenses.review_selection if model_downloads else None
+                ),
                 # Acquisition leads (templates/asset distribution): where
                 # bytes for a digest can be obtained. Leads, never
                 # authorities - fetched bytes verify or land nowhere.
@@ -2525,10 +2710,7 @@ def _serve(
             )
             # Terminal history shares the library's records while accepted work
             # stays private to the engine, including sourceDocument asset links.
-            history = HistoryStore(
-                library_helper if library_helper is not None else root / "history.sqlite",
-                accepted_path=(engine_root / "accepted.sqlite" if args.engine_state_root else None),
-            )
+            history = HistoryStore(library_helper, accepted_path=engine_root / "accepted.sqlite")
             # Training sessions ride it too: the session ledger and its
             # journal share training.sqlite (one fsync domain), owned by
             # the store and closed by create_app's cleanup.
@@ -2548,6 +2730,7 @@ def _serve(
             assert engine_identity is not None and engine_lifetime is not None
             return replace(
                 library,
+                upload_limits=upload_limits,
                 cleanup_policy=CleanupPolicy(library_helper),
                 engine_references=EngineReferences(
                     library_helper,
@@ -2615,13 +2798,27 @@ def _serve(
                     resolution_store.replace_mount_snapshot(scopes, ())
                 else:
                     mount_service.attach_resolution_store(resolution_store, scopes)
+
+            async def prepare_project_run(project: str) -> None:
+                if mount_service is not None:
+                    output = mount_service.project_context(project).output_mount
+                    if output is not None and any(
+                        row["id"] == output and row["state"] in {"pending", "scanning"}
+                        for row in mount_service.table.descriptors()
+                    ):
+                        await mount_service.scan(app, output, pending_only=True)
+
             redactor = PathRedactor(redaction_roots)
             app = create_app(
                 make_engine,
                 composition.schemas,
                 pack_route_dispatch=composer.call_pack_route,
+                pack_function_dispatch=composer.call_pack_function,
+                lookup_dispatch=composer.call_lookup,
+                lookup_marks=composer.lookup_marks,
                 frontend_module_read=composer.read_frontend_module,
                 max_running_jobs=max_running_jobs,
+                workflow_body_limit=args.workflow_body_limit,
                 governor=governor,
                 development_description=development_description,
                 services={
@@ -2634,12 +2831,19 @@ def _serve(
                 execution_arms=composition.execution_arms,
                 allow_hosts=[args.host, *args.allow_host],
                 allow_origins=args.allow_origin,
+                trusted_upload_origins=lambda: (
+                    *args.trusted_upload_origin,
+                    *frontend_listener_origins,
+                    *(
+                        home_upload_origins(args.generation.parent.parent)
+                        if args.generation is not None
+                        else ()
+                    ),
+                ),
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
                 principal_permissions=principal_permissions,
-                user_session_freshness_seconds=args.user_session_freshness_seconds,
-                library=library if library_helper is None else None,
                 make_library=bind_library if library_helper is not None else None,
                 history=history,
                 training_sessions=training_sessions,
@@ -2649,22 +2853,28 @@ def _serve(
                 choice_owners=composition.choice_owners,
                 compat_skips=composition.compat_skips,
                 settings=runtime_settings,
-                pack_settings_root=(
-                    library_helper
-                    if library_helper is not None
-                    else Path(args.library_root) / "pack-settings"
-                    if args.library_root
-                    else None
-                ),
+                secret_execution_available=secret_base_available,
+                secret_workers=composer.secret_workers,
+                machine_trust_path=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "machine-trust.sqlite3",
+                secrets_root=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "node-secrets",
+                pack_settings_root=library_helper,
                 redactor=redactor,
                 attention_policy=attention_policy,
                 execution_journal=execution_journal,
                 memory_headroom_changed=composer.set_memory_headroom,
                 residency_memory_budgets=composer.residency_memory_budgets,
+                resident_png=composer.resident_png,
                 applied_aimdo_policies=composer.applied_aimdo_policies,
                 workers=lambda: composer.workers(remote_specs),
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
+                prepare_project_run=prepare_project_run,
                 prepare_remote_run=prepare_remote_run if account is not None else None,
                 finish_remote_run=finish_remote_run if account is not None else None,
                 federated_asset_paths=(
@@ -2681,21 +2891,18 @@ def _serve(
                     threshold=args.event_loop_stall_threshold,
                     logger=log,
                 )
-        except BaseException:
+        except BaseException as exc:
             close_resolution_store()
-            principal_permissions.close()
+            if isinstance(exc, LockIdentityError):
+                raise SystemExit(str(exc)) from None
             raise
 
-        if args.library_root:
+        if library_helper is not None:
             from dinkster_server.projects import add_project_routes
 
             from dinkster import __version__
 
-            add_project_routes(
-                app,
-                library_helper if library_helper is not None else Path(args.library_root),
-                engine_version=__version__,
-            )
+            add_project_routes(app, library_helper, engine_version=__version__)
 
         async def close_federated_assets(_: web.Application) -> None:
             close_resolution_store()
@@ -2703,88 +2910,13 @@ def _serve(
         if resolution_store is not None:
             app.on_cleanup.append(close_federated_assets)
 
-        async def security_status(request: web.Request) -> web.Response:
-            result = composer.security_status()
-            principal = principal_for(request)
-            work = list(cast("list[dict[str, object]]", result.get("work", [])))
-            for job in request.app[STATE_KEY].queue.jobs():
-                if not principal.allows_in(job.scope, "jobs:read"):
-                    continue
-                node_types: set[str] = set()
-                graphs = [job.graph]
-                while graphs:
-                    for node in graphs.pop().nodes.values():
-                        if isinstance(node, GraphNode):
-                            node_types.add(node.node_type)
-                        else:
-                            graphs.append(node.body)
-                work.append(
-                    {
-                        "kind": "job",
-                        "clientId": job.key.client_id,
-                        "jobId": job.key.job_id,
-                        "runId": job.run_id,
-                        "state": job.state,
-                        "workflow": job.source_document or None,
-                        "nodeTypes": sorted(node_types),
-                        "extensionSnapshotDigest": (
-                            job.execution.extension_snapshot_digest
-                            if job.execution is not None
-                            else None
-                        ),
-                    }
-                )
-            result["work"] = work
-            result["workInventory"] = {
-                "workers": "registered",
-                "jobs": "visible-queue-and-retained-history",
-                "attribution": "Submitted job graphs, not proof of execution or incident impact.",
-            }
-            return web.json_response(result)
+        from dinkster_server.routes.catalog import standalone_folder_routes
+        from dinkster_server.routes.runtime_settings import add_security_routes
+        from dinkster_store.http_endpoints import install_routes
 
-        async def security_answer(request: web.Request) -> web.Response:
-            if not principal_for(request).is_operator:
-                raise web.HTTPForbidden(text="Security answers require human settings authority.")
-            if security is None:
-                raise web.HTTPConflict(text="Security trust is not provisioned for this install.")
-            try:
-                data = await request.json()
-                if (
-                    not isinstance(data, dict)
-                    or set(data) != {"registry", "notice", "revision", "approved"}
-                    or not isinstance(data["registry"], str)
-                    or not isinstance(data["notice"], str)
-                    or type(data["revision"]) is not int
-                    or data["revision"] < 1
-                    or type(data["approved"]) is not bool
-                ):
-                    raise ValueError(
-                        "Answer requires registry, notice, revision and explicit approved boolean."
-                    )
-                notice = UUID(data["notice"])
-                security.store.answer(
-                    data["registry"], notice, data["revision"], approved=data["approved"]
-                )
-            except (ValueError, TypeError) as exc:
-                raise web.HTTPBadRequest(text=str(exc)) from exc
-            return web.json_response(
-                {
-                    "registry": data["registry"],
-                    "notice": str(notice),
-                    "revision": data["revision"],
-                    "decision": security.store.decision(data["registry"], notice, data["revision"]),
-                    "automaticResume": False,
-                }
-            )
-
-        async def folder_places(_request: web.Request) -> web.Response:
-            # Only Home browses the host filesystem; standalone forms accept typed paths.
-            return web.json_response({"places": []})
-
-        app.router.add_get("/supervisor/folders/places", folder_places)
+        install_routes(app, standalone_folder_routes)
         add_account_routes(app, account)
-        app.router.add_get("/api/security", security_status)
-        app.router.add_post("/api/security/answers", security_answer)
+        add_security_routes(app, composer.security_status, security.store if security else None)
         _add_collaboration_routes(
             app,
             engine_root / "sessions.sqlite" if engine_root is not None else None,
@@ -2807,6 +2939,7 @@ def _serve(
             add_mount_routes(app, mount_service)
         if model_downloads is not None:
             add_model_download_routes(app, model_downloads)
+            add_model_license_routes(app, model_downloads)
         add_workflow_requirement_routes(
             app,
             manifests=lambda: {
@@ -2852,13 +2985,6 @@ def _serve(
                     }
 
                 watcher = PackWatcher(watch_targets, reload_changed)
-        frontend_bundle = (
-            Path(args.frontend_root)
-            if args.frontend_root
-            else None
-            if args.frontend_dev
-            else discover_frontend_bundle()
-        )
         if frontend_bundle is not None or args.frontend_dev:
             install_frontend(
                 app,
@@ -2950,7 +3076,7 @@ def _serve(
                     await asyncio.sleep(1)
                     sync_external_token()
 
-            async def drive() -> None:
+            async def start_credentials() -> None:
                 if account is not None:
                     await refresh_account()
                     drive_tasks.append(asyncio.create_task(monitor_account()))
@@ -2958,52 +3084,9 @@ def _serve(
                     sync_external_token()
                     drive_tasks.append(asyncio.create_task(monitor_external_token()))
 
-                async def publish_delta(delta: PackDelta) -> int:
-                    validation = await state.prepare_replace(
-                        (), (), delta.schemas, delta.packs, delta.node_packs
-                    )
-                    return state.replace(
-                        (),
-                        (),
-                        delta.schemas,
-                        delta.packs,
-                        delta.node_packs,
-                        execution_arms=delta.execution_arms,
-                        remove_choices=tuple(delta.derived_choices),
-                        choices={**delta.choices, **delta.derived_choices},
-                        lazy_choices=delta.lazy_choices,
-                        schema_owners=delta.schema_owners,
-                        choice_owners=delta.choice_owners,
-                        compat_skips=delta.compat_skips,
-                        _validation=validation,
-                    )
-
-                async def publish_removal(result: RemoveResult) -> int:
-                    validation = await state.prepare_replace(
-                        result.removed_types,
-                        result.removed_packs,
-                        {},
-                        {},
-                        {},
-                    )
-                    return state.replace(
-                        result.removed_types,
-                        result.removed_packs,
-                        {},
-                        {},
-                        {},
-                        execution_arms=result.execution_arms,
-                        remove_choices=(
-                            *result.removed_choices,
-                            *result.derived_choices,
-                        ),
-                        choices=result.derived_choices,
-                        choice_owners=result.choice_owners,
-                        remove_compat_skips=result.removed_compat_skips,
-                        _validation=validation,
-                    )
-
-                try:
+            async def drive() -> None:
+                async def register(staged: ServingComposer) -> None:
+                    await start_credentials()
                     completed_before_packs = 0
                     for (pack_id, pack_failure), failure_key in zip(
                         default_pack_failures.items(), default_failure_keys, strict=True
@@ -3015,10 +3098,7 @@ def _serve(
                             pack_failure,
                         )
                         if args.strict_packs:
-                            failure.append(pack_failure)
-                            if main_task is not None:
-                                main_task.cancel()
-                            return
+                            raise pack_failure
                         completed_before_packs += 1
                         state.narrate_composition(completed_before_packs, total)
                     for spec_index, (entry, key) in enumerate(
@@ -3039,9 +3119,7 @@ def _serve(
                                     accelerator=default_pack_accelerator,
                                     development=development,
                                 )
-                            async with composer.publication_transaction():
-                                delta = await composer.add_pack(entry)
-                                epoch = await composer.finish_publication(publish_delta(delta))
+                            delta = await staged.add_pack(entry)
                         except asyncio.CancelledError:
                             raise
                         except BaseException as exc:
@@ -3054,94 +3132,54 @@ def _serve(
                             state.mark_pack_failed(key, str(exc))
                             log.error("pack %s failed to compose: %s", key, exc)
                             if args.strict_packs:
-                                failure.append(exc)
-                                if main_task is not None:
-                                    main_task.cancel()
-                                return
-                            state.narrate_composition(done, total)
-                            continue
-                        state.mark_pack_announced(key, epoch)
-                        pack_report_keys[delta.pack] = key
-                        if assembler is not None:
-                            assembler.environment["packs"] = sorted(composition.packs)
+                                raise
+                        else:
+                            pack_report_keys[delta.pack] = key
+                            log.debug("pack %s staged (%d/%d)", delta.pack, done, total)
                         state.narrate_composition(done, total)
-                        log.info(
-                            "pack %s announced (%d/%d, epoch %d)",
-                            delta.pack,
-                            done,
-                            total,
-                            epoch,
+                    # Dial concurrently, then validate each remote in configured order.
+                    dialed_remotes: tuple[RemoteWorker | BaseException, ...] = ()
+                    if len(remote_specs) > 1:
+                        dialed_remotes = tuple(
+                            await asyncio.gather(
+                                *(staged.dial_remote(spec) for spec in remote_specs),
+                                return_exceptions=True,
+                            )
                         )
-                    # Remote workers compose after the packs, one at a
-                    # time, with the same per-entry failure handling:
-                    # add_remote is atomic, so a dead or misconfigured
-                    # daemon is recorded and the rest keep composing.
-                    for done, (remote_spec, key) in enumerate(
+                    for idx, (remote_spec, key) in enumerate(
                         zip(remote_specs, remote_keys, strict=True),
-                        start=completed_before_packs + len(specs) + 1,
                     ):
+                        done = completed_before_packs + len(specs) + 1 + idx
+                        pre_dialed = dialed_remotes[idx] if dialed_remotes else None
                         try:
-                            async with composer.publication_transaction():
-                                delta = await composer.add_remote(remote_spec)
-                                epoch = await composer.finish_publication(publish_delta(delta))
+                            if isinstance(pre_dialed, BaseException):
+                                raise pre_dialed
+                            delta = await staged.add_remote(
+                                remote_spec, connected_worker=pre_dialed
+                            )
                         except asyncio.CancelledError:
                             raise
                         except BaseException as exc:
                             state.mark_pack_failed(key, str(exc))
                             log.error("remote worker %s failed to compose: %s", key, exc)
                             if args.strict_packs:
-                                failure.append(exc)
-                                if main_task is not None:
-                                    main_task.cancel()
-                                return
-                            state.narrate_composition(done, total)
-                            continue
-                        state.mark_pack_announced(key, epoch)
-                        if assembler is not None:
-                            assembler.environment["packs"] = sorted(composition.packs)
+                                raise
+                        else:
+                            pack_report_keys[delta.pack] = key
+                            log.debug("remote worker %s staged (%d/%d)", delta.pack, done, total)
                         state.narrate_composition(done, total)
-                        log.info(
-                            "remote worker %s announced (%d/%d, epoch %d)",
-                            delta.pack,
-                            done,
-                            total,
-                            epoch,
-                        )
-                    while incomplete := composer.incomplete_generation_removals():
-                        missing_types = sorted(
-                            node_type
-                            for node_types in incomplete.values()
-                            for node_type in node_types
-                        )
-                        reason = "schema-only nodes have no execution provider: " + ", ".join(
-                            missing_types
-                        )
-                        if args.strict_packs:
-                            raise CompositionError(reason)
-                        for pack, node_types in incomplete.items():
-                            async with composer.publication_transaction():
-                                result = await composer.remove_pack(pack)
-                                epoch = await composer.finish_publication(publish_removal(result))
-                            detail = (
-                                "schema-only nodes have no execution provider: "
-                                + ", ".join(sorted(node_types))
-                                if node_types
-                                else f"required pack was retracted because {reason}"
-                            )
-                            key = pack_report_keys.get(pack, pack)
-                            state.mark_pack_failed(key, detail)
-                            log.error("pack %s retracted: %s", pack, detail)
-                            if assembler is not None:
-                                assembler.environment["packs"] = sorted(composition.packs)
-                    composer.validate_complete_generation()
-                    # The positive "loading actually finished" moment:
-                    # clears the health/nodes narration and (when packs
-                    # composed) emits composition_complete with the final
-                    # epoch - after the last schema_changed, always.
-                    # "Complete" means every pack reached a terminal state,
-                    # not that every pack loaded: failures ride the event's
-                    # "failed" list and stay on /api/composition.
-                    state.complete_composition()
+
+                try:
+                    if total:
+                        async with startup_generation(
+                            state, composer, pack_report_keys, strict=args.strict_packs
+                        ) as staged:
+                            await register(staged)
+                    else:
+                        await start_credentials()
+                        composer.validate_complete_generation()
+                    if assembler is not None:
+                        assembler.environment["packs"] = sorted(composer.composition.packs)
                     if args.node_table_record is not None:
                         try:
                             write_node_table_record(
@@ -3155,8 +3193,11 @@ def _serve(
                     failed = [
                         key for key in keys if state.composition_packs[key].get("state") == "failed"
                     ]
-                    pack_note = f", {len(composition.packs)} pack(s)" if composition.packs else ""
-                    fail_note = f", {len(failed)} FAILED (see /api/composition)" if failed else ""
+                    pack_count = len(composer.composition.packs)
+                    pack_note = f", {pack_count} pack(s)" if pack_count else ""
+                    fail_note = (
+                        f", FAILED: {', '.join(failed)} (see /api/composition)" if failed else ""
+                    )
                     print(
                         f"dinkster server: {node_count} node types{pack_note} composed{fail_note}"
                     )
@@ -3198,6 +3239,13 @@ def _serve(
                     await supervisor.run()
 
                 drive_tasks.append(asyncio.create_task(supervise()))
+            if os.environ.get("DINKSTER_DISABLE_PREWARM") != "1":
+
+                async def prewarm_groups() -> None:
+                    await startup_composed.wait()
+                    await composer.prewarm_worker_groups()
+
+                drive_tasks.append(asyncio.create_task(prewarm_groups()))
             if mount_service is not None:
                 # Mount scans ride their own task, parallel to pack
                 # composition: hashing a model library must not delay
@@ -3231,7 +3279,7 @@ def _serve(
                 except Exception as error:
                     errors.append(error)
             try:
-                await composition.close()
+                await composer.close()
             except Exception as error:
                 errors.append(error)
             if errors:
@@ -3245,18 +3293,18 @@ def _serve(
         print(f"dinkster server on http://{args.host}:{args.port} (diagnostic core{pack_note})")
         return app
 
-    listener = (
-        socket.create_server(
-            (args.host, args.port),
-            family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
-        )
-        if args.bound_endpoint is not None
-        else None
+    from dinkster_security.origins import listener_origins
+
+    if args.generation is not None:
+        from dinkster_supervisor.environment_listener import home_upload_origins
+
+    listener = socket.create_server(
+        (args.host, args.port),
+        family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
     )
     try:
-        if listener is not None:
-            assert args.bound_endpoint is not None
-            args.port = listener.getsockname()[1]
+        args.port = listener.getsockname()[1]
+        if args.bound_endpoint is not None:
             pending = args.bound_endpoint.with_suffix(".tmp")
             pending.write_text(
                 json.dumps(
@@ -3267,13 +3315,11 @@ def _serve(
                     }
                 )
             )
-            pending.replace(args.bound_endpoint)
+            replace_file(pending, args.bound_endpoint, durable=False)
         # Upgrade tickets travel in the query string; default aiohttp access
         # logging includes it verbatim in the request target.
         web.run_app(
             build_app(),
-            host=args.host if listener is None else None,
-            port=args.port if listener is None else None,
             sock=listener,
             print=None,
             access_log=None,
@@ -3284,8 +3330,7 @@ def _serve(
         if args.bound_endpoint is None or not args.bound_endpoint.with_suffix(".stop").exists():
             raise
     finally:
-        if listener is not None:
-            listener.close()
+        listener.close()
         if external_token_directory is not None:
             external_token_directory.cleanup()
 

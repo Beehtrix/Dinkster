@@ -1,13 +1,14 @@
 """Structural validation and type diagnostics.
 
-Structural errors, primitive literal payload mismatches, and the scoped COMBO
-boundary reject a graph. Other link type mismatches are advisory warnings.
+Structural errors, primitive literal payload mismatches, the scoped COMBO
+boundary, and one node's type variable fed two different types reject a graph.
+Other link type mismatches are advisory warnings.
 """
 
 from __future__ import annotations
 
 from collections.abc import Container, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
 from dinkster_schema import (
@@ -19,14 +20,18 @@ from dinkster_schema import (
     TypeEquivalenceProvider,
     TypeExpr,
     TypeSolveError,
+    TypeVariableConflict,
     WidgetRepresentations,
     bind_type_variables,
     combo_type_mismatch_is_error,
     elaborate,
+    failed_rules,
     plan_asset_coercion,
     plan_type_equivalence,
     resolved_type_expr,
 )
+from dinkster_schema.model import SECRET_NAME_PATTERN
+from dinkster_schema.records import contains_records, record_selection
 from dinkster_values import (
     ASSET_TYPE,
     CORE_BOOLEAN,
@@ -37,17 +42,23 @@ from dinkster_values import (
     parse_list_type_id,
 )
 
+from .counts import ListCounts
 from .model import (
     NODE_ID_FORBIDDEN_CHARS,
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
+    AbsentInput,
     Graph,
     GraphNode,
     Link,
     RegionNode,
     TypedLiteral,
+    is_link,
+    literal_value,
 )
+from .numeric import NUMERIC_OPERATIONS, bool_numeric_mismatch, numeric_conversion
 from .plan import find_cycle, output_node_targets
 
 
@@ -212,7 +223,7 @@ def elaborate_graph(
     for node_id, node in graph.nodes.items():
         if isinstance(node, RegionNode):
             continue  # regions have no schema; their interface is declared
-        base_schema = schemas.get(node.node_type)
+        base_schema = NUMERIC_OPERATIONS.get(node.node_type) or schemas.get(node.node_type)
         if base_schema is None:
             diags.append(
                 Diagnostic(
@@ -226,7 +237,22 @@ def elaborate_graph(
                 node.inputs,
                 node.output_members,
                 node.slot_variants,
+                linked=is_link,
+                literal=literal_value,
             )
+            selections: set[tuple[str, str]] = set()
+            for spec in (*base_schema.inputs, *base_schema.outputs):
+                if spec.type.kind == "record_field":
+                    selections.add((spec.type.input_id, str(spec.type.index)))
+            for record_id, field_id in sorted(selections):
+                source = next(spec for spec in base_schema.inputs if spec.id == record_id)
+                selector = next(spec for spec in base_schema.inputs if spec.id == field_id)
+                value = literal_value(node.inputs.get(field_id, selector.default))
+                problem = record_selection(source.type, value)[2]
+                if problem is not None:
+                    diags.append(
+                        Diagnostic("warning", "record-field-removed", problem, node_id, field_id)
+                    )
         except ElaborationError as exc:
             diags.append(Diagnostic("error", "elaboration-failed", str(exc), node_id))
     return effective, diags
@@ -255,6 +281,8 @@ def _region_port_type(ports: Mapping[str, TypeExpr], output_id: str) -> TypeExpr
 
 def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> TypeExpr | None:
     """The type of a body output referenced by a region declaration."""
+    if source.node_id == SEEDS_NODE_ID:
+        return REGION_INDEX_PORT_TYPE if source.output_id in region.body.seed_fields else None
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id)
     nested = data.body_regions.get(source.node_id)
@@ -271,6 +299,8 @@ def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> Ty
 
 
 def _body_output_exists(region: RegionNode, data: _RegionData, source: Link) -> bool:
+    if source.node_id == SEEDS_NODE_ID:
+        return source.output_id in region.body.seed_fields
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id) is not None
     nested = data.body_regions.get(source.node_id)
@@ -338,18 +368,22 @@ def _resolve_linked_output_types(
     *,
     include_typed_literals: bool = False,
 ) -> dict[str, dict[str, TypeExpr]]:
-    """Resolve generic node outputs from linked concrete input declarations."""
+    """Resolve generic node outputs from linked concrete input declarations,
+    reporting nodes whose known input types bind one variable two ways."""
     resolved: dict[str, dict[str, TypeExpr]] = {}
     invalid_outputs: dict[str, Diagnostic] = {}
+    conflicts: dict[str, Diagnostic] = {}
 
     def contains_variable(expr: TypeExpr) -> bool:
-        if expr.kind == "variable":
+        if expr.kind == "variable" or (expr.kind == "record" and expr.template_id):
             return True
         return (expr.element is not None and contains_variable(expr.element)) or any(
             contains_variable(position) for position in expr.elements
         )
 
     def source_type(link: Link) -> TypeExpr | None:
+        if link.node_id == SEEDS_NODE_ID:
+            return REGION_INDEX_PORT_TYPE if link.output_id in graph.seed_fields else None
         if link.node_id == PORTS_NODE_ID:
             return _region_port_type(ports, link.output_id)
         nested = regions.get(link.node_id)
@@ -370,29 +404,42 @@ def _resolve_linked_output_types(
             schema = effective.get(node_id)
             if schema is None:
                 continue
-            input_types: dict[str, str] = {}
+            input_types: dict[str, str | TypeExpr] = {}
             all_generic_inputs_resolved = True
             for input_id, value in node.inputs.items():
                 input_spec = schema.input(input_id)
                 if input_spec is None or not contains_variable(input_spec.type):
                     continue
-                if include_typed_literals and isinstance(value, TypedLiteral):
+                if isinstance(value, TypedLiteral):
                     input_types[input_id] = value.type_id
+                    all_generic_inputs_resolved &= include_typed_literals
                     continue
-                if not isinstance(value, Link):
-                    all_generic_inputs_resolved = False
-                    break
-                linked_type = source_type(value)
+                if isinstance(value, AbsentInput):
+                    continue
+                linked_type = source_type(value) if isinstance(value, Link) else None
                 runtime_type = None if linked_type is None else linked_type.runtime_type_id()
-                if runtime_type is None:
+                if runtime_type is None or linked_type is None:
                     all_generic_inputs_resolved = False
-                    break
-                input_types[input_id] = runtime_type
-            if not all_generic_inputs_resolved:
-                continue
+                    continue
+                input_types[input_id] = linked_type
+            # The worker binds the same way and would fail this node only
+            # after everything upstream ran, so a conflict among the types
+            # already known rejects the graph.
+            conflicts.pop(node_id, None)
             try:
                 bindings = bind_type_variables(schema.inputs, input_types)
+            except TypeVariableConflict as exc:
+                conflicts[node_id] = Diagnostic(
+                    "error",
+                    "type-variable-conflict",
+                    _conflict_message(schema, input_types, exc.variable),
+                    node_id,
+                    exc.input_id,
+                )
+                continue
             except TypeSolveError:
+                continue
+            if not all_generic_inputs_resolved:
                 continue
             try:
                 outputs = {
@@ -412,8 +459,27 @@ def _resolve_linked_output_types(
         if not changed:
             break
     if diagnostics is not None:
+        diagnostics.extend(conflicts.values())
         diagnostics.extend(invalid_outputs.values())
     return resolved
+
+
+def _conflict_message(
+    schema: NodeSchema, input_types: Mapping[str, str | TypeExpr], variable: str
+) -> str:
+    """Each input that binds ``variable``, by its own label, with the type it brings."""
+    brought: list[str] = []
+    for spec in schema.inputs:
+        if spec.id not in input_types:
+            continue
+        try:
+            expression = bind_type_variables((spec,), {spec.id: input_types[spec.id]}).get(variable)
+        except TypeSolveError:
+            continue
+        if expression is not None:
+            label = spec.label if isinstance(spec.label, str) and spec.label else spec.id
+            brought.append(f"{label.rsplit('.', 1)[-1]} is {expression.runtime_type_id()}")
+    return "These inputs must be the same type: " + ", ".join(brought) + "."
 
 
 def graph_output_types(
@@ -464,6 +530,10 @@ class _Level:
     ports: Mapping[str, TypeExpr] | None
     prefix: str
     known_types: Container[str] | None
+    output_types: Mapping[str, Mapping[str, TypeExpr]] = field(
+        default_factory=dict[str, Mapping[str, TypeExpr]]
+    )
+    counts: ListCounts | None = None
 
 
 def _check_input_value(
@@ -476,17 +546,45 @@ def _check_input_value(
     diags: list[Diagnostic],
     *,
     asset_stamp_required: bool = False,
-    accepts_list: bool = False,
+    accepts_list: bool | str = False,
 ) -> None:
     """Every per-input check, shared by node inputs and region inputs:
     producer resolution, maybe-absent, cardinality (authoritative), advisory
     type compatibility, and literal shape rules."""
     where = level.prefix + node_id
+    if isinstance(value, AbsentInput):
+        # The run applies the input's absent policy; only 'fail' is known
+        # to fail it already.
+        if absent_policy == "fail":
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "absent-input",
+                    f"input '{input_id}' declares on_absent='fail' but its wire gives nothing"
+                    + (f" ({value.reason})" if value.reason else ""),
+                    where,
+                    input_id,
+                )
+            )
+        return
     if isinstance(value, Link):
         out_type: TypeExpr | None
         out_optional = False
         producer_desc = f"'{value.node_id}'"
-        if value.node_id == PORTS_NODE_ID and level.ports is not None:
+        if value.node_id == SEEDS_NODE_ID:
+            if value.output_id not in level.graph.seed_fields:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "dangling-seed-field",
+                        f"input '{input_id}' reads missing seed field '{value.output_id}'",
+                        where,
+                        input_id,
+                    )
+                )
+                return
+            out_type = REGION_INDEX_PORT_TYPE
+        elif value.node_id == PORTS_NODE_ID and level.ports is not None:
             out_type = _region_port_type(level.ports, value.output_id)
             if out_type is None:
                 diags.append(
@@ -537,33 +635,19 @@ def _check_input_value(
                     return  # producer unknown/failed; already reported there
                 out = producer_effective.output(value.output_id)
                 if out is None:
-                    base_producer = level.schemas[producer.node_type]
-                    owner = next(
-                        (
-                            fam
-                            for fam in base_producer.output_families
-                            if fam.member_suffix(value.output_id) is not None
-                        ),
-                        None,
-                    )
-                    hint = (
-                        f" (family '{owner.id}' currently has members "
-                        f"{list(producer.output_members.get(owner.id, ()))})"
-                        if owner is not None
-                        else ""
-                    )
                     diags.append(
                         Diagnostic(
                             "error",
                             "dangling-output",
                             f"input '{input_id}' links to missing output "
-                            f"'{value.output_id}' of {producer.node_type}{hint}",
+                            f"'{value.output_id}' of {producer.node_type}",
                             where,
                             input_id,
                         )
                     )
                     return
-                out_type = out.type
+                solved = level.output_types.get(value.node_id, {}).get(value.output_id, out.type)
+                out_type = solved if contains_records(solved) else out.type
                 out_optional = out.optional
                 producer_desc = producer.node_type
         if expected is None:
@@ -587,7 +671,27 @@ def _check_input_value(
         if out_type is None:
             return  # unresolvable producer type; its own error is reported
         if accepts_list and out_type.kind == "list" and expected.kind != "list":
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
+            runtime = out_type.runtime_type_id()
+            if isinstance(accepts_list, str) and runtime is not None:
+                if not expected.accepts_concrete(runtime):
+                    diags.append(
+                        Diagnostic(
+                            "error",
+                            "type-mismatch",
+                            f"input '{input_id}' rejects {runtime}",
+                            where,
+                            input_id,
+                        )
+                    )
+                return
+        if problem := expected.record_connection_problem(out_type):
+            diags.append(Diagnostic("error", "record-field-mismatch", problem, where, input_id))
+            return
+        if expected.kind == "record" and out_type.kind == "record":
+            return
         # When the producer's runtime type is asset-shaped and the destination's
         # declared type matches a registered coercion plan (decode / lift /
         # merge), the engine coerces at input resolution - so both the
@@ -596,6 +700,8 @@ def _check_input_value(
         # when a registry is at hand (mirrors typed-literal unknown-type).
         out_runtime = out_type.runtime_type_id()
         if out_runtime is not None and not expected.accepts_concrete(out_runtime):
+            if numeric_conversion(out_runtime, expected):
+                return
             equivalence = (
                 plan_type_equivalence(out_runtime, expected, level.known_types)
                 if isinstance(level.known_types, TypeEquivalenceProvider)
@@ -620,9 +726,8 @@ def _check_input_value(
                         "error",
                         "list-into-scalar",
                         f"input '{input_id}' expects one value but is "
-                        f"driven by a list; apply the node per element "
-                        "with a Map region, reduce the list with a "
-                        "Gather/Fold, or pick one element explicitly",
+                        "wired to a list; repeat the node for each item "
+                        "or choose one item explicitly",
                         where,
                         input_id,
                     )
@@ -633,8 +738,7 @@ def _check_input_value(
                         "error",
                         "scalar-into-list",
                         f"input '{input_id}' expects a list but is "
-                        "driven by one value; collect values into a "
-                        "list explicitly (a MakeList/Collect node)",
+                        "wired to one value; put the value in a list explicitly",
                         where,
                         input_id,
                     )
@@ -646,7 +750,12 @@ def _check_input_value(
         if out_runtime is not None and not expected.accepts_concrete(out_runtime):
             diags.append(
                 Diagnostic(
-                    ("error" if combo_type_mismatch_is_error(out_runtime, expected) else "warning"),
+                    (
+                        "error"
+                        if combo_type_mismatch_is_error(out_runtime, expected)
+                        or bool_numeric_mismatch(out_runtime, expected)
+                        else "warning"
+                    ),
                     "type-mismatch",
                     f"input '{input_id}' expects {expected.kind}"
                     f"{list(expected.types)} but is driven by {out_runtime}",
@@ -662,7 +771,9 @@ def _check_input_value(
             and expected.kind != "list"
             and parse_list_type_id(value.type_id) is not None
         ):
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
         _check_typed_literal(level, node_id, input_id, value, expected, diags)
         return
     if expected is None:
@@ -849,6 +960,8 @@ def _check_typed_literal(
     # redundancy warning, the cardinality error, and the advisory type
     # check below all judge the coerced result.
     accepted_as_is = expected.accepts_concrete(typed.type_id)
+    if known and numeric_conversion(typed.type_id, expected):
+        return
     equivalence = (
         plan_type_equivalence(typed.type_id, expected, level.known_types)
         if known and isinstance(level.known_types, TypeEquivalenceProvider)
@@ -982,18 +1095,67 @@ def validate(
 
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
+    origins: set[tuple[str, str]] = set()
+    for key, source in level.graph.seed_fields.items():
+        schema = level.schemas.get(source.node_type)
+        try:
+            spec = None if schema is None else source.input(schema)
+        except ElaborationError:
+            spec = None
+        node = level.graph.nodes.get(source.node_id)
+        actual_schema = level.effective.get(source.node_id)
+        actual_spec = None if actual_schema is None else actual_schema.input(source.input_id)
+        origin = (source.node_id, source.input_id)
+        if (
+            not key
+            or not source.node_id
+            or source.node_id in (PORTS_NODE_ID, SEEDS_NODE_ID)
+            or any(ch in source.node_id for ch in NODE_ID_FORBIDDEN_CHARS)
+            or origin in origins
+            or spec is None
+            or not spec.seed
+            or type(source.value) is not int
+            or (
+                node is not None
+                and (
+                    not isinstance(node, GraphNode)
+                    or node.node_type != source.node_type
+                    or node.inputs.get(source.input_id) != Link(SEEDS_NODE_ID, key)
+                    or actual_spec is None
+                    or not actual_spec.seed
+                    or actual_spec.widget != spec.widget
+                )
+            )
+        ):
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "seed-field",
+                    f"seed field '{key}' must bind one declared seed origin and its source input",
+                    level.prefix + source.node_id,
+                    source.input_id,
+                )
+            )
+        origins.add(origin)
     output_diagnostics: list[Diagnostic] = []
-    _resolve_linked_output_types(
+    output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
+    level = replace(
+        level,
+        output_types=output_types,
+        counts=level.counts or ListCounts(level.graph, level.schemas),
+    )
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
-    if PORTS_NODE_ID in level.graph.nodes:
+    for reserved in (PORTS_NODE_ID, SEEDS_NODE_ID):
+        if reserved not in level.graph.nodes:
+            continue
         diags.append(
             Diagnostic(
                 "error",
                 "reserved-node-id",
-                f"'{PORTS_NODE_ID}' is reserved for region port references",
-                level.prefix + PORTS_NODE_ID,
+                f"'{reserved}' is reserved for engine-owned field references",
+                level.prefix + reserved,
             )
         )
     for node_id in level.graph.nodes:
@@ -1033,15 +1195,15 @@ def _validate_region(
     where = level.prefix + node_id
     data = level.regions[node_id]
 
-    def shape_error(message: str, input_id: str | None = None) -> None:
-        diags.append(Diagnostic("error", "region-shape", message, where, input_id))
+    def shape_error(message: str, input_id: str | None = None, code: str = "region-shape") -> None:
+        diags.append(Diagnostic("error", code, message, where, input_id))
 
-    if region.kind not in ("map", "fold", "while"):
+    if region.kind != "repeat":
         diags.append(
             Diagnostic(
                 "error",
                 "unknown-region-kind",
-                f"unknown region kind {region.kind!r}; expected map, fold, or while",
+                f"unknown region kind {region.kind!r}; expected repeat",
                 where,
             )
         )
@@ -1112,33 +1274,36 @@ def _validate_region(
     for port in sorted(overlap):
         shape_error(f"port '{port}' cannot be both an element and a state port", port)
 
-    if region.kind == "map":
-        if not region.element_ports:
-            shape_error("map region requires at least one element port")
-        if region.state_ports:
-            shape_error("map region declares state ports; use a fold region")
-        if region.continue_source is not None:
-            shape_error("map region declares a continue source; use a while region")
-    elif region.kind == "fold":
-        if not region.element_ports:
-            shape_error("fold region requires at least one element port")
-        if region.continue_source is not None:
-            shape_error("fold region declares a continue source; use a while region")
-    elif region.kind == "while":
+    if not region.element_ports and region.count_port is None:
+        shape_error("Repeat needs a number of times or each-item lists.", code="limit-missing")
+    if region.count_port is not None:
+        port = region.count_port
+        if region.ports.get(port) != TypeExpr.concrete(CORE_INT):
+            shape_error("count port must be declared INT", port)
+        if port not in region.inputs:
+            shape_error("count port requires an input", port)
+        if port in (*region.element_ports, *region.state_ports):
+            shape_error("count port cannot be an element or state port", port)
         if region.element_ports:
-            shape_error(
-                "while region binds no element ports; feed data through state or broadcast ports"
-            )
-        if not region.state_ports:
-            shape_error("while region requires at least one state port")
-        if region.continue_source is None:
-            shape_error("while region requires a continue source")
-        if region.max_iterations is None:
-            shape_error("while region requires max_iterations (no infinite graphs)")
-        if region.binding in ("cross", "broadcast"):
-            shape_error(f"while region has no element bindings to {region.binding}")
-    if region.max_iterations is not None and region.max_iterations < 1:
-        shape_error("max_iterations must be >= 1")
+            shape_error("repeat uses either a count or element lists, not both", port)
+        raw_count = region.inputs.get(port)
+        if not isinstance(raw_count, Link | AbsentInput):
+            count = literal_value(raw_count)
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                shape_error(
+                    "The number of times must be a nonnegative whole number.", port, "bad-count"
+                )
+            elif count == 0 and region.until_source is not None:
+                shape_error("Until needs a number of times of at least 1.", port, "bad-count")
+
+    if region.binding == "zip":
+        lengths = {
+            port: len(cast(list[object], value))
+            for port in region.element_ports
+            if isinstance(value := literal_value(region.inputs.get(port)), list)
+        }
+        if len(set(lengths.values())) > 1:
+            shape_error("zip binding requires equal-length element lists")
 
     if not region.outputs and not output_node_targets(region.body, level.schemas):
         shape_error("region declares no outputs, so nothing in it can execute")
@@ -1229,6 +1394,14 @@ def _validate_region(
         elif out.mode == "state":
             port_type = region.ports.get(out_id)
             src_runtime = src_type.runtime_type_id()
+            if port_type is not None:
+                if problem := port_type.record_connection_problem(src_type):
+                    diags.append(
+                        Diagnostic("error", "record-field-mismatch", problem, where, out_id)
+                    )
+                    continue
+                if port_type.kind == src_type.kind == "record":
+                    continue
             if (
                 port_type is not None
                 and src_runtime is not None
@@ -1250,20 +1423,20 @@ def _validate_region(
                     )
                 )
 
-    if region.continue_source is not None:
-        if not _body_output_exists(region, data, region.continue_source):
+    condition_source = region.until_source
+    if condition_source is not None:
+        if not _body_output_exists(region, data, condition_source):
             diags.append(
                 Diagnostic(
                     "error",
                     "dangling-output",
-                    "continue source references missing body output "
-                    f"'{region.continue_source.node_id}/"
-                    f"{region.continue_source.output_id}'",
+                    f"until source references missing body output "
+                    f"'{condition_source.node_id}/{condition_source.output_id}'",
                     where,
                 )
             )
         else:
-            cont_type = _body_output_type(region, data, region.continue_source)
+            cont_type = _body_output_type(region, data, condition_source)
             cont_runtime = None if cont_type is None else cont_type.runtime_type_id()
             if cont_runtime is not None and cont_runtime != CORE_BOOLEAN:
                 expected_boolean = TypeExpr.concrete(CORE_BOOLEAN)
@@ -1275,7 +1448,7 @@ def _validate_region(
                             else "warning"
                         ),
                         "type-mismatch",
-                        f"continue source produces {cont_runtime}, expected BOOLEAN",
+                        f"until source produces {cont_runtime}, expected BOOLEAN",
                         where,
                     )
                 )
@@ -1302,13 +1475,14 @@ def _validate_region(
         ports=region.ports,
         prefix=f"{level.prefix}{node_id}/",
         known_types=level.known_types,
+        counts=level.counts,
     )
     _validate_level(body_level, diags)
     if not find_cycle(region.body):
         targets = [output.source.node_id for output in region.outputs.values()]
         targets.extend(output_node_targets(region.body, level.schemas))
-        if region.continue_source is not None:
-            targets.append(region.continue_source.node_id)
+        if region.until_source is not None:
+            targets.append(region.until_source.node_id)
         _, loop_diags = validate_loops(region.body, targets)
         diags.extend(
             replace(diag, node_id=body_level.prefix + diag.node_id)
@@ -1322,67 +1496,13 @@ def _validate_graph_node(
     level: _Level, node_id: str, node: GraphNode, diags: list[Diagnostic]
 ) -> None:
     where = level.prefix + node_id
-    base_schema = level.schemas.get(node.node_type)
+    base_schema = NUMERIC_OPERATIONS.get(node.node_type) or level.schemas.get(node.node_type)
     if base_schema is None:
         return  # elaborate_graph reported unknown-node-type
-
-    for fam in base_schema.input_families:
-        suffixes = {
-            suffix.split(".", 1)[0]
-            for key in node.inputs
-            if (suffix := fam.member_suffix(key)) is not None
-        }
-        suffixes.update(
-            suffix.split(".", 1)[0]
-            for key in node.slot_variants
-            if (suffix := fam.member_suffix(key)) is not None
-        )
-        count = len(suffixes)
-        if not fam.optional_after_minimum and count < fam.min_members:
-            diags.append(
-                Diagnostic(
-                    "error",
-                    "family-too-few",
-                    f"family '{fam.id}' has {count} members, needs >= {fam.min_members}",
-                    where,
-                )
-            )
-        if fam.max_members is not None and count > fam.max_members:
-            diags.append(
-                Diagnostic(
-                    "error",
-                    "family-too-many",
-                    f"family '{fam.id}' has {count} members, allows <= {fam.max_members}",
-                    where,
-                )
-            )
 
     schema = level.effective.get(node_id)
     if schema is None:
         return  # elaboration failed; elaborate_graph reported it
-
-    for out_fam in base_schema.output_families:
-        count = len(node.output_members.get(out_fam.id, ()))
-        if count < out_fam.min_members:
-            diags.append(
-                Diagnostic(
-                    "error",
-                    "family-too-few",
-                    f"output family '{out_fam.id}' has {count} members, "
-                    f"needs >= {out_fam.min_members}",
-                    where,
-                )
-            )
-        if out_fam.max_members is not None and count > out_fam.max_members:
-            diags.append(
-                Diagnostic(
-                    "error",
-                    "family-too-many",
-                    f"output family '{out_fam.id}' has {count} members, "
-                    f"allows <= {out_fam.max_members}",
-                    where,
-                )
-            )
 
     for input_id, value in node.inputs.items():
         spec = schema.input(input_id)
@@ -1397,12 +1517,26 @@ def _validate_graph_node(
                 )
             )
             continue
+        if spec.secret:
+            if not isinstance(value, str) or SECRET_NAME_PATTERN.fullmatch(value) is None:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "invalid-secret-name",
+                        "A secret input accepts only a credential name, never a wire or value",
+                        where,
+                        input_id,
+                    )
+                )
+            continue
         _check_input_value(
             level,
             node_id,
             input_id,
             value,
-            spec.type,
+            spec.type
+            if isinstance(value, (Link, TypedLiteral, AbsentInput))
+            else spec.file_literal_type(),
             spec.absent_policy(),
             diags,
             accepts_list=spec.accepts_list,
@@ -1410,13 +1544,18 @@ def _validate_graph_node(
                 (
                     (
                         isinstance(spec.widget, AssetWidget)
-                        and not (spec.widget.selection and isinstance(value, str))
+                        and not (
+                            (spec.widget.selection or spec.widget.place) and isinstance(value, str)
+                        )
                     )
                     or (
                         isinstance(spec.widget, WidgetRepresentations)
                         and all(
                             isinstance(representation.widget, AssetWidget)
-                            and not (representation.widget.selection and isinstance(value, str))
+                            and not (
+                                (representation.widget.selection or representation.widget.place)
+                                and isinstance(value, str)
+                            )
                             for representation in spec.widget.representations
                         )
                     )
@@ -1427,16 +1566,41 @@ def _validate_graph_node(
         )
 
     for spec in schema.inputs:
+        label = spec.label if isinstance(spec.label, str) else ""
         if spec.required and spec.default is None and spec.id not in node.inputs:
             diags.append(
                 Diagnostic(
                     "error",
                     "missing-input",
-                    f"{node.node_type} requires input '{spec.id}'",
+                    f"Missing required input: {label}."
+                    if label
+                    else f"{node.node_type} requires input '{spec.id}'",
                     where,
                     spec.id,
                 )
             )
+
+    # Without an explicit severity, a fix leaves the run eligible as before.
+    counts = level.counts
+    assert counts is not None
+    for rule in failed_rules(
+        base_schema,
+        node.inputs,
+        node.output_members,
+        node.slot_variants,
+        linked=is_link,
+        literal=literal_value,
+        list_count_of=lambda port: counts.input(f"{level.prefix}{node_id}", port),
+        linked_list_of=lambda port: counts.linked_list(f"{level.prefix}{node_id}", port),
+    ):
+        diags.append(
+            Diagnostic(
+                rule.severity or ("warning" if rule.fix else "error"),
+                "rule-failed",
+                f"{node.node_type}: {rule.message}",
+                where,
+            )
+        )
 
 
 def has_errors(diags: Sequence[Diagnostic]) -> bool:

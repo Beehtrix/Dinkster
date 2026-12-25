@@ -165,7 +165,7 @@ def test_failed_node_and_region_occurrences() -> None:
     records, assembler, _ = collect()
     assembler.on_engine_event(EngineEvent("run_started", "r", detail={"planned": []}))
     assembler.on_engine_event(
-        EngineEvent("region_expanded", "r", "loop", {"kind": "map", "iterations": 2})
+        EngineEvent("region_expanded", "r", "loop", {"kind": "repeat", "iterations": 2})
     )
     assembler.on_engine_event(EngineEvent("node_failed", "r", "loop[1]/n", {"message": "boom"}))
     assembler.on_engine_event(EngineEvent("region_finished", "r", "loop", {"iterations": 2}))
@@ -173,7 +173,7 @@ def test_failed_node_and_region_occurrences() -> None:
     (record,) = records
     by_id = by_node_id(record)
     assert by_id["loop"]["state"] == "region"
-    assert by_id["loop"]["regionKind"] == "map"
+    assert by_id["loop"]["regionKind"] == "repeat"
     assert by_id["loop"]["iterations"] == 2
     assert by_id["loop[1]/n"]["state"] == "failed"
     assert by_id["loop[1]/n"]["error"] == "boom"

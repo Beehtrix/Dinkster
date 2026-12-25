@@ -8,14 +8,14 @@ and optional remote workers. Model execution is supplied by the pinned
 optional ComfyUI checkout adds compatibility for node packs that have not been
 ported.
 
-To run Dinkster from a source checkout, use the launcher. It builds the pinned
+To run Dinkster from a source checkout, use the launcher. It installs the pinned
 frontend and creates a contributor development snapshot with a live engine:
 
 ```sh
 ./run.sh
 ```
 
-On Windows, use `.\run.ps1`. For setup and tests without building the frontend:
+On Windows, use `.\run.ps1`. For setup and tests without opening the editor:
 
 ```sh
 uv run --no-project python scripts/develop.py setup --yes
@@ -67,8 +67,11 @@ CPU is the default on Linux/Windows; `--variant linux-nvidia`, `--variant
 win-nvidia`, or another host-compatible variant explicitly selects another
 torch build. Apple Silicon uses `mac-arm64`; Intel macOS is unsupported.
 The snapshot owns its Python, dependencies and tools. Ordinary `uv run` or
-`uv sync` in the checkout does not target that runtime. Rerun setup after
-dependency changes; source-only engine edits need only a stop/start.
+`uv sync` in the checkout does not target that runtime. Contributor setup uses
+the development release version for the checked-out commit. It needs full Git
+history (`git fetch --unshallow` for a shallow clone). Rerun setup after
+dependency changes or to pick up a new commit's version; source-only engine
+edits need only a stop/start.
 
 Maintainers running the full root suite must first run
 `uv run --no-project python scripts/prepare_validation_inputs.py`. This prepares
@@ -128,10 +131,11 @@ on the contributor setup command.
   on other machines into the same surface, executing their node types
   remotely; see [docs/remote-workers.md](docs/remote-workers.md).
 
-  Execution results use layered memory and persistent disk caching by default
+  Execution results are cached in memory, shed by ComfyUI's available-RAM
+  rule. Pass `--execution-cache-mode layered` to add persistent disk caching
   under `<library-root>/execution-cache`, so persistable idempotent nodes can
-  hit after a server restart. Pass `--execution-cache-mode memory` to opt out;
-  cache budgets and paths are documented in [docs/serve-cli.md](docs/serve-cli.md).
+  hit after a server restart; cache thresholds, budgets and paths are
+  documented in [docs/serve-cli.md](docs/serve-cli.md).
 
   Memory budgets may be declared as repeatable command-line entries
   (`--memory-budget ram=24G --memory-budget vram:cuda:0=20G`) or persisted

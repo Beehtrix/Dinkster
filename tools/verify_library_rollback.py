@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -185,9 +186,7 @@ def verify(
                 assert json.load(response)["ok"]
             with urlopen(
                 Request(
-                    url + "/api/models/hidden/first",
-                    data=json.dumps({"identity": identity}).encode(),
-                    headers={"Content-Type": "application/json"},
+                    url + "/api/models/hidden/first?" + urlencode({"identity": identity}),
                     method="DELETE",
                 ),
                 timeout=10,

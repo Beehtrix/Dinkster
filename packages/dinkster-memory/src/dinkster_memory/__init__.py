@@ -5,13 +5,17 @@ from .accelerator import (
     AcceleratorMemoryPolicyError,
     ResolvedAcceleratorMemoryPolicy,
 )
-from .budgets import BudgetsError, load_budgets, parse_budgets, parse_size
+from .budgets import BudgetsError, parse_budgets, parse_size
 from .details import ConsumerItem, DetailedConsumer, PageMap
 from .governor import (
+    LARGE_RESULT_BYTES,
     BudgetExceeded,
+    FootprintDevices,
     MeasuredMemory,
     MemoryGovernor,
     PressureSignal,
+    ProcessMemoryCoverage,
+    RamHeadroom,
     Reservation,
     ReservationTimeout,
     Shedder,
@@ -46,6 +50,8 @@ from .tenants import (
 )
 
 __all__ = [
+    "LARGE_RESULT_BYTES",
+    "RamHeadroom",
     "AcceleratorMemoryPolicy",
     "AcceleratorMemoryPolicyError",
     "BudgetExceeded",
@@ -56,6 +62,7 @@ __all__ = [
     "DEFAULT_INFERENCE_RESERVE_BYTES",
     "FullReleaseConsumer",
     "FullReleaseResult",
+    "FootprintDevices",
     "FullReleasableConsumer",
     "FullReleaseCommitResult",
     "GovernorReservationService",
@@ -68,6 +75,7 @@ __all__ = [
     "ModelTenantRegistry",
     "PageMap",
     "PressureSignal",
+    "ProcessMemoryCoverage",
     "ReleasableConsumer",
     "ReleaseCandidate",
     "ReportedTelemetry",
@@ -82,7 +90,6 @@ __all__ = [
     "TelemetryProbe",
     "TenantRegistration",
     "TenantRegistryUnavailable",
-    "load_budgets",
     "parse_budgets",
     "parse_size",
     "model_tenant_registry",

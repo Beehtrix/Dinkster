@@ -23,6 +23,13 @@ from dataclasses import replace
 
 from .governor import MeasuredMemory
 
+_PROCESS_COUNTERS = (
+    "torch_allocated_bytes",
+    "torch_reserved_bytes",
+    "process_rss_bytes",
+    "pinned_host_bytes",
+)
+
 
 class ReportedTelemetry:
     """Per-source measurements: freshest hardware facts and summed worker usage.
@@ -68,26 +75,27 @@ class ReportedTelemetry:
             if freshest is None or (stamp, sequence) > freshest[:2]:
                 freshest = (stamp, sequence, measured)
             if measured.process_id is None:
-                unidentified = True
+                # A device-only NVML reading contributes no process to deduplicate.
+                unidentified |= measured.process_count is not None or any(
+                    getattr(measured, key) is not None for key in _PROCESS_COUNTERS
+                )
             elif sequence > processes.get(measured.process_id, (-1, measured))[0]:
                 processes[measured.process_id] = (sequence, measured)
         if freshest is None:
             return None
-        if len(processes) <= 1 and not unidentified:
+        if not unidentified and (
+            not processes or (len(processes) == 1 and freshest[2].process_id is not None)
+        ):
             return freshest[2]
         counters: dict[str, int | None] = {}
-        for attribute in (
-            "torch_allocated_bytes",
-            "torch_reserved_bytes",
-            "process_rss_bytes",
-            "pinned_host_bytes",
-        ):
+        for attribute in _PROCESS_COUNTERS:
             values = [getattr(measured, attribute) for _, measured in processes.values()]
             counters[attribute] = (
                 None if unidentified or any(value is None for value in values) else sum(values)
             )
+        pid = next(iter(processes)) if len(processes) == 1 and not unidentified else None
         return replace(
-            freshest[2], process_id=None, process_count=len(processes) or None, **counters
+            freshest[2], process_id=pid, process_count=len(processes) or None, **counters
         )
 
     def devices(self) -> frozenset[str]:

@@ -102,6 +102,30 @@ def verify_launch(state: Path, python: Path, *, require_frontend: bool = False) 
                 assert roots, "GET / did not contain the frontend application root"
                 (state / "index.html").write_text(document, encoding="utf-8")
                 print("Installed frontend GET / passed: HTTP 200, text/html, div#root")
+                (state / "invalid.json").write_text("{}", encoding="ascii")
+                result = subprocess.run(
+                    [
+                        str(python.absolute()),
+                        "-I",
+                        "-m",
+                        "dinkster.cli",
+                        "workflow",
+                        "check",
+                        "invalid.json",
+                        "--engine",
+                        url,
+                        "--project",
+                        "default",
+                    ],
+                    cwd=state,
+                    env={**os.environ, "PATH": ""},
+                    capture_output=True,
+                    timeout=30,
+                )
+                assert result.returncode == 1, result
+                assert json.loads(result.stdout)["diagnostics"][0]["code"] == "workflow.format", (
+                    result
+                )
             (state / "composition.json").write_text(json.dumps(composition, indent=2) + "\n")
             (state / "nodes.json").write_text(json.dumps(nodes, indent=2) + "\n")
         finally:

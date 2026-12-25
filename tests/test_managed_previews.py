@@ -75,6 +75,7 @@ def test_managed_previews_use_selected_storage_across_restart_and_selection_chan
                 "variant": "linux-cpu",
                 "mirrors": [],
                 "port": port,
+                "allowSettingsChanges": True,
             }
         )
     )
@@ -114,6 +115,12 @@ def test_managed_previews_use_selected_storage_across_restart_and_selection_chan
         async with aiohttp.ClientSession() as client:
             if before_publication:
                 async with client.post(base + "/api/projects", json={"id": "film"}) as response:
+                    assert response.status == 200, await response.text()
+                # Results must outlive the restarts below.
+                async with client.put(
+                    base + "/api/settings/execution-cache-disk",
+                    json={"enabled": True, "budgetBytes": "1G"},
+                ) as response:
                     assert response.status == 200, await response.text()
                 async with client.get(base + "/api/library/storage") as response:
                     assert response.status == 200

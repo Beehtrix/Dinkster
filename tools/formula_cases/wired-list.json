@@ -1,0 +1,62 @@
+[
+ {
+  "id": "list-wire",
+  "formula": "linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "values": {"linked": {"values": true}, "facts": [["linked_list", "values", {"bool": true}]]},
+  "expect": {"outcome": "value", "value": {"bool": true}}
+ },
+ {
+  "id": "scalar-wire",
+  "formula": "linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "values": {"linked": {"values": true}, "facts": [["linked_list", "values", {"bool": false}]]},
+  "expect": {"outcome": "value", "value": {"bool": false}}
+ },
+ {
+  "id": "no-wire",
+  "formula": "linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "expect": {"outcome": "value", "value": {"bool": false}}
+ },
+ {
+  "id": "unresolved-wire",
+  "formula": "linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "values": {"linked": {"values": true}},
+  "expect": {"outcome": "unknown"}
+ },
+ {
+  "id": "unresolved-visible",
+  "formula": "not known(linked_list(values)) or not linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "values": {"linked": {"values": true}},
+  "expect": {"outcome": "value", "value": {"bool": true}}
+ },
+ {
+  "id": "list-hidden",
+  "formula": "not known(linked_list(values)) or not linked_list(values)",
+  "scope": {"names": {"values": "opaque"}, "inputs": ["values"]},
+  "values": {"linked": {"values": true}, "facts": [["linked_list", "values", {"bool": true}]]},
+  "expect": {"outcome": "value", "value": {"bool": false}}
+ },
+ {
+  "id": "qualified-input",
+  "formula": "linked_list(mode.values)",
+  "scope": {"names": {"mode.values": "opaque"}, "inputs": ["mode.values"]},
+  "values": {"linked": {"mode.values": true}, "facts": [["linked_list", "mode.values", {"bool": true}]]},
+  "expect": {"outcome": "value", "value": {"bool": true}}
+ },
+ {
+  "id": "not-an-input",
+  "formula": "linked_list(state)",
+  "scope": {"names": {"state": "int"}},
+  "expect": {"outcome": "refused"}
+ },
+ {
+  "id": "not-a-name",
+  "formula": "linked_list(values + 1)",
+  "scope": {"names": {"values": "int"}, "inputs": ["values"]},
+  "expect": {"outcome": "refused"}
+ }
+]

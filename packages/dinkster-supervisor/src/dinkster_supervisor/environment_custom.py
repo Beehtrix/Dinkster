@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import zstandard
 from dinkster_store import object_path
+from dinkster_store.primitives import open_read, read_bytes, read_text
 from packaging.version import InvalidVersion, Version
 
 from .environment_artifacts import acquire_base, base_label, validate_manifest
@@ -47,7 +48,7 @@ def variant_file(root: Path, store: Path, explicit: Path | None) -> Path | None:
 
 def custom_selection(path: Path, variant: str, template: dict[str, Any]) -> dict[str, Any] | None:
     """Read a supported custom row without creating store or project files."""
-    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    config = tomllib.loads(read_text(path, encoding="utf-8"))
     rows = config.get("variants", {})
     if not isinstance(rows, dict):
         raise EnvironmentError("variants.toml must contain a variants table")
@@ -197,8 +198,8 @@ def build_custom_base(
             ],
             cwd=work,
         )
-        locked = tomllib.loads((work / "uv.lock").read_text(encoding="utf-8"))
-        resolution = tomllib.loads(output.read_text(encoding="utf-8"))
+        locked = tomllib.loads(read_text(work / "uv.lock", encoding="utf-8"))
+        resolution = tomllib.loads(read_text(output, encoding="utf-8"))
         wheels = retain_wheels(resolution, python, store, work)
         for wheel in wheels:
             package = next(
@@ -260,7 +261,7 @@ def build_custom_base(
             },
         )
         parts: list[dict[str, Any]] = []
-        with archive.open("rb") as compressed:
+        with open_read(archive, "rb") as compressed:
             while compressed.tell() < archive.stat().st_size:
                 part = work / f"base.tar.zst.{len(parts) + 1:03d}"
                 remaining = 1_900_000_000
@@ -282,12 +283,12 @@ def build_custom_base(
         retained = object_path(store / "downloads", identity, label=base_label(base))
         existing = object_path(store / "bases", identity) / "manifest.json"
         if existing.exists():
-            previous = validate_manifest(existing.read_bytes(), identity, selection["variant"])
+            previous = validate_manifest(read_bytes(existing), identity, selection["variant"])
             acquire_base(previous, (str(retained),), store)
             return previous
         cached = retained / "manifest.json"
         if cached.exists():
-            base = validate_manifest(cached.read_bytes(), identity, selection["variant"])
+            base = validate_manifest(read_bytes(cached), identity, selection["variant"])
         else:
             retained.mkdir(parents=True, exist_ok=True)
             for part in parts:
@@ -321,7 +322,7 @@ def prepare_custom_pack_locks(
     output: Path,
 ) -> tuple[Path, ...]:
     """Resolve standard locks in the acquired target interpreter before activation."""
-    hashes = requirement_hashes((generation / "constraints.txt").read_text(encoding="utf-8"))
+    hashes = requirement_hashes(read_text(generation / "constraints.txt", encoding="utf-8"))
     wheels = store / "wheels"
     links = [
         wheels,

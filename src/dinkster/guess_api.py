@@ -32,7 +32,6 @@ the client must special-case.
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import replace
 from typing import cast
 
@@ -53,6 +52,8 @@ from dinkster_assets import (
 from dinkster_assets.model import model_ref_is_hidden
 from dinkster_server import LIBRARY_KEY
 from dinkster_server.projects import validate_project
+from dinkster_server.routes.resolver import GUESS_KEY, GuessBody, guess_routes
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import current_asset_folders, use_asset_folders
 
 from .mounts_api import MOUNTS_KEY
@@ -61,20 +62,11 @@ from .resolver_api import RESOLVER_INDEXES_KEY
 
 __all__ = ["add_guess_routes"]
 
-_NAMES_MAX = 64
-"""One imported workflow's worth of references, not a bulk-scan API."""
-
-_NAME_LENGTH_MAX = 1024
-
 _CANDIDATES_MAX = 10
 """Per name. An acceptance UX showing more than this is a search box,
 and the mounts entries endpoint already is one."""
 
 _TIER_RANK = {"path": 0, "name": 1, "name-insensitive": 2, "stem": 3}
-
-
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
 
 
 def _mount_id(virtual_path: str) -> str:
@@ -286,49 +278,15 @@ def _digest_candidates(request: web.Request, digest: str) -> list[dict[str, obje
     ]
 
 
-async def handle_assets_guess(request: web.Request) -> web.Response:
-    try:
-        raw = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if not isinstance(raw, dict):
-        return _json_error(400, "request body must be an object")
-    unknown = set(raw) - {"names", "digestHints", "project"}
-    if unknown:
-        return _json_error(400, f"unknown request fields: {sorted(unknown)}")
-    project = raw.get("project", "default")
-    if not isinstance(project, str):
-        return _json_error(400, "project must be a project id")
+async def handle_assets_guess(request: web.Request, body: GuessBody) -> web.Response:
+    project = body.project
     try:
         ProjectFolders.validate_project(project)
     except MountsError as exc:
-        return _json_error(400, str(exc))
+        raise EndpointError(400, "invalid-request", str(exc)) from exc
     await validate_project(request, project)
-    names_raw = raw.get("names")
-    if (
-        not isinstance(names_raw, list)
-        or not names_raw
-        or not all(
-            isinstance(name, str) and name.strip() for name in cast("list[object]", names_raw)
-        )
-    ):
-        return _json_error(400, "'names' must be a non-empty list of strings")
-    names = cast("list[str]", names_raw)
-    if len(names) > _NAMES_MAX:
-        return _json_error(400, f"'names' accepts at most {_NAMES_MAX} entries")
-    if any(len(name) > _NAME_LENGTH_MAX for name in names):
-        return _json_error(400, f"names must be at most {_NAME_LENGTH_MAX} characters")
-    hints_raw = raw.get("digestHints", {})
-    if not isinstance(hints_raw, dict):
-        return _json_error(400, "'digestHints' must be an object")
-    hints = cast("dict[object, object]", hints_raw)
-    if len(hints) > _NAMES_MAX:
-        return _json_error(400, f"'digestHints' accepts at most {_NAMES_MAX} entries")
-    if any(not isinstance(name, str) or name not in names for name in hints):
-        return _json_error(400, "'digestHints' keys must exactly match a requested name")
-    if any(not isinstance(digest, str) or not is_digest(digest) for digest in hints.values()):
-        return _json_error(400, "'digestHints' values must be canonical lowercase BLAKE3 digests")
-    digest_hints = cast("dict[str, str]", hints)
+    names = body.names
+    digest_hints = cast("dict[str, str]", body.digest_hints.value)
 
     def resolve_all() -> list[dict[str, object]]:
         service = request.app.get(MOUNTS_KEY)
@@ -373,4 +331,5 @@ async def handle_assets_guess(request: web.Request) -> web.Response:
 
 
 def add_guess_routes(app: web.Application) -> None:
-    app.router.add_post("/api/assets/guess", handle_assets_guess)
+    app[GUESS_KEY] = handle_assets_guess
+    install_routes(app, guess_routes)

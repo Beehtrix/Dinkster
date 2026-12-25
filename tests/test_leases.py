@@ -68,6 +68,26 @@ def test_acquire_reserves_and_release_frees() -> None:
     run_scenario(scenario())
 
 
+def test_cancelled_acquire_returns_an_undelivered_grant() -> None:
+    async def scenario() -> None:
+        governor = MemoryGovernor({VRAM0: 100})
+        broker = LeaseBroker(governor)
+        loop = asyncio.get_running_loop()
+        request = asyncio.create_task(broker.acquire(VRAM0, 60, ttl=30.0))
+
+        def cancel_at_grant(device: str, total: int) -> None:
+            if total:
+                loop.call_soon(request.cancel)
+
+        governor.subscribe_reserved(cancel_at_grant)
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert reserved(governor) == 0
+        assert broker.leases() == []
+
+    run_scenario(scenario())
+
+
 def test_ttl_expiry_frees_the_reservation() -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({VRAM0: 100})

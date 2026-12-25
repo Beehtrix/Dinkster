@@ -10,6 +10,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import filesystem_path, read_bytes
+
 from .environment_history import prepare_entry, publish_entry, record_failed_restore
 from .environment_runtime import (
     check_library_compatibility,
@@ -279,7 +281,7 @@ def recover_activation(root: Path, path: Path) -> None:
     if read_current(root) not in {journal.previous, journal.target}:
         raise EnvironmentError("current does not match interrupted activation")
     if journal.project_settings is not None and journal.stage == "switching":
-        actual = (root / "environment.json").read_bytes().decode("utf-8")
+        actual = read_bytes(root / "environment.json").decode("utf-8")
         if actual not in journal.project_settings.values():
             raise EnvironmentError("environment settings changed during interrupted selection")
     for binding in journal.bindings:
@@ -304,7 +306,7 @@ def recover_activation(root: Path, path: Path) -> None:
     if target_root.exists() and (
         journal.operation != "rollback" or journal.restored_from is not None
     ):
-        shutil.rmtree(target_root)
+        shutil.rmtree(filesystem_path(target_root))
     if journal.setup_registration is not None:
         restore_setup_registration(root, journal.setup_registration)
     if journal.restored_from is not None:

@@ -8,7 +8,9 @@ opens a real managed snapshot through ``dinkster-env start``.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -24,8 +26,14 @@ from dinkster_supervisor.home import ENGINE_CHANGED, Home, OpenTarget, create_ho
 from test_server import SCHEMAS
 from test_server import make_engine as make_execution_engine
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
+from tests.project_routes import add_library_project_routes
+
+CANNOT_OPEN = {"error": "cannot-open", "message": "The folder cannot be opened."}
+CANNOT_CREATE = {"error": "cannot-create", "message": "The folder cannot be made."}
+NOT_LOCAL = {"error": "forbidden", "message": "Only a caller on this machine may do this."}
 
 
 def make_frontend(root: Path) -> Path:
@@ -71,18 +79,19 @@ def test_home_folder_navigation_and_creation(
                 assert await response.json() == listing
             response = await client.get("/supervisor/folders", headers={"X-Test-Peer": "::1"})
             assert (response.status, await response.json()) == (200, listing)
-            for path, code, error in (
-                (str(selected / "missing"), 404, "not-found"),
-                (str(selected / "file"), 403, "cannot-open"),
-                ("relative", 403, "cannot-open"),
-                (str(selected) + "\0", 403, "cannot-open"),
+            missing = {"error": "not-found", "message": "The folder does not exist."}
+            for path, code, body in (
+                (str(selected / "missing"), 404, missing),
+                (str(selected / "file"), 403, CANNOT_OPEN),
+                ("relative", 403, CANNOT_OPEN),
+                (str(selected) + "\0", 403, CANNOT_OPEN),
             ):
                 response = await client.get("/supervisor/folders", params={"path": path})
-                assert (response.status, await response.json()) == (code, {"error": error})
+                assert (response.status, await response.json()) == (code, body)
             response = await client.get(
                 "/supervisor/folders", params={"path": str(selected / "file"), "nearest": "true"}
             )
-            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            assert (response.status, await response.json()) == (403, CANNOT_OPEN)
             response = await client.get(
                 "/supervisor/folders", params={"path": str(selected / "Alpha")}
             )
@@ -120,18 +129,18 @@ def test_home_folder_navigation_and_creation(
                 response = await client.post(
                     "/supervisor/folders/create", json={"parent": str(selected), "name": name}
                 )
-                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert (response.status, await response.json()) == (409, CANNOT_CREATE)
                 assert sorted(selected.iterdir()) == before
             for parent in ("relative", str(selected / "missing"), str(selected / "file")):
                 response = await client.post(
                     "/supervisor/folders/create", json={"parent": parent, "name": "child"}
                 )
-                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert (response.status, await response.json()) == (409, CANNOT_CREATE)
 
     run_scenario(scenario())
 
 
-def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
+def test_home_local_routes_refuse_nonlocal_peers_before_acting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def unexpected(*args: object, **kwargs: object) -> Any:
@@ -165,26 +174,26 @@ def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
                     response = await client.get(
                         "/supervisor/folders", params={"path": str(tmp_path)}, headers=headers
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-open"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
                     response = await client.post(
                         "/supervisor/folders/create", data="not json", headers=headers
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-create"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
                     response = await client.post(
                         "/supervisor/folders/create",
                         json={"parent": str(tmp_path), "name": "forbidden"},
                         headers=headers,
                     )
-                    assert (response.status, await response.json()) == (
-                        403,
-                        {"error": "cannot-create"},
-                    )
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
+                    response = await client.post("/supervisor/updating", headers=headers)
+                    assert (response.status, await response.json()) == (403, NOT_LOCAL)
+            local = {"X-Test-Peer": "127.0.0.1"}
+            status = await (await client.get("/supervisor/status", headers=local)).json()
+            assert "updating" not in status
+            response = await client.post("/supervisor/updating", headers=local)
+            assert response.status == 204
+            status = await (await client.get("/supervisor/status", headers=local)).json()
+            assert status["updating"] is True
         assert list(tmp_path.iterdir()) == []
 
     run_scenario(scenario())
@@ -262,7 +271,7 @@ def test_home_folder_places_discover_disks_and_preserve_unknown_room(
             raise PermissionError
         return SimpleNamespace(free=1234567)
 
-    monkeypatch.setattr(Path, "read_text", mounts)
+    monkeypatch.setattr(home_folders, "read_text", mounts)
     monkeypatch.setattr(Path, "iterdir", volumes)
     monkeypatch.setattr(Path, "is_mount", lambda path: path in roots)
     monkeypatch.setattr(home_sources.shutil, "disk_usage", room)
@@ -317,11 +326,11 @@ def test_home_folder_permission_errors_are_safe_responses(
             response = await client.get(
                 "/supervisor/folders", params={"path": str(denied), "nearest": "true"}
             )
-            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            assert (response.status, await response.json()) == (403, CANNOT_OPEN)
             response = await client.post(
                 "/supervisor/folders/create", json={"parent": str(denied), "name": "child"}
             )
-            assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+            assert (response.status, await response.json()) == (409, CANNOT_CREATE)
             assert not (denied / "child").exists()
 
     run_scenario(scenario())
@@ -338,6 +347,8 @@ def make_engine(
         body = {"protocol": 1, "state": state["state"]}
         if "detail" in state:
             body["detail"] = state["detail"]
+        if "reason" in state:
+            body["reason"] = state["reason"]
         return web.json_response(body)
 
     async def restart(request: web.Request) -> web.Response:
@@ -373,20 +384,34 @@ def make_engine(
     return app
 
 
-async def wait_for(client: TestClient, predicate: Callable[[dict], bool]) -> dict:
+async def wait_for(
+    client: TestClient, predicate: Callable[[dict], bool], path: str = "/supervisor/status"
+) -> dict:
     status: dict = {}
     for _ in range(200):
-        status = await (await client.get("/supervisor/status")).json()
+        status = await (await client.get(path)).json()
         if predicate(status):
             return status
         await asyncio.sleep(0.02)
     raise AssertionError(f"status never matched: {status}")
 
 
-def test_frontend_and_status_answer_with_no_engine(tmp_path: Path) -> None:
+def test_frontend_and_status_answer_with_no_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_folder = tmp_path / "configured-home"
+    monkeypatch.setenv("DINKSTER_HOME", str(home_folder))
+
     async def scenario() -> None:
         frontend = make_frontend(tmp_path / "frontend")
         (tmp_path / "secret.txt").write_text("outside")
+        for name, body in (
+            ("large.js", b"j" * 1024),
+            ("large.svg", b"s" * 1024),
+            ("small.css", b"c" * 1023),
+            ("font.woff2", b"w" * 1024),
+        ):
+            (frontend / "assets" / name).write_bytes(body)
         home = Home(installations=frozenset)
         client = TestClient(TestServer(create_home_app(home, frontend=frontend)))
         await client.start_server()
@@ -397,12 +422,37 @@ def test_frontend_and_status_answer_with_no_engine(tmp_path: Path) -> None:
             assert script.status == 200
             assert script.headers["Content-Type"].startswith("text/javascript")
             assert await script.text() == "export const built = true\n"
+            for name, expected, compressed in (
+                ("large.js", b"j" * 1024, True),
+                ("large.svg", b"s" * 1024, True),
+                ("small.css", b"c" * 1023, False),
+                ("font.woff2", b"w" * 1024, False),
+            ):
+                for method in ("GET", "HEAD"):
+                    response = await client.request(
+                        method,
+                        "/assets/" + name,
+                        headers={"Accept-Encoding": "gzip"},
+                        auto_decompress=False,
+                    )
+                    assert response.status == 200
+                    assert (response.headers.get("Content-Encoding") == "gzip") == compressed
+                    body = await response.read()
+                    assert (
+                        body if method == "HEAD" or not compressed else gzip.decompress(body)
+                    ) == (b"" if method == "HEAD" else expected)
             assert (await client.get("/assets/..%2F..%2Fsecret.txt")).status == 503
 
             status = await (await client.get("/supervisor/status")).json()
             assert status["protocol"] == 1 and status["role"] == "home"
             assert status["state"] == "stopped" and "open" not in status
+            assert status["execution"] is None
+            assert (await (await client.get("/supervisor/status?project=default")).json())[
+                "execution"
+            ] is None
             assert status["installations"] == 0
+            assert status["projectsFolder"] == str(home_folder / "projects")
+            assert not (home_folder / "projects").exists()
 
             refused = await client.get("/api/nodes")
             assert refused.status == 503
@@ -412,6 +462,59 @@ def test_frontend_and_status_answer_with_no_engine(tmp_path: Path) -> None:
             assert handshake.value.status == 503
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_overlapping_home_readers_share_discovery_but_later_reads_are_fresh(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    async def scenario() -> None:
+        entered, release = threading.Event(), threading.Event()
+        roots = frozenset({tmp_path / "first"})
+        calls = 0
+        broken = False
+
+        def discover() -> frozenset[Path]:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("discovery was not released")
+            if broken:
+                raise ValueError("registry unavailable")
+            return roots
+
+        home = Home(installations=discover)
+        first = asyncio.create_task(home.installations())
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            second = asyncio.create_task(home.installations())
+            third = asyncio.create_task(home.installation_count())
+            # Run both readers up to their first await before releasing discovery.
+            await asyncio.sleep(0)
+            assert calls == 1
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert await asyncio.wait_for(second, 10) == roots
+        assert await asyncio.wait_for(third, 10) == 1
+        assert calls == 1
+
+        roots = frozenset({tmp_path / "second", tmp_path / "third"})
+        assert await home.installations() == roots
+        assert calls == 2
+        broken = True
+        with pytest.raises(ValueError, match="registry unavailable"):
+            await home.installations()
+        broken = False
+        roots = frozenset()
+        assert await home.installations() == roots
+        assert calls == 4
 
     run_scenario(scenario())
 
@@ -497,7 +600,9 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             await server.start_server()
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            return str(engines[target.root].make_url("")).rstrip("/")
+            url = str(engines[target.root].make_url("")).rstrip("/")
+            found(url)
+            return url
 
         home = Home(
             installations=lambda: frozenset(path.resolve() for path in engines),
@@ -515,6 +620,11 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             assert opened.status == 200
             status = await wait_for(client, lambda s: s["state"] == "ready")
             assert status["open"] == {"root": str(first_root.resolve()), "engine": "main"}
+            unverified = (await (await client.get("/supervisor/status?project=default")).json())[
+                "execution"
+            ]
+            assert unverified["host"] == {"kind": "unknown", "distribution": None}
+            assert unverified["filesystem"] is None
             assert await (await client.get("/api/nodes")).json() == {"engine": "first"}
             # A built frontend file wins over an engine path of the same shape.
             assert await (await client.get("/assets/index-abc.js")).text() == (
@@ -554,6 +664,189 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    "system,release,expected_platform,mechanism",
+    [
+        ("Linux", "6.8.0", "linux", "bubblewrap"),
+        ("Windows", "10", "windows", "windows-process-container"),
+        ("Linux", "6.6.87.2-microsoft-standard-WSL2", "linux-wsl", "bubblewrap"),
+        ("Darwin", "24.0.0", "macos", "seatbelt"),
+    ],
+)
+def test_installation_readiness_reports_selected_worker_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    system: str,
+    release: str,
+    expected_platform: str,
+    mechanism: str,
+) -> None:
+    from dinkster_supervisor import environment_runtime, environment_sandbox, home, home_context
+    from dinkster_supervisor.environment_state import interpreter
+    from test_environment_runtime import make_generation
+
+    root = tmp_path / "installation"
+    make_generation(root)
+    site = Path(
+        subprocess.check_output(
+            [
+                str(interpreter(root / "builds/1")),
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            text=True,
+        ).strip()
+    )
+    # Only the platform boundary is substituted in the selected interpreter.
+    (site / "worker-platform.pth").write_text(
+        f"import platform; platform.system = lambda: {system!r}; "
+        f"platform.release = lambda: {release!r}\n"
+    )
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("DINKSTER_MXC_EXECUTABLE", raising=False)
+
+    if expected_platform == "linux-wsl":
+
+        class GuestContext(home_context.WslContext):
+            def call(self, root: Path, operation: str, *arguments: object) -> object:
+                # In-process WSL transport; guest dispatch and worker subprocess stay real.
+                with monkeypatch.context() as guest:
+                    guest.setattr(environment_runtime, "installation_context", lambda _: None)
+                    guest.setattr(environment_sandbox, "installation_context", lambda _: None)
+                    return home_context._dispatch(root, operation, list(arguments))
+
+        context = GuestContext("Dinkster-Desktop-test", sys.executable)
+        monkeypatch.setattr(home, "installation_context", lambda _: context)
+        monkeypatch.setattr(environment_runtime, "installation_context", lambda _: context)
+        monkeypatch.setattr(environment_sandbox, "installation_context", lambda _: context)
+        monkeypatch.setattr(home, "known_installations", lambda: frozenset({root.resolve()}))
+
+    async def scenario() -> None:
+        app = create_home_app(
+            Home(installations=lambda: frozenset({root.resolve()})), frontend=None
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+            )
+            assert response.status == 200
+            report = await response.json()
+            assert report["platform"] == expected_platform
+            assert report["mechanism"] == mechanism
+            assert report["status"] == "ok"
+            if expected_platform != "macos":
+                assert report["available"] is False
+            assert report["sandboxPacks"] is False
+            assert report["detail"]
+            (root / "builds/1/build.json").write_text("unreadable")
+            failure = await (
+                await client.get(
+                    "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+                )
+            ).json()
+            assert failure["status"] == "failed"
+            assert failure["platform"] == failure["mechanism"] == "unknown"
+            assert failure["available"] is False
+            (root / "current").unlink()
+            missing = await (
+                await client.get(
+                    "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+                )
+            ).json()
+            assert missing["status"] == "unknown"
+            assert missing["platform"] == missing["mechanism"] == "unknown"
+            assert missing["available"] is False
+
+    run_scenario(scenario())
+
+
+def test_installation_readiness_does_not_infer_platform_when_build_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "installation"
+    (root / "builds/1").mkdir(parents=True)
+    (root / "current").write_text("1\n")
+    (root / "builds/1/build.json").write_text("unreadable")
+
+    async def scenario() -> None:
+        app = create_home_app(
+            Home(installations=lambda: frozenset({root.resolve()})), frontend=None
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+            )
+            assert response.status == 200
+            report = await response.json()
+            assert report["status"] == "failed"
+            assert report["platform"] == report["mechanism"] == "unknown"
+            assert report["available"] is False
+            assert "Update or repair" in report["detail"]
+
+    run_scenario(scenario())
+
+
+def test_saved_sandbox_refusal_reaches_public_status_without_relabelling_other_failures(
+    tmp_path: Path,
+) -> None:
+    from dinkster_supervisor.environment_runtime import engine_status
+    from dinkster_supervisor.environment_state import interpreter
+    from test_environment_runtime import free_port, make_generation
+
+    root = tmp_path / "installation"
+    make_generation(root)
+    settings = {
+        "format": "dinkster.project/1",
+        "channel": "nightly",
+        "variant": "linux-cpu",
+        "port": free_port(),
+        "mirrors": [],
+    }
+    (root / "environment.json").write_text(json.dumps(settings))
+    (root / "pack-sandbox.json").write_text(
+        json.dumps({"sandboxPacks": True, "added": {}, "removed": {}})
+    )
+
+    site = Path(
+        subprocess.check_output(
+            [
+                str(interpreter(root / "builds/1")),
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            text=True,
+        ).strip()
+    )
+    workers = site / "dinkster_workers"
+    workers.mkdir()
+    (workers / "__init__.py").write_text("")
+    (workers / "doctor.py").write_text(
+        "import json; print(json.dumps({'format': 'dinkster.sandbox-readiness/1', "
+        "'available': False, 'detail': 'bubblewrap is missing'}))\n"
+    )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset({root.resolve()}), watch_interval=0.02)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            await client.post("/supervisor/engine", json={"root": str(root), "engine": "main"})
+            status = await wait_for(client, lambda s: s["state"] == "failed")
+            assert status["reason"] == {
+                "code": "sandbox-unavailable",
+                "detail": "bubblewrap is missing",
+            }
+            assert engine_status(root) == ()
+            settings["channel"] = "invalid"
+            (root / "environment.json").write_text(json.dumps(settings))
+            assert (await client.post("/supervisor/engine/restart")).status == 200
+            status = await wait_for(client, lambda s: s["state"] == "failed")
+            assert status["detail"] == "environment channel must be stable or nightly"
+            assert status["reason"] == {"code": "startup-failed"}
+
+    run_scenario(scenario())
+
+
 def test_failed_start_is_reported_and_restart_opens_it_again(tmp_path: Path) -> None:
     async def scenario() -> None:
         root = tmp_path / "installation"
@@ -577,6 +870,7 @@ def test_failed_start_is_reported_and_restart_opens_it_again(tmp_path: Path) -> 
             await client.post("/supervisor/engine", json={"root": str(root), "engine": "main"})
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "engine main failed before becoming ready"
+            assert status["reason"] == {"code": "startup-failed"}
             assert status["open"]["root"] == str(root.resolve())
             assert (await (await client.get("/api/nodes")).json())["state"] == "failed"
 
@@ -585,16 +879,23 @@ def test_failed_start_is_reported_and_restart_opens_it_again(tmp_path: Path) -> 
             assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
 
             # An engine that fails under its live supervisor restarts there, not anew.
-            supervisor.update(state="failed", detail="engine exited (exit code 9)")
+            supervisor.update(
+                state="failed",
+                detail="engine exited (exit code 9)",
+                reason={"code": "engine-exited"},
+            )
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "engine exited (exit code 9)"
+            assert status["reason"] == {"code": "engine-exited"}
             assert (await client.post("/supervisor/engine/restart")).status == 200
-            await wait_for(client, lambda s: s["state"] == "ready")
+            status = await wait_for(client, lambda s: s["state"] == "ready")
+            assert "reason" not in status
             assert supervisor["restarts"] == 1 and len(attempts) == 2
 
             await engine.close()
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "the engine stopped answering"
+            assert status["reason"] == {"code": "engine-unresponsive"}
             assert (await client.get("/api/nodes")).status == 503
         finally:
             await client.close()
@@ -757,10 +1058,10 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
 
 
 def helper_holds(lock: Path) -> bool:
-    """Whether a running library helper holds this helper lock."""
+    """Whether a running library helper holds native lifetime ownership."""
     from filelock import FileLock, Timeout
 
-    probe = FileLock(lock)
+    probe = FileLock(lock, preserve_lock_file=True)
     try:
         probe.acquire(timeout=0)
     except Timeout:
@@ -791,7 +1092,7 @@ def observation(
     }
 
 
-def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs(
+def test_a_deleted_project_and_its_contents_stay_unavailable_without_an_engine(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
@@ -843,11 +1144,8 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             ] == [saved["id"]]
             assert before[0] == before[2] == 200
 
-            restore = "/api/projects/film/restore"
-            refused = await client.post(restore, json={"revision": 1})
-            assert refused.status == 400, await refused.text()
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert (await deleted.json())["project"]["deleted"] is True
+            assert await deleted.json() == {"deleted": True}
             gone = await contents()
             assert gone[0] == 400 and gone[2] == 404
             listed = await (await client.get("/api/projects")).json()
@@ -855,19 +1153,7 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             every = await (await client.get("/api/projects?includeDeleted=true")).json()
             assert {item["id"]: item["deleted"] for item in every["items"]} == {
                 "default": False,
-                "film": True,
             }
-
-            assert (await client.post(restore, json={"revision": 1})).status == 409
-            assert (
-                await client.post("/api/projects/absent/restore", json={"revision": 1})
-            ).status == 404
-            restored = await client.post(restore, json={"revision": 2})
-            assert restored.status == 200, await restored.text()
-            project = (await restored.json())["project"]
-            assert project["deleted"] is False and project["revision"] == 3
-            assert await contents() == before
-            assert (await client.post(restore, json={"revision": 3})).status == 400
         finally:
             await client.close()
 
@@ -884,6 +1170,10 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
 
     async def scenario() -> None:
         root = tmp_path / "installation"
+        root.mkdir()
+        selected_library = root / "dinkster-library"
+        with LibraryClient(selected_library) as helper:
+            helper.call("projects.register", id="selected-film", name="Selected film")
         seen: list[dict[str, str]] = []
         engine = TestServer(make_engine("main", seen))
         await engine.start_server()
@@ -891,11 +1181,12 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
         held: list[bool] = []
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            # An engine's start refuses a library another helper holds.
-            held.append(any(helper_holds(lock) for lock in library.glob("helper-*.lock")))
+            held.append(helper_holds(library / "records-lifetime.lock"))
             return str(engine.make_url("")).rstrip("/")
 
-        home = Home(installations=lambda: frozenset({root.resolve()}), start=start)
+        home = Home(
+            installations=lambda: frozenset({root.resolve()}), start=start, stop=lambda _: None
+        )
         client = TestClient(TestServer(create_home_app(home, frontend=None, library=library)))
         await client.start_server()
         try:
@@ -907,6 +1198,20 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
 
             listed = await (await client.get("/api/projects")).json()
             assert [item["id"] for item in listed["items"]] == ["default", "film", "music"]
+            for path in (
+                "/api/projects",
+                "/api/projects/film",
+                "/api/projects/film/needs",
+                "/api/projects/film/usage",
+                "/api/projects/film/removal",
+                "/api/projects/film/outputs",
+                "/api/library?scope=local&project=film",
+            ):
+                response = await client.head(path)
+                assert response.status == 200
+                assert await response.read() == b""
+            removal = await (await client.get("/api/projects/film/removal")).json()
+            assert removal["runs"] == 0 and "sessions" not in removal
 
             # Rename, with the engine's revision check and status codes.
             renamed = await client.patch(
@@ -922,7 +1227,7 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             needs = await client.get("/api/projects/film/needs")
             assert needs.status == 200 and "installed" not in await needs.json()
             deleted = await client.delete("/api/projects/music", json={"revision": 1})
-            assert deleted.status == 200 and (await deleted.json())["project"]["deleted"]
+            assert deleted.status == 200 and await deleted.json() == {"deleted": True}
             listed = await (await client.get("/api/projects")).json()
             assert [item["id"] for item in listed["items"]] == ["default", "film"]
 
@@ -959,6 +1264,10 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             assert (await changed.json())["engine"] == "main"
             assert (await client.get("/api/projects")).status == 404
             assert held == [False]
+            await home.stop_open()
+            selected = await (await client.get("/api/projects/selected-film")).json()
+            assert selected["project"]["name"] == "Selected film"
+            assert await (await client.get("/api/projects/film")).json() == {"project": None}
         finally:
             await client.close()
             await engine.close()
@@ -966,9 +1275,79 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    (("POST", "/api/projects"), ("PATCH", "/api/projects/film"), ("DELETE", "/api/projects/film")),
+)
+def test_home_forwards_original_project_body_when_an_engine_opens_before_library_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    from dinkster_supervisor.home import HomeLibrary
+
+    async def scenario() -> None:
+        at_library, resume = asyncio.Event(), asyncio.Event()
+        original_call = HomeLibrary.call
+
+        async def paused_call(
+            shared: HomeLibrary, operation: str, **arguments: object
+        ) -> dict[str, object]:
+            at_library.set()
+            await resume.wait()
+            return await original_call(shared, operation, **arguments)
+
+        monkeypatch.setattr(HomeLibrary, "call", paused_call)
+        seen: list[bytes] = []
+
+        async def receive(request: web.Request) -> web.Response:
+            body = await request.read()
+            seen.append(body)
+            assert request.headers["Authorization"] == "Bearer private"
+            assert request.headers["Origin"] == str(engine.make_url("")).rstrip("/")
+            return web.Response(body=body, content_type="application/json")
+
+        engine_app = make_engine("main")
+        engine_app.router.add_route(method, path, receive)
+        async with TestServer(engine_app) as engine:
+            root = tmp_path / "installation"
+            root.mkdir()
+
+            async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+                return str(engine.make_url("")).rstrip("/")
+
+            home = Home(installations=lambda: frozenset({root}), start=start, stop=lambda _: None)
+            app = create_home_app(home, frontend=None, library=tmp_path / "library")
+            async with TestClient(TestServer(app)) as client:
+                raw = (
+                    b'{ "id": "film", "revision": 3, "patch": {"name": "Forward me"}, "extra": 7 }'
+                )
+                headers = {
+                    "Authorization": "Bearer private",
+                    "Content-Type": "application/json",
+                    "Origin": str(client.make_url("")).rstrip("/"),
+                }
+                pending = asyncio.ensure_future(
+                    client.request(method, path, data=raw, headers=headers)
+                )
+                await asyncio.wait_for(at_library.wait(), 5)
+                await home.open(root, "main")
+                await wait_for(client, lambda status: status["state"] == "ready")
+                resume.set()
+                response = await asyncio.wait_for(pending, 5)
+                assert response.status == 200
+                assert await response.read() == raw
+                assert seen == [raw]
+                # Already-open requests bypass decoding, even for malformed input.
+                response = await client.request(method, path, data=b"not JSON", headers=headers)
+                assert response.status == 200
+                assert await response.read() == b"not JSON"
+                assert seen == [raw, b"not JSON"]
+                assert not (tmp_path / "library" / "records.sqlite").exists()
+
+    run_scenario(scenario())
+
+
 def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     library = tmp_path / "library"
     library.mkdir()
@@ -988,7 +1367,7 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
 
     async def scenario() -> None:
         engine_app = create_app(make_execution_engine, SCHEMAS)
-        add_project_routes(engine_app, library, engine_version="0.0.17")
+        add_library_project_routes(engine_app, library, engine_version="0.0.17")
         home = Home(installations=frozenset)
         home_app = create_home_app(home, frontend=None, library=library)
         async with (
@@ -1019,8 +1398,16 @@ def test_the_engine_and_the_process_answer_a_projects_outputs_alike(tmp_path: Pa
             ]
             status, first = engine_answer["/api/projects/film/outputs?limit=1"]
             assert [row["asset"]["digest"] for row in first["assets"]] == ["blake3:" + "3" * 64]
-            assert engine_answer["/api/projects/film/outputs?limit=x"][0] == 400
-            assert engine_answer["/api/projects/absent/outputs"][0] == 404
+            invalid_path = "/api/projects/film/outputs?limit=x"
+            assert engine_answer[invalid_path] == (
+                400,
+                {"error": "invalid-request", "message": "'limit' must be an integer"},
+            )
+            missing_path = "/api/projects/absent/outputs"
+            assert engine_answer[missing_path] == (
+                404,
+                {"error": "missing", "message": "project is unavailable"},
+            )
 
     run_scenario(scenario())
 
@@ -1050,10 +1437,8 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
             }
         )
     )
-    home_folder = tmp_path / "home"
-    home_folder.mkdir()
-    (home_folder / "model-settings.json").write_text('{"version":1,"locations":[]}')
-    monkeypatch.setenv("DINKSTER_HOME", str(home_folder))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    save_model_settings({"locations": []})
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
 
     async def scenario() -> None:
@@ -1112,10 +1497,176 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
     run_scenario(scenario())
 
 
+def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root, other = tmp_path / "installation", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+
+    async def scenario() -> None:
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        home = Home(
+            installations=lambda: frozenset((root, other)), start=start, stop=lambda _: None
+        )
+        async with engine, TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            assert (await client.post("/supervisor/engine", json={"root": str(root)})).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            for target in (root, other):
+                response = await client.put(
+                    "/supervisor/installations/name",
+                    json={"root": str(target), "name": "  Short film  "},
+                )
+                assert response.status == 200, await response.text()
+                assert (await response.json())["name"] == "Short film"
+            for name, error in (
+                ("", "invalid-name"),
+                ("  ", "invalid-name"),
+                ("bad\nname", "invalid-name"),
+                ("bad\x7fname", "invalid-name"),
+                (None, "invalid-request"),
+                (5, "invalid-request"),
+            ):
+                refused = await client.put(
+                    "/supervisor/installations/name", json={"root": str(root), "name": name}
+                )
+                assert refused.status == 400, await refused.text()
+                assert (await refused.json())["error"] == error
+            unknown = await client.put(
+                "/supervisor/installations/name",
+                json={"root": str(tmp_path / "unknown"), "name": "No"},
+            )
+            assert unknown.status == 404
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            assert {row["root"]: row["name"] for row in rows} == {
+                str(root): "Short film",
+                str(other): "Short film",
+            }
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Short film"
+            assert status["state"] == "ready"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_retained_release_is_not_an_installation_after_update_or_existing_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
+) -> None:
+    from test_environment_cli import _run
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    store = tmp_path / "store"
+    store.mkdir()
+    old, new, independent = (tmp_path / name for name in ("older", "newer", "independent"))
+    for root in (old, new, independent):
+        root.mkdir()
+        (root / "environment.json").write_text('{"format": "dinkster.project/1"}')
+        (root / "store").write_text(str(store))
+    projects = {"format": "dinkster.store/1", "projects": [str(old), str(new), str(independent)]}
+    (store / "projects.json").write_text(json.dumps(projects))
+    user_data = tmp_path / "user-data"
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(user_data))
+    registry = user_data / "dinkster/stores.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(json.dumps({"format": "dinkster.stores/1", "volumes": {"1": str(store)}}))
+    pointer = tmp_path / "current"
+    active = old if rolled_back else new
+    symlink_or_skip(pointer, active, target_is_directory=True)
+    # The supported release-owner operation migrates unmarked stores using the
+    # current pointer, even when rollback selected the older build.
+    code, registered = _run(
+        active,
+        "installation",
+        "--current",
+        str(pointer),
+        "--name",
+        "Feature branch",
+        "--retain",
+        str(old),
+        "--retain",
+        str(new),
+        "--yes",
+    )
+    assert code == 0, registered
+
+    async def scenario() -> None:
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        home = Home(start=start, stop=lambda _: None)
+        async with (
+            engine,
+            TestClient(TestServer(create_home_app(home, frontend=None))) as client,
+        ):
+
+            async def listed() -> dict[str, str | None]:
+                response = await client.get("/supervisor/installations")
+                assert response.status == 200, await response.text()
+                rows = (await response.json())["installations"]
+                assert next(row for row in rows if row["root"] != str(independent))[
+                    "installationId"
+                ] == str(pointer)
+                return {row["root"]: row.get("name") for row in rows}
+
+            assert await listed() == {str(active): "Feature branch", str(independent): None}
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(active)})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            assert (await client.post("/supervisor/engine/stop")).status == 200
+            denied = await client.post(
+                "/supervisor/engine", json={"root": str(new if rolled_back else old)}
+            )
+            assert denied.status == 404
+            replacement = tmp_path / "current.new"
+            symlink_or_skip(replacement, new if rolled_back else old, target_is_directory=True)
+            replacement.replace(pointer)
+            changed = new if rolled_back else old
+            code, registered = await asyncio.to_thread(
+                _run,
+                changed,
+                "installation",
+                "--current",
+                str(pointer),
+                "--retain",
+                str(active),
+                "--yes",
+            )
+            assert code == 0, registered
+            assert await listed() == {str(changed): "Feature branch", str(independent): None}
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"] == {
+                "root": str(active),
+                "engine": "main",
+                "installationId": str(pointer),
+                "name": "Feature branch",
+            }
+            replacement = tmp_path / "current.previous"
+            symlink_or_skip(replacement, active, target_is_directory=True)
+            replacement.replace(pointer)
+            assert await listed() == {str(active): "Feature branch", str(independent): None}
+            assert json.loads((store / "projects.json").read_text()) == projects
+            assert (old / "environment.json").is_file() and (new / "environment.json").is_file()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("assigned", [False, True])
 def test_open_starts_a_managed_snapshot_registered_in_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
 ) -> None:
+    from dinkster_supervisor import home as home_module
     from dinkster_supervisor.environment_runtime import engine_status, start_engine, stop_engine
     from test_environment_runtime import free_port, make_generation
 
@@ -1147,8 +1698,25 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
 
     async def scenario() -> None:
         exits: list[None] = []
+        release_start = asyncio.Event()
+        launcher_finished = asyncio.Event()
+        observed_health = asyncio.Event()
+        progress_from_health = home_module.progress_from_health
+
+        def progress(health: object) -> dict[str, object] | None:
+            if launcher_finished.is_set():
+                observed_health.set()
+            return progress_from_health(health)
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            url = await home_module.start_managed_engine(target, found)
+            launcher_finished.set()
+            await release_start.wait()
+            return url
+
+        monkeypatch.setattr(home_module, "progress_from_health", progress)
         app = create_home_app(
-            Home(watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
+            Home(start=start, watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
         )
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1157,7 +1725,11 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                 await asyncio.to_thread(start_engine, root, 1, "main", free_port(), ("GPU-aB12",))
             opened = await client.post("/supervisor/engine", json={"root": str(root)})
             assert opened.status == 200, await opened.text()
-            status: dict = {}
+            # Hold launcher completion across a real supervisor health observation.
+            await observed_health.wait()
+            status: dict = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "starting", status
+            release_start.set()
             for _ in range(600):
                 status = await (await client.get("/supervisor/status")).json()
                 if status["state"] != "starting":
@@ -1197,6 +1769,421 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
         stop_engine(root, "main")
 
 
+def test_execution_binding_tracks_managed_target_and_host_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor import environment_runtime
+    from dinkster_supervisor import home as home_module
+    from dinkster_supervisor.environment_runtime import start_engine, stop_engine
+    from test_environment_runtime import free_port, make_generation
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "settings"))
+    save_model_settings({"locations": []})
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    roots = [tmp_path / "first", tmp_path / "second"]
+    for root in roots:
+        make_generation(root, fake_serve=False)
+        (root / "builds/1/dinkster.lock").write_text('{"format":"dinkster.lock/1","packs":[]}\n')
+        (root / "environment.json").write_text(
+            json.dumps(
+                {
+                    "format": "dinkster.project/1",
+                    "channel": "nightly",
+                    "variant": "linux-cpu",
+                    "mirrors": [],
+                    "port": free_port(),
+                    "libraryRoot": str(root / "library"),
+                }
+            )
+        )
+        with LibraryClient(root / "library") as helper:
+            helper.call("projects.register", id="film", name=root.name)
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            completed = started
+            try:
+                return await home_module.start_managed_engine(target, found)
+            finally:
+                completed.set()
+
+        home = Home(installations=lambda: frozenset(roots), start=start, watch_interval=0.05)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+
+            async def restarted_binding(previous: dict, child: dict) -> dict:
+                # Restart acknowledges spawning, not health. The scenario deadline
+                # bounds startup; binding assertions apply to its completed result.
+                while True:
+                    async with aiohttp.ClientSession() as session:
+                        supervisor = await (
+                            await session.get(
+                                previous["execution"]["engine"]["url"] + "/supervisor/status"
+                            )
+                        ).json()
+                    assert supervisor["engine"] == child, "another engine-child restart"
+                    assert supervisor["instance"] == previous["execution"]["engine"]["instance"]
+                    status = await (await client.get("/supervisor/status?project=film")).json()
+                    assert status["state"] in {"starting", "ready"}, status
+                    if status["execution"] and status["execution"]["filesystem"]:
+                        assert status["homeId"] == previous["homeId"]
+                        assert status["open"] == previous["open"]
+                        for field in ("project", "host", "installation", "engine"):
+                            assert status["execution"][field] == previous["execution"][field]
+                        return status
+                    await asyncio.sleep(0.02)
+
+            async def opened(root: Path, engine: str = "main") -> dict:
+                nonlocal started
+                started = asyncio.Event()
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": engine}
+                )
+                assert response.status == 200
+                await started.wait()
+                status = await wait_for(client, lambda s: s["state"] != "starting")
+                assert status["state"] == "ready", status
+                return await (await client.get("/supervisor/status?project=film")).json()
+
+            first = await opened(roots[0])
+            execution = first["execution"]
+            assert execution["project"] == {"id": "film", "revision": 1}
+            assert execution["installation"] == {
+                "id": (roots[0] / "environment-id").read_text().strip(),
+                "root": str(roots[0]),
+            }
+            assert execution["engine"]["name"] == "main"
+            assert execution["engine"]["generation"] == 1
+            assert execution["host"] == {"kind": "native", "distribution": None}
+            assert (await (await client.get("/supervisor/status?project=film")).json())[
+                "execution"
+            ] == execution
+            for query in (
+                "",
+                "?project=missing",
+                "?project=..%2Ffilm",
+            ):
+                assert (await (await client.get("/supervisor/status" + query)).json())[
+                    "execution"
+                ] is None
+
+            second = await opened(roots[1])
+            assert second["execution"]["installation"] != execution["installation"]
+            again = await opened(roots[0])
+            assert again["execution"]["engine"] == execution["engine"]
+            assert again["execution"]["filesystem"] != execution["filesystem"]
+            assert (await client.post("/supervisor/engine/stop")).status == 200
+            await asyncio.to_thread(start_engine, roots[0], 1, "alternate", free_port())
+            other_engine = await opened(roots[0], "alternate")
+            assert other_engine["execution"]["engine"]["name"] == "alternate"
+            assert other_engine["execution"]["filesystem"] != again["execution"]["filesystem"]
+
+            async with aiohttp.ClientSession() as session:
+                response = await session.post(
+                    other_engine["execution"]["engine"]["url"] + "/supervisor/engine/restart"
+                )
+                assert response.status == 200
+                child = (await response.json())["engine"]
+            external_restart = await restarted_binding(other_engine, child)
+            assert external_restart["execution"]["engine"] == other_engine["execution"]["engine"]
+            assert (
+                external_restart["execution"]["filesystem"]
+                != other_engine["execution"]["filesystem"]
+            )
+            assert (await client.post("/supervisor/engine/restart")).status == 200
+            async with aiohttp.ClientSession() as session:
+                child = (
+                    await (
+                        await session.get(
+                            external_restart["execution"]["engine"]["url"] + "/supervisor/status"
+                        )
+                    ).json()
+                )["engine"]
+            restarted = await restarted_binding(external_restart, child)
+            assert (
+                restarted["execution"]["filesystem"] != external_restart["execution"]["filesystem"]
+            )
+            with LibraryClient(roots[0] / "library") as helper:
+                helper.call("projects.patch", id="film", revision=1, patch={"name": "Revised film"})
+            revised = await (await client.get("/supervisor/status?project=film")).json()
+            assert revised["execution"]["project"] == {"id": "film", "revision": 2}
+            assert revised["execution"]["filesystem"] != restarted["execution"]["filesystem"]
+            with LibraryClient(roots[0] / "library") as helper:
+                helper.call(
+                    "projects.patch", id="film", revision=2, patch={"environment": {"id": "b" * 32}}
+                )
+            assert (await (await client.get("/supervisor/status?project=film")).json())[
+                "execution"
+            ] is None
+            with LibraryClient(roots[0] / "library") as helper:
+                helper.call("projects.patch", id="film", revision=3, patch={"environment": None})
+            settings_path = roots[0] / "environment.json"
+            saved = settings_path.read_text()
+            settings_path.write_text(
+                json.dumps({**json.loads(saved), "libraryRoot": str(roots[1] / "library")})
+            )
+            assert (await (await client.get("/supervisor/status?project=film")).json())[
+                "execution"
+            ]["filesystem"] is None
+            settings_path.write_text(saved)
+
+            original_provenance = environment_runtime.engine_provenance
+            entered, release = threading.Event(), threading.Event()
+
+            def delayed(root: Path, engine: str) -> dict[str, object] | None:
+                result = original_provenance(root, engine)
+                entered.set()
+                assert release.wait(10), "status provenance was never released"
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(environment_runtime, "engine_provenance", delayed)
+                pending = asyncio.create_task(client.get("/supervisor/status?project=film"))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10)
+                    assert (
+                        await client.post("/supervisor/engine", json={"root": str(roots[1])})
+                    ).status == 200
+                finally:
+                    release.set()
+                assert (await (await pending).json())["execution"] is None
+            current = await opened(roots[0], "alternate")
+            replacement = Home(installations=lambda: frozenset(roots), watch_interval=0.05)
+            async with TestClient(
+                TestServer(create_home_app(replacement, frontend=None))
+            ) as other_home:
+                assert (
+                    await other_home.post(
+                        "/supervisor/engine", json={"root": str(roots[0]), "engine": "alternate"}
+                    )
+                ).status == 200
+                new_home = await wait_for(
+                    other_home,
+                    lambda s: bool(s["execution"] and s["execution"]["filesystem"]),
+                    "/supervisor/status?project=film",
+                )
+                assert new_home["homeId"] != current["homeId"]
+                assert new_home["execution"]["engine"] == current["execution"]["engine"]
+                assert new_home["execution"]["filesystem"] != current["execution"]["filesystem"]
+
+            async with aiohttp.ClientSession() as upstream:
+
+                async def forward(request: web.Request) -> web.Response:
+                    async with upstream.get(
+                        current["execution"]["engine"]["url"] + request.path_qs
+                    ) as response:
+                        return web.json_response(await response.json(), status=response.status)
+
+                forwarded = web.Application()
+                forwarded.router.add_get("/{path:.*}", forward)
+                async with TestServer(forwarded) as proxy:
+
+                    async def foreign_start(
+                        target: OpenTarget, found: Callable[[str], None]
+                    ) -> str:
+                        return str(proxy.make_url("")).rstrip("/")
+
+                    foreign = Home(installations=lambda: frozenset(roots), start=foreign_start)
+                    async with TestClient(
+                        TestServer(create_home_app(foreign, frontend=None))
+                    ) as foreign_home:
+                        assert (
+                            await foreign_home.post(
+                                "/supervisor/engine",
+                                json={"root": str(roots[0]), "engine": "alternate"},
+                            )
+                        ).status == 200
+                        refused = await wait_for(
+                            foreign_home,
+                            lambda s: s["state"] == "ready",
+                            "/supervisor/status?project=film",
+                        )
+                        assert refused["execution"]["host"]["kind"] == "unknown"
+                        assert refused["execution"]["filesystem"] is None
+
+            if home_module.sys.platform == "linux":
+                monkeypatch.setattr(home_module.platform, "release", lambda: "6.6-microsoft-WSL2")
+                original_read = Path.read_text
+                distribution = "Dinkster-Desktop-0123456789ab"
+
+                def read(path: Path, *args: Any, **kwargs: Any) -> str:
+                    if str(path) == "/etc/dinkster-desktop-owner":
+                        return distribution
+                    return original_read(path, *args, **kwargs)
+
+                monkeypatch.setattr(home_module, "read_text", read)
+                wsl = await (await client.get("/supervisor/status?project=film")).json()
+                assert wsl["execution"]["host"] == {"kind": "wsl2", "distribution": distribution}
+                distribution = "Dinkster-Desktop-abcdef012345"
+                changed = await (await client.get("/supervisor/status?project=film")).json()
+                assert changed["execution"]["host"]["distribution"] == distribution
+                assert changed["execution"]["filesystem"] != wsl["execution"]["filesystem"]
+                distribution = "unowned-distribution"
+                unknown = await (await client.get("/supervisor/status?project=film")).json()
+                assert unknown["execution"]["host"]["kind"] == "unknown"
+                assert unknown["execution"]["filesystem"] is None
+            with LibraryClient(roots[0] / "library") as helper:
+                helper.call("projects.delete", id="film", revision=4)
+            assert (await (await client.get("/supervisor/status?project=film")).json())[
+                "execution"
+            ] is None
+            assert (await client.post("/supervisor/engine/stop")).status == 200
+            assert (await (await client.get("/supervisor/status?project=film")).json())[
+                "execution"
+            ] is None
+            await home.shutdown()
+
+    try:
+        run_scenario(scenario())
+    finally:
+        for root in roots:
+            for engine in ("main", "alternate"):
+                stop_engine(root, engine)
+
+
+def test_native_path_post_refuses_changed_execution_before_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_supervisor import environment_runtime
+
+    async def scenario() -> None:
+        roots = [tmp_path / "first", tmp_path / "second"]
+        received: list[tuple[int, bytes]] = []
+        checking, release = asyncio.Event(), asyncio.Event()
+        hold = False
+        verified = True
+        servers: list[TestServer] = []
+        for index in range(2):
+            app = make_engine(str(index))
+
+            async def project(request: web.Request) -> web.Response:
+                if hold:
+                    checking.set()
+                    await release.wait()
+                return web.json_response(
+                    {"project": {"id": "film", "revision": 1, "deleted": False}}
+                )
+
+            async def resolve(request: web.Request, recipient: int = index) -> web.Response:
+                assert request.headers["Origin"] == str(servers[recipient].make_url("").origin())
+                assert "X-Dinkster-Execution" not in request.headers
+                received.append((recipient, await request.read()))
+                return web.json_response({"recipient": recipient})
+
+            app.router.add_get("/api/projects/film", project)
+            app.router.add_post("/api/mounts/resolve-path", resolve)
+            server = TestServer(app)
+            await server.start_server()
+            servers.append(server)
+
+        def provenance(root: Path, name: str) -> dict[str, object] | None:
+            if not verified:
+                return None
+            index = roots.index(root)
+            return {
+                "installation": {"id": str(index), "root": str(root)},
+                "engine": {
+                    "name": name,
+                    "generation": 1,
+                    "instance": str(index),
+                    "url": str(servers[index].make_url("")).rstrip("/"),
+                },
+                "library": {"path": str(root / "library"), "device": 1, "inode": index},
+                "processInstance": str(index),
+            }
+
+        monkeypatch.setattr(environment_runtime, "engine_provenance", provenance)
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(servers[roots.index(target.root)].make_url("")).rstrip("/")
+
+        home = Home(installations=lambda: frozenset(roots), start=start, watch_interval=0.02)
+        try:
+            async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+
+                async def opened(index: int) -> dict:
+                    response = await client.post(
+                        "/supervisor/engine", json={"root": str(roots[index])}
+                    )
+                    assert response.status == 200
+                    await wait_for(client, lambda s: s["state"] == "ready")
+                    return await (await client.get("/supervisor/status?project=film")).json()
+
+                first = await opened(0)
+                execution = first["execution"]
+                assert execution["filesystem"]["binding"]
+                body = {"path": "/private/native/selected.txt", "project": "film", "scope": "local"}
+                origin = str(client.make_url("").origin())
+                headers = {"X-Dinkster-Execution": json.dumps(execution), "Origin": origin}
+                path = "/api/mounts/resolve-path"
+                response = await client.post(path, json=body, headers=headers)
+                assert response.status == 200
+                assert await response.json() == {"recipient": 0}
+                assert [(index, json.loads(data)) for index, data in received] == [(0, body)]
+                received.clear()
+
+                await opened(1)
+                response = await client.post(path, json=body, headers=headers)
+                assert response.status == 409
+                assert (await response.json())["error"] == "execution-binding-mismatch"
+                assert received == []
+                await opened(0)
+                response = await client.post(path, json=body, headers=headers)
+                assert response.status == 409
+                assert received == []
+
+                current = await (await client.get("/supervisor/status?project=film")).json()
+                headers = {
+                    "X-Dinkster-Execution": json.dumps(current["execution"]),
+                    "Origin": origin,
+                }
+                hold = True
+                pending = asyncio.create_task(client.post(path, json=body, headers=headers))
+                await checking.wait()
+                response = await client.post("/supervisor/engine", json={"root": str(roots[1])})
+                assert response.status == 200
+                release.set()
+                response = await pending
+                assert response.status == 409
+                assert (await response.json())["error"] == "execution-binding-mismatch"
+                assert received == []
+
+                hold = False
+                current = await opened(1)
+                headers = {
+                    "X-Dinkster-Execution": json.dumps(current["execution"]),
+                    "Origin": origin,
+                }
+                response = await client.post(path, json=body, headers=headers)
+                assert response.status == 200
+                assert await response.json() == {"recipient": 1}
+                assert [(index, json.loads(data)) for index, data in received] == [(1, body)]
+                received.clear()
+                verified = False
+                response = await client.post(path, json=body, headers=headers)
+                assert response.status == 409
+                assert (await response.json())["error"] == "execution-binding-mismatch"
+                assert received == []
+
+                for supplied in (
+                    {},
+                    {"X-Dinkster-Execution": "not json"},
+                    {"X-Dinkster-Execution": "{}"},
+                ):
+                    response = await client.post(path, json=body, headers=supplied)
+                    assert response.status == 400
+                    assert received == []
+        finally:
+            for server in servers:
+                await server.close()
+
+    run_scenario(scenario())
+
+
 def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Path) -> None:
     import io
 
@@ -1204,7 +2191,6 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
     from dinkster_library import LibraryClient
     from dinkster_library.asset_identity import digest_bytes
     from dinkster_server import ServerLibrary
-    from dinkster_server.projects import add_project_routes
     from PIL import Image
 
     library = tmp_path / "library"
@@ -1295,15 +2281,18 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
     }
 
     async def scenario() -> None:
+        held = {digest: library / "vault" / digest[7:9] / digest[7:] for digest in sizes}
+        engine_library = ServerLibrary(
+            AssetVault(library / "vault"), LibraryStore(tmp_path / "engine-library.sqlite")
+        )
+        for digest, path in held.items():
+            engine_library.store.grant_asset("local", digest, path)
         engine_app = create_app(
             make_execution_engine,
             SCHEMAS,
-            library=ServerLibrary(
-                AssetVault(library / "vault"), LibraryStore(tmp_path / "engine-library.sqlite")
-            ),
+            library=engine_library,
         )
-        add_project_routes(engine_app, library, engine_version="0.0.18")
-        held = {digest: library / "vault" / digest[7:9] / digest[7:] for digest in sizes}
+        add_library_project_routes(engine_app, library, engine_version="0.0.18")
         home_app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
         async with (
             TestClient(TestServer(engine_app)) as engine,
@@ -1413,9 +2402,258 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
                     assert project["id"] == identifier and project["lastOpenedAt"] is None
                 removed = await engine.delete(f"/api/projects/{identifier}", json={"revision": 1})
                 assert removed.status == 200
-                assert (await removed.json())["project"]["deleted"] is True
+                assert await removed.json() == {"deleted": True}
 
     run_scenario(scenario())
+
+
+def test_home_creates_empty_workflow_and_copied_projects_without_an_engine(tmp_path: Path) -> None:
+    from dinkster_assets import MountTable
+    from dinkster_library import LibraryClient
+    from dinkster_library.asset_identity import digest_bytes
+
+    from dinkster.mounts_api import MountService
+
+    library = tmp_path / "library"
+    workflow = json.dumps(
+        {
+            "format": "dinkster-workflow",
+            "formatVersion": 1,
+            "lineage": "source-lineage",
+            "root": "root",
+            "graphs": {
+                "root": {
+                    "id": "root",
+                    "name": "Root",
+                    "nodes": {},
+                    "links": {},
+                    "nets": {},
+                    "reroutes": {},
+                    "nextOrdinal": 0,
+                }
+            },
+            "view": {"graphs": {}},
+            "ext": {"keep": "source", "notes": "x" * (1024 * 1024)},
+        }
+    )
+    digest = digest_bytes(workflow.encode())
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        app = create_home_app(home, frontend=None, library=library)
+        async with TestClient(TestServer(app)) as process:
+            empty = await process.post(
+                "/api/projects",
+                json={"id": "empty", "name": "Empty", "filesFolder": str(tmp_path / "empty")},
+            )
+            assert empty.status == 200
+            assert (await (await process.get("/api/library?scope=local&project=empty")).json())[
+                "records"
+            ] == []
+            request = {
+                "id": "source",
+                "name": "Source",
+                "filesFolder": str(tmp_path / "source"),
+                "startWith": {"kind": "workflow", "name": "Scene", "content": workflow},
+            }
+            created = await process.post("/api/projects", json=request)
+            assert created.status == 200
+            source = (await created.json())["project"]
+            content = await process.get(f"/api/assets/{digest}")
+            assert content.status == 200 and await content.text() == workflow
+            assert await (await process.post("/api/projects", json=request)).json() == {
+                "project": source
+            }
+            await process.patch(
+                "/api/projects/source",
+                json={"revision": 1, "patch": {"packs": {"extra": ["example.extra"]}}},
+            )
+        with LibraryClient(library) as helper:
+            records = helper.call("records.list", scope="local", project="source")["records"]
+            assert len(cast(list[object], records)) == 1
+            original = cast(list[dict[str, Any]], records)[0]
+            helper.call(
+                "records.patch",
+                scope="local",
+                id=original["id"],
+                revision=1,
+                patch={"labels": ["favorite"], "folder": "Scenes/First"},
+            )
+            # An asset record is saved content, not a produced-output observation.
+            helper.call(
+                "records.create",
+                scope="local",
+                project="source",
+                record={"name": "Reference", "digest": digest, "mediaType": "application/json"},
+            )
+            helper.call(
+                "assets.record", scope="local", observation=observation("source", digest, 10.0)
+            )
+            helper.call("projects.opened", id="source")
+            helper.call(
+                "projects.patch",
+                id="source",
+                revision=2,
+                patch={
+                    "accountProject": {"issuer": "https://example.test", "id": "linked-source"},
+                    "environment": {
+                        "id": "old-installation",
+                        "lastSnapshot": "old-snapshot",
+                        "lastRunAt": "2026-01-01T00:00:00Z",
+                    },
+                },
+            )
+            grants = cast(dict[str, Any], helper.call("folders.grants.get")["folders"])
+            helper.call(
+                "folders.grants.patch",
+                revision=grants["revision"],
+                patch={
+                    "mounts": {
+                        key: {
+                            "path": str(tmp_path / key),
+                            "mode": "read",
+                            "kind": "model/checkpoint",
+                        }
+                        for key in ("shared-models", "excluded-models", "private-models")
+                    },
+                },
+            )
+            folders = cast(dict[str, Any], helper.call("folders.projects.get")["folders"])
+            helper.call(
+                "folders.projects.patch",
+                revision=folders["revision"],
+                patch={
+                    "shared": ["shared-models", "excluded-models"],
+                    "projects": {"source": ["source-output", "source-input", "private-models"]},
+                    "excluded": {"source": ["excluded-models"]},
+                    "hiddenModels": {
+                        "source": [
+                            {
+                                "name": "private.safetensors",
+                                "kind": "model/checkpoint",
+                                "identities": [digest],
+                            }
+                        ]
+                    },
+                },
+            )
+            before = helper.call("projects.get", id="source")
+        app = create_home_app(home, frontend=None, library=library)
+        async with TestClient(TestServer(app)) as process:
+            request = {
+                "id": "copy",
+                "name": "Copy",
+                "filesFolder": str(tmp_path / "copy"),
+                "startWith": {"kind": "project", "project": "source"},
+            }
+            copied = await process.post("/api/projects", json=request)
+            assert copied.status == 200
+            project = (await copied.json())["project"]
+            assert project["uid"] != source["uid"]
+            assert project["name"] == "Copy" and project["packs"] == {
+                "extra": ["example.extra"],
+                "allInstalled": True,
+            }
+            assert project["filesFolder"] == str(tmp_path / "copy")
+            assert project["folder"] == str(tmp_path / "copy" / "output")
+            assert project["lastOpenedAt"] is None and project["accountProject"] is None
+            assert project["environment"] is None
+            assert await (await process.get("/api/projects/source")).json() == before
+            results = (await (await process.get("/api/library?scope=local&project=copy")).json())[
+                "records"
+            ]
+            assert len(results) == 2
+            assert {r["name"] for r in results} == {"Scene", "Reference"}
+            scene = next(r for r in results if r["name"] == "Scene")
+            assert scene["id"] != original["id"] and scene["revision"] == 1
+            assert scene["labels"] == ["favorite"] and scene["folder"] == "Scenes/First"
+            assert scene["digest"] == digest
+            assert (await process.get(f"/api/assets/{digest}")).status == 200
+            assert (await (await process.get("/api/projects/copy/outputs")).json())["assets"] == []
+        with LibraryClient(library) as helper:
+            service = MountService(MountTable(), library=helper)
+            context = service.project_context("copy")
+            assert context.mounts == (
+                "source-output",
+                "source-input",
+                "private-models",
+                "copy-output",
+                "copy-input",
+                "shared-models",
+            )
+            assert context.hidden_models == (digest,)
+            assert context.output_mount == "copy-output"
+            assert service.projects.input("copy", None) == "copy-input"
+            helper.call("records.delete", scope="local", id=scene["id"], revision=1)
+            assert (
+                helper.call("records.get", scope="local", id=original["id"])["record"] is not None
+            )
+        assert home.engine_absent
+
+    run_scenario(scenario())
+
+
+def test_home_refused_copy_leaves_no_project_records_or_new_folders(tmp_path: Path) -> None:
+    import sqlite3
+
+    from dinkster_library import LibraryClient
+    from dinkster_library.asset_identity import digest_bytes
+
+    library = tmp_path / "library"
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="source")
+        for name in ("First", "Second"):
+            helper.call(
+                "records.create",
+                scope="local",
+                project="source",
+                record={
+                    "name": name,
+                    "digest": digest_bytes(b"{}"),
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )
+        baseline = helper.call("folders.get")
+        cursor = helper.call("changes.head")["cursor"]
+    # A store refusal after registration exercises rollback after folders exist.
+    with sqlite3.connect(library / "records.sqlite") as db:
+        db.execute(
+            "CREATE TRIGGER refuse_copy BEFORE INSERT ON saved_records "
+            "WHEN NEW.project='refused' AND EXISTS("
+            "SELECT 1 FROM saved_records WHERE project='refused') "
+            "BEGIN SELECT RAISE(ABORT, 'copy refused'); END"
+        )
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    retained = existing / "keep.txt"
+    retained.write_text("keep", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
+        async with TestClient(TestServer(app)) as process:
+            for parent in (tmp_path / "new-parent" / "project", existing):
+                refused = await process.post(
+                    "/api/projects",
+                    json={
+                        "id": "refused",
+                        "filesFolder": str(parent),
+                        "startWith": {"kind": "project", "project": "source"},
+                    },
+                )
+                assert refused.status == 503
+                assert (await (await process.get("/api/projects/refused")).json())[
+                    "project"
+                ] is None
+                listed = (await (await process.get("/api/library?scope=local")).json())["records"]
+                assert all(record["project"] != "refused" for record in listed)
+                assert not (parent / "input").exists() and not (parent / "output").exists()
+            assert not (tmp_path / "new-parent").exists()
+            assert retained.read_text("utf-8") == "keep"
+
+    run_scenario(scenario())
+    with LibraryClient(library) as helper:
+        assert helper.call("folders.get") == baseline
+        assert helper.call("changes", cursor=cursor)["items"] == []
 
 
 def test_digest_thumbnails_draw_media_without_an_engine(
@@ -1476,25 +2714,50 @@ def test_digest_thumbnails_draw_media_without_an_engine(
             helper.call("assets.record", scope="local", observation=seen)
 
     async def scenario() -> None:
+        engine_library = ServerLibrary(
+            AssetVault(library / "vault"), LibraryStore(tmp_path / "engine.sqlite")
+        )
         engine_app = create_app(
             make_execution_engine,
             SCHEMAS,
-            library=ServerLibrary(
-                AssetVault(library / "vault"), LibraryStore(tmp_path / "engine.sqlite")
-            ),
+            library=engine_library,
         )
         home_app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
         async with (
             TestClient(TestServer(engine_app)) as engine,
             TestClient(TestServer(home_app)) as process,
         ):
+            for suffix in ("thumbnail", "preview"):
+                denied = await engine.get(
+                    f"/api/assets/{digests[0]}/{suffix}", headers={"If-None-Match": "*"}
+                )
+                assert denied.status == 404
+                assert denied.headers["Cache-Control"] == "no-store"
+            for digest, data in zip(digests, payloads, strict=True):
+                engine_library.store.grant_asset("local", digest, data)
             for client in (engine, process):
-                for digest, expected_size in ((digests[0], (256, 85)), (digests[1], (96, 48))):
+                absent = "blake3:" + "f" * 64
+                availability = await client.get(
+                    "/api/assets/availability",
+                    params={"scope": "local", "digest": [digests[0], absent, digests[1]]},
+                )
+                assert await availability.json() == {
+                    "assets": [
+                        {"digest": digests[0], "status": "available"},
+                        {"digest": absent, "status": "missing"},
+                        {"digest": digests[1], "status": "available"},
+                    ]
+                }
+                for digest, expected_size, source_size in (
+                    (digests[0], (256, 85), "900x300"),
+                    (digests[1], (96, 48), "96x48"),
+                ):
                     response = await client.get(f"/api/assets/{digest}/thumbnail")
                     assert response.status == 200, (
                         await response.text() if response.status != 200 else ""
                     )
                     assert response.content_type == "image/webp"
+                    assert response.headers["X-Dinkster-Source-Size"] == source_size
                     with Image.open(io.BytesIO(await response.read())) as picture:
                         assert picture.size == expected_size
                         red, _, blue = cast(
@@ -1512,6 +2775,17 @@ def test_digest_thumbnails_draw_media_without_an_engine(
                     preview = await client.get(f"/api/assets/{digest}/preview")
                     assert await larger.read() == await preview.read()
                     assert larger.headers["ETag"] != response.headers["ETag"]
+                    if client is engine:
+                        scoped = await client.get(f"/api/assets/{digest}/thumbnail?scope=local")
+                        assert scoped.status == 200
+                        assert await scoped.read() == await response.read()
+                        assert scoped.headers["Vary"] == "Authorization"
+                        assert cached.headers["Vary"] == "Authorization"
+                        denied = await client.get(
+                            f"/api/assets/{digest}/thumbnail?scope=other",
+                            headers={"If-None-Match": "*"},
+                        )
+                        assert denied.status == 404
                 sound = await client.get(f"/api/assets/{digests[2]}/thumbnail?size=128")
                 assert sound.status == 200
                 answer = await sound.json()
@@ -1543,7 +2817,7 @@ def test_digest_thumbnails_draw_media_without_an_engine(
                 patch.setattr(builtins, "__import__", without_video)
                 refused = await process.get(f"/api/assets/{digests[1]}/thumbnail?size=128")
                 assert refused.status == 404
-                assert "video thumbnail runtime is unavailable" in (await refused.json())["error"]
+                assert "video thumbnail runtime is unavailable" in (await refused.json())["message"]
                 for digest in (digests[0], digests[2]):
                     assert (await process.get(f"/api/assets/{digest}/thumbnail")).status == 200
             held = library / "vault" / digests[0][7:9] / digests[0][7:]
@@ -1552,6 +2826,7 @@ def test_digest_thumbnails_draw_media_without_an_engine(
                 changed = await client.get(f"/api/assets/{digests[0]}/thumbnail")
                 assert changed.status == 409
                 assert changed.headers["Cache-Control"] == "no-store"
+                assert "no longer matches" in (await changed.json())["message"]
             project = (await (await process.get("/api/projects/film")).json())["project"]
             assert (
                 await process.delete("/api/projects/film", json={"revision": project["revision"]})
@@ -1568,7 +2843,6 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
-    from dinkster_server.projects import add_project_routes
 
     library = tmp_path / "library"
     library.mkdir()
@@ -1604,7 +2878,7 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
         root = tmp_path / "installation"
         engine_app = create_app(make_execution_engine, SCHEMAS)
         engine_app.router.add_get("/supervisor/status", status)
-        add_project_routes(engine_app, library, engine_version="0.0.18")
+        add_library_project_routes(engine_app, library, engine_version="0.0.18")
         engine_server = TestServer(engine_app)
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
@@ -1691,13 +2965,29 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
             assert (deleted.status, (await deleted.json())["error"]) == (404, "no-folder")
             assert opened == [renders]
 
+            parent = tmp_path / "project-files"
+            created = await process.post(
+                "/api/projects", json={"id": "own-files", "filesFolder": str(parent)}
+            )
+            assert created.status == 200
+            record = (await created.json())["project"]
+            assert record["filesFolder"] == str(parent)
+            assert record["folder"] == str(parent / "output")
+            shown = await process.post(
+                "/supervisor/projects/own-files/folder", json={"folder": str(renders)}
+            )
+            assert (shown.status, await shown.json()) == (200, {"folder": str(parent)})
+            assert opened == [renders, parent]
+
             # With an engine open the record comes from the engine.
             renders.mkdir()
             await process.post("/supervisor/engine", json={"root": str(root)})
             await wait_for(process, lambda s: s["state"] == "ready")
             shown = await process.post("/supervisor/projects/plain/folder")
             assert (shown.status, await shown.json()) == (200, {"folder": str(renders)})
-            assert opened == [renders, renders]
+            shown = await process.post("/supervisor/projects/own-files/folder")
+            assert (shown.status, await shown.json()) == (200, {"folder": str(parent)})
+            assert opened == [renders, parent, renders, parent]
             async with asyncio.timeout(5):
                 while (await events.receive_json())["type"] != "library_changed":
                     pass
@@ -1718,11 +3008,11 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
                 assert (refused.status, (await refused.json())["error"]) == (404, "no-file-manager")
             shown = await process.post(installation_folder, json={"root": str(root)})
             assert (shown.status, await shown.json()) == (200, {"folder": str(root.resolve())})
-            assert opened == [renders, renders, root.resolve()]
+            assert opened == [renders, parent, renders, parent, root.resolve()]
             root.rmdir()
             gone = await process.post(installation_folder, json={"root": str(root)})
             assert (gone.status, (await gone.json())["error"]) == (404, "no-folder")
-            assert opened == [renders, renders, root.resolve()]
+            assert opened == [renders, parent, renders, parent, root.resolve()]
 
     run_scenario(scenario())
 
@@ -1881,7 +3171,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "source": "user",
             }
             removed = await client.delete(
-                internet, json={**pack_query, "address": "https://api.example.test"}
+                internet, params={**pack_query, "address": "https://api.example.test"}
             )
             assert removed.status == 200
             assert (await removed.json())["internetAddresses"] == [
@@ -1895,7 +3185,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "address": "https://api.example.test",
                 "source": "pack",
             }
-            assert (await client.delete(internet, json=user)).status == 200
+            assert (await client.delete(internet, params=user)).status == 200
             for path, valid in (
                 (sandbox, query),
                 (sandbox + "/readiness", query),
@@ -1906,24 +3196,24 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 assert (
                     await client.get(path, params={**valid, "root": str(tmp_path / "unknown")})
                 ).status == 404
+            unknown = str(tmp_path / "unknown")
             for method, path, valid in (
                 ("PUT", sandbox, {**query, "sandboxPacks": True}),
                 ("POST", internet, user),
-                ("DELETE", internet, user),
             ):
                 assert (
                     await client.request(method, path, json={**valid, "extra": False})
                 ).status == 400
                 assert (
-                    await client.request(
-                        method, path, json={**valid, "root": str(tmp_path / "unknown")}
-                    )
+                    await client.request(method, path, json={**valid, "root": unknown})
                 ).status == 404
+            assert (await client.delete(internet, params={**user, "extra": "no"})).status == 400
+            assert (await client.delete(internet, params={**user, "root": unknown})).status == 404
             assert (await client.put(sandbox, json={**query, "sandboxPacks": 1})).status == 400
             assert (
                 await client.post(internet, json={**user, "address": "https://127.0.0.1"})
             ).status == 400
-            assert (await client.delete(internet, json={**user, "pack": "unknown"})).status == 404
+            assert (await client.delete(internet, params={**user, "pack": "unknown"})).status == 404
             assert (await client.post(internet, json={**user, "pack": "missing"})).status == 503
             # Probe the selected engine with no host tools on PATH, not Home's interpreter.
             with monkeypatch.context() as isolated:
@@ -2072,9 +3362,12 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     run_scenario(scenario())
 
 
-def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from dinkster_library import LibraryClient
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
@@ -2113,7 +3406,7 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
-        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[0])))
         await client.start_server()
         try:
             endpoint = "/supervisor/installations/usage"
@@ -2125,25 +3418,199 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
                 ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
-            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+            for root, expected in zip(roots[:4], (1003, 4, 0, None), strict=True):
                 response = await client.get(endpoint, params={"root": str(root)})
                 assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            choice = "/supervisor/projects/unassigned-decoy/installation"
+            assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            ownership = {
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
+            }
+            for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
+                assert response.status == 200
+                assert (await response.json())["root"] == str(roots[0])
+            assert {
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
+            } == ownership
+            assert not list(libraries[0].glob("helper-*.lock"))
+            assert helper_holds(libraries[0] / "records-lifetime.lock")
+            changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
+            assert changed.status == 200
+            saved = await changed.json()
+            assert saved["project"]["environment"] == {
+                "id": "c" * 32,
+                "lastSnapshot": None,
+                "lastRunAt": None,
+            }
+            assert saved["root"] == str(roots[2])
+            assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            assert (
+                await client.put(choice, json={"root": str(roots[0]), "revision": 1})
+            ).status == 409
+            assert (
+                await client.put(choice, json={"root": str(roots[1]), "revision": 2})
+            ).status == 400
+            assert (
+                await client.put(choice, json={"root": str(roots[2]), "revision": 2, "force": True})
+            ).status == 400
+            for root, expected in ((roots[0], 1002), (roots[2], 1)):
+                response = await client.get(endpoint, params={"root": str(root)})
                 assert await response.json() == {"root": str(root), "projects": expected}
             assert not (roots[3] / "environment-id").exists()
             missing = await client.get(endpoint, params={"root": str(roots[4])})
             assert missing.status == 503
             assert (await missing.json())["error"] == "usage-unavailable"
             assert not (tmp_path / "absent-library").exists()
+            # Close/checkpoint first; a valid live WAL can answer despite damage
+            # to the main file, which would not be an unreadable-library fixture.
+            await asyncio.to_thread(home.readers.retire)
+            with closing(sqlite3.connect(libraries[1] / "records.sqlite")) as database:
+                database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
             unreadable = await client.get(endpoint, params={"root": str(roots[1])})
             assert unreadable.status == 503
-            assert (await unreadable.json())["error"] == "usage-unavailable"
+            assert (await unreadable.json())["error"] == "storage"
             (roots[0] / "environment-id").write_text("invalid")
             assert (await client.get(endpoint, params={"root": str(roots[0])})).status == 503
             status = await (await client.get("/supervisor/status")).json()
             assert status["state"] == "stopped" and "open" not in status
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_saved_projects_follow_their_installation_through_update_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_stores import (
+        installation_roots,
+        register_installation,
+        store_installations,
+        store_projects,
+    )
+    from test_environment_cli import _run
+
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    library, store = tmp_path / "library", tmp_path / "store"
+    old, new, independent = (tmp_path / name for name in ("old", "new", "independent"))
+    for root, identity in ((old, "a" * 32), (new, "b" * 32), (independent, "c" * 32)):
+        root.mkdir()
+        (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+        (root / "store").write_text(str(store))
+    store.mkdir()
+    (store / "projects.json").write_text(
+        json.dumps(
+            {"format": "dinkster.store/1", "projects": list(map(str, (old, new, independent)))}
+        )
+    )
+    pointer = tmp_path / "current"
+    symlink_or_skip(pointer, old, target_is_directory=True)
+    register_installation(store, pointer, [old, new])
+    with LibraryClient(library) as helper:
+        for project, identity in (
+            ("default", "a" * 32),
+            ("new-project", "b" * 32),
+            ("independent-project", "c" * 32),
+            ("missing-project", "d" * 32),
+        ):
+            helper.call("projects.register", id=project)
+            helper.call(
+                "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
+            )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset(installation_roots(store)))
+        async with TestClient(
+            TestServer(create_home_app(home, frontend=None, library=library))
+        ) as client:
+            for active in (old, new, old):
+                replacement = tmp_path / "next"
+                symlink_or_skip(replacement, active, target_is_directory=True)
+                replacement.replace(pointer)
+                listed = await (await client.get("/supervisor/installations")).json()
+                assert {row["root"] for row in listed["installations"]} == {
+                    str(active),
+                    str(independent),
+                }
+                for project, expected, identity in (
+                    ("default", active, "a" * 32),
+                    ("new-project", active, "b" * 32),
+                    ("independent-project", independent, "c" * 32),
+                    ("missing-project", None, "d" * 32),
+                ):
+                    response = await client.get(f"/supervisor/projects/{project}/installation")
+                    assert response.status == 200
+                    choice = await response.json()
+                    assert choice["root"] == (str(expected) if expected is not None else None)
+                    assert choice["project"]["environment"]["id"] == identity
+                    assert choice["project"]["revision"] == 2
+                for root, count in ((active, 2), (independent, 1)):
+                    response = await client.get(
+                        "/supervisor/installations/usage", params={"root": str(root)}
+                    )
+                    assert response.status == 200
+                    assert (await response.json())["projects"] == count
+            (new / "environment-id").write_text("f" * 32)
+            register_installation(store, pointer, [old, new])
+            response = await client.get("/supervisor/projects/new-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(old)
+            shutil.rmtree(new)
+            for _ in range(2):
+                code, result = _run(
+                    old,
+                    "installation",
+                    "--current",
+                    str(pointer),
+                    "--prune-missing-under",
+                    str(tmp_path),
+                    "--yes",
+                )
+                assert code == 0, result
+                assert set(store_projects(store)) == {str(old), str(independent)}
+                assert store_installations(store)[str(pointer)] == [str(old)]
+                response = await client.get("/supervisor/projects/new-project/installation")
+                assert response.status == 200
+                choice = await response.json()
+                assert choice["root"] == str(old)
+                assert choice["project"]["environment"]["id"] == "b" * 32
+                assert choice["project"]["revision"] == 2
+
+            # A different environment at the old pathname is an independent installation.
+            new.mkdir()
+            (new / "environment-id").write_text("e" * 32)
+            (new / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+            (new / "store").write_text(str(store))
+            (store / "projects.json").write_text(
+                json.dumps(
+                    {
+                        "format": "dinkster.store/1",
+                        "projects": list(map(str, (old, new, independent))),
+                    }
+                )
+            )
+            with LibraryClient(library) as helper:
+                helper.call("projects.register", id="reused-project")
+                helper.call(
+                    "projects.patch",
+                    id="reused-project",
+                    revision=1,
+                    patch={"environment": {"id": "e" * 32}},
+                )
+            response = await client.get("/supervisor/projects/new-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(old)
+            response = await client.get("/supervisor/projects/reused-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(new)
 
     run_scenario(scenario())
 
@@ -2501,30 +3968,53 @@ def test_provisional_nodes_read_the_current_snapshots_catalogs_in_its_interprete
 def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
 
-    library = tmp_path / "library"
+    library = tmp_path / "z-local-library"
     library.mkdir()
     roots = {}
-    for name, environment in (("default", "a" * 32), ("film", "b" * 32)):
+    for name, environment in (
+        ("default", "a" * 32),
+        ("film", "b" * 32),
+        ("foreign", "c" * 32),
+    ):
         root = make_installation(tmp_path / name, 1, {**recorded_table("1"), "nodes": {name: {}}})
         (root / "environment-id").write_text(environment + "\n")
-        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+        selected_library = library if name != "foreign" else tmp_path / "a-foreign-library"
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(selected_library)}))
         roots[name] = root
-    with LibraryClient(library) as helper:
-        helper.call("projects.register", id="film")
+    with LibraryClient(tmp_path / "a-foreign-library") as helper:
+        helper.call("projects.register", id="default")
         helper.call(
-            "projects.patch", id="film", revision=1, patch={"environment": {"id": "b" * 32}}
+            "projects.patch", id="default", revision=1, patch={"environment": {"id": "c" * 32}}
         )
+    with LibraryClient(library) as helper:
+        for project, identity in (
+            ("default", "a" * 32),
+            ("film", "b" * 32),
+            ("foreign", "c" * 32),
+        ):
+            helper.call("projects.register", id=project)
+            helper.call(
+                "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
+            )
 
     async def scenario() -> list[object]:
         home = Home(installations=lambda: frozenset(roots.values()), default_root=roots["default"])
-        client = TestClient(TestServer(create_home_app(home, frontend=None)))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=library)))
         await client.start_server()
         try:
+            choice = await client.get("/supervisor/projects/foreign/installation")
+            assert choice.status == 200
+            assert (await choice.json())["root"] is None
+            choice = await client.get("/supervisor/projects/default/installation")
+            assert choice.status == 200
+            assert (await choice.json())["root"] == str(roots["default"])
             return [
                 (await (await client.get(path)).json())["nodes"]
                 for path in (
                     "/api/nodes/provisional?project=film",
+                    "/api/nodes/provisional?project=default",
                     "/api/nodes/provisional?project=unknown",
+                    "/api/nodes/provisional?project=foreign",
                     "/api/nodes/provisional",
                 )
             ]
@@ -2532,4 +4022,547 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
             await client.close()
 
     # A project not in the library falls back to the default installation.
-    assert run_scenario(scenario()) == [{"film": {}}, {"default": {}}, {"default": {}}]
+    assert run_scenario(scenario()) == [
+        {"film": {}},
+        {"default": {}},
+        {"default": {}},
+        {"default": {}},
+        {"default": {}},
+    ]
+
+
+def test_library_pause_status_cli_wait_and_disconnected_write_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_library._helper_locks import Coordination
+    from dinkster_supervisor.environment_state import Journal, writer_lock
+    from dinkster_supervisor.home import LIBRARY_KEY
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    root = tmp_path / "install"
+    library = root / "dinkster-library"
+    root.mkdir()
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "mirrors": ["https://releases.dinkster.org"],
+                "packageIndex": None,
+                "port": 3639,
+                "libraryRoot": str(library),
+            }
+        )
+    )
+    (root / "environment-id").write_text("a" * 32)
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="saved", name="Saved")
+
+    # CLI wait notice prints once to stderr during update and keeps stdout pure JSON.
+    coordination = Coordination(library)
+    with coordination.maintenance("update"):
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stderr is not None
+        first_line = proc.stderr.readline()
+    stdout, rest_err = proc.communicate(timeout=15)
+    assert proc.returncode == 0
+    assert first_line + rest_err == "Waiting for the library update to finish...\n"
+    assert any(item["id"] == "saved" for item in json.loads(stdout)["library"]["items"])
+
+    # CLI wait notice during an active move continues automatically once rolled back.
+    target = tmp_path / "moved"
+    target_library = target / "dinkster-library"
+    target_library.mkdir(parents=True)
+    journal_path = root / "journal" / "move.json"
+    move_meta = {
+        "journal": str(journal_path),
+        "transaction": "b" * 32,
+        "sourceLibrary": str(library),
+        "targetLibrary": str(target_library),
+        "sourceLibraryIdentity": [library.stat().st_dev, library.stat().st_ino],
+        "targetLibraryIdentity": [target_library.stat().st_dev, target_library.stat().st_ino],
+    }
+    Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(root),
+            "targetRoot": str(target),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with writer_lock(root):
+        with coordination.gate:
+            coordination.publish("moving", move=move_meta)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stderr is not None
+        first_line = proc.stderr.readline()
+        Journal(
+            "move",
+            1,
+            1,
+            "rolled-back",
+            relocation={
+                "sourceRoot": str(root),
+                "targetRoot": str(target),
+                "sourceStore": str(tmp_path / "store"),
+                "targetStore": str(tmp_path / "store"),
+                "rollbackComplete": True,
+                **{k: v for k, v in move_meta.items() if k != "journal"},
+            },
+        ).write(journal_path)
+        with coordination.gate:
+            coordination.publish("ordinary", move=move_meta)
+    stdout, rest_err = proc.communicate(timeout=15)
+    assert proc.returncode == 0
+    assert first_line + rest_err == "Waiting for the library move to finish...\n"
+    assert any(item["id"] == "saved" for item in json.loads(stdout)["library"]["items"])
+
+    # Admission-blocked and drain-blocked updates report exact busy-start refusal,
+    # while ordinary reads waiting on a live update name the library update without
+    # claiming nothing was changed, and warm readers never lock records-format.lock.
+    import time
+
+    from dinkster_library._helper_locks import NativeLock
+    from dinkster_library._records import Records
+
+    warm_records = Records(library)
+    try:
+        with NativeLock(library / "records-format.lock"):
+            assert warm_records.needs_drain() is False
+            with pytest.raises(LibraryError) as blocked_admission:
+                with Coordination(library, deadline=time.monotonic() + 0.05).maintenance("update"):
+                    pass
+            assert str(blocked_admission.value) == (
+                "Library update did not start: it is still in use. Nothing was changed."
+            )
+        # Drain-blocked update emits one CLI wait line when DINKSTER_LIBRARY_WAIT_NOTICE=1,
+        # stays silent without it, and restores ordinary state on records-format.lock.
+        import io
+        from contextlib import redirect_stderr
+
+        captured = io.StringIO()
+        with redirect_stderr(captured), pytest.raises(LibraryError) as blocked_drain:
+            with Coordination(
+                library,
+                environment={"DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                deadline=time.monotonic() + 0.05,
+            ).maintenance("update"):
+                pass
+        assert captured.getvalue() == "Waiting for the library update to finish...\n"
+        assert str(blocked_drain.value) == (
+            "Library update did not start: it is still in use. Nothing was changed."
+        )
+        silent = io.StringIO()
+        with redirect_stderr(silent), pytest.raises(LibraryError):
+            with Coordination(
+                library, environment={}, deadline=time.monotonic() + 0.05
+            ).maintenance("migration"):
+                pass
+        assert silent.getvalue() == ""
+    finally:
+        warm_records.close()
+    with LibraryClient(library) as after_blocked_drain:
+        assert after_blocked_drain.call("projects.get", id="saved")["project"] is not None
+    with Coordination(library).maintenance("update"):
+        with pytest.raises(LibraryError) as blocked_read:
+            with Coordination(library, deadline=time.monotonic() + 0.05).admission():
+                pass
+        assert str(blocked_read.value) == "The library is still in use by the library update."
+
+    # Home /supervisor/status exposes libraryPause and write loss returns exact non-replay message.
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset({root.resolve()}), default_root=root.resolve())
+        app = create_home_app(home, frontend=None, library=library)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            assert "libraryPause" not in await (await client.get("/supervisor/status")).json()
+            # Warm up HomeLibrary helper, then kill it mid-write simulation (before PATCH).
+            assert (await client.get("/api/projects/saved")).status == 200
+            shared = app[LIBRARY_KEY]
+            assert shared is not None and shared._client is not None
+            shared._client.sync._process.kill()
+            shared._client.sync._process.wait(timeout=5)
+            failed = await client.patch(
+                "/api/projects/saved", json={"revision": 1, "patch": {"name": "Uncertain"}}
+            )
+            assert failed.status == 503
+            payload = await failed.json()
+            assert payload["error"] == "disconnected"
+            assert payload["message"] == (
+                "Lost the library connection. Your last change may have saved; "
+                "check it before trying again."
+            )
+            # Reconnects on the next request without replaying the failed write.
+            reconnected = await (await client.get("/api/projects/saved")).json()
+            assert reconnected["project"]["name"] == "Saved"
+            await shared.close()
+
+            home.link.state = "starting"
+            with Coordination(library).maintenance("migration"):
+                status = await (await client.get("/supervisor/status")).json()
+                assert status["libraryPause"] == "updating"
+                assert status["detail"] == "Updating library..."
+            home.link.state = "stopped"
+
+            # Incomplete unheld move exposes LibraryError code on /supervisor/installations/usage.
+            Journal(
+                "move",
+                1,
+                1,
+                "building",
+                relocation={
+                    "sourceRoot": str(root),
+                    "targetRoot": str(target),
+                    "sourceStore": str(tmp_path / "store"),
+                    "targetStore": str(tmp_path / "store"),
+                    **{k: v for k, v in move_meta.items() if k != "journal"},
+                },
+            ).write(journal_path)
+            with coordination.gate:
+                coordination.publish("moving", move=move_meta)
+            usage = await client.get(f"/supervisor/installations/usage?root={root.resolve()}")
+            assert usage.status == 503
+            usage_payload = await usage.json()
+            assert usage_payload["error"] == "recovery"
+            assert "It must be recovered first." in usage_payload["message"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+    # Plain and JSON CLI failures emit diagnostics only on stderr (plain stdout stays empty).
+    for extra in ((), ("--json",)):
+        crashed_cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert crashed_cli.returncode == 1
+        assert "It must be recovered first." in crashed_cli.stderr
+        if extra:
+            assert "It must be recovered first." in json.loads(crashed_cli.stdout)["error"]
+        else:
+            assert crashed_cli.stdout == ""
+
+    # Running-engine Home project folder route preserves upstream LibraryError code.
+    Journal(
+        "move",
+        1,
+        1,
+        "rolled-back",
+        relocation={
+            "sourceRoot": str(root),
+            "targetRoot": str(target),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            "rollbackComplete": True,
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with coordination.gate:
+        coordination.publish("ordinary", move=move_meta)
+
+    async def folder_scenario() -> None:
+        import contextlib
+
+        engine_app = create_app(make_execution_engine, SCHEMAS)
+        add_library_project_routes(engine_app, library, engine_version="0.0.20")
+
+        async def opener(_path: Path) -> None:
+            raise AssertionError("must not open folder on library error")
+
+        home = Home(installations=frozenset)
+        async with TestClient(TestServer(engine_app)) as engine:
+            home.link.state = "ready"
+            home.link.base_url = str(engine.make_url("")).rstrip("/")
+            running_task = asyncio.create_task(asyncio.sleep(3600))
+            home._task = running_task
+            app = create_home_app(home, frontend=None, library=library, open_folder=opener)
+            async with TestClient(TestServer(app)) as client:
+                Journal(
+                    "move",
+                    1,
+                    1,
+                    "building",
+                    relocation={
+                        "sourceRoot": str(root),
+                        "targetRoot": str(target),
+                        "sourceStore": str(tmp_path / "store"),
+                        "targetStore": str(tmp_path / "store"),
+                        **{k: v for k, v in move_meta.items() if k != "journal"},
+                    },
+                ).write(journal_path)
+                with coordination.gate:
+                    coordination.publish("moving", move=move_meta)
+                folder_resp = await client.post("/supervisor/projects/saved/folder")
+                folder_body = await folder_resp.json()
+                assert folder_resp.status == 503
+                assert folder_body["error"] == "recovery"
+                assert "It must be recovered first." in folder_body["message"]
+            running_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await running_task
+
+    run_scenario(folder_scenario())
+
+    # Retired path on CLI fails with exact moved message and nonzero exit in plain and JSON modes.
+    Journal(
+        "move",
+        1,
+        1,
+        "complete",
+        relocation={
+            "sourceRoot": str(root.resolve()),
+            "targetRoot": str(target.resolve()),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with coordination.gate:
+        coordination.publish("retired", move=move_meta, target=str(target_library))
+    expected_moved = f"This library moved to {target_library}. Use that path instead."
+    with pytest.raises(LibraryError) as moved_err:
+        LibraryClient(library)
+    assert str(moved_err.value) == expected_moved
+    for extra in ((), ("--json",)):
+        moved_cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root.resolve()),
+                "library-list",
+                "projects",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert moved_cli.returncode == 1
+        assert moved_cli.stderr.strip() == expected_moved
+        if extra:
+            assert json.loads(moved_cli.stdout)["error"] == expected_moved
+        else:
+            assert moved_cli.stdout == ""
+
+
+def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
+    import os
+
+    import dinkster_supervisor.home as home_module
+    from test_environment_runtime import make_generation
+
+    root = tmp_path / "inst"
+    make_generation(root, fake_serve=False)
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "mirrors": [],
+                "port": 3649,
+                "libraryRoot": str(root / "library"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_dir = root / "runtime" / "1"
+    runtime_dir.mkdir(parents=True)
+
+    async def scenario() -> None:
+        engine_state = {"value": "starting"}
+        instance = "inst-starting"
+
+        async def supervisor_status(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "instance": instance,
+                    "state": engine_state["value"],
+                    "supervisor": {"pid": os.getpid()},
+                }
+            )
+
+        engine_app = web.Application()
+        engine_app.router.add_get("/supervisor/status", supervisor_status)
+        async with TestServer(engine_app) as engine_server:
+            engine_url = f"http://127.0.0.1:{engine_server.port}"
+            (runtime_dir / "main.json").write_text(
+                json.dumps(
+                    {
+                        "name": "main",
+                        "generation": 1,
+                        "port": engine_server.port,
+                        "gpus": ["0"],
+                        "instance": instance,
+                        "shutdownToken": "tok",
+                        "pid": os.getpid(),
+                        "url": engine_url,
+                        "state": "starting",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            home = Home(
+                installations=lambda: frozenset({root}),
+                start=home_module.start_managed_engine,
+                watch_interval=0.05,
+            )
+            async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                # Wait until Home adopts the starting engine's URL and confirm it never fails.
+                deadline = asyncio.get_running_loop().time() + 5
+                while not home.link.base_url and asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+                assert home.link.base_url == engine_url
+                for _ in range(4):
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+
+                engine_state["value"] = "ready"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] in {"starting", "ready"}, status
+                    if status["state"] == "ready":
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not become ready after adopted engine became ready"
+                    )
+
+                # Verify starting -> failed reports startup failure cleanly.
+                engine_state["value"] = "starting"
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                await asyncio.sleep(0.1)
+                engine_state["value"] = "failed"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    if status["state"] == "failed" and status.get("detail"):
+                        assert status["detail"] == "engine failed while starting", status
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not report failed when adopted starting engine failed"
+                    )
+
+    run_scenario(scenario())
+
+
+def test_home_archives_previous_frontend_build_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "dinkster-home"))
+    folder_a = make_frontend(tmp_path / "frontend-a")
+    (folder_a / "build.json").write_text('{"build": "build-a"}', encoding="utf-8")
+    worker_bytes = b"self.onmessage = () => postMessage('from-a')\n"
+    (folder_a / "assets" / "worker-a.js").write_bytes(worker_bytes)
+
+    folder_b = tmp_path / "frontend-b"
+    (folder_b / "assets").mkdir(parents=True)
+    (folder_b / "index.html").write_text("<!doctype html><title>Dinkster B</title>")
+    (folder_b / "build.json").write_text('{"build": "build-b"}', encoding="utf-8")
+    (folder_b / "assets" / "index-def.js").write_text("export const built = 2\n", newline="\n")
+
+    async def scenario() -> None:
+        engine_root = (tmp_path / "engine").resolve()
+        engine_app = web.Application()
+
+        async def ready(_request: web.Request) -> web.Response:
+            return web.json_response({"protocol": 1, "state": "ready"})
+
+        engine_app.router.add_get("/supervisor/status", ready)
+        async with TestServer(engine_app) as engine_server:
+            engine_url = str(engine_server.make_url("")).rstrip("/")
+
+            async def start(_target: OpenTarget, found: Callable[[str], None]) -> str:
+                found(engine_url)
+                return engine_url
+
+            app_a = create_home_app(Home(installations=frozenset), frontend=folder_a)
+            async with TestClient(TestServer(app_a)) as client_a:
+                first = await client_a.get("/")
+                assert first.status == 200
+
+            home_b = Home(
+                installations=lambda: frozenset({engine_root}),
+                start=start,
+                watch_interval=0.02,
+            )
+            async with TestClient(
+                TestServer(create_home_app(home_b, frontend=folder_b))
+            ) as client_b:
+                opened = await client_b.post("/supervisor/engine", json={"root": str(engine_root)})
+                assert opened.status == 200
+                await wait_for(client_b, lambda status: status["state"] == "ready")
+
+                archived = await client_b.get("/assets/worker-a.js")
+                assert archived.status == 200
+                assert await archived.read() == worker_bytes
+
+                missing = await client_b.get("/assets/not-in-either.js")
+                assert missing.status == 404
+
+    run_scenario(scenario())

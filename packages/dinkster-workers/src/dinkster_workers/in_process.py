@@ -15,14 +15,24 @@ import os
 import threading
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import cast
 
 from dinkster_assets import AssetError, AssetVault, resolver_from_env
 from dinkster_assets.declared import VAULT_ENV, use_produced_output_job
-from dinkster_memory import FullReleaseConsumer, Shedder
+from dinkster_assets.privacy import check_secret_data, protect_secret_outputs
+from dinkster_memory import (
+    BudgetExceeded,
+    FullReleaseConsumer,
+    MemoryGovernor,
+    ReservationPlanner,
+    ReservationService,
+    ReservationTimeout,
+    Shedder,
+)
+from dinkster_memory.reservations import plan_for_invocation
 from dinkster_memory.resident import ResidentPool
 from dinkster_protocol import (
     AdmissionInvocation,
@@ -64,17 +74,11 @@ from dinkster_protocol.result_algebra import (
 )
 from dinkster_schema import (
     AbsentOutput,
-    DynamicComboSpec,
-    DynamicEntry,
-    DynamicSlotSpec,
     Expansion,
     ExpansionOutput,
-    InputFamilySpec,
     Node,
     NodeSchema,
-    OutputInterface,
     Reporter,
-    SlotValue,
     TypeSolveError,
     bind_type_variables,
     combo_choices_json_bytes,
@@ -88,12 +92,25 @@ from dinkster_schema import (
     use_capture_budget,
     use_reporter,
 )
+from dinkster_schema.body import all_rows
+from dinkster_schema.execution import use_needed_outputs
+from dinkster_schema.flatten import described_ids, flatten_body
 from dinkster_schema.media import media_diagnostics
+from dinkster_schema.model import SECRET_NAME_PATTERN, Input, Output, TypeExpr
+from dinkster_schema.nest import OutputShapeError, flatten_outputs, nest_inputs
+from dinkster_schema.records import (
+    contains_records,
+    project_record_value,
+    record_value_problem,
+    wrap_declared_value,
+)
 from dinkster_schema.reporting import (
     capture_image_documents,
     capture_preview_artifacts,
     capture_saved_artifacts,
     capture_value_diagnostics,
+    private_output_active,
+    use_private_output,
 )
 from dinkster_values import (
     TypeRegistry,
@@ -101,22 +118,43 @@ from dinkster_values import (
     Value,
     ValueMeta,
     is_absent,
+    iter_value_tree,
     list_children,
     make_absent_value,
     process_instance_token,
+    resident_owners,
+    runtime_type_atoms,
+    stable_hash,
 )
+from dinkster_values.model import PyObjPayload
 
-from .error_hints import hints_for
+from .boundary import ValueCodec, decode_result, encode_result
+from .error_hints import hints_for, private_node_error
 from .execution import ExecutionContext, current_execution_context, use_execution_context
-from .media import apply_alpha_policy, coercion_drops_alpha, media_input_value, prepare_media_output
+from .latent_inputs import isolate_latents
+from .media import (
+    apply_alpha_policy,
+    coercion_drops_alpha,
+    media_input_value,
+    prepare_media_output,
+    record_media_expansion,
+    reserve_media_input,
+    store_media_output,
+)
 from .preview_artifacts import capture_saved_file_previews
 from .produced_assets import ProducedAssetAuthority, image_document_values
+from .reservations import ReservationPlanError, invocation_reservations
 from .run_control import PreparedRunContext
 from .saved_artifacts import SavedArtifactAuthority
 
 
 async def _run_sync(call: Callable[..., object], /, *args: object, **kwargs: object) -> object:
     task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
+    return await await_task_settlement(task)
+
+
+async def await_task_settlement[T](task: asyncio.Future[T]) -> T:
+    """Settle an owned task before delivering cancellation to its caller."""
     cancelled = False
     while not task.done():
         try:
@@ -127,37 +165,44 @@ async def _run_sync(call: Callable[..., object], /, *args: object, **kwargs: obj
             pass
     if cancelled:
         if not task.cancelled():
-            task.exception()
+            # A discarded failure can keep native weights alive through its frame locals.
+            error = task.exception()
+            if error is not None and error.__traceback__ is not None:
+                traceback.clear_frames(error.__traceback__)
         raise asyncio.CancelledError
     return task.result()
 
 
-def _is_combo_choice(entries: Sequence[DynamicEntry], parts: Sequence[str]) -> bool:
-    """Whether a materialized choice path names a declared DynamicCombo.
-
-    Family member suffixes occupy one path segment but are document state,
-    not schema entries, so recurse past that wildcard segment. All option and
-    slot branches are searched because this is classification only; the
-    effective schema already records which branch is active.
-    """
-    if not parts:
-        return False
-    for entry in entries:
-        if entry.id != parts[0]:
-            continue
-        rest = parts[1:]
-        if isinstance(entry, DynamicComboSpec):
-            if not rest:
-                return True
-            return any(_is_combo_choice(option.inputs, rest) for option in entry.options)
-        if isinstance(entry, InputFamilySpec):
-            return len(rest) >= 2 and _is_combo_choice(entry.template, rest[1:])
-        if isinstance(entry, DynamicSlotSpec) and rest:
-            if _is_combo_choice(entry.inputs, rest):
-                return True
-            return any(_is_combo_choice(variant.inputs, rest) for variant in entry.variants or ())
-        return False
-    return False
+@contextlib.contextmanager
+def _secret_inputs(
+    schema: NodeSchema,
+    inputs: Mapping[str, Value],
+    resolve: Callable[[str], str | None],
+) -> Generator[Callable[[str], str | None]]:
+    install_stream_capture()
+    with use_private_output(True):
+        credentials: dict[str, str | None] = {}
+        for spec in schema.inputs:
+            if not spec.secret:
+                continue
+            named = inputs.get(spec.id)
+            name = named.resolve() if named is not None and not is_absent(named) else None
+            if name is None:
+                if spec.required:
+                    raise InputCoercionError("Secret is not set")
+                continue
+            if type(name) is not str or SECRET_NAME_PATTERN.fullmatch(name) is None:
+                raise InputCoercionError("Invalid secret name")
+            if name not in credentials:
+                credentials[name] = resolve(name)
+            value = credentials[name]
+            if value is None:
+                if spec.required:
+                    raise InputCoercionError("Secret is not set")
+            elif type(value) is not str or not value:
+                raise InputCoercionError("Invalid secret value")
+        with protect_secret_outputs(value for value in credentials.values() if value is not None):
+            yield credentials.get
 
 
 class InputCoercionError(Exception):
@@ -226,14 +271,21 @@ class InProcessWorker:
         memory_consumers: Mapping[str, Shedder] | None = None,
         registered_types: tuple[str, ...] = (),
         saved_preview_vault: AssetVault | None = None,
+        reservations: ReservationService | None = None,
+        planner: ReservationPlanner | None = None,
+        schemas: Mapping[str, NodeSchema] | None = None,
     ) -> None:
         self._node_types = dict(node_types)
+        self._reservations = reservations
+        self._planner = planner
+        self._governor: MemoryGovernor | None = None
         self._saved_preview_vault = saved_preview_vault
         self._registry = registry
         self.registered_types = registered_types
         self.resident_types = tuple(
             tid for tid in registry.type_ids() if registry.spec(tid).may_hold_resident
         )
+        self._resident_type_set = frozenset(self.resident_types)
         self._pack_context = pack_context or contextlib.nullcontext
         if attention_route_token is not None and not isinstance(
             cast("object", attention_route_token), AttentionRouteToken
@@ -264,10 +316,13 @@ class InProcessWorker:
             if name in self._memory_consumers:
                 raise ValueError(f"reserved resident consumer name: {name}")
             self._memory_consumers[name] = table
-        with self._pack_context():
-            self._schemas: dict[str, NodeSchema] = {
-                node_type: cls.schema() for node_type, cls in self._node_types.items()
-            }
+        if schemas is not None:
+            self._schemas: dict[str, NodeSchema] = dict(schemas)
+        else:
+            with self._pack_context():
+                self._schemas = {
+                    node_type: cls.schema() for node_type, cls in self._node_types.items()
+                }
 
     @property
     def schemas(self) -> Mapping[str, NodeSchema]:
@@ -280,6 +335,10 @@ class InProcessWorker:
     @property
     def lazy_choice_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._lazy_choices))
+
+    @property
+    def lazy_choices(self) -> Mapping[str, Callable[[], Sequence[str]]]:
+        return MappingProxyType(self._lazy_choices)
 
     async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
         """Run the pack's lazy choice provider for ``choice_id`` and return
@@ -308,6 +367,10 @@ class InProcessWorker:
     @property
     def body_arms(self) -> Mapping[str, tuple[str, ...]]:
         return {}
+
+    @property
+    def secret_execution_available(self) -> bool:
+        return True
 
     @property
     def alive(self) -> bool:
@@ -351,8 +414,16 @@ class InProcessWorker:
         install_stream_capture()
         return None
 
+    def bind_memory(self, governor: MemoryGovernor, pack: str) -> None:
+        self._governor = governor
+        for name, consumer in self._memory_consumers.items():
+            governor.register_shedder(consumer, priority=10, name=f"{pack}:{name}")
+
     async def close(self) -> None:
-        return None
+        if self._governor is not None:
+            for consumer in self._memory_consumers.values():
+                self._governor.unregister_shedder(consumer)
+            self._governor = None
 
     async def full_release(self) -> tuple[dict[str, object], ...]:
         """Run every declared in-process consumer's explicit release operation."""
@@ -409,10 +480,66 @@ class InProcessWorker:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
-        """Invoke with the pack context active across all worker-side work."""
+        """Invoke with private credentials confined to the node's plain arguments."""
+        if not any(spec.secret for spec in invocation.effective_schema.inputs):
+            return await self._invoke(invocation, on_event)
+        if invocation.resolve_secret is None:
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    "Secret inputs require a trusted credential resolver",
+                )
+            )
+        try:
+            with _secret_inputs(
+                invocation.effective_schema, invocation.inputs, invocation.resolve_secret
+            ) as resolve:
+                result = await self._invoke(replace(invocation, resolve_secret=resolve), on_event)
+                if result.error is not None:
+                    result = InvocationResult(
+                        error=private_node_error(result.error, invocation.effective_schema)
+                    )
+                    check_secret_data(result)
+                    return result
+                return self._prepare_private_result(result)
+        except Exception:  # noqa: BLE001 - private failures never expose node-controlled text
+            return InvocationResult(
+                error=NodeError(invocation.node_id, invocation.node_type, "Secret execution failed")
+            )
+
+    def _prepare_private_result(self, result: InvocationResult) -> InvocationResult:
+        if not private_output_active():
+            return result
+        if result.error is not None:
+            raise InputCoercionError("Secret execution failed")
+        # Freeze checked bytes before direct engine adoption can outlive the private scope.
+        codec = ValueCodec(self.registry, use_shm=False)
+        header, blobs, _ = encode_result(codec, result, "", 0)
+        decoded, _ = decode_result(codec, header, blobs, [])
+        outputs = decoded.outputs
+        if decoded.expansion is not None and result.outputs is not None:
+            outputs = {
+                name: replace(
+                    binding.value,
+                    meta=ValueMeta({**binding.value.meta.entries, "absent.forwarded": True}),
+                )
+                if is_absent(binding.value)
+                else binding.value
+                for name, binding in decoded.expansion.bindings
+                if isinstance(binding, PresentOutput) and name in result.outputs
+            }
+        return replace(result, outputs=outputs, expansion=decoded.expansion)
+
+    async def _invoke(
+        self,
+        invocation: Invocation,
+        on_event: OnInvocationEvent | None,
+    ) -> InvocationResult:
         started_at_ns = time.time_ns()
         with (
             self._pack_context(),
+            contextlib.ExitStack() as holds,
             use_produced_output_job(
                 invocation.job_ref or invocation.invocation_id, invocation.attempt_id
             ) as owns_adoption,
@@ -432,16 +559,33 @@ class InProcessWorker:
                         preview_vault=self._saved_preview_vault,
                     )
 
+                if invocation.run_control is not None and (
+                    authority is not None or private_output_active()
+                ):
+
                     async def prepare_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
-                        assert authority is not None
                         values = dict(values)
-                        await _run_sync(authority.capture, values, None, invocation.inputs)
+                        prepared = self._prepare_private_result(InvocationResult(outputs=values))
+                        assert prepared.outputs is not None
+                        values = prepared.outputs
+                        if authority is not None:
+                            await _run_sync(authority.capture, values, None, invocation.inputs)
                         return values
 
-                    if invocation.run_control is not None:
-                        control = PreparedRunContext(invocation.run_control, prepare_values)
-                        invocation = replace(invocation, run_control=control)
-                result = await self._invoke_in_context(invocation, on_event)
+                    control = PreparedRunContext(invocation.run_control, prepare_values)
+                    invocation = replace(invocation, run_control=control)
+                planned = (
+                    plan_for_invocation(self._planner, invocation, holds)
+                    if self._planner is not None
+                    else None
+                )
+                async with invocation_reservations(self._reservations, planned):
+                    result = await self._invoke_in_context(invocation, on_event)
+                if private_output_active() and result.error is not None:
+                    return InvocationResult(
+                        error=private_node_error(result.error, invocation.effective_schema)
+                    )
+                result = self._prepare_private_result(result)
                 if result.outputs is not None and result.saved_artifact_claims:
                     outputs = await _run_sync(
                         SavedArtifactAuthority(
@@ -459,9 +603,19 @@ class InProcessWorker:
                         documents = await _run_sync(image_document_values, result.image_documents)
                         await _run_sync(authority.capture, documents, None, invocation.inputs)
                 return result
-            except (AssetError, OSError) as error:
+            except (
+                AssetError,
+                OSError,
+                MemoryError,
+                RuntimeError,
+                BudgetExceeded,
+                ReservationTimeout,
+                ReservationPlanError,
+            ) as error:
                 return InvocationResult(
-                    error=NodeError(invocation.node_id, invocation.node_type, str(error))
+                    error=NodeError(
+                        invocation.node_id, invocation.node_type, str(error), hints=hints_for(error)
+                    )
                 )
             finally:
                 if control is not None:
@@ -471,6 +625,41 @@ class InProcessWorker:
         self,
         invocation: LazyStatusInvocation,
         on_event: OnInvocationEvent | None = None,
+    ) -> LazyStatusResult:
+        if not any(spec.secret for spec in invocation.effective_schema.inputs):
+            return await self._check_lazy_status(invocation, on_event)
+        if invocation.resolve_secret is None:
+            return LazyStatusResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    "Secret inputs require a trusted credential resolver",
+                )
+            )
+        try:
+            with _secret_inputs(
+                invocation.effective_schema, invocation.available_inputs, invocation.resolve_secret
+            ) as resolve:
+                result = await self._check_lazy_status(
+                    replace(invocation, resolve_secret=resolve), on_event
+                )
+                if result.error is not None:
+                    result = LazyStatusResult(
+                        error=private_node_error(result.error, invocation.effective_schema)
+                    )
+                elif any(type(name) is not str for name in result.requested_inputs or ()):
+                    raise InputCoercionError("Secret execution failed")
+                check_secret_data(result)
+                return result
+        except Exception:  # noqa: BLE001 - private failures never expose node-controlled text
+            return LazyStatusResult(
+                error=NodeError(invocation.node_id, invocation.node_type, "Secret execution failed")
+            )
+
+    async def _check_lazy_status(
+        self,
+        invocation: LazyStatusInvocation,
+        on_event: OnInvocationEvent | None,
     ) -> LazyStatusResult:
         del on_event
         if invocation.executor is not None or invocation.arm is not None:
@@ -503,6 +692,7 @@ class InProcessWorker:
             inputs=invocation.available_inputs,
             effective_schema=invocation.effective_schema,
             connected_undemanded_inputs=invocation.connected_undemanded_inputs,
+            resolve_secret=invocation.resolve_secret,
             expected_execution_identity=invocation.expected_execution_identity,
             fp8_matmul=invocation.fp8_matmul,
             diffusion_dtype=invocation.diffusion_dtype,
@@ -537,8 +727,12 @@ class InProcessWorker:
             cancelled=(outer_context.cancelled if outer_context is not None else lambda: False),
         )
         try:
+            base_schema = self._schemas[invocation.node_type]
+            decoded_inputs = self._decoded_inputs(base_schema, hook)
             with self._pack_context(), use_execution_context(execution):
-                kwargs = self._build_kwargs(self._schemas[invocation.node_type], ordinary)
+                kwargs = await self._build_kwargs(
+                    base_schema, ordinary, decoded_inputs=decoded_inputs
+                )
                 raw = hook(**kwargs)
                 if inspect.isawaitable(raw):
                     raw = await raw
@@ -556,6 +750,7 @@ class InProcessWorker:
                     invocation.node_type,
                     f"lazy-hook-failed: {exc}",
                     traceback=traceback.format_exc(),
+                    hints=hints_for(exc, invocation.effective_schema),
                 )
             )
 
@@ -602,9 +797,7 @@ class InProcessWorker:
         # by the invocation, never the base schema (hazard H10).
         schema = invocation.effective_schema
 
-        skew = self._check_output_provenance(base_schema, invocation)
-        if skew is None:
-            skew = self._check_input_provenance(base_schema, invocation)
+        skew = self._check_body_provenance(base_schema, invocation)
         if skew is not None:
             return InvocationResult(
                 error=NodeError(
@@ -614,16 +807,27 @@ class InProcessWorker:
                 )
             )
 
+        for input_id, declaration in invocation.input_types.items():
+            problem = record_value_problem(declaration, invocation.inputs[input_id])
+            if problem is not None:
+                return InvocationResult(
+                    error=NodeError(
+                        invocation.node_id, invocation.node_type, f"input '{input_id}': {problem}"
+                    )
+                )
+
         coercion_diagnostics: list[dict[str, object]] = []
         media_inputs = dict(invocation.inputs)
+        storage_owners: dict[tuple[str, int], object] = {}
         try:
-            decoded_inputs: frozenset[str] | None = None
-            if base_schema.input_values:
-                parameters = inspect.signature(cls.execute).parameters
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-                    decoded_inputs = frozenset(parameters)
-            kwargs = self._build_kwargs(
-                base_schema, invocation, coercion_diagnostics, media_inputs, decoded_inputs
+            decoded_inputs = self._decoded_inputs(base_schema, cls.execute)
+            kwargs = await self._build_kwargs(
+                base_schema,
+                invocation,
+                coercion_diagnostics,
+                media_inputs,
+                decoded_inputs,
+                storage_owners,
             )
         except (UnresolvablePayload, InputCoercionError) as exc:
             # A linked value produced elsewhere whose type has no codec in
@@ -685,7 +889,6 @@ class InProcessWorker:
                         if invocation.attention_route_token is not None
                         else None
                     ),
-                    single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
                     preview_mode=invocation.preview_mode,
                     preview_animation=invocation.preview_animation,
                     node_id=invocation.node_id,
@@ -694,6 +897,7 @@ class InProcessWorker:
                     asset_folders=invocation.asset_folders,
                     artifact_sink=capture_artifact,
                     started_at_ns=started_at_ns,
+                    image_storage_float16=invocation.image_storage_float16,
                 )
             else:
                 execution = ExecutionContext(
@@ -716,7 +920,6 @@ class InProcessWorker:
                         if invocation.attention_route_token is not None
                         else None
                     ),
-                    single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
                     preview_mode=invocation.preview_mode,
                     preview_animation=invocation.preview_animation,
                     node_id=invocation.node_id,
@@ -727,9 +930,20 @@ class InProcessWorker:
                     materialize_source=outer_context.materialize_source,
                     artifact_sink=capture_artifact,
                     started_at_ns=started_at_ns,
+                    image_storage_float16=invocation.image_storage_float16,
                 )
+            input_resident_ids = (
+                self._collect_resident_object_ids(kwargs)
+                if self._resident_type_set
+                and schema.idempotent
+                and not schema.execution_context
+                and not schema.may_expand_graph
+                and not any(spec.secret for spec in schema.inputs)
+                else None
+            )
             with (
                 use_execution_context(execution),
+                use_needed_outputs(invocation.needed_outputs),
                 reporter,
                 capture,
                 capture_value_diagnostics() as pack_diagnostics,
@@ -747,6 +961,17 @@ class InProcessWorker:
                     raw = await _run_sync(cls.execute, **kwargs)
                     if inspect.isawaitable(raw):
                         raw = await raw
+            kwargs.clear()
+            result = await self._wrap_outputs(
+                invocation,
+                schema,
+                raw,
+                media_inputs,
+                storage_owners,
+                input_resident_ids=input_resident_ids,
+            )
+        except (AssetError, OSError):
+            raise
         except Exception as exc:  # noqa: BLE001 - node failures become NodeError
             result = InvocationResult(
                 error=NodeError(
@@ -754,11 +979,10 @@ class InProcessWorker:
                     node_type=invocation.node_type,
                     message=str(exc),
                     traceback=traceback.format_exc(),
-                    hints=hints_for(exc),
+                    hints=hints_for(exc, invocation.effective_schema),
                 )
             )
         else:
-            result = self._wrap_outputs(invocation, schema, raw, media_inputs)
             if result.outputs is not None:
                 diagnostics = media_diagnostics(schema, media_inputs, result.outputs)
                 diagnostics.extend(
@@ -869,115 +1093,124 @@ class InProcessWorker:
 
         return reporter, close
 
-    def _check_input_provenance(
-        self, base_schema: NodeSchema, invocation: Invocation
-    ) -> str | None:
+    def _check_body_provenance(self, base_schema: NodeSchema, invocation: Invocation) -> str | None:
+        """Flatten the body again from the run's recorded members and choices.
+
+        The worker knows neither link state nor the values of unrequested
+        inputs, so count and leader formulas are not worked out here; only the
+        descriptions of described rows are read, because they decide rows."""
         supplied = dict.fromkeys((*invocation.inputs, *invocation.connected_undemanded_inputs))
-        # Lazy demand changes availability order, not authored family order.
+        # Lazy demand changes the order inputs arrive in, not the run's member order.
         stored: dict[str, object] = {
             spec.id: None for spec in invocation.effective_schema.inputs if spec.id in supplied
         }
         stored.update((name, None) for name in supplied if name not in stored)
-        source_ids = {
-            family.count.input for family in base_schema.output_families if family.count is not None
-        }
-        if base_schema.output_descriptors is not None:
-            source_ids.add(base_schema.output_descriptors.input)
-        expressions = [
-            output.type for output in (*base_schema.outputs, *base_schema.output_families)
-        ]
-        while expressions:
-            expression = expressions.pop()
-            if (
-                expression.kind == "tuple_element"
-                and isinstance(expression.index, str)
-                and expression.index in invocation.inputs
-            ):
-                source_ids.add(expression.index)
-            if expression.element is not None:
-                expressions.append(expression.element)
-            expressions.extend(expression.elements)
+        # Stored tuple and record selectors decide dependent interface types.
+        selectors: set[str] = set()
+        types = [row.type for row in all_rows(base_schema.body) if isinstance(row, (Input, Output))]
+        while types:
+            expr = types.pop()
+            if expr.kind in ("tuple_element", "record_field") and isinstance(expr.index, str):
+                selectors.add(expr.index)
+            if expr.element is not None:
+                types.append(expr.element)
+            types.extend(expr.elements)
         try:
-            for input_id in source_ids:
+            for input_id in described_ids(base_schema.body, invocation.inputs) | (
+                selectors & set(invocation.inputs)
+            ):
                 stored[input_id] = invocation.inputs[input_id].resolve()
             expected = elaborate(
                 base_schema,
                 stored,
                 dict(invocation.output_members),
                 dict(invocation.effective_schema.slot_choices),
-            )
-            # Host-derived menus and display metadata are not input authority.
-            matches = schema_signature(expected) == schema_signature(
-                replace(expected, inputs=invocation.effective_schema.inputs)
+                formulas=False,
             )
         except (KeyError, ValueError, UnresolvablePayload) as error:
             return f"schema skew: invalid authored inputs: {error}"
-        if not matches:
+        actual = invocation.effective_schema
+        # Host-derived menus and display metadata are not input authority.
+        if schema_signature(expected) != schema_signature(replace(expected, inputs=actual.inputs)):
             return "schema skew: input interface differs from worker projection"
+        if expected.outputs != actual.outputs:
+            return "schema skew: output interface differs from worker projection"
         admitted = {spec.id for spec in expected.inputs}
-        if any(
-            name not in admitted
-            for name in (*invocation.inputs, *invocation.connected_undemanded_inputs)
-        ):
+        if any(name not in admitted for name in supplied):
             return "schema skew: supplied input is absent from the effective interface"
         return None
 
-    def _check_output_provenance(
-        self, base_schema: NodeSchema, invocation: Invocation
-    ) -> str | None:
-        """Guard against engine/worker schema skew: the invocation's family
-        provenance, flattened, must produce exactly the dynamic outputs of the
-        effective schema (effective outputs minus this worker's static base
-        outputs). Membership is never re-derived by parsing output ids."""
-        if base_schema.output_descriptors is not None:
-            source_ids = {base_schema.output_descriptors.input}
-            source_ids.update(
-                family.count.input
-                for family in base_schema.output_families
-                if family.count is not None
-            )
-            stored: dict[str, object] = {
-                input_id: None
-                for input_id in (*invocation.inputs, *invocation.connected_undemanded_inputs)
-            }
-            try:
-                for input_id in source_ids:
-                    stored[input_id] = invocation.inputs[input_id].resolve()
-                expected = elaborate(
-                    base_schema,
-                    stored,
-                    dict(invocation.output_members),
-                    dict(invocation.effective_schema.slot_choices),
-                )
-            except (KeyError, ValueError, UnresolvablePayload) as error:
-                return f"schema skew: invalid stored output descriptors: {error}"
-            if expected.outputs != invocation.effective_schema.outputs:
-                return "schema skew: output descriptor interface differs from worker projection"
+    def _build_body_kwargs(
+        self,
+        base_schema: NodeSchema,
+        invocation: Invocation,
+        unwrap: Callable[[str, Value], object],
+        wants: Callable[[str], bool],
+    ) -> dict[str, object]:
+        """The body's tree of values: groups as members in the run's order,
+        a choice as its key and the chosen option's rows, a described row as
+        a mapping from entry id to value."""
+        effective = invocation.effective_schema
+        values: dict[str, object] = {}
+        for input_id, value in invocation.inputs.items():
+            if wants(input_id.split(".", 1)[0]):
+                spec = effective.input(input_id)
+                if spec is not None and spec.secret:
+                    if invocation.resolve_secret is None:
+                        raise InputCoercionError(
+                            "Secret inputs require a trusted credential resolver"
+                        )
+                    name = value.resolve() if not is_absent(value) else None
+                    credential = invocation.resolve_secret(name) if type(name) is str else None
+                    if credential is not None:
+                        values[input_id] = credential
+                else:
+                    values[input_id] = unwrap(input_id, value)
+        for input_id in invocation.connected_undemanded_inputs:
+            spec = effective.input(input_id)
+            values[input_id] = (None,) if spec is not None and spec.type.kind == "list" else None
+        stored: dict[str, object] = {spec.id: None for spec in effective.inputs}
+        for input_id in described_ids(base_schema.body, invocation.inputs):
+            stored[input_id] = invocation.inputs[input_id].resolve()
+        flat = flatten_body(
+            base_schema.body,
+            stored,
+            dict(invocation.output_members),
+            dict(effective.slot_choices),
+            formulas=False,
+        )
+        kwargs = nest_inputs(
+            base_schema.body,
+            values,
+            dict(flat.members),
+            dict(effective.slot_choices),
+            {output.id for output in flat.outputs},
+        )
+        if base_schema.additional_inputs is not None or not base_schema.body:
+            # Inputs the body never declared arrive by their stored ids.
+            declared = {spec.id for spec in flat.inputs}
+            kwargs.update((name, value) for name, value in values.items() if name not in declared)
+        kwargs = {name: value for name, value in kwargs.items() if wants(name)}
+        if base_schema.execution_context:
+            if invocation.run_control is None:
+                raise InputCoercionError("node requires a live run execution context")
+            kwargs["execution_context"] = invocation.run_control
+        if base_schema.input_values:
+            kwargs["input_values"] = MappingProxyType(dict(invocation.inputs))
+        if base_schema.input_types:
+            kwargs["input_types"] = MappingProxyType(dict(invocation.input_types))
+        return kwargs
+
+    @staticmethod
+    def _decoded_inputs(
+        base_schema: NodeSchema, target: Callable[..., object]
+    ) -> frozenset[str] | None:
+        if not base_schema.input_values:
             return None
-        provenance_families = {fid for fid, _ in invocation.output_members}
-        declared_families = {fam.id for fam in base_schema.output_families}
-        if provenance_families != declared_families:
-            return (
-                "schema skew: invocation output families "
-                f"{sorted(provenance_families)} != worker's declared "
-                f"{sorted(declared_families)}"
-            )
-        flattened: set[str] = set()
-        for fid, suffixes in invocation.output_members:
-            fam = base_schema.output_family(fid)
-            assert fam is not None  # checked above
-            flattened.update(fam.member_id(s) for s in suffixes)
-        static_ids = {out.id for out in base_schema.outputs}
-        effective_dynamic = {
-            out.id for out in invocation.effective_schema.outputs if out.id not in static_ids
-        }
-        if flattened != effective_dynamic:
-            return (
-                "schema skew: flattened output members "
-                f"{sorted(flattened)} != effective dynamic outputs "
-                f"{sorted(effective_dynamic)}"
-            )
-        return None
+        parameters = inspect.signature(target).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return None
+        return frozenset(parameters)
 
     def _unwrap(
         self,
@@ -986,11 +1219,29 @@ class InProcessWorker:
         value: Value,
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
+        *,
+        allow_unresolved: bool = False,
+        storage_owners: dict[tuple[str, int], object] | None = None,
     ) -> object:
-        obj = self._unwrap_value(invocation, input_id, value)
         spec = invocation.effective_schema.input(input_id)
+        try:
+            obj = self._unwrap_value(invocation, input_id, value)
+        except UnresolvablePayload as exc:
+            # Envelope-aware nodes (input_values=True) may still declare body
+            # parameters such as group Members[Item] for member ordering or
+            # lazy presence checks while forwarding unregistered cross-process
+            # payloads untouched through input_values.
+            if allow_unresolved and (
+                spec is None
+                or spec.type.accepts_concrete(value.type_id)
+                or plan_asset_coercion(value.type_id, spec.type) is None
+            ):
+                return value
+            raise InputCoercionError(f"input '{input_id}': {exc}") from exc
         if spec is None or is_absent(value):
             return obj
+        if storage_owners is not None and not spec.accepts_storage:
+            record_media_expansion(value, obj, storage_owners)
         if (
             diagnostics is not None
             and spec.alpha_policy != "drop"
@@ -1007,6 +1258,51 @@ class InProcessWorker:
         except ValueError as exc:
             raise InputCoercionError(f"input '{input_id}': {exc}") from exc
 
+    def _convert_input_object(
+        self,
+        type_id: str,
+        obj: object,
+        *,
+        accepts_storage: bool,
+        accepts_edits: bool,
+    ) -> object:
+        from dinkster_values import parse_list_type_id, replace_value_leaves
+        from dinkster_values.image_edits import is_edited_media
+        from dinkster_values.storage import image_storage_input
+
+        if accepts_edits:
+            if accepts_storage:
+                return obj.resolve() if isinstance(obj, Value) else obj
+
+            # Share decoded leaves between edit inspection and conversion. Keep
+            # each envelope so the registry still checks types and producers.
+            def decode_leaf(leaf: Value) -> Value:
+                if isinstance(leaf.payload, PyObjPayload):
+                    return leaf
+                return replace(leaf, payload=PyObjPayload(leaf.resolve()))
+
+            if isinstance(obj, Value):
+                obj = replace_value_leaves(obj, decode_leaf)
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            if is_edited_media(resolved):
+                return resolved
+            if isinstance(resolved, (list, tuple)):
+                items = cast("list[object] | tuple[object, ...]", resolved)
+                if any(is_edited_media(item) for item in items):
+                    element_type = parse_list_type_id(type_id) or type_id
+                    converted: list[object] = [
+                        item
+                        if is_edited_media(item)
+                        else self._registry.input_object(element_type, item)
+                        for item in items
+                    ]
+                    return tuple(converted) if isinstance(resolved, tuple) else converted
+            return self._registry.input_object(type_id, obj)
+        if accepts_storage:
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            return image_storage_input(resolved)
+        return self._registry.input_object(type_id, obj)
+
     def _unwrap_value(self, invocation: Invocation, input_id: str, value: Value) -> object:
         """The plain object node code receives for one input: the resolved
         payload - or, when the value is asset-typed and the declared input
@@ -1020,10 +1316,25 @@ class InProcessWorker:
         if spec is None or is_absent(value):
             return value.resolve()
 
+        if contains_records(spec.type):
+            try:
+                projected = project_record_value(spec.type, value)
+                return self._convert_input_object(
+                    projected.type_id,
+                    projected,
+                    accepts_storage=spec.accepts_storage,
+                    accepts_edits=spec.accepts_edits,
+                )
+            except TypeError as exc:
+                raise InputCoercionError(f"input '{input_id}': {exc}") from exc
+
         def input_object(type_id: str, obj: object) -> object:
-            if spec.accepts_storage:
-                return obj.resolve() if isinstance(obj, Value) else obj
-            return self._registry.input_object(type_id, obj)
+            return self._convert_input_object(
+                type_id,
+                obj,
+                accepts_storage=spec.accepts_storage,
+                accepts_edits=spec.accepts_edits,
+            )
 
         if spec.type.accepts_concrete(value.type_id):
             return input_object(value.type_id, value)
@@ -1072,133 +1383,180 @@ class InProcessWorker:
                 f"{plan.result_type_id} failed: {exc}"
             ) from exc
 
-    def _build_kwargs(
+    async def _build_kwargs(
         self,
         base_schema: NodeSchema,
         invocation: Invocation,
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
         decoded_inputs: frozenset[str] | None = None,
+        storage_owners: dict[tuple[str, int], object] | None = None,
     ) -> dict[str, object]:
-        """Plain values for execute(), boundary-obliviously (hazard H9).
+        """Plain values for execute(), boundary-obliviously (hazard H9): the
+        body's tree of values, as ``_build_body_kwargs`` builds it."""
 
-        Static inputs arrive as ordinary kwargs. Input-family members are
-        grouped into one mapping per family, keyed by member suffix in
-        effective-interface (document) order - a node with family "operands"
-        receives ``operands={"x": ..., "y": ...}``. A dynamic slot arrives as
-        one SlotValue kwarg under the slot id: the connected value, the
-        active variant key (explicit dispatch), and the variant's dependents
-        under their LOCAL names; an optional slot with no stored choice is
-        simply not passed (declare a default). Nodes with output families
-        additionally receive the reserved ``output_spec`` parameter: an
-        OutputInterface built from the invocation's canonical provenance.
-        """
+        owners: dict[tuple[str, int], object] = {} if storage_owners is None else storage_owners
 
         def unwrap(input_id: str, value: Value) -> object:
-            return self._unwrap(invocation, input_id, value, diagnostics, media_inputs)
+            return self._unwrap(
+                invocation,
+                input_id,
+                value,
+                diagnostics,
+                media_inputs,
+                allow_unresolved=base_schema.input_values,
+                storage_owners=owners if invocation.image_storage_float16 else None,
+            )
 
         def wants(name: str) -> bool:
             return decoded_inputs is None or name in decoded_inputs
 
-        kwargs: dict[str, object] = {
-            fam.id: {} for fam in base_schema.input_families if wants(fam.id)
-        }
-        slot_choice = dict(invocation.effective_schema.slot_choices)
-        for choice_id, choice in slot_choice.items():
-            if wants(choice_id) and _is_combo_choice(
-                (*base_schema.input_families, *base_schema.combos, *base_schema.slots),
-                choice_id.split("."),
-            ):
-                # DynamicCombo choices are document state, not ordinary
-                # inputs. Compat wrappers need the active key under its
-                # materialized construct path to rebuild ComfyUI's nested
-                # submission dictionary. Top-level variant slots keep the
-                # established SlotValue calling convention below.
-                kwargs[choice_id] = choice
-        slot_socket: dict[str, object] = {}
-        slot_options: dict[str, dict[str, object]] = {
-            slot.id: {} for slot in base_schema.slots if slot.id in slot_choice and wants(slot.id)
-        }
-        for input_id, value in invocation.inputs.items():
-            owner = base_schema.slot_of_input(input_id)
-            if owner is not None:
-                slot, local = owner
-                if not wants(input_id if slot.variants is None else slot.id):
-                    continue
-                if slot.variants is None:
-                    kwargs[input_id] = unwrap(input_id, value)
-                    continue
-                assert slot.id in slot_options, (
-                    f"slot input {input_id!r} without a slot choice on the "
-                    "effective schema (engine/worker skew)"
-                )
-                if local is None:
-                    slot_socket[slot.id] = unwrap(input_id, value)
-                else:
-                    slot_options[slot.id][local] = unwrap(input_id, value)
-                continue
-            fam = base_schema.family_of_input(input_id)
-            if not wants(input_id if fam is None else fam.id):
-                continue
-            if fam is None:
-                kwargs[input_id] = unwrap(input_id, value)
-            else:
-                suffix = fam.member_suffix(input_id)
-                assert suffix is not None
-                members = kwargs[fam.id]
-                assert isinstance(members, dict)
-                members[suffix] = unwrap(input_id, value)
-        for slot_id, options in slot_options.items():
-            kwargs[slot_id] = SlotValue(
-                variant=slot_choice[slot_id],
-                value=slot_socket.get(slot_id),
-                options=options,
-            )
-        for input_id in invocation.connected_undemanded_inputs:
-            spec = invocation.effective_schema.input(input_id)
-            marker = (None,) if spec is not None and spec.type.kind == "list" else None
-            family = base_schema.family_of_input(input_id)
-            if not wants(input_id if family is None else family.id):
-                continue
-            if family is None:
-                kwargs[input_id] = marker
-            else:
-                suffix = family.member_suffix(input_id)
-                assert suffix is not None
-                members = kwargs[family.id]
-                assert isinstance(members, dict)
-                members[suffix] = marker
-        for family in base_schema.input_families:
-            if family.id not in kwargs:
-                continue
-            members = kwargs[family.id]
-            assert isinstance(members, dict)
-            ordered_members: dict[str, object] = {}
-            for spec in invocation.effective_schema.inputs:
-                suffix = family.member_suffix(spec.id)
-                if suffix is not None and suffix in members:
-                    ordered_members[suffix] = members[suffix]
-            kwargs[family.id] = ordered_members
-        if base_schema.output_families or base_schema.output_descriptors is not None:
-            kwargs["output_spec"] = OutputInterface(
-                members=invocation.output_members,
-                outputs=invocation.effective_schema.outputs,
-            )
-        if base_schema.execution_context:
-            if invocation.run_control is None:
-                raise InputCoercionError("node requires a live run execution context")
-            kwargs["execution_context"] = invocation.run_control
-        if base_schema.input_values:
-            kwargs["input_values"] = MappingProxyType(dict(invocation.inputs))
-        return kwargs
+        if invocation.image_storage_float16:
+            for input_id, value in invocation.inputs.items():
+                spec = invocation.effective_schema.input(input_id)
+                if (
+                    wants(input_id.split(".", 1)[0])
+                    and spec is not None
+                    and not spec.secret
+                    and not spec.accepts_storage
+                ):
+                    await reserve_media_input(value, owners)
+        invocation = replace(
+            invocation,
+            inputs={name: isolate_latents(value) for name, value in invocation.inputs.items()},
+        )
+        return self._build_body_kwargs(base_schema, invocation, unwrap, wants)
 
-    def _wrap_outputs(
+    @staticmethod
+    def _collect_resident_object_ids(kwargs: Mapping[str, object]) -> set[int]:
+        seen_containers: set[int] = set()
+        object_ids: set[int] = set()
+        stack: list[object] = list(kwargs.values())
+        while stack:
+            current = stack.pop()
+            if current is None or isinstance(
+                current, (bool, int, float, str, bytes, bytearray, memoryview, Value)
+            ):
+                continue
+            cid = id(current)
+            if isinstance(current, Mapping):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    stack.extend(cast("Mapping[object, object]", current).values())
+                continue
+            if isinstance(current, (list, tuple)):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    stack.extend(cast("Sequence[object]", current))
+                object_ids.add(cid)
+                continue
+            object_ids.add(cid)
+            with contextlib.suppress(AttributeError, TypeError):
+                for owner in resident_owners(current):
+                    object_ids.add(id(owner))
+        return object_ids
+
+    @staticmethod
+    def _resident_invocation_base_parts(
+        invocation: Invocation,
+        schema: NodeSchema,
+    ) -> list[bytes]:
+        parts: list[bytes] = [
+            b"resident-det-v1",
+            invocation.node_type.encode("utf-8"),
+            schema_signature(schema).encode("utf-8"),
+            (invocation.expected_execution_identity or "").encode("utf-8"),
+            (invocation.extension_snapshot_digest or "").encode("utf-8"),
+            (invocation.diffusion_dtype or "").encode("utf-8"),
+            (invocation.text_dtype or "").encode("utf-8"),
+            (invocation.vae_dtype or "").encode("utf-8"),
+            b"fp8" if invocation.fp8_matmul else b"",
+            (
+                canonical_attention_route_token_bytes(invocation.attention_route_token)
+                if invocation.attention_route_token is not None
+                else b""
+            ),
+            ",".join(invocation.connected_undemanded_inputs).encode("utf-8"),
+        ]
+        for input_id in sorted(invocation.inputs):
+            value = invocation.inputs[input_id]
+            parts.extend(
+                (
+                    input_id.encode("utf-8"),
+                    value.type_id.encode("utf-8"),
+                    value.fingerprint.encode("utf-8"),
+                )
+            )
+        return parts
+
+    @staticmethod
+    def _stamp_deterministic_resident(
+        base_parts: Sequence[bytes],
+        path: str,
+        output: object,
+        input_resident_ids: set[int],
+    ) -> None:
+        seen_containers: set[int] = set()
+        stack: list[tuple[str, object]] = [(path, output)]
+        while stack:
+            item_path, candidate = stack.pop()
+            if candidate is None or isinstance(
+                candidate, (bool, int, float, str, bytes, bytearray, memoryview, Value)
+            ):
+                continue
+            cid = id(candidate)
+            if isinstance(candidate, Mapping):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    for key, child in sorted(
+                        cast("Mapping[object, object]", candidate).items(),
+                        key=lambda kv: str(kv[0]),
+                    ):
+                        stack.append((f"{item_path}.{key}", child))
+                continue
+            if type(candidate) in (tuple, list):
+                if cid not in seen_containers:
+                    seen_containers.add(cid)
+                    for idx, child in enumerate(cast("Sequence[object]", candidate)):
+                        stack.append((f"{item_path}[{idx}]", child))
+                continue
+            fp_attr = "_dinkster_resident_fingerprint"
+            static_fp = inspect.getattr_static(candidate, fp_attr, None)
+            if not isinstance(static_fp, property) and cid not in input_resident_ids:
+                existing = getattr(candidate, fp_attr, None)
+                if not (isinstance(existing, str) and existing):
+                    fp = "resident:det-" + stable_hash([*base_parts, item_path.encode("utf-8")])
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(candidate, fp_attr, fp)
+            with contextlib.suppress(AttributeError, TypeError):
+                for owner_idx, owner in enumerate(resident_owners(candidate)):
+                    if owner is candidate or id(owner) in input_resident_ids:
+                        continue
+                    owner_static = inspect.getattr_static(owner, fp_attr, None)
+                    if isinstance(owner_static, property):
+                        continue
+                    existing_owner = getattr(owner, fp_attr, None)
+                    if isinstance(existing_owner, str) and existing_owner:
+                        continue
+                    owner_fp = "resident:det-" + stable_hash(
+                        [*base_parts, f"{item_path}#owner:{owner_idx}".encode()]
+                    )
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(owner, fp_attr, owner_fp)
+
+    async def _wrap_outputs(
         self,
         invocation: Invocation,
         schema: NodeSchema,
         raw: object,
         media_inputs: Mapping[str, Value],
+        storage_owners: dict[tuple[str, int], object],
+        *,
+        input_resident_ids: set[int] | None = None,
     ) -> InvocationResult:
+        # Check before wrapping can fingerprint or encode a credential-bearing return.
+        check_secret_data(raw)
+
         def contract_error(message: str) -> InvocationResult:
             return InvocationResult(
                 error=NodeError(
@@ -1212,7 +1570,9 @@ class InProcessWorker:
             if not schema.may_expand_graph:
                 return contract_error("execute() expanded without declaring may_expand_graph")
             try:
-                raw = self._lower_expansion(invocation, schema, raw, media_inputs)
+                raw = await self._lower_expansion(
+                    invocation, schema, raw, media_inputs, storage_owners
+                )
             except (KeyError, TypeError, ValueError) as exc:
                 return contract_error(f"invalid expansion: {exc}")
             if isinstance(raw, InvocationResult):
@@ -1224,7 +1584,12 @@ class InProcessWorker:
                 return contract_error("execute() expanded without declaring may_expand_graph")
             if {name for name, _ in raw.bindings} != {out.id for out in schema.outputs}:
                 return contract_error("expansion bindings must match declared outputs")
-            declared_outputs = {out.id: out for out in schema.outputs}
+            declared_outputs = {
+                out.id: replace(out, preserve_precision=True)
+                if invocation.preserve_image_precision
+                else out
+                for out in schema.outputs
+            }
             for name, binding in raw.bindings:
                 if isinstance(binding, PresentOutput):
                     output = declared_outputs[name]
@@ -1242,6 +1607,32 @@ class InProcessWorker:
                 for name, binding in raw.bindings
                 if isinstance(binding, PresentOutput)
             }
+            for name, value in outputs.items():
+                try:
+                    output = prepare_media_output(
+                        value,
+                        value.type_id,
+                        declared_outputs[name],
+                        schema,
+                        media_inputs,
+                        self._registry,
+                    )
+                    if invocation.image_storage_float16:
+                        output = await store_media_output(
+                            output, value.type_id, self._registry, storage_owners
+                        )
+                    outputs[name] = self._registry.wrap(value.type_id, output)
+                except (TypeError, ValueError) as exc:
+                    return contract_error(f"output '{name}': {exc}")
+            raw = replace(
+                raw,
+                bindings=tuple(
+                    (name, PresentOutput(outputs[name]))
+                    if isinstance(binding, PresentOutput)
+                    else (name, binding)
+                    for name, binding in raw.bindings
+                ),
+            )
             return InvocationResult(outputs=outputs, expansion=raw)
 
         if not isinstance(raw, Mapping):
@@ -1249,31 +1640,22 @@ class InProcessWorker:
                 f"execute() must return a mapping keyed by output id, got {type(raw).__name__}"
             )
 
-        # Flatten family-grouped returns ({family_id: {suffix: value}}) into
-        # member output ids, then validate exactly against the elaborated
-        # schema - a wrong member set fails here, not downstream.
+        # Flatten the returned tree into output ids, then validate exactly
+        # against the elaborated schema - a wrong member set fails here, not
+        # downstream. Node returns are runtime data, checked at this boundary.
         base_schema = self._schemas[invocation.node_type]
-        flat: dict[str, object] = {}
-        # Node returns are runtime data: keys/values are whatever the node
-        # author produced, validated here at the contract boundary.
-        for key, value in cast("Mapping[object, object]", raw).items():
-            fam = base_schema.output_family(str(key))
-            if fam is not None:
-                if not isinstance(value, Mapping):
-                    return contract_error(
-                        f"output family '{key}' must be a mapping of member "
-                        f"suffix -> value, got {type(value).__name__}"
-                    )
-                for suffix, member_value in cast("Mapping[object, object]", value).items():
-                    flat[fam.member_id(str(suffix))] = member_value
-            else:
-                flat[str(key)] = value
-        raw = flat
+        if base_schema.body:
+            try:
+                raw = flatten_outputs(base_schema.body, cast("Mapping[str, object]", raw))
+            except OutputShapeError as error:
+                return contract_error(str(error))
+        raw = {str(key): value for key, value in cast("Mapping[object, object]", raw).items()}
 
         declared = {out.id for out in schema.outputs}
         returned = set(raw.keys())
-        if declared != returned:
-            missing = declared - returned
+        needed = declared if invocation.needed_outputs is None else set(invocation.needed_outputs)
+        if not needed <= returned or not returned <= declared:
+            missing = needed - returned
             extra = returned - declared
             problems: list[str] = []
             if missing:
@@ -1283,8 +1665,14 @@ class InProcessWorker:
             return contract_error("; ".join(problems))
 
         outputs: dict[str, Value] = {}
-        bindings: Mapping[str, str] | None = None
+        bindings: Mapping[str, TypeExpr] | None = None
+        resident_base_parts: list[bytes] | None = None
+        unchanged_inputs: dict[int, Value] | None = None
         for out in schema.outputs:
+            if out.id not in raw:
+                continue
+            if invocation.preserve_image_precision:
+                out = replace(out, preserve_precision=True)
             expected = out.type.runtime_type_id()
             if expected is None:
                 # Generic interface (DESIGN 3.13): solve template variables
@@ -1298,7 +1686,7 @@ class InProcessWorker:
                         bindings = bind_type_variables(
                             schema.inputs,
                             {
-                                input_id: value.type_id
+                                input_id: invocation.input_types.get(input_id, value.type_id)
                                 for input_id, value in invocation.inputs.items()
                                 if not is_absent(value)
                             },
@@ -1328,10 +1716,13 @@ class InProcessWorker:
                     )
                     continue
                 resolved = resolved_type_expr(out.type, bindings or {}) or out.type
-                if not resolved.accepts_concrete(returned_value.type_id):
+                if (problem := record_value_problem(resolved, returned_value)) is not None:
+                    return contract_error(f"output '{out.id}': {problem}")
+                if not contains_records(resolved) and not resolved.accepts_concrete(
+                    returned_value.type_id
+                ):
                     return contract_error(f"output '{out.id}' rejects {returned_value.type_id}")
-                outputs[out.id] = returned_value
-                continue
+                expected = returned_value.type_id
             if expected is None:
                 # Plain results need a resolved type to wrap. A forwarded
                 # envelope already carries its type and ownership unchanged.
@@ -1339,20 +1730,55 @@ class InProcessWorker:
                     f"output '{out.id}' type could not be resolved from this invocation's inputs"
                 )
             try:
-                output = prepare_media_output(raw[out.id], expected, out, schema, media_inputs)
-                outputs[out.id] = self._registry.wrap(expected, output)
+                output = prepare_media_output(
+                    raw[out.id], expected, out, schema, media_inputs, self._registry
+                )
+                if invocation.image_storage_float16:
+                    output = await store_media_output(
+                        output, expected, self._registry, storage_owners
+                    )
+                resolved = resolved_type_expr(out.type, bindings or {}) or out.type
+                if input_resident_ids is not None and (
+                    expected in self._resident_type_set
+                    or any(
+                        atom in self._resident_type_set
+                        for atom in (runtime_type_atoms(expected) or ())
+                    )
+                ):
+                    if resident_base_parts is None:
+                        resident_base_parts = self._resident_invocation_base_parts(
+                            invocation, schema
+                        )
+                    self._stamp_deterministic_resident(
+                        resident_base_parts, out.id, output, input_resident_ids
+                    )
+                if unchanged_inputs is None:
+                    # A node that returns an input as it received it keeps that
+                    # value's identity; hashing the same object again buys nothing.
+                    unchanged_inputs = {
+                        id(leaf.payload.obj): leaf
+                        for value in invocation.inputs.values()
+                        for leaf in iter_value_tree(value)
+                        if isinstance(leaf.payload, PyObjPayload)
+                    }
+                outputs[out.id] = (
+                    wrap_declared_value(resolved, output, self._registry)
+                    if contains_records(resolved)
+                    else self._registry.wrap(expected, output, unchanged=unchanged_inputs)
+                )
             except (TypeError, ValueError) as exc:
                 # Shape violations (a list<T> output returning a non-sequence)
                 # are contract errors at this boundary, not engine crashes.
                 return contract_error(f"output '{out.id}': {exc}")
         return InvocationResult(outputs=outputs)
 
-    def _lower_expansion(
+    async def _lower_expansion(
         self,
         invocation: Invocation,
         schema: NodeSchema,
         declaration: Expansion,
         media_inputs: Mapping[str, Value],
+        storage_owners: dict[tuple[str, int], object],
     ) -> ExpandedReturn | InvocationResult:
         if set(declaration.outputs) != {output.id for output in schema.outputs}:
             raise ValueError("expansion bindings must match declared outputs")
@@ -1428,11 +1854,12 @@ class InProcessWorker:
             if not isinstance(value, ExpansionOutput)
             and not (isinstance(value, AbsentOutput) and value.blocked)
         }
-        result = self._wrap_outputs(
+        result = await self._wrap_outputs(
             invocation,
             replace(schema, outputs=tuple(out for out in schema.outputs if out.id in present)),
             present,
             media_inputs,
+            storage_owners,
         )
         if result.error is not None:
             return result

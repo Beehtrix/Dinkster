@@ -15,6 +15,7 @@ import asyncio
 import json
 import sqlite3
 import struct
+import sys
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -48,6 +49,7 @@ from dinkster_assets import (
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import CompiledGraph, Engine, EventListener, ExecutionRuntime
 from dinkster_graph import Graph, GraphNode, RegionNode, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
     GraphCompilerRegistrySnapshot,
@@ -55,15 +57,16 @@ from dinkster_protocol import (
 )
 from dinkster_schema import (
     AssetWidget,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
 )
 from dinkster_server import STATE_KEY, ServerLibrary, create_app
+from dinkster_server.auth import Authenticator, Principal, StaticBearerAuthenticator
 from dinkster_values import CORE_INT, TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 
@@ -199,22 +202,23 @@ def test_acquire_remote_verified_and_provenance_recorded(tmp_path: Path) -> None
         server = TestServer(make_asset_host({"good": MODEL_BYTES, "lying": b"tampered"}, hits))
         await server.start_server()
         try:
-            vault = AssetVault(tmp_path / "vault")
-            provenance = ProvenanceStore(tmp_path / "provenance.json")
-            need = AssetNeed(
-                name="m",
-                digest=MODEL_DIGEST,
-                sources=(
-                    RemoteSource(url=str(server.make_url("/files/lying"))),
-                    RemoteSource(url=str(server.make_url("/files/good"))),
-                ),
-            )
-            result = await asyncio.to_thread(acquire_need, need, vault, provenance=provenance)
-            assert result.status == "acquired"
-            assert vault.resolve(MODEL_DIGEST) is not None
-            assert hits == ["lying", "good"]  # tampered mirror was tried, rejected
-            # Success recorded the need's leads for the next machine.
-            assert str(server.make_url("/files/good")) in provenance.sources(MODEL_DIGEST)
+            with LibraryClient(tmp_path / "library") as helper:
+                vault = AssetVault(tmp_path / "vault")
+                provenance = ProvenanceStore(helper)
+                need = AssetNeed(
+                    name="m",
+                    digest=MODEL_DIGEST,
+                    sources=(
+                        RemoteSource(url=str(server.make_url("/files/lying"))),
+                        RemoteSource(url=str(server.make_url("/files/good"))),
+                    ),
+                )
+                result = await asyncio.to_thread(acquire_need, need, vault, provenance=provenance)
+                assert result.status == "acquired"
+                assert vault.resolve(MODEL_DIGEST) is not None
+                assert hits == ["lying", "good"]  # tampered mirror was tried, rejected
+                # Success recorded the need's leads for the next machine.
+                assert str(server.make_url("/files/good")) in provenance.sources(MODEL_DIGEST)
         finally:
             await server.close()
 
@@ -261,24 +265,15 @@ def test_acquire_uses_local_before_http_and_fetches_when_absent(tmp_path: Path) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("helper_backed", [False, True])
-def test_acquire_consults_provenance_leads(tmp_path: Path, helper_backed: bool) -> None:
-    from contextlib import nullcontext
-
-    from dinkster_library import LibraryClient
-
+def test_acquire_consults_provenance_leads(tmp_path: Path) -> None:
     async def scenario() -> None:
         hits: list[str] = []
         server = TestServer(make_asset_host({"m": MODEL_BYTES}, hits))
         await server.start_server()
         try:
-            with (
-                LibraryClient(tmp_path / "library") if helper_backed else nullcontext(None)
-            ) as helper:
+            with LibraryClient(tmp_path / "library") as helper:
                 vault = AssetVault(tmp_path / "vault")
-                provenance = ProvenanceStore(
-                    helper if helper is not None else tmp_path / "provenance.json"
-                )
+                provenance = ProvenanceStore(helper)
                 provenance.add(
                     ProvenanceRecord(
                         digest=MODEL_DIGEST,
@@ -290,20 +285,14 @@ def test_acquire_consults_provenance_leads(tmp_path: Path, helper_backed: bool) 
                 result = await asyncio.to_thread(acquire_need, need, vault, provenance=provenance)
                 assert result.status == "acquired"
                 assert result.path is not None and result.path.read_bytes() == MODEL_BYTES
-                if helper_backed:
-                    assert not (tmp_path / "provenance.json").exists()
         finally:
             await server.close()
 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
-def test_acquire_declared_source_survives_unavailable_library_metadata(
-    tmp_path: Path, failure: str
-) -> None:
+def test_acquire_declared_source_survives_unavailable_library_metadata(tmp_path: Path) -> None:
     from dinkster_assets import ResolverSubscriptionStore
-    from dinkster_library import LibraryClient
     from dinkster_server.library import acquire_library_asset
 
     async def scenario() -> None:
@@ -313,17 +302,14 @@ def test_acquire_declared_source_survives_unavailable_library_metadata(
         try:
             with LibraryClient(tmp_path / "library") as helper:
                 provenance = ProvenanceStore(helper)
-                resolver = ResolverSubscriptionStore(helper, provenance)
+                resolver = ResolverSubscriptionStore(helper)
                 library = ServerLibrary(
                     vault=AssetVault(tmp_path / "vault"),
                     store=LibraryStore(tmp_path / "catalog.sqlite"),
                     provenance=provenance,
                     public_sources_for=resolver.public_sources,
                 )
-                if failure == "disconnected":
-                    helper.close()
-                else:
-                    (tmp_path / "library" / "provenance.json").write_bytes(b"legacy metadata")
+                helper.close()
                 need = AssetNeed(
                     name="m",
                     digest=MODEL_DIGEST,
@@ -432,8 +418,10 @@ class AssetSize(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.asset.size",
-            inputs=(InputSpec("asset", ASSET, widget=AssetWidget(kind=KIND_MODEL_CHECKPOINT)),),
-            outputs=(OutputSpec("bytes", INT),),
+            body=(
+                Input("asset", ASSET, widget=AssetWidget(kind="media/file")),
+                Output("bytes", INT),
+            ),
         )
 
     @classmethod
@@ -441,13 +429,29 @@ class AssetSize(Node):
         return cls.outputs(bytes=len(asset.read_bytes()))
 
 
+class ModelSize(AssetSize):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.model.size",
+            body=(
+                Input(
+                    "asset",
+                    ASSET,
+                    default=AssetRef(MODEL_DIGEST, "model.bin", len(MODEL_BYTES)).to_wire(),
+                    widget=AssetWidget(kind=KIND_MODEL_CHECKPOINT),
+                ),
+                Output("bytes", INT),
+            ),
+        )
+
+
 class AssetCompileSource(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.asset.compile_source",
-            inputs=(),
-            outputs=(OutputSpec("value", INT),),
+            body=(Output("value", INT),),
         )
 
     @classmethod
@@ -455,7 +459,26 @@ class AssetCompileSource(Node):
         return cls.outputs(value=1)
 
 
-NODES = (AssetSize, AssetCompileSource)
+class EmbeddedSourceDocument(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.saver.source_document",
+            body=(Output("marker", INT),),
+            output_node=True,
+        )
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        from dinkster_protocol import current_export_snapshot
+
+        snapshot = current_export_snapshot()
+        extra = (snapshot.extra_pnginfo or {}) if snapshot is not None else {}
+        document = cast("Mapping[str, object]", extra.get("dinkster_workflow", {"marker": -1}))
+        return cls.outputs(marker=document["marker"])
+
+
+NODES = (AssetSize, ModelSize, AssetCompileSource, EmbeddedSourceDocument)
 SCHEMAS = build_schemas(NODES)
 
 
@@ -499,14 +522,18 @@ async def make_asset_client(
     *,
     mounts: MountTable | None = None,
     resolver: AssetResolver | None = None,
+    authenticator: Authenticator | None = None,
+    asset_needs: Mapping[str, AssetNeed] | None = None,
 ) -> tuple[TestClient, ServerLibrary]:
     vault = AssetVault(tmp_path / "vault")
+    helper = LibraryClient(tmp_path / "library")
     library = ServerLibrary(
         vault=vault,
         store=LibraryStore(tmp_path / "library.sqlite"),
-        provenance=ProvenanceStore(tmp_path / "provenance.json"),
+        provenance=ProvenanceStore(helper),
         resolver=resolver or mounts,
         local_resolver=mounts,
+        asset_needs=asset_needs or {},
     )
 
     def make_engine(on_event: EventListener | None = None) -> Engine:
@@ -521,7 +548,8 @@ async def make_asset_client(
             on_event=on_event,
         )
 
-    app = create_app(make_engine, SCHEMAS, library=library)
+    app = create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
+    app.on_cleanup.append(lambda _: asyncio.to_thread(helper.close))
     if mounts is not None:
         add_mount_routes(app, MountService(mounts))
     client = TestClient(TestServer(app))
@@ -535,10 +563,11 @@ async def make_compiled_asset_client(
     pack_assets: PackAssetCatalog | None = None,
 ) -> tuple[TestClient, web.Application, Engine, ExecutionRuntime]:
     vault = AssetVault(tmp_path / "vault")
+    helper = LibraryClient(tmp_path / "library")
     library = ServerLibrary(
         vault=vault,
         store=LibraryStore(tmp_path / "library.sqlite"),
-        provenance=ProvenanceStore(tmp_path / "provenance.json"),
+        provenance=ProvenanceStore(helper),
         pack_assets=pack_assets,
     )
     engine_box: list[Engine] = []
@@ -562,6 +591,7 @@ async def make_compiled_asset_client(
         return engine
 
     app = create_app(make_engine, SCHEMAS, library=library)
+    app.on_cleanup.append(lambda _: asyncio.to_thread(helper.close))
     client = TestClient(TestServer(app))
     await client.start_server()
     return client, app, engine_box[0], runtime_box[0]
@@ -578,13 +608,219 @@ def submit_body(graph: Graph, **overrides: object) -> dict[str, object]:
     return body
 
 
-async def wait_terminal(client: TestClient, job_id: str = "j1") -> dict[str, object]:
+async def wait_terminal(
+    client: TestClient, job_id: str = "j1", *, headers: Mapping[str, str] | None = None
+) -> dict[str, object]:
     for _ in range(500):
-        status = await (await client.get(f"/api/jobs/c1/{job_id}")).json()
+        status = await (await client.get(f"/api/jobs/c1/{job_id}", headers=headers)).json()
         if status["state"] in ("completed", "failed", "cancelled"):
             return status
         await asyncio.sleep(0.01)
     raise AssertionError("job never reached a terminal state")
+
+
+def test_queue_selected_asset_defaults_require_scope_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_schema import Choice, Option
+
+    class SelectedAssetSize(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.asset.selected_default",
+                body=(
+                    Choice(
+                        "mode",
+                        (
+                            Option(
+                                "file",
+                                rows=(
+                                    Input(
+                                        "asset",
+                                        ASSET,
+                                        default=asset_literal(
+                                            MODEL_DIGEST, "private.bin", len(MODEL_BYTES)
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            Option("none"),
+                        ),
+                    ),
+                    Output("bytes", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, mode: Mapping[str, AssetRef]) -> Mapping[str, object]:
+            asset = mode.get("asset")
+            return cls.outputs(bytes=len(asset.read_bytes()) if asset is not None else 0)
+
+    monkeypatch.setitem(SCHEMAS, "test.asset.selected_default", SelectedAssetSize.define_schema())
+    monkeypatch.setattr(sys.modules[__name__], "NODES", (*NODES, SelectedAssetSize))
+
+    async def scenario() -> None:
+        capabilities = frozenset({"jobs:submit", "jobs:read", "assets:read", "assets:write"})
+        auth = StaticBearerAuthenticator(
+            {scope: Principal(scope, {scope: capabilities}) for scope in ("a", "b")}
+        )
+        client, library = await make_asset_client(tmp_path, authenticator=auth)
+        try:
+            a = {"Authorization": "Bearer a"}
+            b = {"Authorization": "Bearer b"}
+            assert (
+                await client.post("/api/assets?scope=a", data=MODEL_BYTES, headers=a)
+            ).status == 201
+            graph = Graph(
+                {"s": GraphNode("test.asset.selected_default", {}, slot_variants={"mode": "file"})}
+            )
+            check = "/api/workflows/check"
+            body = submit_body(graph, scope="b")
+            assert (await client.post(check, json=body, headers=b)).status == 409
+            consent = {**body, "acquireAssets": [MODEL_DIGEST]}
+            assert (await client.post(check, json=consent, headers=b)).status == 400
+            refused = await client.post("/api/jobs", json=submit_body(graph, scope="b"), headers=b)
+            assert refused.status == 409, await refused.text()
+            assert [row["digest"] for row in (await refused.json())["assets"]] == [MODEL_DIGEST]
+            assert not library.store.has_asset_grant("b", MODEL_DIGEST)
+            assert (await client.get("/api/jobs/c1/j1", headers=b)).status == 404
+            unselected = Graph(
+                {"s": GraphNode("test.asset.selected_default", {}, slot_variants={"mode": "none"})}
+            )
+            checked = await client.post(check, json=submit_body(unselected, scope="b"), headers=b)
+            assert checked.status == 200, await checked.text()
+            assert (await client.get("/api/jobs/c1/j1", headers=b)).status == 404
+            accepted = await client.post(
+                "/api/jobs", json=submit_body(unselected, scope="b", jobId="empty"), headers=b
+            )
+            assert accepted.status == 202, await accepted.text()
+            empty = await wait_terminal(client, "empty", headers=b)
+            assert empty["state"] == "completed", empty
+            outputs = cast("dict[str, dict[str, dict[str, object]]]", empty["outputs"])
+            assert outputs["s"]["bytes"]["value"] == 0
+            assert (
+                await client.post("/api/assets?scope=b", data=MODEL_BYTES, headers=b)
+            ).status == 201
+            accepted = await client.post("/api/jobs", json=submit_body(graph, scope="b"), headers=b)
+            assert accepted.status == 202, await accepted.text()
+            completed = await wait_terminal(client, headers=b)
+            assert completed["state"] == "completed", completed
+            outputs = cast("dict[str, dict[str, dict[str, object]]]", completed["outputs"])
+            assert outputs["s"]["bytes"]["value"] == len(MODEL_BYTES)
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_queue_inputs_require_scope_grants_before_reads(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        capabilities = frozenset({"jobs:submit", "jobs:read", "assets:read", "assets:write"})
+        auth = StaticBearerAuthenticator(
+            {scope: Principal(scope, {scope: capabilities}) for scope in ("a", "b", "c")}
+            | {"submit": Principal("submit", {"a": frozenset({"jobs:submit"})})}
+        )
+        mounts = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
+        models = tmp_path / "models"
+        models.mkdir()
+        (models / "native.bin").write_bytes(MODEL_BYTES)
+        mounts.add(MountDef(id="models", path=models), kind=KIND_MODEL_CHECKPOINT)
+        client, library = await make_asset_client(tmp_path, mounts=mounts, authenticator=auth)
+        hits: list[str] = []
+        host = TestServer(make_asset_host({"model": MODEL_BYTES}, hits))
+        await host.start_server()
+        try:
+            a = {"Authorization": "Bearer a"}
+            b = {"Authorization": "Bearer b"}
+            c = {"Authorization": "Bearer c"}
+            upload = await client.post("/api/assets?scope=a", data=MODEL_BYTES, headers=a)
+            assert upload.status == 201, await upload.text()
+            library.store.put_dependencies(
+                MODEL_DIGEST, [{"resourceId": "private-raster", "digest": OTHER_DIGEST}]
+            )
+            assert library.provenance is not None
+            library.provenance.add(
+                ProvenanceRecord(digest=MODEL_DIGEST, sources=(str(host.make_url("/files/model")),))
+            )
+            for consent in ([], [MODEL_DIGEST]):
+                denied = await client.post(
+                    "/api/jobs?scope=a",
+                    json=submit_body(asset_graph(), scope="b", acquireAssets=consent),
+                    headers=b,
+                )
+                assert denied.status == 409, await denied.text()
+                assert [item["digest"] for item in (await denied.json())["assets"]] == [
+                    MODEL_DIGEST
+                ]
+                assert not library.store.has_asset_grant("b", MODEL_DIGEST)
+                assert (await client.get("/api/jobs/c1/j1", headers=b)).status == 404
+                assert hits == []
+            no_read = await client.post(
+                "/api/jobs",
+                json=submit_body(asset_graph(), scope="a"),
+                headers={"Authorization": "Bearer submit"},
+            )
+            assert no_read.status == 403, await no_read.text()
+            native = Graph({"s": GraphNode("test.model.size", {"asset": "native.bin"})})
+            denied = await client.post(
+                "/api/jobs",
+                json=submit_body(native, scope="b"),
+                headers=b,
+            )
+            assert denied.status == 409, await denied.text()
+            ref = mounts.bind_name("native.bin", KIND_MODEL_CHECKPOINT)
+            assert ref is not None
+            native = Graph({"s": GraphNode("test.asset.size", {"asset": ref.to_wire()})})
+            denied = await client.post(
+                "/api/jobs",
+                json=submit_body(native, scope="b"),
+                headers=b,
+            )
+            assert denied.status == 400, await denied.text()
+            upload = await client.post("/api/assets?scope=b", data=MODEL_BYTES, headers=b)
+            assert upload.status == 201, await upload.text()
+            denied = await client.post(
+                "/api/jobs",
+                json=submit_body(asset_graph(), scope="b"),
+                headers=b,
+            )
+            assert denied.status == 409, await denied.text()
+            assert [item["digest"] for item in (await denied.json())["assets"]] == [OTHER_DIGEST]
+            upload = await client.post("/api/assets?scope=b", data=OTHER_BYTES, headers=b)
+            assert upload.status == 201
+            accepted = await client.post(
+                "/api/jobs",
+                json=submit_body(asset_graph(), scope="b"),
+                headers=b,
+            )
+            assert accepted.status == 202, await accepted.text()
+            completed = await wait_terminal(client, headers=b)
+            assert completed["state"] == "completed", completed
+            outputs = cast("dict[str, dict[str, dict[str, object]]]", completed["outputs"])
+            assert outputs["s"]["bytes"]["value"] == len(MODEL_BYTES)
+            url = str(host.make_url("/files/model"))
+            acquired = await client.post(
+                "/api/jobs",
+                json=submit_body(
+                    asset_graph(),
+                    jobId="c",
+                    scope="c",
+                    acquireAssets=[MODEL_DIGEST],
+                    assetSources={MODEL_DIGEST: [url]},
+                ),
+                headers=c,
+            )
+            assert acquired.status == 409, await acquired.text()
+            assert hits == ["model"]
+            assert library.store.has_asset_grant("c", MODEL_DIGEST)
+            assert not library.store.has_asset_grant("c", OTHER_DIGEST)
+            assert [item["digest"] for item in (await acquired.json())["assets"]] == [OTHER_DIGEST]
+        finally:
+            await client.close()
+            await host.close()
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize("present", [True, False], ids=["unhashed-local", "absent"])
@@ -599,7 +835,7 @@ def test_submit_bare_model_name_before_mount_hashing(tmp_path: Path, present: bo
         mounts.add(MountDef(id="models", path=root), kind=KIND_MODEL_CHECKPOINT)
         client, _ = await make_asset_client(tmp_path, mounts=mounts)
         try:
-            graph = Graph({"s": GraphNode("test.asset.size", {"asset": name})})
+            graph = Graph({"s": GraphNode("test.model.size", {"asset": name})})
             response = await client.post("/api/jobs", json=submit_body(graph))
             if present:
                 assert response.status == 202
@@ -617,6 +853,68 @@ def test_submit_bare_model_name_before_mount_hashing(tmp_path: Path, present: bo
             assert not (tmp_path / "indexes" / "models.json").exists()
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["model-input", "declared-model"])
+@pytest.mark.parametrize("default", [False, True], ids=["explicit", "default"])
+def test_submit_model_consent_does_not_download(
+    tmp_path: Path, declared: bool, default: bool
+) -> None:
+    async def scenario() -> None:
+        hits: list[str] = []
+        host = TestServer(make_asset_host({"model": MODEL_BYTES}, hits))
+        await host.start_server()
+        url = str(host.make_url("/files/model"))
+        client, library = await make_asset_client(
+            tmp_path,
+            asset_needs={
+                MODEL_DIGEST: AssetNeed(
+                    digest=MODEL_DIGEST,
+                    name="model.bin",
+                    kind=KIND_MODEL_CHECKPOINT,
+                    sources=(RemoteSource(url),),
+                )
+            }
+            if declared
+            else None,
+        )
+        try:
+            graph = Graph(
+                {
+                    "s": GraphNode(
+                        "test.model.size",
+                        {}
+                        if default
+                        else {"asset": asset_literal(MODEL_DIGEST, "model.bin", len(MODEL_BYTES))},
+                    )
+                }
+            )
+            response = await client.post(
+                "/api/jobs",
+                json=submit_body(
+                    graph, acquireAssets=[MODEL_DIGEST], assetSources={MODEL_DIGEST: [url]}
+                ),
+            )
+            assert response.status == 409, await response.text()
+            plan = await response.json()
+            assert plan["error"] == "assets-missing"
+            assert plan["assets"][0]["kind"] == KIND_MODEL_CHECKPOINT
+            assert plan["assets"][0]["status"] == "missing"
+            assert hits == []
+            assert not library.vault.has(MODEL_DIGEST)
+            with library.vault.writer(MODEL_DIGEST) as writer:
+                writer.write(MODEL_BYTES)
+                writer.commit()
+            library.store.grant_asset("local", MODEL_DIGEST, MODEL_BYTES)
+            response = await client.post("/api/jobs", json=submit_body(graph))
+            assert response.status == 202, await response.text()
+            assert (await wait_terminal(client))["state"] == "completed"
+            assert hits == []
+        finally:
+            await client.close()
+            await host.close()
 
     run_scenario(scenario())
 
@@ -683,9 +981,11 @@ def test_unselected_missing_asset_branch_still_refuses_graph_wide_preflight(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("model_default", [False, True], ids=["media-literal", "model-default"])
 def test_compiled_literal_asset_is_preflighted_before_queue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model_default: bool,
 ) -> None:
     async def scenario() -> None:
         client, app, engine, runtime = await make_compiled_asset_client(tmp_path)
@@ -697,8 +997,10 @@ def test_compiled_literal_asset_is_preflighted_before_queue(
             graph = Graph(
                 {
                     "compiled": GraphNode(
-                        "test.asset.size",
-                        {
+                        "test.model.size" if model_default else "test.asset.size",
+                        {}
+                        if model_default
+                        else {
                             "asset": asset_literal(
                                 MODEL_DIGEST, "compiled-only.bin", len(MODEL_BYTES)
                             )
@@ -718,7 +1020,9 @@ def test_compiled_literal_asset_is_preflighted_before_queue(
             plan = await response.json()
             assert plan["error"] == "assets-missing"
             assert plan["assets"][0]["digest"] == MODEL_DIGEST
-            assert plan["assets"][0]["name"] == "compiled-only.bin"
+            assert plan["assets"][0]["name"] == (
+                "model.bin" if model_default else "compiled-only.bin"
+            )
             assert calls == 1
             assert app[STATE_KEY].queue.get("c1", "j1") is None
         finally:
@@ -1024,7 +1328,7 @@ def test_preflight_scans_region_bodies(tmp_path: Path) -> None:
             graph = Graph(
                 nodes={
                     "r": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=body_graph,
                         ports={"xs": INT},
                         inputs={"xs": [1, 2]},
@@ -1095,45 +1399,39 @@ def test_asset_metadata_endpoint(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_asset_sources_endpoints(tmp_path: Path) -> None:
+def test_output_nodes_see_the_source_document_only_when_the_submitter_can_read_it(
+    tmp_path: Path,
+) -> None:
+    document = json.dumps({"marker": 42, "graphs": {}}).encode()
+
     async def scenario() -> None:
-        client, library = await make_asset_client(tmp_path)
+        capabilities = frozenset({"jobs:submit", "jobs:read", "assets:read", "assets:write"})
+        auth = StaticBearerAuthenticator(
+            {scope: Principal(scope, {scope: capabilities}) for scope in ("a", "b")}
+        )
+        client, _library = await make_asset_client(tmp_path, authenticator=auth)
         try:
-            # Unknown identity: an empty record, not a 404 - "no leads"
-            # is a useful planning answer.
-            resp = await client.get(f"/api/assets/{MODEL_DIGEST}/sources")
-            assert resp.status == 200
-            assert (await resp.json())["sources"] == []
-
-            resp = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={
-                    "urls": ["https://hub.example/m", "https://mirror.example/m"],
-                    "license": "apache-2.0",
-                },
-            )
-            assert resp.status == 200
-            # Additive merge: re-posting unions, never replaces.
-            resp = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={"urls": ["https://third.example/m"]},
-            )
-            record = await resp.json()
-            assert record["sources"] == [
-                "https://hub.example/m",
-                "https://mirror.example/m",
-                "https://third.example/m",
-            ]
-            assert record["license"] == "apache-2.0"
-            # Persisted: the store on disk agrees.
-            assert library.provenance is not None
-            assert len(library.provenance.sources(MODEL_DIGEST)) == 3
-
-            bad = await client.post(
-                f"/api/assets/{MODEL_DIGEST}/sources",
-                json={"urls": ["file:///etc/passwd"]},
-            )
-            assert bad.status == 400
+            a = {"Authorization": "Bearer a"}
+            b = {"Authorization": "Bearer b"}
+            assert (
+                await client.post("/api/assets?scope=a", data=document, headers=a)
+            ).status == 201
+            graph = Graph({"s": GraphNode("test.saver.source_document", {})})
+            for headers, scope, job_id, marker in ((a, "a", "own", 42), (b, "b", "other", -1)):
+                body = submit_body(
+                    graph,
+                    scope=scope,
+                    jobId=job_id,
+                    cacheEnabled=False,
+                    sourceDocument=digest_bytes(document),
+                    exportSnapshot={"extraPnginfo": {"workflow": {"nodes": []}}},
+                )
+                accepted = await client.post("/api/jobs", json=body, headers=headers)
+                assert accepted.status == 202, await accepted.text()
+                status = await wait_terminal(client, job_id, headers=headers)
+                assert status["state"] == "completed", status
+                outputs = cast("dict[str, dict[str, dict[str, object]]]", status["outputs"])
+                assert outputs["s"]["marker"]["value"] == marker
         finally:
             await client.close()
 

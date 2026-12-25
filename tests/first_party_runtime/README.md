@@ -6,7 +6,7 @@ cache boundaries. Add a keeper when a new boundary needs coverage, not for
 each node that uses an existing value type. In-process cases retain the
 node-specific output assertions.
 
-The following 42 subprocess cases are the boundary keepers. Paths are
+The following 40 subprocess cases are the boundary keepers. Paths are
 relative to this directory; bracketed suffixes are pytest parameter IDs.
 The three grouped fixtures use one worker per composition while retaining
 the production encode/decode path.
@@ -21,8 +21,6 @@ the production encode/decode path.
 | `test_latent_upscale_loader.py::test_latent_upscale_loader_crosses_ordinary_hosts_twice[ltx-False]` | ASSET vault access and LATENT_UPSCALE_MODEL creation in worker |
 | `test_cfg_guiders_torch.py::test_native_guider_nodes_connect_fixture_producer_and_consumer_twice[False]` | Native GUIDER residents, MODEL and CONDITIONING |
 | `test_custom_sampling_torch.py::test_custom_sampling_on_ordinary_hosts[advanced-False]` | SAMPLER, SIGMAS, NOISE, GUIDER and LATENT inputs |
-| `test_hook_scheduling_torch.py::test_ordinary_manifests_execute_hook_scheduling_chain_twice[False]` | HOOKS, HOOK_KEYFRAMES and FLOATS chain; cache replay |
-| `test_hook_values_torch.py::test_ordinary_manifest_transports_float_strengths_twice[False]` | Exact bfloat16 FLOATS bytes, HOOK_KEYFRAMES identity and real CLIP in a shared worker |
 | `test_hook_values_torch.py::test_ordinary_hosts_retain_weight_owners_through_public_hook_nodes[False]` | HOOKS resident weight owners, nested CONDITIONING hooks and CLIP |
 | `test_hook_conditioning_torch.py::test_hook_conditioning_properties_cross_ordinary_hosts_twice[False]` | TIMESTEPS_RANGE, CONDITIONING mask, HOOKS and CLIP |
 | `test_checkpoint_hooks_torch.py::test_checkpoint_hooks_ordinary_hosts_use_snapshot_roots_and_resident_pair[True-False]` | Verified AssetRef snapshot roots and HOOKS weight-pair residents |
@@ -54,4 +52,4 @@ the production encode/decode path.
 | `test_photomaker_torch.py::test_photo_identity_crosses_ordinary_resident_hosts[False]` | PHOTOMAKER resource identity, CLIP, MODEL and IMAGE |
 | `test_rtdetr_torch.py::test_ordinary_manifest_detects_and_draws_twice[False]` | BOUNDING_BOX and IMAGE |
 | `test_sam3_track_transport_torch.py::test_public_sam3_track_producer_consumer_repeats_through_ordinary_hosts[False-asymmetric-present-scores]` | SAM3_TRACK_DATA packed masks, scores and cache replay |
-| `test_wan_portable_values_torch.py::test_wan_portable_values_cross_ordinary_hosts_twice_with_cache[False]` | Byte-exact WAN_CAMERA_EMBEDDING, TRACKS and AUDIO_ENCODER_OUTPUT through layered cache |
+| `test_wan_portable_values_torch.py::test_wan_portable_values_cross_ordinary_hosts_twice_with_cache[False]` | Byte-exact WAN_CAMERA_EMBEDDING and AUDIO_ENCODER_OUTPUT through layered cache |

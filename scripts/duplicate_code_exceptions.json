@@ -1,0 +1,8 @@
+[
+  {
+    "files": ["packages/dinkster-server/src/dinkster_server/app.py", "packages/dinkster-workers/src/dinkster_workers/manifest.py"],
+    "sha256": "cfd2957c99fa0f6fe3875215e24c6ade1f5ab9e8e9915e6b8e92ca2ed509f088",
+    "count": 1,
+    "reason": "Server document assets and worker manifest pages are separate boundary records; worker pages additionally carry node references."
+  }
+]

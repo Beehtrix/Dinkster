@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 from ._browse import record_cursor, record_page
-from ._legacy_records import legacy_store_exists
 from ._records import object_value
 from ._workflows import text
 from .client import LibraryError
@@ -90,16 +89,6 @@ def _validate(document: dict[str, object]) -> float:
 
 
 def receipts(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
-    if any(
-        legacy_store_exists(records.root, name)
-        for name in (
-            "library.sqlite",
-            "provenance.json",
-            "resolver-indexes.json",
-            "public-acquisition-receipts.json",
-        )
-    ):
-        raise LibraryError("migration", "Finish the complete library migration first")
     allowed = {
         "sources.receipts.put": {"receipt"},
         "sources.receipts.get": {"receiptId"},

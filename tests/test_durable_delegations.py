@@ -17,16 +17,17 @@ import pytest
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_collab import SessionService, SessionStore, add_session_routes
+from dinkster_library import LibraryClient
 from dinkster_server.app import create_app
 from dinkster_server.auth import (
     CAPABILITIES,
-    USER_SESSIONS_KEY,
     Principal,
     PrincipalPermissionStore,
     TokenAuthenticator,
     principal_for,
     resolve_scope,
 )
+from dinkster_server.settings import SETTINGS_KEY
 from joserfc.jwk import OKPKey
 from test_server import SCHEMAS, echo_graph, make_engine, submit_body
 from test_token_authenticator import (
@@ -60,29 +61,32 @@ def human_headers(key: OKPKey, **claims: object) -> dict[str, str]:
 
 
 @asynccontextmanager
-async def server(path: Path, url: str | None, freshness: float = 600) -> AsyncIterator[TestClient]:
-    permissions = PrincipalPermissionStore(path / "principals.sqlite")
-    sessions = SessionStore(path / "sessions.sqlite")
-    app = create_app(
-        make_engine,
-        SCHEMAS,
-        authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE) if url else None,
-        principal_permissions=permissions,
-        user_session_freshness_seconds=freshness,
-    )
-    add_session_routes(
-        app,
-        SessionService(store=sessions),
-        principal_for=principal_for,
-        resolve_scope=resolve_scope,
-    )
-    client = TestClient(TestServer(app))
-    try:
-        await client.start_server()
-        yield client
-    finally:
-        await client.close()
-        sessions.close()
+async def server(
+    path: Path, url: str | None, presence: int | None = None
+) -> AsyncIterator[TestClient]:
+    with LibraryClient(path / "library") as helper:
+        sessions = SessionStore(path / "sessions.sqlite")
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE) if url else None,
+            principal_permissions=PrincipalPermissionStore(helper),
+        )
+        if presence is not None:
+            app[SETTINGS_KEY].update("agent-presence-seconds", presence)
+        add_session_routes(
+            app,
+            SessionService(store=sessions),
+            principal_for=principal_for,
+            resolve_scope=resolve_scope,
+        )
+        client = TestClient(TestServer(app))
+        try:
+            await client.start_server()
+            yield client
+        finally:
+            await client.close()
+            sessions.close()
 
 
 async def mint(client: TestClient, human: dict[str, str], **options: object) -> dict[str, object]:
@@ -187,7 +191,9 @@ def test_delegation_and_revocation_survive_restart(
                 issued = await response.json()
                 assert "expiresAt" not in issued
                 agent = {"Authorization": "Bearer " + str(issued["token"])}
-                assert (await client.get(base + "/api/jobs", headers=agent)).status == 200
+                assert (
+                    await client.get(base + "/api/jobs/probe/missing", headers=agent)
+                ).status == 404
                 response = await client.post(
                     base + "/api/auth/delegations",
                     headers=human,
@@ -217,11 +223,18 @@ def test_delegation_and_revocation_survive_restart(
                 assert row[2] == hashlib.sha256(str(issued["token"]).encode()).hexdigest()
                 assert row[3] > 0 and row[4:] == (None, None)
             async with serve_process(tmp_path, url) as (client, base):
-                response = await client.get(base + "/api/jobs", headers=agent)
+                response = await client.get(base + "/api/jobs/probe/missing", headers=agent)
                 assert response.status == 403
-                assert await response.json() == {"error": "user-session-required"}
-                assert (await client.get(base + "/api/jobs", headers=human)).status == 200
-                assert (await client.get(base + "/api/jobs", headers=agent)).status == 200
+                assert await response.json() == {
+                    "error": "user-session-required",
+                    "message": "Authorization refused: user-session-required.",
+                }
+                assert (
+                    await client.get(base + "/api/jobs/probe/missing", headers=human)
+                ).status == 404
+                assert (
+                    await client.get(base + "/api/jobs/probe/missing", headers=agent)
+                ).status == 404
                 response = await client.post(
                     base + "/api/jobs",
                     headers=agent,
@@ -235,11 +248,14 @@ def test_delegation_and_revocation_survive_restart(
                     )
                 ).status == 200
             async with serve_process(tmp_path, url) as (client, base):
-                assert (await client.get(base + "/api/jobs", headers=human)).status == 200
-                revoked = await client.get(base + "/api/jobs", headers=agent)
+                assert (
+                    await client.get(base + "/api/jobs/probe/missing", headers=human)
+                ).status == 404
+                revoked = await client.get(base + "/api/jobs/probe/missing", headers=agent)
                 assert revoked.status == 403
                 assert await revoked.json() == {
                     "error": "delegation-revoked",
+                    "message": "Authorization refused: delegation-revoked.",
                     "delegationId": issued["id"],
                 }
                 listed = await (
@@ -257,7 +273,7 @@ def test_delegation_and_revocation_survive_restart(
     run_scenario(scenario())
 
 
-def test_freshness_suspends_http_and_both_sockets_then_resumes(
+def test_agent_presence_suspends_http_and_both_sockets_then_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import dinkster_server.auth as auth_module
@@ -271,7 +287,7 @@ def test_freshness_suspends_http_and_both_sockets_then_resumes(
 
     async def scenario() -> None:
         nonlocal freshness_time
-        async with identity() as (key, url), server(tmp_path, url, freshness=2) as client:
+        async with identity() as (key, url), server(tmp_path, url, presence=2) as client:
             human = human_headers(key)
             issued = await mint(client, human)
             agent = {"Authorization": "Bearer " + str(issued["token"])}
@@ -287,70 +303,83 @@ def test_freshness_suspends_http_and_both_sockets_then_resumes(
                 sockets.append(await client.ws_connect(route + "?ticket=" + ticket["ticket"]))
             await sockets[1].receive_json()
             freshness_time += 2.05
-            for route in ("/api/jobs", path, path + "/ops?after=0", path + "/snapshot"):
+            for route in (
+                "/api/jobs/probe/missing",
+                path,
+                path + "/ops?after=0",
+                path + "/snapshot",
+            ):
                 response = await client.get(route, headers=agent)
                 assert response.status == 403
-                assert await response.json() == {"error": "user-session-required"}
+                assert await response.json() == {
+                    "error": "user-session-required",
+                    "message": "Authorization refused: user-session-required.",
+                }
             response = await client.post("/api/auth/ws-ticket", headers=agent)
             assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
             async with asyncio.timeout(2):
                 for socket in sockets:
                     closed = await socket.receive()
                     assert closed.type == WSMsgType.CLOSE
                     assert closed.data == 1008 and closed.extra == "user-session-required"
             assert (
-                await client.get("/api/jobs", headers={"Authorization": "Bearer invalid"})
+                await client.get(
+                    "/api/jobs/probe/missing", headers={"Authorization": "Bearer invalid"}
+                )
             ).status == 401
             expired = human_headers(key, iat=int(time.time()) - 100, exp=int(time.time()) - 1)
-            assert (await client.get("/api/jobs", headers=expired)).status in (401, 403)
-            response = await client.get("/api/jobs", headers=agent)
-            assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
-            client.app[USER_SESSIONS_KEY].verified(
-                Principal(
-                    PRINCIPAL_ID,
-                    {SCOPE: CAPABILITIES},
-                    kind="agent",
-                    expires_at=time.time() + 60,
-                    verified_jwt=True,
-                )
+            assert (await client.get("/api/jobs/probe/missing", headers=expired)).status in (
+                401,
+                403,
             )
-            response = await client.get("/api/jobs", headers=agent)
+            response = await client.get("/api/jobs/probe/missing", headers=agent)
             assert response.status == 403
-            assert await response.json() == {"error": "user-session-required"}
-            assert (await client.get("/api/jobs", headers=agent)).status == 403
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 403
             assert (await client.post("/api/auth/ws-ticket", headers=human)).status == 200
-            assert (await client.get("/api/jobs", headers=agent)).status == 200
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             async with client.ws_connect(path + "/events", headers=agent) as socket:
                 assert (await socket.receive_json())["type"] == "session"
             freshness_time += 2.05
-            assert (await client.get("/api/jobs", headers=agent)).status == 403
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 403
             async with client.ws_connect("/api/events", headers=human):
-                assert (await client.get("/api/jobs", headers=agent)).status == 200
+                assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             listed = await (await client.get("/api/auth/delegations", headers=human)).json()
             assert [item["id"] for item in listed] == [issued["id"]]
 
     run_scenario(scenario())
 
 
-def test_fresher_user_jwt_replaces_original_expiry_and_role_ceiling(tmp_path: Path) -> None:
+def test_jwt_owner_grants_until_its_last_jwt_expires_and_caps_the_role(tmp_path: Path) -> None:
     async def scenario() -> None:
-        async with identity() as (key, url), server(tmp_path, url, freshness=2) as client:
+        async with identity() as (key, url), server(tmp_path, url) as client:
             expires = int(time.time()) + 2
             original = human_headers(key, exp=expires)
             issued = await mint(client, original)
             agent = {"Authorization": "Bearer " + str(issued["token"])}
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
+            await asyncio.sleep(max(0.0, expires - time.time()) + 0.05)
+            response = await client.get("/api/jobs/probe/missing", headers=agent)
+            assert response.status == 403
+            assert await response.json() == {
+                "error": "user-session-required",
+                "message": "Authorization refused: user-session-required.",
+            }
             human = human_headers(key)
-            while time.time() <= expires:
-                assert (await client.get("/api/jobs", headers=human)).status == 200
-                await asyncio.sleep(0.1)
-            assert (await client.get("/api/jobs", headers=agent)).status == 200
+            assert (await client.get("/api/jobs/probe/missing", headers=human)).status == 404
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             reduced = {
                 "Authorization": "Bearer " + _sign(key, _claims(grants={SCOPE: ["jobs:read"]}))
             }
-            assert (await client.get("/api/jobs", headers=reduced)).status == 200
-            assert (await client.get("/api/jobs", headers=agent)).status == 200
+            assert (await client.get("/api/jobs/probe/missing", headers=reduced)).status == 404
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             response = await client.post(
                 "/api/jobs", headers=agent, json=submit_body(echo_graph(), ["s"], scope=SCOPE)
             )
@@ -360,7 +389,7 @@ def test_fresher_user_jwt_replaces_original_expiry_and_role_ceiling(tmp_path: Pa
             async with client.ws_connect("/api/events", headers=agent) as socket:
                 withdrawn = {"Authorization": "Bearer " + _sign(key, _claims(grants={SCOPE: []}))}
                 assert (await client.post("/api/auth/ws-ticket", headers=withdrawn)).status == 200
-                response = await client.get("/api/jobs", headers=agent)
+                response = await client.get("/api/jobs/probe/missing", headers=agent)
                 assert (
                     response.status == 403
                     and (await response.json())["error"] == "capability-required"
@@ -392,11 +421,10 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                 )
             # Populate the persisted boundary in one transaction rather than
             # requiring thousands of individually flushed HTTP setup writes.
-            with sqlite3.connect(tmp_path / "principals.sqlite") as db:
+            with sqlite3.connect(tmp_path / "library" / "records.sqlite") as db:
                 db.executemany(
-                    "INSERT INTO delegations SELECT ?, ?, ?, ?, scope, session_id,"
-                    " display_name, created_at, expires_at, revoked_at FROM delegations"
-                    " WHERE id = ?",
+                    "INSERT INTO delegation_records SELECT ?, ?, ?, ?, created, document,"
+                    " NULL, revision FROM delegation_records WHERE id = ?",
                     (
                         (
                             f"fixture-{user}-{slot}",
@@ -411,7 +439,7 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                 )
                 assert (
                     db.execute(
-                        "SELECT count(*) FROM delegations WHERE revoked_at IS NULL"
+                        "SELECT count(*) FROM delegation_records WHERE revoked IS NULL"
                     ).fetchone()[0]
                     == 4095
                 )
@@ -434,10 +462,10 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
                     )
                 ).status == 200
                 await mint(client, other)
-                with sqlite3.connect(tmp_path / "principals.sqlite") as db:
+                with sqlite3.connect(tmp_path / "library" / "records.sqlite") as db:
                     assert (
                         db.execute(
-                            "SELECT count(*) FROM delegations WHERE revoked_at IS NULL"
+                            "SELECT count(*) FROM delegation_records WHERE revoked IS NULL"
                         ).fetchone()[0]
                         == 4096
                     )
@@ -445,7 +473,7 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_auth_off_agents_do_not_need_a_fresh_jwt(
+def test_auth_off_agents_do_not_need_a_present_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import dinkster_server.app as app_module
@@ -470,10 +498,15 @@ def test_auth_off_agents_do_not_need_a_fresh_jwt(
             return principal
 
         monkeypatch.setattr(app_module, "principal_for", observe_recheck)
-        async with server(tmp_path, None, freshness=0.01) as client:
-            freshness_time += 0.02
+        async with server(tmp_path, None, presence=1) as client:
+            response = await client.post(
+                "/api/auth/delegations", json={"scope": "local", "displayName": "Agent"}
+            )
+            assert response.status == 403
+            assert (await response.json())["error"] == "sign-in-required"
+            freshness_time += 1.02
             agent = {"X-Dinkster-Actor-Kind": "agent"}
-            assert (await client.get("/api/jobs", headers=agent)).status == 200
+            assert (await client.get("/api/jobs/probe/missing", headers=agent)).status == 404
             response = await client.post("/api/auth/ws-ticket", headers=agent)
             assert response.status == 200
             ticket = (await response.json())["ticket"]

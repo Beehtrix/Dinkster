@@ -1,0 +1,5 @@
+{
+  "editor": {"commit":"f56c57a222c3a7012c8a74d64839224d274fc07f","run":51518137880,"attempt":1,"version":"0.1.2.dev3004"},
+  "runtime": {"commit":"b9537da2a0c004e6e5f27844546c0929328855e1","run":51256502864,"attempt":1,"version":"26.15.1.post1"},
+  "inference": {"commit":"2e5ade2c1567db61aea452dabfbca1522c0f9d0b","run":50711123894,"attempt":1,"version":"0.1.19.dev6412","publisher":"pypi"}
+}

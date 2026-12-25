@@ -18,6 +18,7 @@ from typing import cast
 from urllib.parse import unquote, urlparse
 
 from dinkster_store import object_path
+from dinkster_store.primitives import open_read, read_text
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
@@ -31,6 +32,7 @@ from .environment_artifacts import (
     discover,
     engine_constraints,
     parse_metadata,
+    supports_base_protocol,
     trusted_metadata,
     validate_dependency_base,
     validate_manifest,
@@ -363,7 +365,7 @@ def _pack_wheel_requirements(
             store / "wheels" / filename,
         ):
             if not candidate.is_symlink() and candidate.is_file():
-                with candidate.open("rb") as stream:
+                with open_read(candidate, "rb") as stream:
                     if (
                         candidate.stat().st_size == size
                         and hashlib.file_digest(stream, "sha256").hexdigest() == sha
@@ -714,7 +716,7 @@ def _local_missing_inputs(
         or base.get("id") != base_record["id"]
         or base.get("variant") != base_record["variant"]
         or engine.get("workerProtocol") != snapshot.get("workerProtocol")
-        or base.get("workerProtocol") != snapshot.get("workerProtocol")
+        or not supports_base_protocol(engine, base)
     ):
         raise EnvironmentError("local snapshot software identities disagree")
     missing: list[dict[str, object]] = []
@@ -979,6 +981,8 @@ def _engine_alternatives(snapshot: dict[str, object]) -> list[dict[str, object]]
             candidate["metadata"] = candidate_metadata
             # A replacement engine may require a base the historical engine cannot use.
             alternatives.extend(_base_alternatives(candidate))
+            if not supports_base_protocol(engine, base):
+                continue
             if "dependencies" in engine:
                 selection = provenance.get("inference") or cast(
                     "dict[str, object]", engine["dependencies"]
@@ -1054,7 +1058,7 @@ def _base_alternatives(snapshot: dict[str, object]) -> list[dict[str, object]]:
             identity == recorded_base["id"]
             or base.get("platform") != original.get("platform")
             or base.get("python") != original.get("python")
-            or base.get("workerProtocol") != snapshot.get("workerProtocol")
+            or not supports_base_protocol(engine, base)
         ):
             continue
         try:
@@ -1129,7 +1133,7 @@ def plan_restore(
             "live sources change with their folders and cannot be restored exactly; "
             "run develop without live marks to capture a restorable snapshot"
         )
-    store = Path((root / "store").read_text(encoding="utf-8").strip())
+    store = Path(read_text(root / "store", encoding="utf-8").strip())
     if not store.is_absolute() or store.is_symlink() or (root / "store").is_symlink():
         raise EnvironmentError("restore requires an absolute unlinked store")
     observed: dict[str, object] = {

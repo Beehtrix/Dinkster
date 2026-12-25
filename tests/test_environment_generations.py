@@ -29,6 +29,7 @@ from dinkster_supervisor.environment_state import (
     set_current,
 )
 
+from tests.account_model_settings import save_model_settings
 from tests.fixtures.environments.build import channel_json, read_channel
 
 pytestmark = pytest.mark.usefixtures("signed_channels")
@@ -187,6 +188,70 @@ def test_additive_registry_preparation_retains_sources_and_only_fetches_new_lock
         assert not list(store.glob(".registry-*"))
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize("location", ["default", "relative", "absolute", "outside", "empty"])
+def test_development_capture_ignores_root_library_state_but_checks_library_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+) -> None:
+    from dinkster_supervisor.environment_development import (
+        captured_development_sources,
+        development_selection,
+        source_files,
+        verify_development_sources,
+    )
+
+    engine = tmp_path / "engine"
+    engine.mkdir()
+    (engine / "pyproject.toml").write_text('[project]\nname="fixture-engine"\n')
+    package = engine / "packages/dinkster-library/src/library.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("VALUE = 17\n")
+    monkeypatch.chdir(engine)
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    runtime = engine / "dinkster-library"
+    working = engine / "working/source.txt"
+    if location == "empty":
+        monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", "")
+        working.parent.mkdir()
+        working.write_text("working source\n")
+        monkeypatch.chdir(working.parent)
+        assert working.relative_to(engine).as_posix() in source_files(engine)
+    elif location != "default":
+        runtime = (
+            tmp_path / "external-library" if location == "outside" else engine / "data/library"
+        )
+        monkeypatch.setenv(
+            "DINKSTER_LIBRARY_ROOT",
+            "data/library" if location == "relative" else str(runtime),
+        )
+        ordinary = engine / "dinkster-library/source.txt"
+        ordinary.parent.mkdir()
+        ordinary.write_text("ordinary source\n")
+    selection = development_selection(engine, (), ())
+    if location == "default":
+        selection["sources"][0]["path"] = "."
+
+    if location != "empty":
+        runtime.mkdir(parents=True)
+        (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
+    verify_development_sources(selection)
+    store = tmp_path / "store"
+    store.mkdir()
+    with captured_development_sources(selection, store) as (captured, _, _):
+        if location == "empty":
+            assert (captured / working.relative_to(engine)).read_text() == "working source\n"
+        elif runtime.is_relative_to(engine):
+            assert not (captured / runtime.relative_to(engine)).exists()
+        if location not in {"default", "empty"}:
+            assert (captured / "dinkster-library/source.txt").read_text() == "ordinary source\n"
+        assert (captured / package.relative_to(engine)).read_text() == "VALUE = 17\n"
+
+    package.write_text("VALUE = 29\n")
+    with pytest.raises(EnvironmentError, match="development source changed after planning"):
+        verify_development_sources(selection)
 
 
 @pytest.mark.parametrize("mode", ["captured", "live", "contributor", "git"])
@@ -1009,7 +1074,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
         "version": "1.0.0",
         "commit": "d" * 40,
         "workerProtocol": PROTOCOL_VERSION,
-        "capabilities": ["bound-endpoint/1", "library-helper/1"],
+        "capabilities": ["bound-endpoint/1", "library-helper/1", "library-move-health/2"],
         "libraryApi": 1,
         "artifacts": [
             {
@@ -1276,12 +1341,8 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
             monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
             monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user-data"))
-            model_home = tmp_path / "model-settings"
-            model_home.mkdir()
-            (model_home / "model-settings.json").write_text(
-                json.dumps({"version": 1, "downloadLocation": None, "locations": []})
-            )
-            monkeypatch.setenv("DINKSTER_HOME", str(model_home))
+            monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "model-settings"))
+            save_model_settings({"downloadLocation": None, "locations": []})
             set_current(root, 1)
             (root / "store").write_text(str(store) + "\n")
             write_document(
@@ -1342,30 +1403,46 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
                     with LibraryClient(target / "dinkster-library") as helper:
                         grants = MountConfiguration.load(helper)
-                    assert grants.mounts == (
+                    assert sorted(grants.mounts, key=lambda mount: mount.id) == [
                         MountDef("external", external, "readwrite", priority=11),
                         MountDef("external-relative", relative_external, priority=13),
                         MountDef("imports", target / "dinkster-library/imports", "readwrite"),
                         MountDef("internal", target / "library", priority=7),
                         MountDef("output", target / "dinkster-library/output", "readwrite"),
-                    )
+                    ]
                     assert grants.output_mount == "output"
                     assert (external / "retained.txt").read_bytes() == b"external grant stays put"
                     assert (target / "library/asset").read_bytes() == b"preserve this project asset"
 
             if cross_volume:
-                # Exercise volume-dependent branches without requiring another filesystem.
-                def volume(path: Path) -> str:
-                    return (
-                        "1"
-                        if path.resolve().is_relative_to(root)
-                        or path.resolve().is_relative_to(store)
-                        else "2"
-                    )
+                shm = Path("/dev/shm")
+                if (
+                    sys.platform == "linux"
+                    and shm.is_dir()
+                    and os.access(shm, os.W_OK)
+                    and shm.stat().st_dev != tmp_path.stat().st_dev
+                    and shutil.disk_usage(shm).free >= 2 * 1024**3
+                ):
+                    import tempfile
 
-                monkeypatch.setattr(environment_move, "volume", volume)
-                monkeypatch.setattr(environment_stores, "volume", volume)
-                target_store = tmp_path / "destination-store"
+                    other_volume = Path(tempfile.mkdtemp(prefix="dinkster-xvol-", dir=shm))
+                    request.addfinalizer(partial(shutil.rmtree, other_volume, ignore_errors=True))
+                    destination = other_volume / "moved project"
+                    again = other_volume / "moved again"
+                    target_store = other_volume / "destination-store"
+                else:
+                    # Exercise volume-dependent branches when only one filesystem is writable.
+                    def volume(path: Path) -> str:
+                        return (
+                            "1"
+                            if path.resolve().is_relative_to(root)
+                            or path.resolve().is_relative_to(store)
+                            else "2"
+                        )
+
+                    monkeypatch.setattr(environment_move, "volume", volume)
+                    monkeypatch.setattr(environment_stores, "volume", volume)
+                    target_store = tmp_path / "destination-store"
                 if problem == "move-cross-volume-plain":
                     label = "stable_fixture-1.0-py3-none-any"
                     transfer = tmp_path / "wheel-transfer"
@@ -1385,7 +1462,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     for category in ("bases", "engines", "wheels"):
                         environment_move.copy_tree(store / category, target_store / category)
                 if problem == "move-cross-volume-corrupt-wheel-cache":
-                    warm = tmp_path / "warm-cache-project"
+                    warm = target_store.with_name("warm-cache-project")
                     warm.mkdir()
                     invoke(root=warm, store=target_store)
                     cached = next((target_store / "uv-cache").rglob("stable_fixture.py"))
@@ -1408,7 +1485,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     assert (
                         root / "builds/1" / missing
                     ).read_bytes() == b"sealed non-startup resource"
-                    assert not destination.exists()
+                    assert environment_move._reusable_target(destination)
                     assert all(
                         not Journal.read(path).incomplete
                         for path in (root / "journal").glob("*.json")
@@ -1416,33 +1493,45 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     return
             assignments = None
             if problem in {"move-running-interrupted", "move-cross-volume-plain"}:
-                from dinkster_assets import MountDef, dump_mounts, load_mounts
-
-                from dinkster.setup import ensure_default_mounts
+                from dinkster_assets import MountDef
+                from dinkster_assets.mounts import MountConfiguration
+                from dinkster_library import LibraryClient
 
                 library = root / "dinkster-library"
-                ensure_default_mounts(library)
                 external = root.with_name(root.name + "-external")
                 external.mkdir()
                 (external / "retained.txt").write_bytes(b"external grant stays put")
                 relative_external = tmp_path / "relative-shared"
                 relative_external.mkdir()
-                caller = tmp_path / "caller" / "nested"
-                caller.mkdir(parents=True)
-                monkeypatch.chdir(caller)
-                config = library / "mounts.toml"
-                config.write_text(
-                    dump_mounts(
+                if problem == "move-cross-volume-plain":
+                    # No engine starts before this move; publish as an earlier start would.
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "dinkster_library",
+                            "--library",
+                            str(library),
+                            "--migrate-records",
+                            "--engine",
+                            "12" * 16,
+                            "--engine-state",
+                            str(tmp_path / "seed-engine-state"),
+                        ],
+                        check=True,
+                        timeout=60,
+                    )
+                # Seeding must not create account preferences before an engine publishes them.
+                seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+                # Engines add the default output and imports grants when they start.
+                with LibraryClient(library, environment=seeding) as helper:
+                    MountConfiguration.load(helper).save(
                         (
-                            *load_mounts(config),
                             MountDef("external", external, "readwrite", priority=11),
-                            MountDef("external-relative", Path("../relative-shared"), priority=13),
-                            MountDef("internal", Path("library"), priority=7),
-                        ),
-                        output_mount="output",
-                    ),
-                    encoding="utf-8",
-                )
+                            MountDef("external-relative", relative_external, priority=13),
+                            MountDef("internal", root / "library", priority=7),
+                        )
+                    )
             if problem == "move-running-interrupted":
                 import time
 
@@ -1474,6 +1563,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                 p.relative_to(root): content_digest(p)
                 for p in root.rglob("*")
                 if p.is_file()
+                and not environment_move._retained_lock(p.name)
                 and not (p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock")))
             }
             for flags in ((), ("--plan",)):
@@ -1487,6 +1577,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     p.relative_to(root): content_digest(p)
                     for p in root.rglob("*")
                     if p.is_file()
+                    and not environment_move._retained_lock(p.name)
                     and not (
                         p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock"))
                     )
@@ -1497,8 +1588,8 @@ import os, sys
 from dinkster_supervisor import environment, environment_move
 hook = sys.argv[3]
 original = getattr(environment_move, hook)
-def interrupt(*args):
-    original(*args)
+def interrupt(*args, **kwargs):
+    original(*args, **kwargs)
     os._exit(73)
 setattr(environment_move, hook, interrupt)
 sys.argv = ['dinkster-env', '--root', sys.argv[1], 'move', sys.argv[2], '--yes', '--json']
@@ -1511,14 +1602,15 @@ environment.main()
                         script,
                         str(root),
                         str(destination),
-                        "_resume" if assignments is not None else "_prepare",
+                        "start_engine" if assignments is not None else "_prepare",
                     ],
                     timeout=60,
                 )
                 assert child.returncode == 73
                 assert (root / "library/asset").read_bytes() == b"preserve this project asset"
-                assert _run(root, "stop", "--engine", "spare", "--yes")[0] == 0
-                assert not destination.exists()
+                code, stop_result = _run(root, "stop", "--engine", "spare", "--yes")
+                assert code == 0, stop_result
+                assert environment_move._reusable_target(destination)
                 assert read_current(root) == 1
                 if assignments is not None:
                     assert engine_assignments(root, 1) == assignments
@@ -2101,12 +2193,13 @@ def test_source_engine_reuses_release_base_and_locked_wheels(
         '[project]\nname="dinkster"\nversion="1.1"\nrequires-python=">=3.12"\n'
         'dependencies=["fixture-base==1.0","fixture-cached==1.0","fixture-new==1.0"]\n'
         '[tool.dinkster]\nlibrary-api=1\nlibrary-capabilities=["index.scan.selected"]\n'
+        "base-worker-protocols=[11,12]\n"
         '[dependency-groups]\nengine-base=["fixture-base==1.0"]\n'
         '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
     )
     boundary = source / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
     boundary.parent.mkdir(parents=True)
-    boundary.write_text("PROTOCOL_VERSION = 11\n")
+    boundary.write_text("PROTOCOL_VERSION = 12\n")
     monkeypatch.setenv("UV_NO_INDEX", "1")
     monkeypatch.setenv("UV_FIND_LINKS", str(index))
     monkeypatch.setenv("UV_OFFLINE", "1")
@@ -2157,6 +2250,7 @@ def test_source_engine_reuses_release_base_and_locked_wheels(
         library_wheels=library_wheels,
     )
     assert inputs["base"] == base["id"]
+    assert inputs["worker_protocol"] == 12
     assert {path: content_digest(store / path) for path in before} == before
     assert "fixture-new==1.0" in inputs["constraints"].read_text()
     root = tmp_path / "project"
@@ -2169,11 +2263,13 @@ def test_source_engine_reuses_release_base_and_locked_wheels(
         engine_release=inputs["engine_release"],
         constraints=inputs["constraints"],
         variant=variant,
-        worker_protocol=11,
+        worker_protocol=inputs["worker_protocol"],
         source_kind="source",
     )
     generation_root = root / "builds/1"
     manifest = json.loads((generation_root / "engine-manifest.json").read_bytes())
+    assert manifest["workerProtocol"] == 12
+    assert json.loads((generation_root / "base-manifest.json").read_bytes())["workerProtocol"] == 11
     assert manifest["libraryApi"] == 1
     assert manifest["libraryCapabilities"] == ["index.scan.selected"]
     assert generation.source == "source"
@@ -2199,7 +2295,9 @@ def test_source_engine_reuses_release_base_and_locked_wheels(
         object_path(store / "engines", inputs["engine_release"]) / "checkout"
     )
     assert {path: content_digest(store / path) for path in before} == before
-    boundary.write_text("PROTOCOL_VERSION = 12\n")
+    (source / "pyproject.toml").write_text(
+        (source / "pyproject.toml").read_text().replace("base-worker-protocols=[11,12]\n", "")
+    )
     with pytest.raises(EnvironmentError, match="protocol does not match"):
         prepare_source_engine(
             source,

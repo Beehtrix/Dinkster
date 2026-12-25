@@ -21,13 +21,12 @@ from dinkster_protocol import (
     OnInvocationEvent,
 )
 from dinkster_schema import (
-    InputSpec,
+    Input,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
 )
 from dinkster_values import (
-    RESOURCE_HANDLE_TYPE,
     RESOURCE_PRODUCER_ARM_META_KEY,
     EncodedLatentTensor,
     ResourceHandle,
@@ -48,20 +47,20 @@ from dinkster_workers.boundary import (
 from tests.async_scenarios import run_scenario
 
 STRING = TypeExpr.concrete("STRING")
+RESOURCE_HANDLE_TYPE = "test.handle"
 
 SCHEMA = NodeSchema(
     node_type="test.produce",
-    inputs=(InputSpec("tag", STRING),),
-    outputs=(OutputSpec("out", STRING),),
+    body=(Input("tag", STRING), Output("out", STRING)),
 )
 LAZY_SCHEMA = replace(
     SCHEMA,
-    inputs=(InputSpec("tag", STRING, lazy=True),),
+    body=(Input("tag", STRING, lazy=True), *SCHEMA.outputs),
 )
 
 _REGISTRY = TypeRegistry()
 register_core_types(_REGISTRY)
-register_resource_handle_type(_REGISTRY)
+register_resource_handle_type(_REGISTRY, RESOURCE_HANDLE_TYPE)
 
 
 def _string(text: str) -> Value:

@@ -27,6 +27,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+from dinkster_store.primitives import read_bytes
 from dinkster_workers.pack_wheel import validate_pack_wheel
 
 from .model import artifact_digest, validate_artifact_digest
@@ -79,8 +80,8 @@ def build_artifact(pack_dir: Path, out_path: Path) -> str:
             info = zipfile.ZipInfo(filename=relative, date_time=_ZIP_EPOCH)
             info.create_system = _ZIP_SYSTEM_UNIX
             info.external_attr = _FILE_MODE
-            archive.writestr(info, file.read_bytes())
-    return artifact_digest(out_path.read_bytes())
+            archive.writestr(info, read_bytes(file))
+    return artifact_digest(read_bytes(out_path))
 
 
 def verify_artifact(archive_path: Path, expected_digest: str) -> None:
@@ -88,7 +89,7 @@ def verify_artifact(archive_path: Path, expected_digest: str) -> None:
     problem = validate_artifact_digest(expected_digest)
     if problem is not None:
         raise ArtifactError(f"expected digest {expected_digest!r} {problem}")
-    actual = artifact_digest(archive_path.read_bytes())
+    actual = artifact_digest(read_bytes(archive_path))
     if actual != expected_digest:
         raise ArtifactError(
             f"{archive_path}: digest mismatch - expected {expected_digest}, "

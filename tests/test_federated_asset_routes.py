@@ -269,11 +269,8 @@ def test_federated_routes_refuse_scopes_absent_from_provider_policy(tmp_path: Pa
                 response = await client.post(path, headers=_headers("unlisted"), json=request)
                 assert response.status == 403
                 assert await response.json() == {
-                    "contractVersion": 1,
-                    "error": {
-                        "code": "forbidden",
-                        "reason": "scope not authorized by federated asset policy",
-                    },
+                    "error": "forbidden",
+                    "message": "scope not authorized by federated asset policy",
                 }
         finally:
             await client.close()
@@ -304,9 +301,9 @@ def test_auth_off_federated_routes_serve_only_policy_scopes(tmp_path: Path) -> N
                 json={"contractVersion": 1, "scope": "unlisted"},
             )
             assert forbidden.status == 403
-            assert (await forbidden.json())["error"] == {
-                "code": "forbidden",
-                "reason": "scope not authorized by federated asset policy",
+            assert await forbidden.json() == {
+                "error": "forbidden",
+                "message": "scope not authorized by federated asset policy",
             }
         finally:
             await client.close()
@@ -495,7 +492,7 @@ def test_candidates_selection_expected_context_and_hints_are_authoritative_only_
                 },
             )
             assert mirror_only.status == 409
-            assert (await mirror_only.json())["error"]["code"] == "source-unavailable"
+            assert (await mirror_only.json())["error"] == "source-unavailable"
 
             unauthorized_source = await client.post(
                 CANDIDATES_PATH,
@@ -512,7 +509,7 @@ def test_candidates_selection_expected_context_and_hints_are_authoritative_only_
                 },
             )
             assert unauthorized_source.status == 403
-            assert (await unauthorized_source.json())["error"]["code"] == "forbidden"
+            assert (await unauthorized_source.json())["error"] == "forbidden"
 
             unauthorized_unknown_candidate = await client.post(
                 CANDIDATES_PATH,
@@ -531,7 +528,7 @@ def test_candidates_selection_expected_context_and_hints_are_authoritative_only_
                 },
             )
             assert unauthorized_unknown_candidate.status == 403
-            assert (await unauthorized_unknown_candidate.json())["error"]["code"] == "forbidden"
+            assert (await unauthorized_unknown_candidate.json())["error"] == "forbidden"
 
             hinted = dict(base)
             hinted["hints"] = {
@@ -557,12 +554,10 @@ def test_candidates_selection_expected_context_and_hints_are_authoritative_only_
             )
             assert mismatch.status == 422
             assert await mismatch.json() == {
-                "contractVersion": 1,
-                "error": {
-                    "code": "integrity-mismatch",
-                    "expectedSize": 12,
-                    "observedSize": 11,
-                },
+                "error": "integrity-mismatch",
+                "message": "Integrity mismatch.",
+                "expectedSize": 12,
+                "observedSize": 11,
             }
 
             store.upsert_logical_model(LogicalModel("other/model", "other", "model/lora", 1))
@@ -590,8 +585,9 @@ def test_candidates_selection_expected_context_and_hints_are_authoritative_only_
                 },
             )
             assert wrong_kind.status == 422
-            assert (await wrong_kind.json())["error"] == {
-                "code": "wrong-kind",
+            assert await wrong_kind.json() == {
+                "error": "wrong-kind",
+                "message": "Wrong kind.",
                 "expectedKind": KIND,
                 "actualKind": "model/lora",
             }
@@ -663,9 +659,9 @@ def test_signed_cursor_binds_principal_scope_query_generation_and_expiry(tmp_pat
             ):
                 response = await client.post(CATALOG_PATH, headers=_headers(token), json=changed)
                 assert response.status == 400
-                assert (await response.json())["error"] == {
-                    "code": "cursor-invalid",
-                    "reason": "query-mismatch",
+                assert await response.json() == {
+                    "error": "cursor-invalid",
+                    "message": "query-mismatch",
                 }
 
             malformed = await client.post(
@@ -673,7 +669,7 @@ def test_signed_cursor_binds_principal_scope_query_generation_and_expiry(tmp_pat
                 headers=_headers(),
                 json={**request, "cursor": cursor[:-1] + "x"},
             )
-            assert (await malformed.json())["error"]["reason"] == "malformed"
+            assert (await malformed.json())["message"] == "malformed"
 
             store.upsert_local_materialization(
                 LocalMaterialization(
@@ -686,7 +682,7 @@ def test_signed_cursor_binds_principal_scope_query_generation_and_expiry(tmp_pat
                 headers=_headers(),
                 json={**request, "cursor": cursor},
             )
-            assert (await stale.json())["error"]["reason"] == "stale-snapshot"
+            assert (await stale.json())["message"] == "stale-snapshot"
 
             fresh = await (await client.post(CATALOG_PATH, headers=_headers(), json=request)).json()
             now[0] += 301
@@ -695,7 +691,7 @@ def test_signed_cursor_binds_principal_scope_query_generation_and_expiry(tmp_pat
                 headers=_headers(),
                 json={**request, "cursor": fresh["nextCursor"]},
             )
-            assert (await expired.json())["error"]["reason"] == "expired"
+            assert (await expired.json())["message"] == "expired"
         finally:
             await client.close()
             store.close()

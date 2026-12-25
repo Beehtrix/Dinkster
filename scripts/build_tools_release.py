@@ -13,7 +13,13 @@ from pathlib import Path
 from dinkster_supervisor.environment_tools import TOOLS_ARCHIVES, validate_tools_manifest
 from packaging.version import Version
 
-from scripts.build_release import development_version, git_head, project_metadata, sha256
+from scripts.build_release import (
+    development_version,
+    git_head,
+    project_metadata,
+    sha256,
+    tools_preview_version,
+)
 
 
 def inputs_changed(root: Path, before: str, after: str = "HEAD") -> bool:
@@ -82,16 +88,33 @@ def inputs_changed(root: Path, before: str, after: str = "HEAD") -> bool:
     return selected(before) != selected(after)
 
 
-def build(root: Path, output: Path, *, stable: bool = False) -> dict[str, object]:
+def build(
+    root: Path,
+    output: Path,
+    *,
+    stable: bool = False,
+    preview_tag: str | None = None,
+    paired_run: int | None = None,
+) -> dict[str, object]:
     """Hash native ZIPs without deriving the tools version from an engine release."""
     actual = {path.name for path in output.iterdir()}
     if actual != TOOLS_ARCHIVES:
         raise ValueError("tools finalization requires exactly the three native ZIPs")
+    if stable and preview_tag:
+        raise ValueError("stable and preview tags are mutually exclusive")
     version = (
-        project_metadata(root / "packages/dinkster-supervisor/pyproject.toml")[1]
-        if stable
-        else development_version(root, "dinkster-supervisor")
+        tools_preview_version(root, preview_tag)
+        if preview_tag
+        else (
+            project_metadata(root / "packages/dinkster-supervisor/pyproject.toml")[1]
+            if stable
+            else development_version(root, "dinkster-supervisor")
+        )
     )
+    if paired_run is not None:
+        if stable or preview_tag or paired_run <= 0:
+            raise ValueError("paired tools require a development run")
+        version = version.split(".dev")[0] + f".dev{paired_run}"
     built_at = datetime.now(UTC)
     manifest: dict[str, object] = {
         "format": "dinkster.tools/1",
@@ -121,6 +144,8 @@ def build(root: Path, output: Path, *, stable: bool = False) -> dict[str, object
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stable", action="store_true")
+    parser.add_argument("--preview-tag")
+    parser.add_argument("--paired-run", type=int)
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument("--output", type=Path)
     operation.add_argument("--changed-from")
@@ -129,4 +154,10 @@ if __name__ == "__main__":
     if args.changed_from:
         print(f"changed={str(inputs_changed(root, args.changed_from)).lower()}")
     else:
-        build(root, args.output, stable=args.stable)
+        build(
+            root,
+            args.output,
+            stable=args.stable,
+            preview_tag=args.preview_tag,
+            paired_run=args.paired_run,
+        )

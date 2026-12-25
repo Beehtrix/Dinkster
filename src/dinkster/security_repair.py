@@ -15,6 +15,7 @@ from dinkster_security.documents import Release
 from dinkster_security.host import SecurityHost
 from dinkster_security.inventory import generation_dependencies
 from dinkster_security.policy import Artifact, Dependency
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_workers import PackManifest, load_manifest
 from dinkster_workers.accelerator import resolve_accelerator
 from dinkster_workers.manifest import PackDependency
@@ -48,7 +49,7 @@ class _GenerationSecurityInventory:
     @classmethod
     def read(cls, generation: Path) -> _GenerationSecurityInventory:
         state = importlib.import_module("dinkster_supervisor.environment_state")
-        software = "sha256:" + hashlib.sha256((generation / "build.json").read_bytes()).hexdigest()
+        software = "sha256:" + hashlib.sha256(read_bytes(generation / "build.json")).hexdigest()
         record = state.Generation.read(generation / "build.json")
         files = dict(record.files)
         if record.drift(generation):
@@ -59,7 +60,7 @@ class _GenerationSecurityInventory:
                 parent.is_symlink() or parent.is_junction() for parent in (path, *path.parents)
             ):
                 raise InstallError("security inventory requires intact sealed snapshot inputs")
-        installed = Lockfile.from_record_json((generation / "dinkster.lock").read_text())
+        installed = Lockfile.from_record_json(read_text(generation / "dinkster.lock"))
         entries = {entry.pack: entry for entry in installed.packs}
         libraries = generation_dependencies(
             generation, files, tuple(entries), record.in_process_packs
@@ -156,7 +157,7 @@ def generation_security_status(generation: Path, pack: str | None = None) -> dic
             raise InstallError("security details require an installed pack")
     result = SecurityHost(root).status(artifacts)
     if inventory.record.drift(generation) or inventory.software != (
-        "sha256:" + hashlib.sha256((generation / "build.json").read_bytes()).hexdigest()
+        "sha256:" + hashlib.sha256(read_bytes(generation / "build.json")).hexdigest()
     ):
         raise InstallError("snapshot changed during security inspection")
     return {
@@ -202,7 +203,7 @@ def plan_security_repair(
     wheel_compatibility = importlib.import_module(
         "dinkster_supervisor.environment_constraints"
     ).wheel_compatibility
-    root_rows = json.loads((generation / "installed-wheels.json").read_bytes())["wheels"]
+    root_rows = json.loads(read_bytes(generation / "installed-wheels.json"))["wheels"]
     root_dependencies = tuple(
         Dependency(
             row["registry"],
@@ -415,7 +416,7 @@ def plan_security_repair(
                         "candidate still contains flagged, blocked or unapproved files"
                     )
                 if "sha256:" + hashlib.sha256(
-                    (generation / "build.json").read_bytes()
+                    read_bytes(generation / "build.json")
                 ).hexdigest() != software or record.drift(generation):
                     raise InstallError("snapshot changed during security repair planning")
                 return {

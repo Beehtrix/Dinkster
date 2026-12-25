@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_store import object_path
+from dinkster_store.primitives import read_bytes, read_text
 
 from .environment_constraints import (
     requirement_hashes,
@@ -89,7 +90,7 @@ def current_software(
     source = root / "builds" / str(number)
     generation = Generation.read(source / "build.json")
     pointer = root / "store"
-    store = Path(pointer.read_text(encoding="utf-8").strip())
+    store = Path(read_text(pointer, encoding="utf-8").strip())
     allowed_drift: set[str] = (
         {
             f"{kind}: {name}"
@@ -126,7 +127,7 @@ def _metadata_text(
     expected = dict(generation.files).get(name)
     path = source / name
     if path.is_file() and not path.is_symlink():
-        data = path.read_bytes()
+        data = read_bytes(path)
         if "sha256:" + hashlib.sha256(data).hexdigest() == expected:
             return data.decode("utf-8")
     for entry in reversed(entries):
@@ -881,7 +882,7 @@ def apply_pack_install(
         if target_inputs is not None and (
             _project_inputs(root) != target_inputs
             or (root / "environment-id").is_symlink()
-            or (root / "environment-id").read_text(encoding="ascii") != fork_identity
+            or read_text(root / "environment-id", encoding="ascii") != fork_identity
         ):
             raise EnvironmentError("fork destination changed during construction")
         files = cast("dict[str, str]", record["files"])

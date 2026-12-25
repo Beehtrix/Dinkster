@@ -1,56 +1,80 @@
-"""Select pull-request tests from changed paths and declared workspace dependencies."""
+"""Select pull-request CI lanes from changed paths."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import re
 import subprocess
-import tomllib
 from pathlib import Path
 
+_SHARED_TRIGGERS = (
+    "pyproject.toml",
+    "uv.lock",
+    ".github/workflows/ci.yml",
+    "tools/ci_selection.py",
+)
 
-def select(root: Path, paths: list[str]) -> dict[str, object]:
+_LIBRARY_LOCK_PREFIXES = (
+    *_SHARED_TRIGGERS,
+    "packages/dinkster-library/",
+    "packages/dinkster-supervisor/shared/dinkster_store/",
+    "tests/test_library_helper.py",
+)
+
+_CONTRIBUTOR_SETUP_PREFIXES = (
+    *_SHARED_TRIGGERS,
+    "scripts/develop.py",
+    "scripts/prepare_validation_inputs.py",
+    "scripts/base_bundles.json",
+    ".github/actions/",
+    "packages/dinkster-supervisor/",
+    "tools/evidence",
+)
+
+_LIBRARY_LINK_PREFIXES = (
+    *_SHARED_TRIGGERS,
+    "packages/dinkster-library/",
+    "packages/dinkster-assets/",
+    "packages/dinkster-server/",
+    "src/dinkster/",
+    "tests/test_serve.py",
+    "tests/test_library_helper.py",
+    "tests/test_library_migration.py",
+    "tests/test_workflow_requirements.py",
+    "tests/test_mounts.py",
+)
+
+_CATALOG_PREFIXES = (
+    *_SHARED_TRIGGERS,
+    ".github/ci-siblings.json",
+    ".github/workflows/full-validation.yml",
+    "packages/dinkster-schema/",
+    "packages/dinkster-api/",
+    "packages/dinkster-registry/",
+    "packages/dinkster-workers/",
+    "packages/dinkster-engine/",
+    "src/dinkster/",
+    "scripts/export_default_catalog.py",
+    "tools/validate_default_catalog",
+)
+
+
+def _matches(paths: list[str], prefixes: tuple[str, ...]) -> bool:
+    return any(path == prefix or path.startswith(prefix) for path in paths for prefix in prefixes)
+
+
+def select(_root: Path, paths: list[str]) -> dict[str, object]:
     code = [
         path for path in paths if not (path.endswith((".md", ".rst")) or path.startswith("docs/"))
     ]
-    projects = {
-        path.parent: tomllib.loads(path.read_text(encoding="utf-8"))
-        for path in (root / "packages").glob("*/pyproject.toml")
-    }
-    names = {path: data["project"]["name"] for path, data in projects.items()}
-    changed = {
-        path
-        for path in projects
-        if any(name.startswith(f"{path.relative_to(root).as_posix()}/") for name in code)
-    }
-    library_paths = {
-        path
-        for path, data in projects.items()
-        if data.get("tool", {}).get("dinkster", {}).get("official-library") is True
-    }
-    selected = changed & library_paths
-    while True:
-        dependencies = {names[path] for path in selected}
-        dependents = {
-            path
-            for path, data in projects.items()
-            if any(
-                re.split(r"[<>=!~;\[\s]", requirement, maxsplit=1)[0] in dependencies
-                for requirement in data["project"].get("dependencies", [])
-            )
-        }
-        if dependents <= selected:
-            break
-        selected |= dependents
-    selected |= changed
-    pack_paths = {path for path in projects if (path / "dinkster-pack.toml").is_file()}
-    tested = pack_paths | {path for path in library_paths if (path / "tests").is_dir()}
     return {
         "docs": not code,
         "engine": bool(code),
-        "packs": sorted(path.relative_to(root).as_posix() for path in selected & tested),
+        "library_locks": _matches(code, _LIBRARY_LOCK_PREFIXES),
+        "contributor_setup": _matches(code, _CONTRIBUTOR_SETUP_PREFIXES),
+        "library_links": _matches(code, _LIBRARY_LINK_PREFIXES),
+        "catalog": _matches(code, _CATALOG_PREFIXES),
     }
 
 
@@ -68,9 +92,10 @@ def main() -> None:
     )
     plan = select(root, list(filter(None, paths)))
     print(json.dumps(plan, sort_keys=True))
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        for key, value in plan.items():
-            output.write(f"{key}={json.dumps(value)}\n")
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            for key, value in plan.items():
+                output.write(f"{key}={json.dumps(value)}\n")
 
 
 if __name__ == "__main__":

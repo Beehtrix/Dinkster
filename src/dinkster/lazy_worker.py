@@ -15,6 +15,7 @@ from dinkster_workers.catalog import (
     worker_declarations_match_catalog,
 )
 from dinkster_workers.manifest import PackManifest
+from dinkster_workers.session import WorkerProtocolMismatch
 
 
 class CatalogTypeRegistry:
@@ -84,6 +85,7 @@ class LazyWorker:
         self.declarations_changed = False
         self._owns_worker = True
         self._worker: Any = None
+        self._secret_execution_available: bool | None = None
         self._activation: asyncio.Task[Any] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
@@ -100,22 +102,29 @@ class LazyWorker:
     def alive(self) -> bool:
         return not self._closed and self._worker is not None and self._worker.alive
 
+    @property
+    def died(self) -> bool:
+        """Whether the adopted worker this wrapper owns stopped serving;
+        the next ensure_started() starts a replacement."""
+        return (
+            not self._closed
+            and self._owns_worker
+            and self._worker is not None
+            and not self._worker.alive
+        )
+
+    @property
+    def secret_execution_available(self) -> bool | None:
+        if self._worker is None:
+            return self._secret_execution_available
+        return getattr(self._worker, "secret_execution_available", None)
+
     async def start(self) -> None:
         """Publish declarations without activating the execution runtime."""
 
     @property
     def instance_token(self) -> str | None:
         return None if self._worker is None else self._worker.instance_token
-
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        return frozenset() if self._worker is None else self._worker.workgroup_capabilities
-
-    def bind_workgroup_endpoint(self, *args: Any, **kwargs: Any) -> Any:
-        return self._worker.bind_workgroup_endpoint(*args, **kwargs)
-
-    def unbind_workgroup_endpoint(self, *args: Any, **kwargs: Any) -> None:
-        self._worker.unbind_workgroup_endpoint(*args, **kwargs)
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         missing = set(node_types) - self.catalog.schemas.keys()
@@ -144,6 +153,7 @@ class LazyWorker:
             "body_arms",
             "extension_contributions",
             "renditions",
+            "lookup_marks",
             "registered_types",
             "resident_types",
         ):
@@ -156,6 +166,8 @@ class LazyWorker:
             "check_lazy_status",
             "fetch_choices",
             "call_pack_route",
+            "call_pack_function",
+            "call_lookup",
             "resolve_rendition",
             "resolve_rendition_mime",
             "render_rendition",
@@ -176,9 +188,11 @@ class LazyWorker:
             self._check_execution()
         if self._closed:
             raise RuntimeError(f"pack {self.pack!r} is closed")
-        if self._worker is not None:
+        if self._worker is not None and not self.died:
             return self._worker
-        if self._activation is None:
+        # A failed first start stays failed. A worker that died after adoption
+        # gets one replacement attempt per call; concurrent callers share it.
+        if self._activation is None or (self.died and self._activation.done()):
             self._activation = asyncio.create_task(self._activate())
         return await asyncio.shield(self._activation)
 
@@ -210,7 +224,9 @@ class LazyWorker:
             worker = await self._start()
             self.adopt(worker)
             return worker
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, WorkerProtocolMismatch) and type(error.protocol) is int:
+                self._secret_execution_available = False if 0 < error.protocol < 15 else None
             await self._close()
             raise
 
@@ -231,8 +247,10 @@ class LazyWorker:
     async def _finish_close(self) -> None:
         self._closed = True
         if self._activation is not None:
+            if not self._activation.done():
+                self._activation.cancel()
             try:
-                await asyncio.shield(self._activation)
+                await self._activation
             except BaseException:
                 pass
         if self._owns_worker:

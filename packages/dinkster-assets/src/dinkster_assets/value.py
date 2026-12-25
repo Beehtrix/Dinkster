@@ -23,6 +23,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_read
 from dinkster_values import (
     ASSET_BASE_TYPE,
     GIBIBYTE,
@@ -49,6 +50,7 @@ from dinkster_values.video_probe import probe_video
 from .audio import bind_audio_value
 from .declared import MOUNTS_ENV, produced_output_scratch, resolver_from_env
 from .identity import AssetError, digest_bytes, digest_file
+from .image import bind_image_value, bind_video_images
 from .model import AssetRef, AssetResolver, LocalAssetRef, LocalAssetResolver
 from .mounts import MountSnapshotResolver
 
@@ -111,6 +113,36 @@ def value_asset_references(
     return references
 
 
+def bind_asset_reference(
+    obj: object,
+    resolver: AssetResolver | None = None,
+) -> AssetRef | LocalAssetRef:
+    """Bind a stored identity to the receiving process's asset authority, never a path."""
+    if isinstance(obj, LocalAssetRef):
+        if obj.resolver is None and isinstance(resolver, LocalAssetResolver):
+            obj = replace(obj, resolver=resolver)
+        obj.local_path()
+        return obj.verified() or obj
+    if isinstance(obj, AssetRef):
+        if obj.resolver is None and resolver is not None:
+            return replace(obj, resolver=resolver)
+        return obj
+    if isinstance(obj, Mapping):
+        wire = cast("Mapping[str, object]", obj)
+        if wire.get("verification") == "unverified":
+            return bind_asset_reference(
+                LocalAssetRef.from_wire(
+                    wire, resolver=resolver if isinstance(resolver, LocalAssetResolver) else None
+                ),
+                resolver,
+            )
+        return AssetRef.from_wire(wire, resolver=resolver)
+    raise AssetError(
+        "asset inputs must be an AssetRef or a mapping with a 'digest' - "
+        f"got {type(obj).__name__} (asset literals carry identity, never filesystem paths)"
+    )
+
+
 def register_asset_type(
     registry: TypeRegistry,
     resolver: AssetResolver | None = None,
@@ -122,36 +154,7 @@ def register_asset_type(
     resolver where bytes are actually read)."""
 
     def coerce(obj: object) -> object:
-        if isinstance(obj, LocalAssetRef):
-            if obj.resolver is None and isinstance(resolver, LocalAssetResolver):
-                obj = replace(obj, resolver=resolver)
-            obj.local_path()
-            return obj.verified() or obj
-        if isinstance(obj, AssetRef):
-            if obj.resolver is None and resolver is not None:
-                return AssetRef(
-                    digest=obj.digest,
-                    name=obj.name,
-                    size=obj.size,
-                    media_type=obj.media_type,
-                    virtual_path=obj.virtual_path,
-                    resolver=resolver,
-                )
-            return obj
-        if isinstance(obj, Mapping):
-            if cast("Mapping[str, object]", obj).get("verification") == "unverified":
-                return coerce(
-                    LocalAssetRef.from_wire(
-                        cast("Mapping[str, object]", obj),
-                        resolver=resolver if isinstance(resolver, LocalAssetResolver) else None,
-                    )
-                )
-            return AssetRef.from_wire(cast("Mapping[str, object]", obj), resolver=resolver)
-        raise AssetError(
-            "asset inputs must be an AssetRef or a mapping with a 'digest' - "
-            f"got {type(obj).__name__} (asset literals carry identity, never "
-            "filesystem paths)"
-        )
+        return bind_asset_reference(obj, resolver)
 
     def encode(obj: object) -> bytes:
         if not isinstance(obj, AssetRef | LocalAssetRef):
@@ -205,7 +208,7 @@ def _publish_video_source(source: bytes | Path) -> AssetRef:
             for offset in range(0, size, MEBIBYTE):
                 writer.write(source[offset : offset + MEBIBYTE])
         else:
-            with source.open("rb") as handle:
+            with open_read(source, "rb") as handle:
                 while chunk := handle.read(MEBIBYTE):
                     writer.write(chunk)
         writer.commit()
@@ -261,6 +264,18 @@ def bind_video_value(
     for_audio_extraction: bool = False,
 ) -> dict[str, object]:
     """Bind clips and publish large sources, or only audio-bearing sources for extraction."""
+    return _bind_video(obj, resolver, for_audio_extraction=for_audio_extraction)
+
+
+def _bind_video(
+    obj: object,
+    resolver: AssetResolver | None,
+    *,
+    for_audio_extraction: bool = False,
+    publish_frames: bool = False,
+) -> dict[str, object]:
+    # Only a new envelope can declare new references. Keep old inline cache entries inline.
+    bind_images = bind_video_images if publish_frames else bind_image_value
     value = coerce_video(obj)
     if "timeline" in value:
         return bind_video_sources(value, lambda wire: AssetRef.from_wire(wire, resolver))
@@ -277,6 +292,7 @@ def bind_video_value(
             clip["source"] = AssetRef.from_wire(source.to_wire(), resolver)
         if "components" in clip:
             components = dict(cast("Mapping[str, object]", clip["components"]))
+            components["images"] = bind_images(components["images"], resolver)
             if components["audio"] is not None:
                 components["audio"] = bind_audio_value(components["audio"], resolver)
             clip["components"] = components
@@ -309,7 +325,7 @@ def register_video_value_type(
         type_id,
         encode=encode_video,
         decode=lambda data: bind_video_value(decode_video(data), resolver),
-        coerce=lambda obj: bind_video_value(obj, resolver),
+        coerce=lambda obj: _bind_video(obj, resolver, publish_frames=True),
         fingerprint=video_fingerprint(type_id),
         meta=video_meta,
         validate_encoded_buffer=validate_video_encoded,
@@ -317,4 +333,58 @@ def register_video_value_type(
     )
     registry.register_rendition(
         type_id, "original", mime=video_rendition_mime, render=render_video_original
+    )
+
+    from dinkster_video_runtime.renditions import (
+        FRAME_EDGE,
+        PREVIEW_BYTES,
+        PREVIEW_SECONDS,
+        normalize_frame,
+        render_frame,
+        render_poster,
+        render_preview,
+        render_source_frame,
+    )
+
+    registry.register_rendition(
+        type_id,
+        "preview",
+        mime="video/mp4",
+        render=render_preview,
+        version="pts-v1",
+        limits={
+            "maxEdge": FRAME_EDGE,
+            "maxDuration": PREVIEW_SECONDS,
+            "maxBytes": PREVIEW_BYTES,
+        },
+    )
+    registry.register_rendition(
+        type_id,
+        "frame",
+        mime="image/png",
+        render=render_frame,
+        version="pts-v2",
+        parameters=("frame", "offset"),
+        defaults={"frame": "0"},
+        limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
+        normalize=normalize_frame,
+    )
+    registry.register_rendition(
+        type_id,
+        "source-frame",
+        mime="image/png",
+        render=render_source_frame,
+        version="pts-v2",
+        parameters=("frame", "offset"),
+        defaults={"frame": "0"},
+        limits={"maxOutputFrames": 1},
+        normalize=normalize_frame,
+    )
+    registry.register_rendition(
+        type_id,
+        "poster",
+        mime="image/png",
+        render=render_poster,
+        version="pts-v1",
+        limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
     )

@@ -52,7 +52,7 @@ packages = ["src/maple_text"]
 "dinkster-pack.toml" = "maple_text/dinkster-pack.toml"
 
 [dependency-groups]
-dev = ["dinkster-api==0.0.19.dev1309", "pytest>=8,<10"]
+dev = ["dinkster-api==0.0.21.dev1506", "pytest>=8,<10"]
 TOML
 cat > dinkster-pack.toml <<'TOML'
 [pack]
@@ -75,7 +75,7 @@ network = false
 writable-mounts = false
 TOML
 cat > src/maple_text/__init__.py <<'PY'
-from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr
 
 
 class Shout(Node):
@@ -84,8 +84,10 @@ class Shout(Node):
         return NodeSchema(
             node_type="maple-text.shout",
             display_name="Shout",
-            inputs=(InputSpec("text", TypeExpr.concrete("STRING")),),
-            outputs=(OutputSpec("shouted", TypeExpr.concrete("STRING")),),
+            body=(
+                Input("text", TypeExpr.concrete("STRING")),
+                Output("shouted", TypeExpr.concrete("STRING")),
+            ),
         )
 
     @classmethod

@@ -178,7 +178,7 @@ def test_hdr_color_and_source_depth_survive_image_hop_and_reencode(transfer: int
     assert explicit["bit_depth"] == 8
 
 
-def test_unspecified_color_is_not_replaced_with_srgb() -> None:
+def test_unspecified_image_color_stays_unknown_until_video_export() -> None:
     images = annotate_image(
         np.zeros((2, 32, 64, 3), dtype=np.uint8),
         color={"primaries": 2, "transfer": 2, "range": 2},
@@ -190,8 +190,10 @@ def test_unspecified_color_is_not_replaced_with_srgb() -> None:
     target = io.BytesIO()
     save_video_stream(video, target, container="mp4", codec="h264", crf=0)
     saved = cast(dict[str, Any], video_from_source(target.getvalue())["probe"])
-    assert saved["color_space"] == "unknown"
-    assert [saved[key] for key in ("primaries", "transfer", "matrix")] == [2, 2, 2]
+    assert saved["color_space"] == "sRGB"
+    assert [saved[key] for key in ("primaries", "transfer", "matrix", "range")] == [1, 1, 1, 1]
+    assert probe["color_space"] == "unknown"
+    assert [probe[key] for key in ("primaries", "transfer", "matrix")] == [2, 2, 2]
 
 
 def test_source_depth_is_not_inferred_from_storage_width() -> None:
@@ -227,6 +229,35 @@ def test_rgb_source_transcode_tags_match_yuv_conversion() -> None:
     assert cast(dict[str, Any], saved["probe"])["matrix"] == 1
     actual = cast(np.ndarray, disassemble_video(saved)["images"])
     np.testing.assert_allclose(actual[0].astype(float), pixels.astype(float), rtol=0, atol=2)
+
+
+@pytest.mark.parametrize("asset_limit", [512 * 1024, 300 * 1024])
+def test_video_batch_survives_inline_limit_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_limit: int
+) -> None:
+    from dinkster_assets import AssetVault, image, register_video_value_type
+    from dinkster_values import VIDEO_TYPE, TypeRegistry, video_codec
+
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(tmp_path))
+    monkeypatch.setattr(image, "MEDIA_ARRAY_ASSET_LIMIT_BYTES", asset_limit)
+    monkeypatch.setattr(video_codec, "VIDEO_BYTE_LIMIT", 64 * 1024)
+    registry = TypeRegistry()
+    register_video_value_type(registry, VIDEO_TYPE, AssetVault(tmp_path))
+    frames = np.asfortranarray(np.arange(4 * 128 * 64 * 3, dtype=np.float32).reshape(4, 128, 64, 3))
+    clip = assemble_video(frames, fps=Fraction(24000, 1001))
+    with pytest.raises(ValueError, match=r"VIDEO media .*65536 bytes"):
+        encode_video(clip)
+    edited = edit_video(clip, {"crop": {"x": 2, "y": 4, "width": 32, "height": 64}})
+    value = registry.wrap(VIDEO_TYPE, edited)
+    refs = cast(list[dict[str, Any]], value.meta.get("asset_refs"))
+    assert len(refs) == (1 if frames.nbytes < asset_limit else 2)
+    assert all(ref["size"] <= asset_limit for ref in refs)
+    encoded = encode_video(value.resolve())
+    restored = registry.spec(VIDEO_TYPE).decode(encoded)
+    assert registry.wrap(VIDEO_TYPE, restored).fingerprint == value.fingerprint
+    result = disassemble_video(restored)
+    assert result["fps"] == 24000 / 1001
+    np.testing.assert_array_equal(cast(np.ndarray, result["images"]), frames[:, 4:68, 2:34])
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float16])
@@ -271,10 +302,11 @@ def test_decode_limits_charge_compact_array_bytes(
 ) -> None:
     data = _gray_source(depth)
     size = 2 * 32 * 64 * 3 * (1 if depth == 8 else 2)
-    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", size)
+    # Eager extraction retains decoded frames while allocating the stacked output.
+    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", 2 * size)
     images = cast(np.ndarray, disassemble_video(video_from_source(data))["images"])
     assert images.nbytes == size
-    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", size - 1)
+    monkeypatch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", 2 * size - 1)
     with pytest.raises(ValueError, match="decoded video frames exceed"):
         disassemble_video(video_from_source(data))
 
@@ -308,3 +340,30 @@ def test_pcm16_components_encode_like_normalized_audio(
         )
         results.append(decoded["waveform"])
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("container", ["mp4", "mov"])
+@pytest.mark.parametrize(
+    "rate,count,frames",
+    [(48000, 96006, 25), (48000, 98000, 25), (44100, 88205, 25), (8000, 16000, 24)],
+)
+def test_saved_audio_duration_retains_partial_millisecond(
+    container: str, rate: int, count: int, frames: int
+) -> None:
+    images = np.full((26, 16, 16, 3), 128, np.uint8)
+    waveform = (np.sin(np.arange(count) * 2 * np.pi * 440 / rate) * 0.25).astype(np.float32)
+    audio = {"waveform": waveform[None, None, :], "sample_rate": rate}
+    output = io.BytesIO()
+    save_video_stream(
+        assemble_video(images, fps=12, audio=audio),
+        output,
+        container=container,
+        crf=0,
+        trim_to_audio=True,
+    )
+    output.seek(0)
+    with av.open(output, mode="r") as saved:
+        track = saved.streams.audio[0]
+        assert track.duration is not None and track.time_base is not None
+        assert track.duration * track.time_base == Fraction(count, rate)
+        assert len(list(saved.decode(video=0))) == frames

@@ -8,14 +8,12 @@ running without the intended memory limits.
 
 from __future__ import annotations
 
-import tomllib
 from collections.abc import Mapping
-from pathlib import Path
 from typing import cast
 
 from dinkster_values.limits import GIBIBYTE, MEBIBYTE
 
-__all__ = ["BudgetsError", "load_budgets", "parse_budgets", "parse_size"]
+__all__ = ["BudgetsError", "parse_budgets", "parse_size"]
 
 _SIZE_SUFFIXES = {"k": 1024, "m": MEBIBYTE, "g": GIBIBYTE, "t": 1024 * GIBIBYTE}
 
@@ -83,14 +81,3 @@ def parse_budgets(data: object, source: str) -> dict[str, int]:
         except ValueError as exc:
             raise BudgetsError(f"{where}: {exc}") from None
     return budgets
-
-
-def load_budgets(path: Path) -> dict[str, int]:
-    """Load memory budgets; a missing file means no persisted defaults."""
-    if not path.exists():
-        return {}
-    try:
-        data = tomllib.loads(path.read_text("utf-8"))
-    except tomllib.TOMLDecodeError as exc:
-        raise BudgetsError(f"{path}: invalid TOML: {exc}") from exc
-    return parse_budgets(data, str(path))

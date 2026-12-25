@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ._framing import MessageReader, message_frames
+from ._helper_locks import stopped_cutover
 from ._records import FORMAT, Records, object_value
 from .client import API_VERSION, CAPABILITIES, MAX_MESSAGE, LibraryError
 
@@ -22,6 +23,7 @@ def main() -> None:
     parser.add_argument("--library", type=Path)
     parser.add_argument("--describe", action="store_true")
     parser.add_argument("--migrate-records", action="store_true")
+    parser.add_argument("--stopped-cutover", action="store_true")
     parser.add_argument("--engine")
     parser.add_argument("--engine-state", type=Path)
     parser.add_argument("--environment")
@@ -33,6 +35,12 @@ def main() -> None:
         return
     if args.library is None:
         parser.error("--library is required unless --describe is used")
+    if args.stopped_cutover:
+        try:
+            stopped_cutover(args.library)
+        except (LibraryError, ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
+        return
     if args.migrate_records:
         from ._migration import publish_records
 
@@ -99,7 +107,12 @@ def main() -> None:
     reader = MessageReader(MAX_MESSAGE, chunked=True)
     try:
         while True:
-            line = requests.get()
+            if records is not None and records.needs_drain():
+                records.drain()
+            try:
+                line = requests.get(timeout=0.1)
+            except queue.Empty:
+                continue
             chunked = False
             try:
                 try:
@@ -118,6 +131,11 @@ def main() -> None:
                     )
                 if records is None:
                     records = Records(args.library)
+                elif records.paused:
+                    records.reopen()
+                elif records.needs_drain():
+                    records.drain()
+                    records.reopen()
                 operation = request.get("operation")
                 if not isinstance(operation, str):
                     raise LibraryError("invalid", "operation must be a string")
@@ -128,7 +146,7 @@ def main() -> None:
                         "apiMax": API_VERSION,
                         "capabilities": CAPABILITIES,
                         "format": FORMAT,
-                        "attached": records.attachments(args.library),
+                        "databaseIdentity": list(records.identity),
                     }
                 elif operation == "index.hash":
                     from ._index import hash_file
@@ -144,7 +162,11 @@ def main() -> None:
                         arguments,
                         progress=report_progress if request.get("progress") is True else None,
                     )
-                reply: dict[str, object] = {"result": result}
+                records.observe_identity()
+                reply: dict[str, object] = {
+                    "result": result,
+                    "databaseIdentity": list(records.identity),
+                }
             except (LibraryError, ValueError, OSError, sqlite3.Error) as exc:
                 reply = {
                     "error": {

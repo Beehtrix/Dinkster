@@ -28,9 +28,11 @@ import threading
 import time
 import uuid
 from collections.abc import Collection
+from dataclasses import dataclass
 from pathlib import Path
 
 from dinkster_assets import digest_bytes, digest_file, require_digest
+from dinkster_store.primitives import read_bytes, replace_file
 from dinkster_values import GIBIBYTE
 
 DEFAULT_VALUE_STORE_BYTES = 10 * GIBIBYTE
@@ -38,6 +40,23 @@ DEFAULT_VALUE_STORE_BYTES = 10 * GIBIBYTE
 
 class CASError(Exception):
     """A blob could not be stored or addressed."""
+
+
+@dataclass
+class StagedBlob:
+    """Bytes written beside a store and not yet visible in it."""
+
+    digest: str
+    data: bytes
+    path: Path | None
+    """The staged file; None once published, or when the store already had
+    these bytes at staging time."""
+
+    def discard(self) -> None:
+        if self.path is not None:
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            self.path = None
 
 
 class DiskCAS:
@@ -48,6 +67,7 @@ class DiskCAS:
         self._root = root
         self._root.mkdir(parents=True, exist_ok=True)
         self._publication_locks = tuple(threading.Lock() for _ in range(64))
+        self._verified_files: dict[str, tuple[int, int, int, int]] = {}
 
     @property
     def root(self) -> Path:
@@ -79,14 +99,55 @@ class DiskCAS:
         with self._publication_lock(digest):
             return self._put_locked(data, digest, path)
 
+    def stage(self, data: bytes) -> StagedBlob:
+        """Write bytes beside the store without publishing them.
+
+        Staged files sit outside the digest shards, so no scan or collection
+        sees them; ``publish`` makes them visible with a rename. Callers stage
+        the slow part outside whatever lock orders publication."""
+        digest = digest_bytes(data)
+        verified = self._verified_files.get(digest)
+        if verified is not None and verified[2] == len(data):
+            return StagedBlob(digest, data, None)
+        return StagedBlob(digest, data, self._write_candidate(data, digest))
+
+    def publish(self, staged: StagedBlob) -> str:
+        """Make a staged blob visible under its digest."""
+        path = self._path(staged.digest)
+        with self._publication_lock(staged.digest):
+            if staged.path is None:
+                return self._put_locked(staged.data, staged.digest, path)
+            current_stat = self._stat_key(path)
+            if current_stat is not None and current_stat == self._verified_files.get(staged.digest):
+                staged.discard()
+                return staged.digest
+            candidate, staged.path = staged.path, None
+            self._publish_candidate(candidate, path, staged.digest)
+            return staged.digest
+
+    @staticmethod
+    def _stat_key(path: Path) -> tuple[int, int, int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
     def _put_locked(self, data: bytes, digest: str, path: Path) -> str:
-        if path.is_file():
+        current_stat = self._stat_key(path)
+        if current_stat is not None:
+            if current_stat == self._verified_files.get(digest) and current_stat[2] == len(data):
+                return digest
             try:
                 if digest_file(path) == digest:
+                    self._verified_files[digest] = current_stat
                     return digest
             except OSError:
                 pass
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self._publish_candidate(self._write_candidate(data, digest), path, digest)
+        return digest
+
+    def _write_candidate(self, data: bytes, digest: str) -> Path:
         tmp = self._root / f"tmp-{uuid.uuid4().hex}"
         try:
             tmp.write_bytes(data)
@@ -94,13 +155,19 @@ class DiskCAS:
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise CASError(f"could not store blob {digest}: {exc}") from exc
-        self._replace_candidate(tmp, path, digest)
-        return digest
+        return tmp
+
+    def _publish_candidate(self, candidate: Path, path: Path, digest: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._replace_candidate(candidate, path, digest)
+        published_stat = self._stat_key(path)
+        if published_stat is not None:
+            self._verified_files[digest] = published_stat
 
     @staticmethod
     def _replace_candidate(candidate: Path, target: Path, digest: str) -> None:
         try:
-            os.replace(candidate, target)
+            replace_file(candidate, target, durable=False)
         except OSError as exc:
             with contextlib.suppress(OSError):
                 candidate.unlink()
@@ -122,7 +189,7 @@ class DiskCAS:
         blobs are deleted - the next put restores them from good bytes)."""
         path = self._path(digest)
         try:
-            data = path.read_bytes()
+            data = read_bytes(path)
         except FileNotFoundError:
             return None
         except OSError:
@@ -182,6 +249,7 @@ class DiskCAS:
         del owner
 
     def delete(self, digest: str) -> bool:
+        self._verified_files.pop(digest, None)
         try:
             self._path(digest).unlink()
             return True

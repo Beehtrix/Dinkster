@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import logging
 import os
 import sys
 import threading
@@ -71,7 +72,22 @@ def initialize_inference_process() -> None:
             or torch.backends.mps.is_available()
         ):
             cli_args.args.cpu = True
-        importlib.import_module("dinkster_inference.model_management")
+        management = importlib.import_module("dinkster_inference.model_management")
+        if os.environ.get("COMFY_AIMDO_ARM") not in ("auto", "on"):
+            return
+        args = cli_args.args
+        if args.cpu or args.highvram or args.gpu_only or args.novram or not management.is_nvidia():
+            return
+        # The worker bootstraps Aimdo before Torch, but only the inference
+        # process knows which CUDA devices are visible after device selection.
+        control = importlib.import_module("comfy_aimdo.control")
+        if not control.init_devices(device.index for device in management.get_all_torch_devices()):
+            logging.getLogger(__name__).warning("Aimdo device setup failed; using static weights")
+            return
+        patcher = cast("Any", importlib.import_module("dinkster_inference.model_patcher"))
+        memory = cast("Any", importlib.import_module("dinkster_inference.memory_management"))
+        patcher.CoreModelPatcher = patcher.ModelPatcherDynamic
+        memory.aimdo_enabled = True
 
 
 __all__ = ["inference_mode", "inference_nodes", "initialize_inference_process"]

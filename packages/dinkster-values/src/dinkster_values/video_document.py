@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping
 from fractions import Fraction
 from typing import Any, cast
 
-from .builtin_types import AUDIO_TYPE, IMAGE_TYPE, LAYERS_TYPE, VIDEO_DOCUMENT_TYPE, VIDEO_TYPE
+from .builtin_types import AUDIO_TYPE, IMAGE_TYPE, LAYERS_TYPE, VIDEO_TYPE
 from .limits import MEBIBYTE
 from .model import stable_hash
 from .video_codec import asset_reference
@@ -16,7 +16,6 @@ from .video_codec import source_video as source_video
 from .video_codec import video_reference as video_reference
 from .video_edits import effective_video_facts, integer, mapping, seconds, trim_window
 
-DOCUMENT_TYPE = VIDEO_DOCUMENT_TYPE
 DOCUMENT_LIMIT = MEBIBYTE
 MAX_ITEMS = 4096
 MAX_DEPTH = 16
@@ -315,4 +314,4 @@ def document_meta(value: object) -> dict[str, object]:
 
 
 def document_fingerprint(value: object) -> str:
-    return stable_hash([DOCUMENT_TYPE.encode(), encode_document(value)])
+    return stable_hash([encode_document(value)])

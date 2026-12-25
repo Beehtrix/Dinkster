@@ -23,19 +23,20 @@ on each write.
 
 Clients materialize documents and retain inverse patches locally. Submit undo
 as a new forward operation with a new opId and current baseRevision. Rebase
-and resubmit after a stale base; post a client-materialized checkpoint to free
-retained-log capacity. The server never transforms patches. Board patches are
-applied and validated before ordering, and a Board checkpoint must match its
-accepted revision; workflow and image patches remain opaque.
+and resubmit after a stale base. The server never transforms patches; it applies
+each one to the session's document and refuses one that does not apply with
+409 `patch-conflict`. Once more than 256 operations are retained, the server
+folds all but the newest 128 into its own snapshot; a client whose cursor falls
+behind it gets 410 `resync-required` and loads `GET .../snapshot`. A host write
+check judges each patch before ordering, retaining remembered values for undo.
 Keep actor ids safe for document node ids and JavaScript cursor-map keys:
 `.` is graph addressing syntax and `__proto__` is unsafe as an object key.
 
 ## Delegated agents
 
 The UI and CLI must never pass the user's full JWT to an agent. Mint a scoped
-delegation instead, with a session restriction when appropriate. Keep sending
-verified human requests while the user is signed in; durable credentials do
-not grant unattended access. See [delegations and freshness](auth.md#durable-delegations-and-user-sessions).
+delegation instead, with a session restriction when appropriate. A delegation
+acts only while its owner holds authority. See [delegations and owner authority](auth.md#durable-delegations-and-user-sessions).
 Mint a fresh single-use [WebSocket ticket](auth.md#browser-websocket-tickets)
 for every connection; never put a long-lived credential in the URL.
 Agent job callers use their actor id as `clientId` for attribution.
@@ -51,7 +52,13 @@ The Problems panel displays the denial and agent `settle()` rejects with it.
 Keep the unacknowledged local document available for recovery. This is client
 normalization, not a server error-body or operation-protocol change.
 
-Presence activity is ephemeral display state, never authorization or an op.
+Presence activity and the server's session name roster are ephemeral display
+state, never authorization or an op. The roster is a presence payload
+`{v: 1, people: {actorId: identity}}`, including the receiving actor. Unnamed
+human identities carry `guestNumber` and the engine-wide `guestCount`. A number
+is shared across the actor's live memberships and retained for reconnects;
+numbers reset only when no unnamed human remains. Roster identities are visible
+only within the same shared session, even though the count is engine-wide.
 For `activity: {v: 1, type: "agent_tool_call", tool, status, pendingAsks}`,
 status is `running`, `success` or `error`; asks contain `id` and `prompt`.
 The frontend limits tool text and ask ids to 128 characters, asks to 8 and
@@ -60,10 +67,8 @@ must retain those display bounds independently of the server's operation caps.
 
 ## Architecture constraints
 
-Workflow, image and Board documents share the same ordering surface; Board
-snapshots carry a stable `lineage` equal to the session's `documentId`, and
-validation covers every item kind, paint order and acyclic section membership.
-Hosts validate complete snapshots at creation and checkpoint boundaries while commands stay client-side.
+Workflow documents use the server-ordered patch surface.
+Hosts judge the document a session opens with and every patch; commands stay client-side.
 Heavy media must not ride operations or presence: reference assets by content
 digest and transfer bytes out of band so the log stays small enough to retain,
 replay and persist.

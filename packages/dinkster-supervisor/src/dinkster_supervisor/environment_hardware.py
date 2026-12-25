@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import platform
 import re
@@ -12,7 +13,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
+
+from dinkster_store.primitives import read_text
+
+logger = logging.getLogger(__name__)
 
 
 class GraphicsCard(TypedDict):
@@ -25,6 +30,8 @@ class GraphicsCard(TypedDict):
     detectionError: NotRequired[str]
     detectionTool: NotRequired[str]
     pciAddress: NotRequired[str]
+    driverSource: NotRequired[Literal["kernel", "module"]]
+    driverChecked: NotRequired[bool]
 
 
 def hardware_command(arguments: list[str]) -> str:
@@ -37,7 +44,19 @@ def hardware_command(arguments: list[str]) -> str:
             str(Path(root) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
             *arguments[1:],
         ]
-    return subprocess.run(arguments, capture_output=True, text=True, check=True, timeout=5).stdout
+    try:
+        return subprocess.run(
+            arguments, capture_output=True, text=True, check=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Graphics detection command failed: %s; stdout=%r; stderr=%r",
+            arguments,
+            getattr(exc, "stdout", None),
+            getattr(exc, "stderr", None),
+            exc_info=True,
+        )
+        raise
 
 
 def pci_address(value: object) -> str:
@@ -47,6 +66,25 @@ def pci_address(value: object) -> str:
     return f"{int(match[1], 16):04x}:{match[2]}:{match[3]}"
 
 
+def intel_runtime_version() -> str | None:
+    """Read Level Zero library metadata without loading a GPU runtime."""
+    output = hardware_command([shutil.which("ldconfig") or "/sbin/ldconfig", "-p"])
+    try:
+        for line in output.splitlines():
+            if (
+                line.strip().startswith("libze_intel_gpu.so.1 ")
+                and "x86-64" in line
+                and " => " in line
+            ):
+                library = Path(line.split(" => ", 1)[1].strip()).resolve(strict=True)
+                match = re.fullmatch(r"libze_intel_gpu\.so\.(\d+\.\d+\.\d+)", library.name)
+                if match:
+                    return match[1]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def card_inventory() -> list[GraphicsCard] | None:
     vendors = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
     cards: list[GraphicsCard] = []
@@ -54,10 +92,11 @@ def card_inventory() -> list[GraphicsCard] | None:
         if sys.platform == "linux":
             devices = Path("/sys/bus/pci/devices")
             if not devices.is_dir():
+                logger.warning("Graphics-card inventory unavailable: %s is missing", devices)
                 return None
             for device in sorted(devices.iterdir()):
-                vendor = vendors.get((device / "vendor").read_text().strip().removeprefix("0x"))
-                if vendor and (device / "class").read_text().startswith(("0x03", "0x12")):
+                vendor = vendors.get(read_text(device / "vendor").strip().removeprefix("0x"))
+                if vendor and read_text(device / "class").startswith(("0x03", "0x12")):
                     cards.append(
                         {
                             "id": device.name,
@@ -69,6 +108,69 @@ def card_inventory() -> list[GraphicsCard] | None:
                             "memoryMiB": None,
                         }
                     )
+                    if vendor == "intel":
+                        card = cards[-1]
+                        card.update(
+                            id=str(sum(other.get("vendor") == "intel" for other in cards) - 1),
+                            name="Intel graphics",
+                            detectionTool="libze_intel_gpu",
+                        )
+                        try:
+                            if (device / "driver").resolve(strict=True).name not in {"xe", "i915"}:
+                                continue
+                            if not any((device / "drm").glob("renderD*")):
+                                continue
+                        except OSError:
+                            continue
+                        try:
+                            card["driver"] = intel_runtime_version()
+                        except (OSError, subprocess.SubprocessError):
+                            card["detectionError"] = "detection-tool-failed"
+                        try:
+                            card["name"] = (
+                                read_text(device / "product_name").strip() or card["name"]
+                            )
+                        except OSError:
+                            pass
+                    if vendor == "amd":
+                        card = cards[-1]
+                        try:
+                            if (device / "driver").resolve(strict=True).name != "amdgpu":
+                                continue
+                            module_version = device / "driver/module/version"
+                            card["driverSource"] = (
+                                "module" if module_version.is_file() else "kernel"
+                            )
+                            identifier = read_text(device / "unique_id").strip().lower()
+                            if (
+                                re.fullmatch(r"[0-9a-f]{16}", identifier) is None
+                                or int(identifier, 16) == 0
+                            ):
+                                continue
+                            card["id"] = f"GPU-{identifier}"
+                            if card["driverSource"] == "module":
+                                card["driverChecked"] = False
+                            release = (
+                                read_text(module_version).strip()
+                                if module_version.is_file()
+                                else platform.release()
+                            )
+                            kernel = re.match(r"(\d+(?:\.\d+)+)(?:[-+]|$)", release)
+                            if kernel is not None:
+                                card["driver"] = kernel[1]
+                        except OSError:
+                            continue
+                        try:
+                            card["name"] = (
+                                read_text(device / "product_name").strip() or card["name"]
+                            )
+                        except OSError:
+                            pass
+                        try:
+                            memory = int(read_text(device / "mem_info_vram_total"))
+                            card["memoryMiB"] = memory // (1024 * 1024) if memory > 0 else None
+                        except (OSError, ValueError):
+                            pass
             return cards
         output = hardware_command(
             [
@@ -103,6 +205,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                 )
         return cards
     except (OSError, ValueError, subprocess.SubprocessError):
+        logger.warning("Graphics-card inventory failed", exc_info=True)
         return None
 
 
@@ -229,6 +332,13 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                 continue
             if not isinstance(name, str) or not isinstance(driver, str):
                 continue
+            source: Literal["kernel", "module"] | None = None
+            if vendor == "amd" and sys.platform == "linux":
+                # AMD SMI reports the kernel build string for inbox amdgpu drivers.
+                kernel = re.match(r"Linuxversion(\d+(?:\.\d+)+)(?=[-+(])", driver)
+                source = "kernel" if kernel is not None else "module"
+                if kernel is not None:
+                    driver = kernel[1]
             cards.append(
                 {
                     "id": index,
@@ -240,6 +350,8 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                     "pciAddress": address,
                 }
             )
+            if source is not None:
+                cards[-1]["driverSource"] = source
     return [
         card
         for card in cards
@@ -266,6 +378,10 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         # WSL may expose NVIDIA through its tool but not through PCI sysfs.
         if inventory is not None and not found and vendor != "nvidia":
             continue
+        if vendor == "intel" and sys.platform == "linux":
+            # Linux requirements use Level Zero's version, not xpu-smi's packed driver number.
+            cards.extend(found)
+            continue
         tool = filename
         if (
             vendor == "nvidia"
@@ -280,6 +396,9 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         except FileNotFoundError:
             reported, error = [], "detection-tool-missing"
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            logger.warning(
+                "Graphics-card detection failed for %s using %s", vendor, tool, exc_info=True
+            )
             reported = []
         cards.extend(reported)
         remaining = list(reported)
@@ -298,6 +417,13 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
                 None,
             )
             if match is not None:
+                if vendor == "amd" and sys.platform == "linux" and card["id"].startswith("GPU-"):
+                    match["id"] = card["id"]
+                if vendor == "amd" and "driverSource" in card:
+                    match["driverSource"] = card["driverSource"]
+                    match["driver"] = card["driver"]
+                    if "driverChecked" in card:
+                        match["driverChecked"] = card["driverChecked"]
                 remaining.remove(match)
             else:
                 unmatched.append(card)
@@ -310,7 +436,12 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         ):
             unmatched = []
         cards.extend(
-            {**card, "detectionError": error, "detectionTool": filename} for card in unmatched
+            card
+            if vendor == "amd"
+            and sys.platform == "linux"
+            and (card["driver"] is not None or card.get("driverChecked") is False)
+            else {**card, "detectionError": error, "detectionTool": filename}
+            for card in unmatched
         )
     return cards if cards or inventory is not None else None
 
@@ -328,6 +459,17 @@ def graphics_vendor(base: dict[str, object]) -> str | None:
     )
 
 
+def minimum_driver_display(base: dict[str, object]) -> str | None:
+    vendor = cast("str", graphics_vendor(base))
+    minimum = cast("dict[str, str]", base[vendor])["minimumDriver"]
+    if vendor != "intel" or cast("dict[str, str]", base["platform"])["os"] != "linux":
+        return minimum
+    # Intel's package release and Level Zero library use different version schemes.
+    return {
+        ("linux-intel", "1.18.40196"): "26.40.40196",
+    }.get((str(base.get("variant", "")), minimum))
+
+
 def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[GraphicsCard]:
     vendor = graphics_vendor(base)
     if vendor is None:
@@ -339,8 +481,18 @@ def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[
         for card in cards
         if card.get("vendor", "nvidia") == vendor
         and not card.get("detectionError")
-        and (driver := card["driver"]) is not None
-        and version(driver) >= version(cast("str", limits["minimumDriver"]))
+        and (
+            (
+                vendor == "amd"
+                and card.get("driverSource") == "module"
+                and card.get("driverChecked") is False
+            )
+            or (
+                not (vendor == "amd" and card.get("driverSource") == "module")
+                and (driver := card["driver"]) is not None
+                and version(driver) >= version(cast("str", limits["minimumDriver"]))
+            )
+        )
         and (
             vendor != "nvidia"
             or (
@@ -365,7 +517,7 @@ def native_bases(manifests: dict[str, dict[str, object]]) -> dict[str, dict[str,
 def supported_builds(
     manifests: dict[str, dict[str, object]], cards: list[GraphicsCard]
 ) -> list[str]:
-    """Prefer the newest compatible GPU base, with native CPU alternatives last."""
+    """Rank vendors by usable card memory, preserving their compatible base order."""
     native = native_bases(manifests)
     gpu = [name for name, base in native.items() if supported_cards(base, cards)]
     gpu.sort(
@@ -389,6 +541,17 @@ def supported_builds(
             if card.get("vendor", "nvidia") == graphics_vendor(native[name])
         )
     )
+    vendor_memory: dict[str | None, int] = {}
+    for name in gpu:
+        vendor = graphics_vendor(native[name])
+        vendor_memory[vendor] = max(
+            vendor_memory.get(vendor, -1),
+            *(
+                card["memoryMiB"] if card["memoryMiB"] is not None else -1
+                for card in supported_cards(native[name], cards)
+            ),
+        )
+    gpu.sort(key=lambda name: vendor_memory[graphics_vendor(native[name])], reverse=True)
     return gpu + [name for name, base in native.items() if graphics_vendor(base) is None]
 
 
@@ -407,6 +570,8 @@ def unusable_cards(
             "name": card["name"] or None,
             "vendor": vendor,
         }
+        if "driverSource" in card:
+            facts["driverSource"] = card["driverSource"]
         if not bases:
             facts["reason"] = "no-published-build"
         elif error := card.get("detectionError"):
@@ -417,11 +582,18 @@ def unusable_cards(
                     {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
                 ),
             )
+        elif vendor == "intel" and card["driver"] is None:
+            facts.update(reason="driver-too-old", driver=None)
         elif card["driver"] is None or (vendor == "nvidia" and card["computeCapability"] is None):
             facts.update(
                 reason="detection-tool-failed",
-                tool={"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                tool=card.get(
+                    "detectionTool",
+                    {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                ),
             )
+        elif vendor == "amd" and card.get("driverSource") == "module":
+            facts.update(reason="driver-too-old", driver=card["driver"])
         else:
             limits = [cast("dict[str, str | None]", base[vendor]) for base in bases]
             if vendor == "nvidia":
@@ -448,19 +620,44 @@ def unusable_cards(
                 facts.update(reason="driver-too-old", minimumDriver=minimum, driver=card["driver"])
             elif "reason" not in facts:
                 facts["reason"] = "no-published-build"
+        if vendor == "intel" and bases:
+            minimum_base = min(
+                bases,
+                key=lambda base: version(cast("dict[str, str]", base[vendor])["minimumDriver"]),
+            )
+            facts.pop("minimumDriver", None)
+            if minimum := minimum_driver_display(minimum_base):
+                facts["minimumDriver"] = minimum
         result.append(facts)
     return result
 
 
-def build_reason(base: dict[str, object]) -> str:
+def build_reason(base: dict[str, object], cards: list[GraphicsCard]) -> str:
     vendor = graphics_vendor(base)
     if vendor is None:
         if cast("dict[str, str]", base["platform"])["os"] == "macos":
             return "Uses the graphics built into this Mac."
         return "Does not use the graphics card and is much slower."
-    limits = cast("dict[str, str | None]", base[vendor])
-    minimum = ".".join(str(part) for part in version(cast("str", limits["minimumDriver"])))
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
+    if vendor == "amd" and any(
+        card.get("vendor") == vendor
+        and card.get("driverSource") == "module"
+        and card.get("driverChecked") is False
+        for card in cards
+    ):
+        return ""
+    display = minimum_driver_display(base)
+    if display is None:
+        return f"Needs a newer {brand} driver."
+    minimum = ".".join(str(part) for part in version(display))
+    if vendor == "amd" and cast("dict[str, str]", base["platform"])["os"] == "linux":
+        source = next(
+            (card.get("driverSource") for card in cards if card.get("vendor") == vendor), None
+        )
+        if source == "kernel":
+            return f"Needs Linux kernel {minimum} or newer."
+        if source == "module":
+            return "Needs a newer AMD driver."
     return f"Needs {brand} driver {minimum} or newer."
 
 
@@ -469,7 +666,10 @@ def build_label(variant: str) -> str:
         "win-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "win-intel": "Intel graphics",
+        "win-amd": "AMD graphics",
         "linux-nvidia": "NVIDIA graphics",
+        "linux-intel": "Intel graphics",
+        "linux-amd": "AMD graphics",
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
         "linux-cpu": "CPU only",
@@ -483,7 +683,12 @@ def hardware_selection(
     assigned: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Shared read-only hardware response for setup planning and CLI consumers."""
-    if cards is None:
+    detected_cards = cards
+    if cards is None and not (
+        requested is not None
+        and requested in native_bases(manifests)
+        and graphics_vendor(manifests[requested]) is None
+    ):
         return {
             "detectedCards": None,
             "choices": None,
@@ -498,6 +703,7 @@ def hardware_selection(
                 "Check the graphics driver and try again.",
             },
         }
+    cards = cards or []
     builds = supported_builds(manifests, cards)
     if assigned:
         gpu_default = bool(builds and graphics_vendor(manifests[builds[0]]) is not None)
@@ -541,7 +747,7 @@ def hardware_selection(
         for name in builds
     }
     return {
-        "detectedCards": cards,
+        "detectedCards": detected_cards,
         "unusableCards": unusable,
         "system": {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform),
         "choices": [
@@ -549,7 +755,9 @@ def hardware_selection(
                 "variant": name,
                 "vendor": graphics_vendor(manifests[name]),
                 "label": manifests[name].get("displayName", build_label(name)),
-                "reason": build_reason(manifests[name]),
+                "reason": build_reason(
+                    manifests[name], [card for card in cards if card["id"] in assignments[name]]
+                ),
                 "gpus": assignments[name],
             }
             for name in builds
@@ -559,7 +767,11 @@ def hardware_selection(
         "buildLabel": manifests[variant].get("displayName", build_label(variant))
         if variant is not None
         else None,
-        "buildReason": build_reason(manifests[variant]) if variant is not None else None,
+        "buildReason": build_reason(
+            manifests[variant], [card for card in cards if card["id"] in assignments[variant]]
+        )
+        if variant is not None
+        else None,
         "gpus": assignments[variant] if variant is not None else [],
         "refusal": None
         if builds

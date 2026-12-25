@@ -22,6 +22,21 @@ from typing import cast
 from aiohttp import web
 
 
+def journal_page_parameters(query: Mapping[str, str]) -> tuple[int, int]:
+    """Parse the shared replay cursor and bounded page size."""
+    try:
+        after = int(query.get("after", "0"))
+    except ValueError:
+        raise ValueError("after must be an integer") from None
+    if after < 0:
+        raise ValueError("after must be non-negative")
+    try:
+        limit = min(1000, max(1, int(query.get("limit", "500"))))
+    except ValueError:
+        raise ValueError("limit must be an integer") from None
+    return after, limit
+
+
 def encode_cursor(bound: Mapping[str, str], after: tuple[float, str]) -> str:
     payload = json.dumps({"b": dict(bound), "m": after[0], "i": after[1]})
     return base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")

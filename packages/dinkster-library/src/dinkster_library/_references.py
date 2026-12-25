@@ -14,7 +14,6 @@ from typing import cast
 
 from filelock import FileLock, Timeout
 
-from ._legacy_records import legacy_store_exists
 from .client import LibraryError
 
 
@@ -86,6 +85,7 @@ class References:
         self._snapshot: tuple[str, ...] = ()
         self._engine: str | None = None
         self._engine_lock: FileLock | None = None
+        self._suspended_manifest: str | None = None
 
     @property
     def engine_id(self) -> str:
@@ -109,7 +109,45 @@ class References:
         if self._engine_lock is not None:
             self._engine_lock.release()
             self._engine_lock = None
-            self._engine = None
+        self._engine = None
+        self._suspended_manifest = None
+
+    @property
+    def reserved(self) -> bool:
+        return self._lease is not None
+
+    def suspend(self, db: sqlite3.Connection) -> None:
+        if self.reserved:
+            raise LibraryError("busy", "asset references are reserved for collection")
+        if self._engine_lock is not None:
+            row = db.execute(
+                "SELECT document FROM engine_reference_manifests WHERE engine=?", (self._engine,)
+            ).fetchone()
+            if row is None:
+                raise LibraryError("references", "the engine reference binding was removed")
+            self._suspended_manifest = row[0]
+            self._engine_lock.release()
+            self._engine_lock = None
+
+    def resume(self, db: sqlite3.Connection) -> None:
+        if self._engine is None:
+            return
+        lock = FileLock(self._root / f"engine-references-{self._engine}.lock")
+        try:
+            lock.acquire(timeout=0)
+        except Timeout as error:
+            raise LibraryError("disconnected", "the engine reference publisher changed") from error
+        try:
+            row = db.execute(
+                "SELECT document FROM engine_reference_manifests WHERE engine=?", (self._engine,)
+            ).fetchone()
+            if row is None or row[0] != self._suspended_manifest:
+                raise LibraryError("disconnected", "the engine reference binding changed")
+            self._engine_lock = lock
+            self._suspended_manifest = None
+        except BaseException:
+            lock.release()
+            raise
 
     def _release(self) -> None:
         if self._lease is not None:
@@ -350,11 +388,6 @@ class References:
         if operation == "references.acquire":
             if set(arguments) - {"limit"}:
                 raise LibraryError("invalid", "unknown asset reference field")
-            if any(
-                legacy_store_exists(self._root, name)
-                for name in ("history.sqlite", "library.sqlite")
-            ):
-                raise LibraryError("migration", "Finish the complete library migration first")
             if self._lease is not None:
                 raise LibraryError("busy", "this helper already holds asset references")
             try:

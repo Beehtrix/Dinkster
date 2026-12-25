@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from io import BytesIO
 from typing import Any, cast
 from urllib.parse import quote
 
@@ -36,6 +37,15 @@ from dinkster_values import MEBIBYTE, PEER_CACHE_BLOB_LIMIT_BYTES, TypeRegistry,
 
 _MAX_MANIFEST_BYTES = 4 * MEBIBYTE
 DEFAULT_MAX_BLOB_BYTES = PEER_CACHE_BLOB_LIMIT_BYTES
+
+
+async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> bytes | None:
+    data = BytesIO()
+    while chunk := await content.read(min(64 * 1024, limit + 1 - data.tell())):
+        if data.tell() + len(chunk) > limit:
+            return None
+        data.write(chunk)
+    return data.getvalue()
 
 
 class PeerCacheStore:
@@ -89,6 +99,8 @@ class PeerCacheStore:
         try:
             async with self._http().get(
                 f"{self._endpoint}/cache/entry/{quote(key, safe='')}",
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=self._timeout,
             ) as resp:
                 if resp.status != 200:
@@ -99,18 +111,37 @@ class PeerCacheStore:
                     return None
                 # Enforce the cap on actual bytes too: a chunked response
                 # declares no content length.
-                raw = await resp.content.read(_MAX_MANIFEST_BYTES + 1)
-                if len(raw) > _MAX_MANIFEST_BYTES:
+                raw = await _read_bounded(resp.content, _MAX_MANIFEST_BYTES)
+                if raw is None:
                     self.misses += 1
                     return None
                 manifest = cast(object, json.loads(raw))
-            if not isinstance(manifest, Mapping):
+            if (
+                not isinstance(manifest, Mapping)
+                or cast("Mapping[str, Any]", manifest).get("key") != key
+            ):
                 self.misses += 1
                 return None
+            remaining = self._max_blob_bytes
+
+            async def fetch(digest: str, size: int) -> bytes | None:
+                nonlocal remaining
+                if not 0 <= size <= remaining:
+                    return None
+                remaining -= size
+                return await self._fetch_blob(digest, size)
+
             entry = await entry_from_wire(
-                cast("Mapping[str, Any]", manifest), self._fetch_blob, self._registry
+                cast("Mapping[str, Any]", manifest), fetch, self._registry
             )
-        except (aiohttp.ClientError, TimeoutError, ValueError):
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+        ):
             self.misses += 1
             return None
         if entry is None:
@@ -125,22 +156,22 @@ class PeerCacheStore:
     # -- internals --------------------------------------------------------
 
     async def _fetch_blob(self, digest: str, size: int) -> bytes | None:
-        if size < 0 or size > self._max_blob_bytes:
-            return None
         try:
             async with self._http().get(
                 f"{self._endpoint}/cache/cas/{quote(digest, safe='')}",
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=self._timeout,
             ) as resp:
                 if resp.status != 200:
                     return None
                 if resp.content_length is not None and resp.content_length != size:
                     return None
-                data = await resp.content.read(size + 1)
+                data = await _read_bounded(resp.content, size)
         except (aiohttp.ClientError, TimeoutError):
             return None
         # Verify against the digest the manifest named: bytes from the wire
         # are only trusted to be what they claim to be, never assumed.
-        if len(data) != size or digest_bytes(data) != digest:
+        if data is None or len(data) != size or digest_bytes(data) != digest:
             return None
         return data

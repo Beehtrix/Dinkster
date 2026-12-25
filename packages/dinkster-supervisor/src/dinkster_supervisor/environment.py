@@ -22,6 +22,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from dinkster_store import object_path, pack_archive_path
+from dinkster_store.primitives import open_read, read_bytes, read_text
 
 from .environment_adoption import dependency_comparison, standalone_inputs
 from .environment_artifacts import (
@@ -66,7 +67,14 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
+from .environment_move import (
+    MoveRefused,
+    execute_move,
+    moved_library_to,
+    moved_to,
+    plan_move,
+    recover_moves,
+)
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -104,6 +112,8 @@ from .environment_state import (
     writer_operation,
 )
 from .environment_stores import (
+    prune_installation_references,
+    register_installation,
     register_project,
     registry_path,
     select_store,
@@ -147,7 +157,10 @@ def _settings(root: Path) -> dict[str, object] | None:
     PublicListener.read(document.get("publicListener", {}))
     read_response_compression(document.get("responseCompression", False))
     read_runtime_offline(document.get("runtimeOffline", False))
-    read_upload_limits(document.get("uploadLimits", {}))
+    read_upload_limits(
+        document.get("uploadLimits"),
+        no_upload_size_limit=document.get("noUploadSizeLimit", False),
+    )
     read_pack_selection(document.get("packSelection", {}))
     read_node_exclusions(document.get("excludedNodeTypes", []))
     read_scratch_storage(document.get("scratchStorage", {}))
@@ -182,6 +195,24 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
         if args.operation == "project-get":
             result.update(project_environment(root, args.project))
         else:
+            already_noticed = False
+            configured_library = library_root(root)
+            if configured_library and (Path(configured_library) / "records-format.lock").is_file():
+                import os
+
+                from dinkster_library import LibraryError
+                from dinkster_library._helper_locks import Coordination
+
+                try:
+                    coord = Coordination(
+                        Path(configured_library),
+                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                    )
+                    with coord.admission():
+                        pass
+                    already_noticed = coord.wait_noticed
+                except LibraryError as error:
+                    raise EnvironmentError(str(error)) from error
             with writer_lock(root):
                 result.update(
                     project_environment(
@@ -190,6 +221,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                         preflight=args.operation == "project-check",
                         revision=args.revision if args.operation == "project-select" else None,
                         apply=args.operation == "project-select" and args.yes,
+                        wait_notice=not already_noticed,
                     )
                 )
             if args.operation == "project-select":
@@ -250,12 +282,12 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                 raise EnvironmentError("retained base manifest does not match active snapshot")
             result["base"] = base_details(base)
         elif generation.source != "local" and (root / "store").is_file():
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
             if not store.is_absolute():
                 raise EnvironmentError("environment store must be absolute")
             manifest = object_path(store / "bases", generation.base) / "manifest.json"
             if manifest.is_file():
-                base = validate_manifest(manifest.read_bytes(), generation.base, generation.variant)
+                base = validate_manifest(read_bytes(manifest), generation.base, generation.variant)
                 result["base"] = base_details(base)
         manifest = generation_root / "engine-manifest.json"
         if manifest.is_file() and read_document(manifest).get("source") == "git":
@@ -282,7 +314,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                 },
             )
         elif generation.source != "local" and manifest.is_file():
-            engine = validate_manifest(manifest.read_bytes(), generation.engine_release, None)
+            engine = validate_manifest(read_bytes(manifest), generation.engine_release, None)
             if engine["version"] != generation.engine_version:
                 raise EnvironmentError("retained engine version does not match active snapshot")
             if engine.get("label") is not None and not isinstance(engine["label"], str):
@@ -353,7 +385,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
             ]
             if not snapshots:
                 raise EnvironmentError("development snapshot has no captured history")
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
             if not store.is_absolute():
                 raise EnvironmentError("environment store must be absolute")
             missing = missing_inputs(snapshots[-1], store, offline=True)
@@ -370,7 +402,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
         if (generation_root / "packs").exists() and not changes:
             store_file = root / "store"
             try:
-                store = Path(store_file.read_text(encoding="utf-8").strip())
+                store = Path(read_text(store_file, encoding="utf-8").strip())
             except OSError as exc:
                 raise EnvironmentError("cannot read environment store pointer") from exc
             if not store.is_absolute():
@@ -411,7 +443,7 @@ def _recover_pending(root: Path, *, locked_store: Path | None = None) -> None:
     if locked_store is not None:
         recover_store_collection(locked_store, locked_root=root)
     elif (root / "store").exists():
-        store = Path((root / "store").read_text(encoding="utf-8").strip())
+        store = Path(read_text(root / "store", encoding="utf-8").strip())
         if not store.is_absolute():
             raise EnvironmentError("environment store must be absolute")
         if (store / "collection").exists() or (store / "collection").is_symlink():
@@ -529,7 +561,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     if args.operation == "update" and (args.port is not None or args.gpu or args.engine != "main"):
         raise EnvironmentError("update preserves engine assignments; stop/start to change them")
     has_requirements = bool(settings and (settings.get("workflows") or settings.get("additions")))
-    snapshot = (root / "environment.json").read_bytes() if settings else None
+    snapshot = read_bytes(root / "environment.json") if settings else None
     channel = args.channel or (cast("str", settings["channel"]) if settings else "stable")
     variant = args.variant or (cast("str", settings["variant"]) if settings else None)
     if variant is None and sys.platform == "darwin" and machine().lower() == "arm64":
@@ -603,7 +635,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     require_idle(root)
     pointer = root / "store"
     requested = args.data
-    store_snapshot = pointer.read_bytes() if pointer.exists() else None
+    store_snapshot = read_bytes(pointer) if pointer.exists() else None
     if store_snapshot is not None:
         configured = Path(store_snapshot.decode("utf-8").strip())
         if not configured.is_absolute() or (requested is not None and requested != configured):
@@ -635,13 +667,30 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError(
                 "adoption requires one explicit --pack-lock for each recorded pack"
             )
+    catalog = None
+    if source_engine is not None:
+        from .environment_sources import installed_release_catalog
+
+        if previous_root is None:
+            raise EnvironmentError("Git engine selection requires an installed release base")
+        if settings is None or variant != settings["variant"] or args.variants is not None:
+            raise EnvironmentError("Git source selection preserves the installed release variant")
+        catalog = installed_release_catalog(previous_root, channel)
+        result["sources"] = {"engine": args.engine_origin}
+    elif not developing and not (args.operation == "setup" and args.from_scratch):
+        catalog = discover(mirrors, channel, store=store, offline=offline)
     inference = None
     if getattr(args, "inference", None):
         from .environment_inference import resolve_inference
 
         if offline:
             raise EnvironmentError("explicit inference selection requires online release metadata")
-        inference = resolve_inference(args.inference, cast("str | None", package_index))
+        if catalog is not None and "inferenceCommit" in catalog.engine:
+            from .environment_inference import locked_inference
+
+            inference = locked_inference(args.inference, catalog.engine, variant)
+        else:
+            inference = resolve_inference(args.inference, cast("str | None", package_index))
         approval = (
             "sha256:" + hashlib.sha256(json.dumps(inference, sort_keys=True).encode()).hexdigest()
         )
@@ -662,7 +711,6 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         )
     local = None
     development = None
-    catalog = None
     custom = None
     selection = None
     template = None
@@ -700,6 +748,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 contributor=args.contributor,
                 frontend=args.frontend_source,
             )
+            if "engineVersion" in development:
+                local["version"] = development["engineVersion"]
             if args.frontend_root is not None:
                 frontend = args.frontend_root.resolve()
                 if not (frontend / "index.html").is_file():
@@ -775,23 +825,18 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         else:
             plan.append("resolve registry default packs against the local engine and base")
     else:
-        if source_engine is not None:
-            from .environment_sources import installed_release_catalog
-
-            if previous_root is None:
-                raise EnvironmentError("Git engine selection requires an installed release base")
-            if settings is None or variant != settings["variant"] or args.variants is not None:
-                raise EnvironmentError(
-                    "Git source selection preserves the installed release variant"
-                )
-            catalog = installed_release_catalog(previous_root, channel)
-            result["sources"] = {"engine": args.engine_origin}
-        else:
-            catalog = discover(mirrors, channel, store=store, offline=offline)
+        assert catalog is not None
         if frontend_version:
+            from .environment_downloads import STAGING_ROOT
             from .environment_frontend import resolve_frontend, select_frontend
 
-            selected_frontend = resolve_frontend(frontend_version)
+            embedded = select_frontend(catalog.engine)
+            if embedded and str(embedded["url"]).startswith(STAGING_ROOT + "/"):
+                if frontend_version != embedded["version"]:
+                    raise EnvironmentError("select the complete matching development release")
+                selected_frontend = embedded
+            else:
+                selected_frontend = resolve_frontend(frontend_version)
             approval = (
                 "sha256:"
                 + hashlib.sha256(json.dumps(selected_frontend, sort_keys=True).encode()).hexdigest()
@@ -1019,7 +1064,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             f"workflow requirements: {json.dumps(workflow['requirements'], sort_keys=True)}"
         )
         plan.append("workflow source feasibility: pending target preparation after confirmation")
-        if (root / "environment.json").read_bytes() != snapshot:
+        if read_bytes(root / "environment.json") != snapshot:
             raise EnvironmentError("environment changed during planning; request a new plan")
     plan.extend(f"input {path}: {identity}" for path, identity in supplied_inputs.items())
     if not _confirmed(args, plan):
@@ -1105,11 +1150,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             )
             raise EnvironmentError(f"{subject} changed after planning; request a new plan")
         actual = (
-            (root / "environment.json").read_bytes()
-            if (root / "environment.json").exists()
-            else None
+            read_bytes(root / "environment.json") if (root / "environment.json").exists() else None
         )
-        actual_store = pointer.read_bytes() if pointer.exists() else None
+        actual_store = read_bytes(pointer) if pointer.exists() else None
         if read_current(root) != current or actual != snapshot or actual_store != store_snapshot:
             raise EnvironmentError("environment changed after planning; request a new plan")
         if workflow is not None and previous_root is not None:
@@ -1307,7 +1350,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 else begin_activation(root, target, "update", project_settings=project_settings)
             )
             try:
-                register_project(root, store)
+                register_project(root, store, installation=getattr(args, "installation", None))
                 if settings is None:
                     write_document(
                         root / "environment.json",
@@ -1323,9 +1366,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                             **({} if developing else {"libraryRoot": str(shared_library())}),
                         },
                     )
-                    snapshot = (root / "environment.json").read_bytes()
+                    snapshot = read_bytes(root / "environment.json")
                 atomic_write(pointer, str(store) + "\n")
-                store_snapshot = pointer.read_bytes()
+                store_snapshot = read_bytes(pointer)
                 replace(Journal.read(journal), stage="building").write(journal)
                 prepare_packs = None
                 if local is not None:
@@ -1355,6 +1398,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
 
                         prepare_packs = partial(
                             prepare_development_packs,
+                            captured_engine=local_source,
                             packs=local_packs,
                             libraries=local_libraries,
                             store=store,
@@ -1390,10 +1434,11 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     constraints = published_constraints
                     engine_version = cast("str", catalog.engine["version"])
                     engine_release = catalog.channel.engine_release
-                    worker_protocol = cast("int", base["workerProtocol"])
+                    worker_protocol = cast("int", catalog.engine["workerProtocol"])
                     if source_inputs is not None:
                         engine_version = source_inputs["engine_version"]
                         engine_release = source_inputs["engine_release"]
+                        worker_protocol = source_inputs["worker_protocol"]
                 retained_sources = {}
                 if local is None and previous_root is not None and catalog_lock is not None:
                     provenance = previous_root / "artifact-sources.json"
@@ -1512,17 +1557,17 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
         raise EnvironmentError("environment has no active snapshot")
     previous = root / "builds" / str(current)
     record = previous / "build.json"
-    snapshot = record.read_bytes()
+    snapshot = read_bytes(record)
     generation = Generation.read(record)
     if generation.number != current:
         raise EnvironmentError("snapshot directory and recorded number disagree")
     pointer = root / "store"
-    store_snapshot = pointer.read_bytes()
+    store_snapshot = read_bytes(pointer)
     store = Path(store_snapshot.decode("utf-8").strip())
     if not store.is_absolute():
         raise EnvironmentError("environment store must be absolute")
     select_store(root, store)
-    settings = (root / "environment.json").read_bytes()
+    settings = read_bytes(root / "environment.json")
     expected = dict(generation.files)
     base = object_path(store / "bases", generation.base) / "python"
     release = object_path(store / "engines", generation.engine_release)
@@ -1540,9 +1585,9 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
     def revalidate() -> None:
         if (
             read_current(root) != current
-            or record.read_bytes() != snapshot
-            or pointer.read_bytes() != store_snapshot
-            or (root / "environment.json").read_bytes() != settings
+            or read_bytes(record) != snapshot
+            or read_bytes(pointer) != store_snapshot
+            or read_bytes(root / "environment.json") != settings
         ):
             raise EnvironmentError("environment changed after planning; request a new plan")
         if (
@@ -1764,7 +1809,7 @@ def _gc(args: argparse.Namespace, result: dict[str, object]) -> int:
     approved = collection_plan(root)
     current, retained, collected = approved
     pointer = root / "store"
-    store = Path(pointer.read_text(encoding="utf-8").strip()) if pointer.exists() else None
+    store = Path(read_text(pointer, encoding="utf-8").strip()) if pointer.exists() else None
     if store is not None and (
         not store.is_absolute() or store.is_symlink() or pointer.is_symlink()
     ):
@@ -1786,8 +1831,8 @@ def _gc(args: argparse.Namespace, result: dict[str, object]) -> int:
             registry_path().parent.mkdir(parents=True, exist_ok=True)
             locks.enter_context(writer_lock(registry_path().parent))
             locks.enter_context(writer_lock(store))
-            if store_projects(store) != projects or pointer.read_text(
-                encoding="utf-8"
+            if store_projects(store) != projects or read_text(
+                pointer, encoding="utf-8"
             ).strip() != str(store):
                 raise EnvironmentError(
                     "store references changed after planning; request a new plan"
@@ -1887,8 +1932,10 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
     settings = _settings(root)
     if settings is None:
         raise EnvironmentError("environment has no configuration; run setup first")
-    selected = read_upload_limits(
-        {
+    overrides = (
+        settings.get("uploadLimits")
+        if args.no_upload_size_limit
+        else {
             kind: limit
             for kind, limit in (
                 ("generic", args.generic),
@@ -1900,6 +1947,14 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             if limit is not None
         }
     )
+    selected = read_upload_limits(overrides, no_upload_size_limit=args.no_upload_size_limit)
+    if args.no_upload_size_limit and any(
+        limit is not None
+        for limit in (args.generic, args.image, args.audio, args.video, args.model3d)
+    ):
+        raise EnvironmentError(
+            "uploadLimits: --no-upload-size-limit cannot be combined with per-kind limits"
+        )
     plan = [f"save upload byte limits {selected}; all engines must be stopped"]
     result.update(plan=plan, uploadLimits=selected, status="planned")
     if not _confirmed(args, plan):
@@ -1909,7 +1964,10 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             raise EnvironmentError("environment changed after planning; request a new plan")
         if any(row["state"] != "stopped" for row in engine_status(root)):
             raise EnvironmentError("stop all environment engines before changing upload limits")
-        write_document(root / "environment.json", settings | {"uploadLimits": selected})
+        write_document(
+            root / "environment.json",
+            settings | {"uploadLimits": overrides, "noUploadSizeLimit": args.no_upload_size_limit},
+        )
     result["status"] = "applied"
     return 0
 
@@ -2040,32 +2098,12 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
                     engines=list(engine_status(root)),
                 )
                 return 0
-    if (
-        args.operation == "stop"
-        and (root / "project.json").is_file()
-        and not (root / "environment.json").exists()
-    ):
-        current = read_current(root)
-        if current is None:
-            raise EnvironmentError("environment has no active snapshot; run setup first")
-        plan = [f"stop engine {args.engine} in snapshot {current}"]
-        result.update(current=current, plan=plan, engines=list(engine_status(root)))
-        if not _confirmed(args, plan):
-            result["status"] = "planned"
-            return 0
-        with writer_lock(root):
-            stop_engine(root, args.engine, generation=current)
-        from .environment_migration import migrate_environment
-
-        migrate_environment(root)
-        result.update(status="applied", engines=list(engine_status(root)))
-        return 0
     settings = _settings(root)
     current = read_current(root)
     result["current"] = current
     if settings is None or current is None:
         raise EnvironmentError("environment has no active snapshot; run setup first")
-    snapshot = (root / "environment.json").read_bytes()
+    snapshot = read_bytes(root / "environment.json")
     generation = Generation.read(root / "builds" / str(current) / "build.json")
     if generation.number != current:
         raise EnvironmentError("snapshot directory and recorded number disagree")
@@ -2111,7 +2149,7 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError("environment changed after recovery; retry the operation")
         if (
             read_current(root) != current
-            or (root / "environment.json").read_bytes() != snapshot
+            or read_bytes(root / "environment.json") != snapshot
             or _settings(root) != settings
         ):
             raise EnvironmentError("environment changed after planning; request a new plan")
@@ -2291,7 +2329,7 @@ def _security(args: argparse.Namespace, result: dict[str, object]) -> int:
         )
         return 0
     if args.security_action == "import":
-        with args.file.open("rb") as stream:
+        with open_read(args.file, "rb") as stream:
             data = stream.read(SECURITY_FEED_LIMIT_BYTES + 1)
         if len(data) > SECURITY_FEED_LIMIT_BYTES:
             raise EnvironmentError("security feed exceeds maximum document size")
@@ -2436,6 +2474,17 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "--root", type=Path, required=True, help="absolute prospective environment root"
     )
     commands = parser.add_subparsers(dest="operation", required=True)
+    installation = commands.add_parser(
+        "installation", help="associate retained environments with a stable current pointer"
+    )
+    installation.add_argument("--current", type=Path, required=True)
+    installation.add_argument("--retain", type=Path, action="append", default=[])
+    installation.add_argument(
+        "--prune-missing-under",
+        type=Path,
+        help="forget missing environment paths beneath this parent, preserving saved identities",
+    )
+    installation.add_argument("--name", help="Home installation display name; empty clears it")
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
     )
@@ -2611,7 +2660,12 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     develop = commands.add_parser(
         "develop", help="capture and build explicit local or public git sources"
     )
+    for command in (setup, develop):
+        command.add_argument("--name", help="Home installation display name; empty clears it")
     develop.add_argument("--source", required=True, help="engine folder or HTTPS git URL")
+    develop.add_argument(
+        "--installation", type=Path, help="stable current-environment pointer for this release"
+    )
     develop.add_argument("--pack-source", action="append", default=[])
     develop.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
     develop.add_argument(
@@ -2713,6 +2767,13 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     compression = commands.add_parser("compression", help="save HTTP response compression policy")
     compression.add_argument("mode", choices=("on", "off"))
     uploads = commands.add_parser("uploads", help="replace the saved upload byte limits")
+    uploads.add_argument(
+        "--no-upload-size-limit",
+        "--off",
+        dest="no_upload_size_limit",
+        action="store_true",
+        help="No upload size limit (off by default); retains saved lower limits",
+    )
     for kind in ("generic", "image", "audio", "video", "model3d"):
         uploads.add_argument(f"--{kind}", type=int, metavar="BYTES")
     packs = commands.add_parser("packs", help="replace the optional saved launch pack selection")
@@ -2819,6 +2880,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         doctor,
+        installation,
         setup,
         update,
         develop,
@@ -2846,6 +2908,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         catalog,
+        installation,
         status,
         space,
         library_impact,
@@ -2900,6 +2963,10 @@ def _run(args: argparse.Namespace) -> int:
         "status": "clean",
     }
     try:
+        if getattr(args, "name", None) is not None:
+            from .environment_stores import display_name
+
+            args.name = display_name(args.name)
         current = read_current(args.root)
         if (
             args.operation not in {"library-list", "project-get", "project-check", "project-select"}
@@ -2916,17 +2983,24 @@ def _run(args: argparse.Namespace) -> int:
         if destination is not None:
             if getattr(args, "yes", False) and args.operation != "project-select":
                 recover_moves(args.root)
-            raise EnvironmentError(f"environment moved to {destination}")
-        if args.operation not in {
-            "stop",
-            "library-list",
-            "project-get",
-            "project-check",
-            "project-select",
-        }:
-            from .environment_migration import migrate_environment
+            if args.operation in {
+                "library-list",
+                "project-get",
+                "project-check",
+                "project-select",
+                "library-api-impact",
+            }:
+                from dinkster_library import LibraryError
 
-            migrate_environment(args.root)
+                try:
+                    moved_library = moved_library_to(args.root)
+                except LibraryError as error:
+                    raise EnvironmentError(str(error)) from error
+                if moved_library is not None:
+                    raise EnvironmentError(
+                        f"This library moved to {moved_library}. Use that path instead."
+                    )
+            raise EnvironmentError(f"environment moved to {destination}")
         if args.operation == "run":
             from .environment_runtime import run_generation
 
@@ -3024,6 +3098,28 @@ def _run(args: argparse.Namespace) -> int:
                         )
                     )
                     code = 0
+        elif args.operation == "installation":
+            root = args.root.resolve()
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
+            if not store.is_absolute():
+                raise EnvironmentError("environment store must be absolute")
+            result.update(
+                plan=[f"associate retained environments with {args.current}"], status="planned"
+            )
+            if args.prune_missing_under is not None:
+                if not args.prune_missing_under.is_absolute():
+                    raise EnvironmentError("pruned environment parent must be absolute")
+                cast("list[str]", result["plan"]).append(
+                    f"forget missing environment paths beneath {args.prune_missing_under}; "
+                    "preserve saved installation identities"
+                )
+            if args.yes:
+                with writer_lock(store):
+                    register_installation(store, args.current, [root, *args.retain])
+                    if args.prune_missing_under is not None:
+                        prune_installation_references(store, args.current, args.prune_missing_under)
+                result["status"] = "applied"
+            code = 0
         elif args.operation == "security":
             code = _security(args, result)
         elif args.operation == "packs-apply":
@@ -3073,6 +3169,10 @@ def _run(args: argparse.Namespace) -> int:
             code = _runtime(args, result)
         else:
             code = _query(args, result)
+        if code == 0 and result["status"] == "applied" and getattr(args, "name", None) is not None:
+            from .environment_stores import installation_name
+
+            result["name"] = installation_name(args.root, name=args.name)
         if code == 0 and result["status"] == "applied" and result["current"] is not None:
             applied_root = (
                 Path(cast("str", result["destination"]))
@@ -3082,7 +3182,11 @@ def _run(args: argparse.Namespace) -> int:
             admission = applied_root / "builds" / str(result["current"]) / "inference-process.json"
             if admission.is_file():
                 result["inferenceAdmission"] = read_document(admission)
-    except (OSError, ValueError, PreparationCancelled) as exc:
+    except (OSError, ValueError, RuntimeError, PreparationCancelled) as exc:
+        from dinkster_library import LibraryError
+
+        if isinstance(exc, RuntimeError) and not isinstance(exc, LibraryError):
+            raise
         code = 1
         result.update(
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
@@ -3090,6 +3194,8 @@ def _run(args: argparse.Namespace) -> int:
         )
         if isinstance(exc, MoveRefused):
             result["errorCode"] = exc.code
+        if isinstance(exc, EnvironmentError) and exc.reason is not None:
+            result["reason"] = exc.reason
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)
@@ -3127,8 +3233,37 @@ def _run(args: argparse.Namespace) -> int:
         }
     ):
         result["cleanupAttempt"] = automatic_generation_collection(args.root)
+    library_error = (
+        code != 0
+        and "error" in result
+        and (
+            args.operation
+            in {
+                "library-list",
+                "project-get",
+                "project-check",
+                "project-select",
+                "library-api-impact",
+            }
+            or result.get("errorCode") == "library-busy"
+            or str(result["error"]).startswith(
+                (
+                    "Library update ",
+                    "Library move ",
+                    "This library cannot be opened",
+                    "This library moved to ",
+                    "Lost the library connection.",
+                    "The library is still in use",
+                )
+            )
+        )
+    )
     if args.json:
+        if library_error:
+            print(result["error"], file=sys.stderr)
         print(json.dumps(result, sort_keys=True, ensure_ascii=True))
+    elif library_error:
+        print(result["error"], file=sys.stderr)
     else:
         operation = "restore-previous" if args.operation == "rollback" else args.operation
         print(f"{operation}: {result['status']}")
@@ -3139,6 +3274,9 @@ def _run(args: argparse.Namespace) -> int:
             admission = cast("dict[str, object]", result["inferenceAdmission"])
             members = cast("list[str]", admission["members"])
             print("Shared inference members: " + (", ".join(members) or "none"))
+            unsandboxed = cast("list[str]", admission.get("unsandboxedMembers", []))
+            if unsandboxed:
+                print("Shared inference members without pack sandboxing: " + ", ".join(unsandboxed))
             refusals = cast("dict[str, dict[str, object]]", admission.get("refusals", {}))
             for refusal in refusals.values():
                 print(refusal["reason"])

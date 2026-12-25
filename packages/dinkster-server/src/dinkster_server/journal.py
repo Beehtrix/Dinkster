@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import TypeVar, cast
 
 from dinkster_protocol.payload import canonical_json_payload
+from dinkster_store.primitives import open_sqlite
 
 __all__ = [
     "MAX_JOURNAL_PAYLOAD_BYTES",
@@ -100,7 +101,7 @@ class JournalStore:
 
     def __init__(self, path: Path | str) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = open_sqlite(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._conn:

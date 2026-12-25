@@ -13,10 +13,10 @@ from typing import Any
 import pytest
 from dinkster_api.v1 import (
     SHAPE_SUBDIVIDES_TYPE,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     TypeRegistry,
     initialize_inference_process,
@@ -131,7 +131,7 @@ class ShapeSubdividesProducer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="shape-source.make",
-            outputs=(OutputSpec("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),),
+            body=(Output("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),),
         )
 
     @classmethod
@@ -154,8 +154,10 @@ class ShapeSubdividesConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="shape-consumer.read",
-            inputs=(InputSpec("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),),
-            outputs=(OutputSpec("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),),
+            body=(
+                Input("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),
+                Output("stages", TypeExpr.concrete(SHAPE_SUBDIVIDES_TYPE)),
+            ),
         )
 
     @classmethod
@@ -240,9 +242,7 @@ def test_shape_subdivides_survives_ordinary_hosts_and_cache_restart(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(
-    "type_id", ("DA3_GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
-)
+@pytest.mark.parametrize("type_id", ("GEOMETRY", "MHR_POSE_DATA", "KIMODO_POSE_DATA"))
 def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: str) -> None:
     import numpy as np
     from dinkster_api.v1 import initialize_inference_process, materialize_vision_packet
@@ -252,29 +252,18 @@ def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: 
 
     array = np.array([[2.25, -5.5, 11.0], [17.5, 23.0, -31.0]], dtype=np.float32)[:, ::2]
     live = torch.tensor([[True, False], [False, True]])
-    face = {
-        "bbox_xyxy": np.array([-2, 3, 71, 97], dtype=np.float32),
-        "blendshapes": {"smile": 0.125, "frown": 0.75},
-        "landmarks_xy": array,
-        "landmarks_3d": array.copy(),
-        "transformation_matrix": np.arange(16, dtype=np.float64).reshape(4, 4),
-        "presence": np.float32(0.375),
-        "score": 0.625,
-    }
-    if type_id == "DA3_GEOMETRY":
+    if type_id == "GEOMETRY":
         packet: Any = {
             "depth": torch.arange(12, dtype=torch.float64).reshape(2, 2, 3),
             "image": torch.arange(36, dtype=torch.float32).reshape(2, 2, 3, 3),
+            "points": torch.arange(36, dtype=torch.float64).reshape(2, 2, 3, 3),
+            "normal": torch.arange(36, dtype=torch.float32).reshape(2, 2, 3, 3),
+            "mask": torch.arange(12).reshape(2, 2, 3) > 4,
+            "confidence": torch.arange(12, dtype=torch.float32).reshape(2, 2, 3) / 12,
             "mode": "multiview",
-            "intrinsics": torch.arange(18, dtype=torch.float32).reshape(1, 2, 3, 3),
-            "extrinsics": torch.arange(24, dtype=torch.float64).reshape(1, 2, 3, 4),
+            "intrinsics": torch.arange(18, dtype=torch.float32).reshape(2, 3, 3),
+            "extrinsics": torch.arange(24, dtype=torch.float64).reshape(2, 3, 4),
             "sky": None,
-        }
-    elif type_id == "FACE_LANDMARKS":
-        packet = {
-            "frames": [[face], [], [dict(face, score=0.25), face]],
-            "image_size": (113, 197),
-            "connection_sets": {"outline": frozenset({(9, 2), (3, 7)}), "empty": frozenset()},
         }
     else:
         person: Any = {
@@ -370,7 +359,7 @@ class VisionPacketProducer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="vision-source.make",
-            outputs=(OutputSpec("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),),
+            body=(Output("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),),
         )
 
     @classmethod
@@ -407,8 +396,10 @@ class VisionPacketConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="vision-consumer.read",
-            inputs=(InputSpec("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),),
-            outputs=(OutputSpec("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),),
+            body=(
+                Input("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),
+                Output("packet", TypeExpr.concrete("KIMODO_POSE_DATA")),
+            ),
         )
 
     @classmethod

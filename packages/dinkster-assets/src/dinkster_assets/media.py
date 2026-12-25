@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 from dinkster_library.media import MEDIA_FORMATS
-from dinkster_values import MEBIBYTE
+from dinkster_store.primitives import open_read
+from dinkster_values import IMAGE_WORKING_SET_LIMIT_BYTES, MEBIBYTE
 from dinkster_values.media_containers import bmff_boxes as _bmff_boxes
 from dinkster_values.media_containers import ebml_elements as _ebml_elements
+from dinkster_values.media_containers import transport_packet_size
 
 from .identity import AssetError
 from .kind import KIND_MEDIA_IMAGE
@@ -70,6 +72,8 @@ def raster_image_facts(data: Any) -> RasterImageFacts:
         if depth != 8:
             raise AssetError("raster image channel depth is not 8-bit")
         alpha = "opaque"
+    elif classification.media_type == "image/gif":
+        raise AssetError("GIF is not a supported image document raster")
     else:
         width, height, alpha = _webp_dimensions(data)
         depth = 8
@@ -157,10 +161,12 @@ def classify_media_file(path: Path) -> MediaClassification:
     # blocking deletion of the underlying file.
     try:
         with (
-            path.open("rb") as handle,
+            open_read(path, "rb") as handle,
             mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
         ):
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -171,6 +177,8 @@ def classify_media_handle(handle: BinaryIO) -> MediaClassification:
     try:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -179,12 +187,17 @@ def classify_media_handle(handle: BinaryIO) -> MediaClassification:
 def _classify_media_buffer(data: Any) -> MediaClassification:
     try:
         prefix = data[:12]
-        if prefix.startswith(b"\x89PNG\r\n\x1a\n"):
+        if transport_packet_size(data):
+            media_type = "video/mp2t"
+        elif prefix.startswith(b"\x89PNG\r\n\x1a\n"):
             _validate_png(data)
             media_type = "image/png"
         elif prefix.startswith(b"\xff\xd8"):
             _validate_jpeg(data)
             media_type = "image/jpeg"
+        elif prefix.startswith((b"GIF87a", b"GIF89a")):
+            _validate_gif(data)
+            media_type = "image/gif"
         elif prefix.startswith(b"RIFF"):
             form = _validate_riff(data)
             if form == b"WEBP":
@@ -207,7 +220,7 @@ def _classify_media_buffer(data: Any) -> MediaClassification:
         elif len(data) >= 8 and data[4:8] == b"ftyp":
             media_type = _validate_mp4(data)
         elif prefix.startswith(b"\x1aE\xdf\xa3"):
-            media_type = _validate_webm(data)
+            media_type = _validate_ebml(data)
         elif prefix.startswith(b"glTF"):
             _validate_glb(data)
             media_type = "model/gltf-binary"
@@ -221,6 +234,18 @@ def _classify_media_buffer(data: Any) -> MediaClassification:
     else:
         return _MEDIA_BY_TYPE[media_type]
     raise AssetError(failure) from None
+
+
+def _validate_gif(data: bytes) -> None:
+    from dinkster_values.image_limits import check_image_decode_budget
+    from dinkster_values.media_containers import gif_frames
+
+    width, height, _ = gif_frames(data)
+    # Admission permits bounded frame-at-a-time use; IMAGE consumers budget
+    # their retained batches separately before allocation.
+    check_image_decode_budget(
+        width, height, max_working_set_bytes=IMAGE_WORKING_SET_LIMIT_BYTES // 2
+    )
 
 
 def _validate_png(data: bytes) -> None:
@@ -1083,7 +1108,7 @@ def _complete_full_box(
     return required > 0 and end - start >= required
 
 
-def _validate_webm(data: bytes) -> str:
+def _validate_ebml(data: bytes) -> str:
     top = _ebml_elements(data, 0, len(data))
     if len(top) < 2 or top[0][0] != 0x1A45DFA3 or top[1][0] != 0x18538067:
         raise ValueError("WebM requires EBML header followed by Segment")
@@ -1091,10 +1116,13 @@ def _validate_webm(data: bytes) -> str:
         raise ValueError("WebM Segment must contain the remaining bytes")
     header = _ebml_elements(data, top[0][1], top[0][2])
     doc_types = [
-        data[start:end] for kind, start, end in header if kind == 0x4282 and end - start <= 32
+        data[start:end].split(b"\x00", 1)[0]
+        for kind, start, end in header
+        if kind == 0x4282 and end - start <= 32
     ]
-    if doc_types != [b"webm"]:
-        raise ValueError("EBML DocType is not webm")
+    if doc_types not in ([b"webm"], [b"matroska"]):
+        raise ValueError("EBML DocType is not webm or matroska")
+    matroska = doc_types == [b"matroska"]
     segment = _ebml_elements(data, top[1][1], top[1][2])
     infos = [entry for entry in segment if entry[0] == 0x1549A966]
     tracks = [entry for entry in segment if entry[0] == 0x1654AE6B]
@@ -1131,7 +1159,9 @@ def _validate_webm(data: bytes) -> str:
             int.from_bytes(data[start:end], "big") for field, start, end in fields if field == 0x83
         ]
         codecs = [
-            data[start:end] for field, start, end in fields if field == 0x86 and end - start <= 64
+            data[start:end].split(b"\x00", 1)[0]
+            for field, start, end in fields
+            if field == 0x86 and end - start <= 64
         ]
         videos = [(start, end) for field, start, end in fields if field == 0xE0]
         audios = [(start, end) for field, start, end in fields if field == 0xE1]
@@ -1139,6 +1169,7 @@ def _validate_webm(data: bytes) -> str:
             len(numbers) == len(uids) == len(types) == len(codecs) == 1
             and numbers[0] > 0
             and uids[0] > 0
+            and codecs[0]
         ):
             raise ValueError("WebM TrackEntry identity is incomplete or ambiguous")
         if numbers[0] in seen_numbers or uids[0] in seen_uids:
@@ -1146,7 +1177,7 @@ def _validate_webm(data: bytes) -> str:
         seen_numbers.add(numbers[0])
         seen_uids.add(uids[0])
         if types[0] == 2:
-            if codecs[0] not in (b"A_OPUS", b"A_VORBIS") or len(audios) != 1:
+            if (not matroska and codecs[0] not in (b"A_OPUS", b"A_VORBIS")) or len(audios) != 1:
                 raise ValueError("WebM audio TrackEntry has no supported codec or Audio")
             audio = _ebml_elements(data, audios[0][0], audios[0][1])
             rates = [(start, end) for field, start, end in audio if field == 0xB5]
@@ -1172,7 +1203,8 @@ def _validate_webm(data: bytes) -> str:
         if types[0] != 1:
             continue
         if (
-            codecs[0]
+            not matroska
+            and codecs[0]
             not in (
                 b"V_VP8",
                 b"V_VP9",
@@ -1192,8 +1224,8 @@ def _validate_webm(data: bytes) -> str:
             raise ValueError("WebM video dimensions are incomplete or invalid")
         has_video = True
     if has_video:
-        return "video/webm"
-    if has_audio:
+        return "video/x-matroska" if matroska else "video/webm"
+    if has_audio and not matroska:
         return "audio/webm"
     raise ValueError("WebM has no declared audio or video track")
 

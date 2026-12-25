@@ -85,33 +85,7 @@ def test_inference_pin_rejects_inexact_or_invalid_releases(tmp_path: Path, versi
         pinned_requirement(tmp_path)
 
 
-def test_extra_nightly_requests_cannot_be_replaced_before_publication() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-    assert workflow["concurrency"] == {
-        "group": "wheel-release-${{ github.event_name == 'workflow_dispatch' "
-        "&& format('dispatch-{0}', github.run_id) || github.ref }}",
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
-    channel = workflow["jobs"]["channel"]
-    assert channel["concurrency"] == {
-        "group": "${{ github.event_name == 'workflow_dispatch' "
-        "&& format('environment-channel-publication-dispatch-{0}', github.run_id) "
-        "|| 'environment-channel-publication' }}",
-        "cancel-in-progress": False,
-    }
-    publication = next(
-        step["run"]
-        for step in channel["steps"]
-        if "DINKSTER_CHANNEL_SIGNING_KEY" in step.get("env", {})
-    )
-    assert "with retention.publication_lock(client, bucket):" in publication
-    assert (
-        "python .release/retention/signed_retention.py --command "
-        "python -m scripts.publish_environment_channel"
-    ) in " ".join(publication.replace("\\\n", " ").split())
-
-
-@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch"])
+@pytest.mark.parametrize("event", ["pull_request", "push"])
 @pytest.mark.parametrize("engine", [False, True])
 def test_publication_preflight_reserves_pypi_identity_only_for_publishers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str, engine: bool
@@ -195,7 +169,17 @@ def _distribution_wheels(tmp_path: Path, project: str) -> tuple[Path, Path]:
 
 @pytest.mark.parametrize(
     "project",
-    ["dinkster", "dinkster-api", "dinkster-engine", "dinkster-supervisor", "dinkster-workers"],
+    [
+        "dinkster",
+        "dinkster-api",
+        "dinkster-engine",
+        "dinkster-supervisor",
+        "dinkster-workers",
+        "dinkster-library",
+        "dinkster-assets",
+        "dinkster-caches",
+        "dinkster-server",
+    ],
 )
 def test_source_distribution_rebuilds_the_complete_direct_wheel(
     tmp_path: Path, project: str
@@ -209,6 +193,10 @@ def test_source_distribution_rebuilds_the_complete_direct_wheel(
             assert expected.read("dinkster/py.typed") == b""
             assert actual.read("dinkster/py.typed") == b""
         assert set(actual.namelist()) == set(expected.namelist())
+        if project != "dinkster-engine":
+            source = ROOT / "packages/dinkster-supervisor/shared/dinkster_store/primitives.py"
+            assert expected.read("dinkster_store/primitives.py") == source.read_bytes()
+            assert actual.read("dinkster_store/primitives.py") == source.read_bytes()
         for name in expected.namelist():
             assert actual.read(name) == expected.read(name), name
         if project in {"dinkster-api", "dinkster-supervisor"}:
@@ -385,6 +373,7 @@ def test_built_frontend_wheel_is_discovered_without_a_checkout(tmp_path: Path) -
             "-I",
             "-c",
             f"import sys; sys.path[:0] = {[str(installed), str(ROOT / 'src')]!r}; "
+            "sys.modules['dinkster_frontend'] = None; "
             "from dinkster import frontend; "
             f"frontend.__file__ = {str(tmp_path / 'engine/src/dinkster/frontend.py')!r}; "
             "print(frontend.discover_frontend_bundle())",
@@ -419,17 +408,20 @@ def test_development_versions_increase_without_resetting_at_release_tags(tmp_pat
     assert before.local is after.local is None
 
 
-@pytest.mark.parametrize("tag", [None, "v0.0.18"])
+@pytest.mark.parametrize("stable", [False, True])
 def test_release_wheels_pin_the_workspace_and_frontend_without_changing_the_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tag: str | None,
+    stable: bool,
 ) -> None:
+    current = Version(tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"])
+    tag = f"v{current}" if stable else None
     version = build_release.release_version(ROOT, tag) if tag else development_version(ROOT)
     if tag:
-        assert version == "0.0.18"
+        assert Version(version) == current
     else:
-        assert version.startswith("0.0.19.dev")
+        assert Version(version).release == (*current.release[:-1], current.release[-1] + 1)
+        assert Version(version).is_devrelease
     assert Version(version).local is None
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     original_lock = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
@@ -613,8 +605,8 @@ def test_release_wheels_pin_the_workspace_and_frontend_without_changing_the_lock
     assert f"Requires-Dist: dinkster-api=={version}\n" in metadata
     assert f"Requires-Dist: dinkster-engine=={version}\n" in metadata
     assert "dinkster-frontend" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.3.dev6205\n" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.3.dev6205; extra == 'inference'\n" in metadata
+    assert "Requires-Dist: dinkster-inference==0.1.19.dev6412\n" not in metadata
+    assert "Requires-Dist: dinkster-inference==0.1.19.dev6412; extra == 'inference'\n" in metadata
     assert "Requires-Dist: aiohttp>=3.10\n" in metadata
     subprocess.run(
         [

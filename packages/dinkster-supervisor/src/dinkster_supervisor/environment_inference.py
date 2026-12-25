@@ -20,6 +20,27 @@ from .git_sources import fetched_git_source
 INFERENCE_REPOSITORY = "https://github.com/Kosinkadink/dinkster-inference.git"
 
 
+def locked_inference(request: str, engine: dict[str, Any], variant: str) -> dict[str, Any]:
+    """A dev override can select only the producer verified in this signed snapshot."""
+    selection = engine["dependencies"].get(variant)
+    if selection is None:
+        raise EnvironmentError("development release has no inference lock for this variant")
+    [row] = [r for r in selection["wheels"] if r["name"] == "dinkster-inference"]
+    version, commit = row["version"], engine["inferenceCommit"]
+    if request not in (version, commit):
+        raise EnvironmentError("select the complete matching development release")
+    return {
+        **selection,
+        "requested": request,
+        "requestedCommit": commit,
+        "version": version,
+        "sourceCommit": commit,
+        "repository": INFERENCE_REPOSITORY,
+        "fallback": False,
+        "notice": f"using locked development inference {version}",
+    }
+
+
 def resolve_inference_wheels(
     inference: dict[str, Any],
     requirements: str,

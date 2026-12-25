@@ -66,6 +66,7 @@ from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
+from dinkster_store.primitives import LockIdentityError, open_read, read_text, replace_file
 from dinkster_workers import (
     PackManifest,
     detect_accelerator,
@@ -307,7 +308,7 @@ def _load_hosting_topology(root: Path, lockfile: Lockfile) -> _HostingTopology:
     if not path.is_file():
         return _HostingTopology()
     try:
-        with path.open("rb") as stream:
+        with open_read(path, "rb") as stream:
             document = tomllib.load(stream)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise InstallError(f"{path}: invalid hosting policy: {exc}") from exc
@@ -390,7 +391,7 @@ def _decode_hosting_record(path: Path) -> _HostingTopology:
     if not path.is_file():
         return _HostingTopology()
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(read_text(path))
     except json.JSONDecodeError as exc:
         raise InstallError(f"{path}: corrupt snapshot hosting record: {exc}") from exc
     if not isinstance(raw, dict):
@@ -548,7 +549,7 @@ class Installer:
         if shared_store is not None:
             shared = Path(shared_store).resolve()
             if pointer.is_file():
-                recorded = Path(pointer.read_text().strip())
+                recorded = Path(read_text(pointer).strip())
                 if recorded.resolve() != shared:
                     raise InstallError(
                         f"{root} already uses the shared store {recorded}; "
@@ -559,7 +560,7 @@ class Installer:
                 root.mkdir(parents=True, exist_ok=True)
                 pointer.write_text(f"{shared}\n")
         elif pointer.is_file():
-            shared = Path(pointer.read_text().strip())
+            shared = Path(read_text(pointer).strip())
         else:
             shared = None
         self._shared = shared
@@ -666,7 +667,7 @@ class Installer:
             fd, staged = tempfile.mkstemp(prefix="root-", dir=roots_dir)
             with os.fdopen(fd, "w") as handle:
                 handle.write(f"{resolved}\n")
-            os.replace(staged, entry)
+            replace_file(Path(staged), entry, durable=False)
 
     def _registered_roots(self) -> tuple[tuple[Path, Path], ...]:
         """Every (registry file, install root) the shared store knows.
@@ -677,7 +678,7 @@ class Installer:
         if not roots_dir.is_dir():
             return ()
         return tuple(
-            (entry, Path(entry.read_text().strip()))
+            (entry, Path(read_text(entry).strip()))
             for entry in sorted(roots_dir.iterdir())
             if entry.is_file() and _is_hex_name(entry.name)
         )
@@ -690,7 +691,7 @@ class Installer:
         try:
             with hold_lock(self._content_root / ".lock", self._lock_timeout):
                 yield
-        except StoreLockTimeout as exc:
+        except (StoreLockTimeout, LockIdentityError) as exc:
             raise InstallError(str(exc)) from None
 
     @property
@@ -728,7 +729,7 @@ class Installer:
             )
             + "\n"
         )
-        os.replace(staged, path)
+        replace_file(staged, path, durable=False)
 
     def _write_groups(self, number: int, groups: Sequence[tuple[str, tuple[str, ...]]]) -> None:
         self._write_hosting(number, _HostingTopology(groups=tuple(groups)))
@@ -789,7 +790,7 @@ class Installer:
         pointer = self.root / "current"
         if not pointer.is_file():
             return None
-        text = pointer.read_text().strip()
+        text = read_text(pointer).strip()
         if not text.isdigit():
             raise InstallError(f"{pointer}: corrupt current-snapshot pointer {text!r}")
         return int(text)
@@ -798,7 +799,7 @@ class Installer:
         path = self._generation_path(number)
         if not path.is_file():
             raise InstallError(f"no snapshot {number} exists in {self.root}")
-        return Lockfile.from_record_json(path.read_text())
+        return Lockfile.from_record_json(read_text(path))
 
     def current_lockfile(self) -> Lockfile | None:
         number = self.current_number()
@@ -981,7 +982,7 @@ class Installer:
                     self.artifacts_dir, digest, label=pack_label(entry.pack, entry.version)
                 )
                 archive.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(candidate, archive)
+                replace_file(candidate, archive, durable=False)
         else:
             raise InstallError(
                 f"cannot re-acquire {entry.pack}: source {source!r} is not "
@@ -1012,7 +1013,7 @@ class Installer:
                 self.artifacts_dir, digest, label=pack_label(entry.pack, entry.version)
             )
             archive.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(candidate, archive)
+            replace_file(candidate, archive, durable=False)
 
     def manifest_of(
         self, entry: LockedPack, *, artifact: Path | None = None
@@ -1468,7 +1469,7 @@ class Installer:
             staged.write_text(target.record_json())
             try:
                 self._write_hosting(number, topology)
-                os.replace(staged, generation_path)
+                replace_file(staged, generation_path, durable=False)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 self._generation_groups_path(number).unlink(missing_ok=True)
@@ -1476,7 +1477,7 @@ class Installer:
             pointer = self.root / "current"
             pointer_staged = self.root / "current.tmp"
             pointer_staged.write_text(f"{number}\n")
-            os.replace(pointer_staged, pointer)  # THE activation
+            replace_file(pointer_staged, pointer, durable=False)  # THE activation
         return number, steps
 
     def rollback(self, *, venvs: bool = True) -> int:
@@ -1527,7 +1528,7 @@ class Installer:
             for path in sorted(generations.glob("*.json")):
                 if not path.stem.isdigit():
                     continue
-                generation = Lockfile.from_record_json(path.read_text())
+                generation = Lockfile.from_record_json(read_text(path))
                 groups_path = generations / f"{path.stem}.hosting.json"
                 groups = _decode_groups_record(groups_path)
                 entries = {entry.pack: entry for entry in generation.packs}

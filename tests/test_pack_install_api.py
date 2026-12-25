@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -72,7 +71,10 @@ def test_managed_preview_and_terminal_commands_never_apply(
             selection = {"packs": [{"pack": "demo", "version": "1.0.0"}]}
             if authenticated:
                 for token in ("reader", "agent", "delegate"):
-                    for endpoint, body in (("plan", selection), ("apply", {"confirmation": "x"})):
+                    for endpoint, body in (
+                        ("prepare", selection),
+                        ("apply", {"confirmation": "x"}),
+                    ):
                         response = await client.post(
                             f"/api/packs/install/{endpoint}",
                             json=body,
@@ -86,17 +88,31 @@ def test_managed_preview_and_terminal_commands_never_apply(
                 {"packs": [{"pack": "demo", "version": "1.0.0", "source": "file:///x"}]},
                 {**selection, "root": "/other"},
             ):
-                assert (await client.post("/api/packs/install/plan", json=invalid)).status == 400
+                refusal = await client.post("/api/packs/install/prepare", json=invalid)
+                assert refusal.status == 400
+                assert (await refusal.json())["error"] == "invalid-request"
             assert (
                 await client.post(
-                    "/api/packs/install/plan",
+                    "/api/packs/install/prepare",
                     json=selection,
                     headers={"X-Dinkster-Actor-Kind": "agent"},
                 )
             ).status == 403
-            response = await client.post("/api/packs/install/plan", json=selection)
-            assert response.status == 200, await response.text()
-            result = await response.json()
+            assert (await client.post("/api/packs/install/plan", json=selection)).status == 404
+            response = await client.post("/api/packs/install/prepare", json=selection)
+            assert response.status == 202, await response.text()
+            identity = {"preparation": (await response.json())["preparation"]}
+            async with asyncio.timeout(10):
+                while True:
+                    response = await client.post(
+                        "/api/packs/install/preparation/status", json=identity
+                    )
+                    snapshot = await response.json()
+                    if snapshot["state"] != "preparing":
+                        break
+                    await asyncio.sleep(0)
+            assert snapshot["state"] == "ready"
+            result = snapshot["result"]
             assert result["plan"] == {"current": 7}
             assert result["review"] == "add demo@1.0.0"
             assert result["expiresInSeconds"] == 900
@@ -106,7 +122,11 @@ def test_managed_preview_and_terminal_commands_never_apply(
             )
             assert response.status == 409
             refusal = await response.json()
-            assert refusal["error"] == "registry.managed-generation-required"
+            assert refusal["error"] == "managed-generation-required"
+            assert (
+                refusal["message"]
+                == "Run packs-plan, review it, then run packs-apply in the terminal."
+            )
             assert refusal["commands"] == result["commands"]
             assert (project / "current").read_text() == "7"
             return result["commands"]
@@ -249,9 +269,8 @@ def test_preparation_status_outlives_metadata_deadline_without_resurrecting_canc
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("cancel", [1, 2, "shutdown"])
-def test_cancelled_preview_keeps_scratch_alive_until_worker_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: int | str
+def test_shutdown_keeps_preview_scratch_alive_until_worker_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started, finish = threading.Event(), threading.Event()
     scratch: list[Path] = []
@@ -270,16 +289,6 @@ def test_cancelled_preview_keeps_scratch_alive_until_worker_finishes(
         composer = ServingComposer()
         composition = composer.composition
         app = create_app(composition.make_engine, composition.schemas)
-        request_task: asyncio.Task[Any] | None = None
-
-        @web.middleware
-        async def capture(request: web.Request, handler: Any) -> web.StreamResponse:
-            nonlocal request_task
-            if request.path.endswith("/plan") and request_task is None:
-                request_task = asyncio.current_task()
-            return await handler(request)
-
-        app.middlewares.append(capture)
         routes.add_pack_install_routes(app, tmp_path, redactor=PathRedactor())
         cleanup_started = asyncio.Event()
 
@@ -292,31 +301,19 @@ def test_cancelled_preview_keeps_scratch_alive_until_worker_finishes(
         client = TestClient(server)
         await client.start_server()
         selection = {"packs": [{"pack": "demo", "version": "1.0.0"}]}
-        requesting = asyncio.ensure_future(client.post("/api/packs/install/plan", json=selection))
+        response = await client.post("/api/packs/install/prepare", json=selection)
+        assert response.status == 202
         try:
             assert await asyncio.to_thread(started.wait, 10)
-            assert request_task is not None
-            if cancel == "shutdown":
-                cleanup = asyncio.create_task(server.close())
-                await asyncio.wait_for(cleanup_started.wait(), timeout=10)
-                assert not cleanup.done()
-            else:
-                request_task.cancel()
-                if cancel == 2:
-                    asyncio.get_running_loop().call_soon(request_task.cancel)
-                response = await client.post("/api/packs/install/plan", json=selection)
-                assert response.status == 409
-                assert (await response.json())["error"] == "install-in-progress"
-                cleanup = None
+            cleanup = asyncio.create_task(server.close())
+            await asyncio.wait_for(cleanup_started.wait(), timeout=10)
+            assert not cleanup.done()
             assert scratch[0].is_dir()
             finish.set()
-            if cleanup is not None:
-                await cleanup
-            await asyncio.gather(requesting, return_exceptions=True)
+            await cleanup
             assert not scratch[0].exists()
         finally:
             finish.set()
-            await asyncio.gather(requesting, return_exceptions=True)
             await client.close()
             await composer.close()
 
@@ -335,7 +332,7 @@ def test_pack_install_refuses_nonlocal_transport_even_with_operator_and_forwarde
         transport = Mock()
         transport.get_extra_info.return_value = (peer, 12345)
         try:
-            for action in ("plan", "apply"):
+            for action in ("prepare", "apply"):
                 request = make_mocked_request(
                     "POST",
                     f"/api/packs/install/{action}",
@@ -347,8 +344,8 @@ def test_pack_install_refuses_nonlocal_transport_even_with_operator_and_forwarde
                     "operator", local=True, grants={"local": frozenset({"settings:write"})}
                 )
                 resolved = await app.router.resolve(request)
-                with pytest.raises(web.HTTPForbidden):
-                    await resolved.handler(request)
+                response = await resolved.handler(request)
+                assert response.status == 403
         finally:
             await composer.close()
 

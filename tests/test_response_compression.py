@@ -31,6 +31,9 @@ def test_http_compression_negotiates_without_changing_streams_or_media(
     bundle.mkdir()
     (bundle / "index.html").write_bytes(text)
     (bundle / "index.html.gz").write_bytes(gzip.compress(b"wrong compressed sibling"))
+    (bundle / "small.css").write_bytes(b"a" * 1023)
+    (bundle / "large.svg").write_bytes(b"s" * 1024)
+    (bundle / "font.woff2").write_bytes(b"w" * 1024)
 
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS, response_compression=enabled)
@@ -116,7 +119,39 @@ def test_http_compression_negotiates_without_changing_streams_or_media(
             assert await absent.read() == text
             head = await client.head("/", headers={"Accept-Encoding": "gzip"})
             assert await head.read() == b""
-            assert "Content-Encoding" not in head.headers
+            assert (head.headers.get("Content-Encoding") == "gzip") == bool(enabled)
+            # A 304 ends at its headers. Any compressor output corrupts the next status line.
+            assert client.port is not None
+            reader, writer = await asyncio.open_connection(client.host, client.port)
+            try:
+                host = f"Host: {client.host}:{client.port}\r\n"
+                writer.write(
+                    (
+                        f"GET / HTTP/1.1\r\n{host}Accept-Encoding: gzip\r\n"
+                        f"If-None-Match: {head.headers['ETag']}\r\n\r\n"
+                        f"GET /font.woff2 HTTP/1.1\r\n{host}Connection: close\r\n\r\n"
+                    ).encode()
+                )
+                headers, font_headers, font = (await asyncio.wait_for(reader.read(), 5)).split(
+                    b"\r\n\r\n", 2
+                )
+                assert headers.startswith(b"HTTP/1.1 304 ")
+                assert font_headers.startswith(b"HTTP/1.1 200 ")
+                assert font == b"w" * 1024
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            for path, original, compressible in (
+                ("/small.css", b"a" * 1023, False),
+                ("/large.svg", b"s" * 1024, True),
+                ("/font.woff2", b"w" * 1024, False),
+            ):
+                response = await client.get(path, headers={"Accept-Encoding": "gzip"})
+                body = await response.read()
+                assert (response.headers.get("Content-Encoding") == "gzip") == (
+                    enabled and compressible
+                )
+                assert (gzip.decompress(body) if enabled and compressible else body) == original
             following = await client.get("/", headers={"Accept-Encoding": "identity"})
             assert await following.read() == text
             for path, expected in (

@@ -32,13 +32,16 @@ from dinkster_security.inventory import generation_dependencies
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_security.policy import Dependency as SecurityDependency
 from dinkster_store import pack_archive_path
+from dinkster_store.primitives import read_bytes, read_text
 from dinkster_workers import ManifestError, PackManifest, load_manifest
 from dinkster_workers.accelerator import AcceleratorError, resolve_accelerator
 from dinkster_workers.catalog import read_catalog
+from dinkster_workers.manifest import add_pack_root_to_import_path
 from dinkster_workers.pack_environment import provision_pack, venv_python
 from dinkster_workers.pack_lock import (
     GenerationPackages,
     PackLock,
+    PackPlan,
     plan_inference,
     plan_pack,
     resolve_pack_lock,
@@ -113,7 +116,7 @@ def generation_pack_metadata(generation: Path) -> list[dict[str, object]]:
     from .packs import pack_info_from_manifest
 
     generation = generation.resolve()
-    lock = Lockfile.from_record_json((generation / "dinkster.lock").read_text(encoding="utf-8"))
+    lock = Lockfile.from_record_json(read_text(generation / "dinkster.lock", encoding="utf-8"))
     rows: list[dict[str, object]] = []
     for entry in lock.packs:
         row: dict[str, object] = {
@@ -224,12 +227,13 @@ def load_generation_packs(
     *,
     selection: Mapping[str, object] | None = None,
     staging_root: Path | None = None,
+    sandbox_packs: bool = True,
 ) -> tuple[str, tuple[PackSpec, ...]]:
     """Read the selected variant and admitted sources from this generation only."""
     if not generation.is_absolute():
         raise CompositionError("--generation requires an absolute path")
     generation = generation.resolve()
-    record = json.loads((generation / "build.json").read_text(encoding="utf-8"))
+    record = json.loads(read_text(generation / "build.json", encoding="utf-8"))
     if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
         raise CompositionError("unsupported snapshot format")
     variant = record.get("variant")
@@ -250,6 +254,7 @@ def load_generation_packs(
         local_build=record.get("source") == "local",
         selection=selection,
         staging_root=staging_root,
+        sandbox_packs=sandbox_packs,
     )
     return variant, specs
 
@@ -261,12 +266,13 @@ def generation_pack_specs(
     local_build: bool = False,
     selection: Mapping[str, object] | None = None,
     staging_root: Path | None = None,
+    sandbox_packs: bool = True,
 ) -> tuple[PackSpec, ...]:
     """Select verified admitted sources and their already-provisioned interpreters."""
     if not generation.is_absolute():
         raise CompositionError("--generation requires an absolute path")
     generation = generation.resolve()
-    lock = Lockfile.from_record_json((generation / "dinkster.lock").read_text(encoding="utf-8"))
+    lock = Lockfile.from_record_json(read_text(generation / "dinkster.lock", encoding="utf-8"))
     if len(set(in_process_packs)) != len(in_process_packs):
         raise CompositionError("snapshot inProcessPacks must contain distinct pack ids")
     if set(in_process_packs) - {entry.pack for entry in lock.packs}:
@@ -275,7 +281,7 @@ def generation_pack_specs(
     selected_sources: set[str] = set()
     live_sources: dict[str, Path] = {}
     if development.is_file():
-        capture = json.loads(development.read_text(encoding="utf-8"))
+        capture = json.loads(read_text(development, encoding="utf-8"))
         if capture.get("format") != "dinkster.development-sources/1":
             raise CompositionError("unsupported development source capture")
         selected_sources = {
@@ -290,7 +296,7 @@ def generation_pack_specs(
     if provenance.is_file():
         selected_sources.update(
             row["source"]
-            for name, row in json.loads(provenance.read_text()).get("packs", {}).items()
+            for name, row in json.loads(read_text(provenance)).get("packs", {}).items()
             if any(
                 entry.pack == name
                 and entry.source == row["source"]
@@ -333,7 +339,7 @@ def generation_pack_specs(
                         if path.is_file() and "__pycache__" not in path.relative_to(tree).parts
                     }
                 matches = files[root] == files[admitted] and all(
-                    (root / path).read_bytes() == (admitted / path).read_bytes()
+                    read_bytes(root / path) == read_bytes(admitted / path)
                     for path in files[admitted]
                 )
         if not matches:
@@ -395,6 +401,7 @@ def generation_pack_specs(
             )
         )
     entries = {entry.pack: entry for entry in lock.packs}
+    reachable_packs: dict[str, tuple[str, ...]] = {}
     for index, entry in enumerate(lock.packs):
         reachable = [entry.pack]
         for name in reachable:
@@ -407,14 +414,15 @@ def generation_pack_specs(
                     )
                 if dependency.pack not in reachable:
                     reachable.append(dependency.pack)
+        reachable_packs[entry.pack] = tuple(reachable)
+        import_paths: list[str] = []
+        for name in reachable:
+            roots: list[str] = []
+            add_pack_root_to_import_path(manifests[name], roots)
+            import_paths.extend(root for root in roots if root not in import_paths)
         specs[index] = replace(
             specs[index],
-            env={
-                "PYTHONPATH": os.pathsep.join(
-                    str(live_sources.get(entries[name].source, generation / "pack-sources" / name))
-                    for name in reachable
-                )
-            },
+            env={"PYTHONPATH": os.pathsep.join(import_paths)},
         )
     project = generation.parent.parent
     if (project / "security.sqlite3").is_file() or (project / "security.toml").is_file():
@@ -422,7 +430,7 @@ def generation_pack_specs(
         security.refresh()
         record = generation / "build.json"
         if record.is_file():
-            files = json.loads(record.read_text(encoding="utf-8"))["files"]
+            files = json.loads(read_text(record, encoding="utf-8"))["files"]
         else:
             # Catalog preparation precedes sealing. Inspect the provisioner's
             # current receipts; sealed generations must retain their recorded hashes.
@@ -438,10 +446,10 @@ def generation_pack_specs(
             process = generation / "inference-process.json"
             if process.is_file():
                 receipts.append(process.name)
-                if json.loads(process.read_bytes()).get("format") == "dinkster.inference-process/2":
+                if json.loads(read_bytes(process)).get("format") == "dinkster.inference-process/2":
                     receipts.append("inference/shared-inference/installed-wheels.json")
             files = {
-                name: "sha256:" + hashlib.sha256((generation / name).read_bytes()).hexdigest()
+                name: "sha256:" + hashlib.sha256(read_bytes(generation / name)).hexdigest()
                 for name in receipts
             }
         libraries = generation_dependencies(generation, files, tuple(entries), in_process_packs)
@@ -462,9 +470,9 @@ def generation_pack_specs(
                     provider.version,
                     provider.artifact_digest,
                 )
-                for path in spec.env["PYTHONPATH"].split(os.pathsep)
-                if Path(path).name != entry.pack
-                for provider in (entries[Path(path).name],)
+                for name in reachable_packs[entry.pack]
+                if name != entry.pack
+                for provider in (entries[name],)
             }
             artifacts.append(
                 SecurityArtifact(
@@ -481,8 +489,8 @@ def generation_pack_specs(
                             dependencies
                             | {
                                 dependency
-                                for path in spec.env["PYTHONPATH"].split(os.pathsep)
-                                for dependency in libraries[Path(path).name]
+                                for name in reachable_packs[entry.pack]
+                                for dependency in libraries[name]
                             },
                             key=lambda item: (item.registry, item.name, item.version, item.digest),
                         )
@@ -516,7 +524,7 @@ def generation_pack_specs(
                     python=None if spec.in_process else str(python),
                 )
             )
-    grouped = _group_first_party_packs(generation, expanded.copy())
+    grouped = _group_first_party_packs(generation, expanded.copy(), sandbox_packs=sandbox_packs)
     if selection is None:
         return grouped
     from dinkster_supervisor.environment_packs import read_pack_selection
@@ -600,6 +608,8 @@ def prepare_inference_process(
     offline: bool = True,
 ) -> None:
     """Record process membership while the target is inactive and unsealed."""
+    from .pack_spec import shared_process_refusal
+
     if any((generation / name).exists() for name in ("build.json", "generation.json")):
         raise CompositionError("inference preparation requires an unsealed snapshot")
     specs = list(generation_pack_specs(generation, in_process_packs, local_build=local_build))
@@ -634,63 +644,81 @@ def prepare_inference_process(
     ]
     refusals: dict[str, str] = {}
     selected_plan = None
-    if wheel_store is not None:
-        parent_python = generation / (
-            "python/python.exe" if os.name == "nt" else "python/bin/python3"
+    # Packs refused only for a sandbox grant join the shared process when
+    # packs run unsandboxed, so its one environment must carry them too.
+    eligible: list[list[str]] = []
+    unsandboxed: list[str] = []
+
+    def lock_of(name: str) -> PackLock:
+        return PackLock.read(generation / "packs" / name / "pack-lock.json")
+
+    def plan_shared(names: Sequence[str]) -> PackPlan:
+        assert wheel_store is not None
+        locks = tuple(lock_of(name) for name in names)
+        plan = plan_inference(
+            locks,
+            python=generation / ("python/python.exe" if os.name == "nt" else "python/bin/python3"),
+            variant=locks[0].variant,
+            find_links=tuple(sorted({path.parent for path in wheel_store.rglob("*.whl")})),
+            wheel_store=wheel_store,
+            offline=offline,
+            uv=uv,
         )
+        plan.require_layering()
+        return plan
+
+    def dependency_conflict(names: Sequence[str], exc: ProvisionError) -> str:
+        requirements = "; ".join(
+            f"{name!r}: {', '.join(lock_of(name).requirements) or '(none)'}" for name in names
+        )
+        return f"{requirements}; {exc}"
+
+    if wheel_store is not None:
         candidates: dict[str, list[tuple[PackSpec, PackManifest]]] = {}
         for spec in specs:
             manifest = load_manifest(spec.manifest, part=spec.part)
-            if manifest.execution_id not in members and resident_nodes.get(manifest.execution_id):
+            if manifest.execution_id not in members and (
+                resident_nodes.get(manifest.execution_id)
+                or (spec.trust_reserved and spec.part is None and not manifest.parts)
+            ):
                 candidates.setdefault(manifest.name, []).append((spec, manifest))
-        for pack, selections in candidates.items():
-            reason = None
+        for selections in candidates.values():
             names = [manifest.execution_id for _, manifest in selections]
-            for spec, manifest in selections:
-                if pack in isolated_inference_packs:
-                    reason = "kept isolated by the per-pack inference switch"
-                elif spec.in_process:
-                    reason = "selected for in-process hosting, not the shared inference process"
-                elif spec.asset_vault_write:
-                    reason = "requests asset-vault write authority"
-                elif manifest.sandbox.network:
-                    reason = "requests pack.sandbox.network"
-                elif manifest.sandbox.writable_mounts:
-                    reason = "requests pack.sandbox.writable-mounts"
-                if reason is not None:
-                    reason = f"{manifest.execution_id!r}: {reason}"
-                    break
-            if reason is None:
-                locks = tuple(
-                    PackLock.read(generation / "packs" / member / "pack-lock.json")
-                    for member in (*members, *names)
-                )
-                try:
-                    candidate_plan = plan_inference(
-                        locks,
-                        python=parent_python,
-                        variant=locks[0].variant,
-                        find_links=tuple(
-                            sorted({path.parent for path in wheel_store.rglob("*.whl")})
+            reason = next(
+                (
+                    f"{manifest.execution_id!r}: {refusal}"
+                    for spec, manifest in selections
+                    for refusal in (
+                        shared_process_refusal(
+                            spec, manifest, sandbox_packs=True, isolated=isolated_inference_packs
                         ),
-                        wheel_store=wheel_store,
-                        offline=offline,
-                        uv=uv,
                     )
-                    candidate_plan.require_layering()
+                    if refusal is not None
+                ),
+                None,
+            )
+            if reason is not None and all(
+                shared_process_refusal(
+                    spec, manifest, sandbox_packs=False, isolated=isolated_inference_packs
+                )
+                is None
+                for spec, manifest in selections
+            ):
+                eligible.append(names)
+            elif reason is None:
+                try:
+                    candidate_plan = plan_shared((*members, *names))
                 except ProvisionError as exc:
-                    requirements = "; ".join(
-                        f"{lock.execution_id!r}: {', '.join(lock.requirements) or '(none)'}"
-                        for lock in locks
-                        if lock.pack == pack
-                    )
-                    reason = f"{requirements}; {exc}"
+                    reason = dependency_conflict(names, exc)
                 else:
                     selected_plan = candidate_plan
                     members.extend(names)
             if reason is not None:
                 for name in names:
-                    refusals[name] = f"Pack {name!r} is not admitted to shared inference: {reason}"
+                    if resident_nodes.get(name):
+                        refusals[name] = (
+                            f"Pack {name!r} is not admitted to shared inference: {reason}"
+                        )
     python = next((spec.python for spec in grouped if spec.worker_group is not None), None)
     environment = next(
         (
@@ -712,13 +740,11 @@ def prepare_inference_process(
             for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
             if name in facts.versions
         }
-        locks = tuple(
-            PackLock.read(generation / "packs" / name / "pack-lock.json") for name in members
-        )
-        variant = locks[0].variant
+        variant = lock_of(members[0]).variant
+        requested = [name for names in eligible for name in names]
         previous = source_generation / "inference-process.json" if source_generation else None
         previous_record = (
-            json.loads(previous.read_text(encoding="ascii"))
+            json.loads(read_text(previous, encoding="ascii"))
             if previous is not None and previous.is_file()
             else {}
         )
@@ -727,10 +753,11 @@ def prepare_inference_process(
             source_generation is not None
             and previous_record.get("format") == "dinkster.inference-process/2"
             and previous_record.get("members") == members
+            and previous_record.get("unsandboxedMembers", []) == requested
             and all(
-                (source_generation / "packs" / name / "pack-lock.json").read_bytes()
-                == (generation / "packs" / name / "pack-lock.json").read_bytes()
-                for name in members
+                read_bytes(source_generation / "packs" / name / "pack-lock.json")
+                == read_bytes(generation / "packs" / name / "pack-lock.json")
+                for name in (*members, *requested)
             )
         ):
             retained = PackLock.read(
@@ -745,6 +772,7 @@ def prepare_inference_process(
             ):
                 retained = None
         if retained is not None:
+            unsandboxed = requested
             plan = plan_pack(
                 retained,
                 facts,
@@ -764,22 +792,39 @@ def prepare_inference_process(
                 facts,
                 versions={**facts.versions, **{p.name: p.version for p in retained.packages}},
             )
-            for lock in locks:
+            for name in (*members, *unsandboxed):
                 plan_pack(
-                    lock, available, variant=variant, own_environment_size=0
+                    lock_of(name), available, variant=variant, own_environment_size=0
                 ).require_layering()
-        elif selected_plan is not None:
-            plan = selected_plan
         else:
-            plan = plan_inference(
-                locks,
-                python=python,
-                variant=variant,
-                find_links=tuple(sorted({path.parent for path in wheel_store.rglob("*.whl")})),
-                wheel_store=wheel_store,
-                offline=offline,
-                uv=uv,
-            )
+            for names in eligible:
+                try:
+                    selected_plan = plan_shared((*members, *unsandboxed, *names))
+                except ProvisionError as exc:
+                    conflict = dependency_conflict(names, exc)
+                    logging.getLogger(__name__).warning(
+                        "Pack %s keeps its own process without pack sandboxing: %s",
+                        lock_of(names[0]).pack,
+                        conflict,
+                    )
+                    for name in names:
+                        if name in refusals:
+                            refusals[name] += f"; without pack sandboxing: {conflict}"
+                else:
+                    unsandboxed.extend(names)
+            if selected_plan is not None:
+                plan = selected_plan
+            else:
+                plan = plan_inference(
+                    tuple(lock_of(name) for name in members),
+                    python=python,
+                    variant=variant,
+                    find_links=tuple(sorted({path.parent for path in wheel_store.rglob("*.whl")})),
+                    wheel_store=wheel_store,
+                    offline=offline,
+                    uv=uv,
+                )
+        locks = tuple(lock_of(name) for name in (*members, *unsandboxed))
         origins = {
             wheel.sha256: wheel.registry
             for lock in locks
@@ -790,10 +835,7 @@ def prepare_inference_process(
         receipt = generation / "installed-wheels.json"
         if receipt.is_file():
             origins.update(
-                {
-                    row["sha256"]: row["registry"]
-                    for row in json.loads(receipt.read_text())["wheels"]
-                }
+                {row["sha256"]: row["registry"] for row in json.loads(read_text(receipt))["wheels"]}
             )
         updated = replace(
             plan.lock,
@@ -833,6 +875,7 @@ def prepare_inference_process(
             {
                 "format": format,
                 "members": members,
+                **({"unsandboxedMembers": unsandboxed} if unsandboxed else {}),
                 "environment": environment,
                 **({"parentVersions": parent_versions} if parent_versions else {}),
                 **(
@@ -860,14 +903,17 @@ def _group_first_party_packs(
     *,
     isolated: tuple[str, ...] | None = None,
     resolve_dependencies: bool = False,
+    sandbox_packs: bool = True,
 ) -> tuple[PackSpec, ...]:
+    from .pack_spec import shared_process_refusal
+
     recorded = generation / "inference-process.json"
     record = generation / "build.json"
     replay = isolated is None and recorded.is_file()
     if isolated is None:
         if not record.is_file():
             return tuple(specs)
-        isolated = json.loads(record.read_text(encoding="utf-8")).get("isolatedInferencePacks", [])
+        isolated = json.loads(read_text(record, encoding="utf-8")).get("isolatedInferencePacks", [])
     if (
         not isinstance(isolated, (list, tuple))
         or any(
@@ -879,21 +925,26 @@ def _group_first_party_packs(
         raise CompositionError("snapshot isolatedInferencePacks must contain distinct pack ids")
     excluded = set(isolated)
     if replay:
-        data = json.loads(recorded.read_text(encoding="utf-8"))
+        data = json.loads(read_text(recorded, encoding="utf-8"))
         names = {
             load_manifest(spec.manifest, part=spec.part).execution_id: index
             for index, spec in enumerate(specs)
         }
         members = data.get("members") if isinstance(data, dict) else None
+        unsandboxed = data.get("unsandboxedMembers", []) if isinstance(data, dict) else None
         environment = data.get("environment") if isinstance(data, dict) else None
         if (
             not isinstance(data, dict)
             or data.get("format")
             not in {"dinkster.inference-process/1", "dinkster.inference-process/2"}
             or not isinstance(members, list)
-            or any(not isinstance(name, str) or name not in names for name in members)
-            or len(set(members)) != len(members)
+            or not isinstance(unsandboxed, list)
+            or any(
+                not isinstance(name, str) or name not in names for name in (*members, *unsandboxed)
+            )
+            or len({*members, *unsandboxed}) != len(members) + len(unsandboxed)
             or (not members and environment is not None)
+            or (unsandboxed and data["format"] != "dinkster.inference-process/2")
         ):
             raise CompositionError("invalid recorded inference process membership")
         refusals = data.get("refusals", {})
@@ -940,21 +991,24 @@ def _group_first_party_packs(
             raise CompositionError("recorded inference environment must name a member")
         else:
             python = specs[names[environment]].python
-        indices = tuple(names[name] for name in members)
-        for index in indices:
-            spec = specs[index]
+        for name in (*members, *unsandboxed):
+            spec = specs[names[name]]
             manifest = load_manifest(spec.manifest, part=spec.part)
             if (
-                spec.in_process
-                or manifest.name in excluded
-                or spec.asset_vault_write
-                or manifest.sandbox.network
-                or manifest.sandbox.writable_mounts
+                shared_process_refusal(
+                    spec, manifest, sandbox_packs=name in members, isolated=excluded
+                )
+                is not None
             ):
                 raise CompositionError(
                     f"recorded inference member {manifest.execution_id!r} requires isolated hosting"
                 )
-        return _group_members(specs, indices, python)
+        indices_list = [names[name] for name in members]
+        if not sandbox_packs:
+            for name in unsandboxed:
+                specs[names[name]] = replace(specs[names[name]], node_unavailability={})
+                indices_list.append(names[name])
+        return _group_members(specs, tuple(indices_list), python)
     # A shared worker must use one real, already-provisioned environment,
     # not a PYTHONPATH overlay of incompatible private site-packages.
     candidates = [
@@ -963,11 +1017,10 @@ def _group_first_party_packs(
         if spec.trust_reserved
         and spec.part is None
         and not load_manifest(spec.manifest).parts
-        and not spec.in_process
-        and not spec.asset_vault_write
-        and load_manifest(spec.manifest, part=spec.part).name not in excluded
-        and not load_manifest(spec.manifest, part=spec.part).sandbox.network
-        and not load_manifest(spec.manifest, part=spec.part).sandbox.writable_mounts
+        and shared_process_refusal(
+            spec, load_manifest(spec.manifest), sandbox_packs=sandbox_packs, isolated=excluded
+        )
+        is None
     ]
     if resolve_dependencies and candidates:
         return _group_members(specs, tuple(candidates), specs[candidates[0]].python)
@@ -1069,7 +1122,7 @@ def main() -> int:
             raise CompositionError(
                 "--generation, --catalog-lock and --artifacts require absolute paths"
             )
-        lock = Lockfile.from_record_json(args.catalog_lock.read_text(encoding="utf-8"))
+        lock = Lockfile.from_record_json(read_text(args.catalog_lock, encoding="utf-8"))
         artifacts = {
             entry.pack: pack_archive_path(args.artifacts, entry.artifact_digest)
             for entry in lock.packs

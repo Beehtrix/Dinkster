@@ -21,6 +21,84 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  storage-primitives:
+    name: Storage primitives (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      DINKSTER_ACCELERATOR: cpu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Verify held-reader publication and cross-process native locks
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
+            --with-editable ./packages/dinkster-assets --with-editable ./packages/dinkster-values \
+            --with-editable ./packages/dinkster-supervisor \
+            --with-editable ./packages/dinkster-workers --with-editable ./packages/dinkster-schema \
+            --with-editable ./packages/dinkster-protocol --with-editable ./packages/dinkster-memory \
+            --with-editable ./packages/dinkster-caches \
+            --with-editable ./packages/dinkster-image-document \
+            --with-editable ./packages/dinkster-inference-wire \
+            --with pytest --with pytest-xdist --with pytest-timeout \
+            python -m pytest --noconftest -q -n0 \
+              tests/test_storage_primitives.py tests/test_file_blob_transfer.py
+      - name: Attach a FAT32 publication test volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path 'V:\') { throw 'Drive V is already in use' }
+          $vhd = Join-Path $env:RUNNER_TEMP 'storage-primitives.vhd'
+          if (Test-Path $vhd) { throw 'Test VHD already exists' }
+          $script = Join-Path $env:RUNNER_TEMP 'storage-primitives-create.txt'
+          @"
+          create vdisk file="$vhd" maximum=128 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=fat32 quick label=StorageTest
+          assign letter=V
+          "@ | Set-Content $script
+          diskpart /s $script
+          if ($LASTEXITCODE -ne 0) { throw "diskpart exited $LASTEXITCODE" }
+          $volume = Get-Volume -DriveLetter V -ErrorAction Stop
+          $volume | Format-List DriveLetter, FileSystem, Size
+          if ($volume.FileSystem -ne 'FAT32') { throw 'Test volume is not FAT32' }
+      - name: Verify atomic and staged publication on FAT32
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          DINKSTER_STORAGE_TEST_ROOT: 'V:\'
+        run: |
+          uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
+            --with-editable ./packages/dinkster-assets --with-editable ./packages/dinkster-values \
+            --with-editable ./packages/dinkster-supervisor \
+            --with pytest --with pytest-xdist --with pytest-timeout \
+            python -m pytest --noconftest -v -n0 tests/test_storage_primitives.py \
+              -k 'not open_reader and not native_lock'
+      - name: Detach the FAT32 test volume
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'storage-primitives.vhd'
+          if (Test-Path $vhd) {
+            $script = Join-Path $env:RUNNER_TEMP 'storage-primitives-detach.txt'
+            "select vdisk file=`"$vhd`"`ndetach vdisk" | Set-Content $script
+            diskpart /s $script
+            if ($LASTEXITCODE -ne 0) { throw "diskpart exited $LASTEXITCODE" }
+          }
+
   checks:
     name: format, lint, types
     runs-on: ubuntu-latest
@@ -28,7 +106,10 @@ jobs:
     outputs:
       docs: ${{ steps.paths.outputs.docs }}
       engine: ${{ steps.paths.outputs.engine }}
-      packs: ${{ steps.paths.outputs.packs }}
+      library_locks: ${{ steps.paths.outputs.library_locks }}
+      contributor_setup: ${{ steps.paths.outputs.contributor_setup }}
+      library_links: ${{ steps.paths.outputs.library_links }}
+      catalog: ${{ steps.paths.outputs.catalog }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,16 +135,51 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
 
+  library-locks:
+    needs: checks
+    if: ${{ needs.checks.outputs.library_locks == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: Library lock ownership (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      DINKSTER_ACCELERATOR: cpu
+      DINKSTER_HOME: ${{ github.workspace }}/.lock-test-home
+      XDG_DATA_HOME: ${{ github.workspace }}/.lock-test-xdg
+      LOCALAPPDATA: ${{ github.workspace }}/.lock-test-local
+      APPDATA: ${{ github.workspace }}/.lock-test-appdata
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Check permanent helper ownership, crash recovery and format exclusion
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12 \
+            --with-editable ./packages/dinkster-library --with pytest --with pytest-xdist \
+            --with pytest-timeout \
+            python -m pytest --noconftest -q -n0 \
+            tests/test_library_helper.py::test_helper_reads_keep_permanent_ownership_through_drain_and_crash \
+            tests/test_library_helper.py::test_format_upgrade_backs_up_committed_records
+
   contributor-setup:
     needs: checks
-    if: ${{ needs.checks.outputs.engine == 'true' && inputs.simulate-fork != true && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    if: ${{ needs.checks.outputs.contributor_setup == 'true' && inputs.simulate-fork != true && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     name: main contributor setup (${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "/usr/bin/python3.12"]
+        python: ["/usr/bin/python3.12"]
     env:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
@@ -71,6 +187,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/prepare-validation-inputs
         with:
@@ -93,6 +210,9 @@ jobs:
           import sysconfig
           import dinkster_acceptance
           import torch
+          from dinkster import __version__
+          from scripts.build_release import development_version
+          assert __version__ == development_version(pathlib.Path.cwd())
           assert sys.version_info[:2] == (3, 12)
           assert pathlib.Path(dinkster_acceptance.__file__).is_relative_to(sys.prefix)
           assert pathlib.Path(dinkster_acceptance.manifest_path()).is_file()
@@ -111,7 +231,7 @@ jobs:
 
   library-link-safety:
     needs: checks
-    if: ${{ needs.checks.outputs.engine == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ needs.checks.outputs.library_links == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     name: Windows library link refusal
     runs-on: windows-latest
     timeout-minutes: 15
@@ -122,6 +242,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:
@@ -138,17 +259,17 @@ jobs:
             'tests/test_serve.py::test_engine_state_refuses_linked_pending_ownership[False]' \
             'tests/test_serve.py::test_engine_state_refuses_invalid_location_before_opening_stores[linked]' \
             'tests/test_serve.py::test_serve_cleanup_does_not_depend_on_durable_vault_inventory[linked-parent]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-library.sqlite]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-provenance.json]' \
-            'tests/test_library_helper.py::test_provenance_refuses_legacy_sources_without_hiding_them[True-resolver-indexes.json]' \
-            'tests/test_library_helper.py::test_helper_records_refuse_to_hide_unmigrated_data[True-history.sqlite]' \
-            'tests/test_library_helper.py::test_helper_records_refuse_to_hide_unmigrated_data[True-library.sqlite]' \
+            'tests/test_library_migration.py::test_direct_engine_library_is_refused_and_left_untouched[linked]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[None-None]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[linux-cpu-cpu]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[win-nvidia-cuda]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[linux-nvidia-cuda]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[user-target-cpu]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[user-target-cuda]' \
+            'tests/test_library_helper.py::test_folder_removal_requires_provenance_and_no_project_use' \
+            'tests/test_library_helper.py::test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals[shared]' \
+            'tests/test_library_helper.py::test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals[user-added]' \
+            'tests/test_mounts.py::test_storage_folder_deletion_requires_operator_and_unused_writable_grant' \
             --junitxml=library-link-safety.xml
           python - <<'PY'
           import xml.etree.ElementTree as ET
@@ -167,15 +288,20 @@ jobs:
           path: library-link-safety.xml
           if-no-files-found: warn
 
-  tests:
+  test-shards:
     needs: checks
     # Reusable calls retain the caller's workflow name and existing job selection.
-    if: ${{ !cancelled() && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    name: tests
+    if: ${{ !cancelled() && needs.checks.outputs.docs != 'true' && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: ${{ matrix.shard == 'catalog' && 'default catalog' || format('tests ({0}/4)', matrix.shard) }}
     runs-on: ubuntu-latest
-    # Hosted pytest has taken 24m21s before catalog export and frontend decode.
-    # Keep three times the exhausted 25-minute budget for the complete gate.
-    timeout-minutes: 75
+    # One runner took 21 to 31 minutes for the whole suite; a shard holds a quarter of it.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The catalog export needs the same prepared runner as a shard and none
+        # of its tests, so it runs beside the shards when the change selects it.
+        shard: ${{ fromJSON(needs.checks.outputs.catalog == 'true' && '[1, 2, 3, 4, "catalog"]' || '[1, 2, 3, 4]') }}
     env:
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
@@ -234,7 +360,7 @@ jobs:
         if: needs.checks.outputs.engine == 'true'
         run: python scripts/develop.py run -- python tools/verify_pinned_inference.py
       - name: Create a disposable XFS clone-test volume
-        if: needs.checks.outputs.engine == 'true'
+        if: needs.checks.outputs.engine == 'true' && matrix.shard != 'catalog'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -250,46 +376,51 @@ jobs:
       - name: Install the CPU software shader renderer
         if: needs.checks.outputs.engine == 'true'
         uses: ./.github/actions/torch-cpu-suite/renderer-setup
-      - run: bash scripts/ci-fast.sh tests
-        if: needs.checks.outputs.engine == 'true'
+      # A shard takes whole test files. The one file that holds a quarter of
+      # the suite's run time is divided case by case so no shard carries it alone.
+      - run: >
+          bash scripts/ci-fast.sh tests
+          -p tools.pytest_file_shard --file-shard ${{ matrix.shard }}/4
+          --case-shard-file tests/test_environment_cli.py
+        if: needs.checks.outputs.engine == 'true' && matrix.shard != 'catalog'
         env:
           CUDA_VISIBLE_DEVICES: ""
           DINKSTER_ACCELERATOR: cpu
-      - name: Export the checkout's published default pack catalog
-        if: needs.checks.outputs.engine == 'true'
-        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json"
+          DINKSTER_TEST_FULL_PROBE: "1"
+      - name: Read the pinned catalog revisions
+        if: matrix.shard == 'catalog'
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        if: matrix.shard == 'catalog'
+        with:
+          repository: Kosinkadink/dinkster-nodes
+          ref: ${{ env.DEFAULT_PACKS_REF }}
+          path: .run/catalog-packs
+          persist-credentials: false
+      - name: Export the checkout's source default pack catalog
+        if: matrix.shard == 'catalog'
+        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           CUDA_VISIBLE_DEVICES: ""
           GITHUB_TOKEN: ${{ github.token }}
-      - name: Read the pinned frontend revision
-        if: needs.checks.outputs.engine == 'true'
-        id: frontend
-        run: |
-          python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"
-          from pathlib import Path
-          import yaml
-
-          workflow = yaml.safe_load(Path('.github/workflows/full-validation.yml').read_text())
-          print(f"ref={workflow['env']['FRONTEND_REF']}")
-          PY
       - uses: actions/checkout@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/Dinkster-Frontend
-          ref: ${{ steps.frontend.outputs.ref }}
+          ref: ${{ env.FRONTEND_REF }}
           path: .frontend-validation
           persist-credentials: false
       - uses: actions/setup-node@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: matrix.shard == 'catalog'
         with:
-          node-version: 26.12.1
+          node-version: 26.15.1
       - uses: pnpm/action-setup@v4
-        if: needs.checks.outputs.engine == 'true'
+        if: matrix.shard == 'catalog'
         with:
           package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
       - name: Decode the default catalog with the pinned frontend
-        if: needs.checks.outputs.engine == 'true'
+        if: matrix.shard == 'catalog'
         working-directory: .frontend-validation
         run: |
           pnpm install --frozen-lockfile --filter @dinkster/core... --filter .
@@ -297,3 +428,16 @@ jobs:
           pnpm exec tsx ../tools/validate_default_catalog.mjs "$CATALOG" .
         env:
           CATALOG: ${{ runner.temp }}/default-catalog.json
+
+  # The required check: every shard of the suite passed.
+  tests:
+    needs: [checks, test-shards]
+    if: ${{ !cancelled() && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every test shard to pass, or a docs-only change
+        run: |
+          test '${{ needs.checks.result }}' = success
+          test '${{ needs.test-shards.result }}' = success || test '${{ needs.checks.outputs.docs }}' = true

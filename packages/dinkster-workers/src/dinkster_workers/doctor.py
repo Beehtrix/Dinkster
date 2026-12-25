@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -44,6 +45,7 @@ from dinkster_protocol.extension_contribution_kinds import (
     IMPLEMENTED_FRONTEND_CONTRIBUTION_KINDS,
 )
 from dinkster_schema import claim_covers, reserved_root
+from dinkster_store.primitives import open_read, read_text
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
@@ -354,7 +356,7 @@ def _known_pack_names(manifest: PackManifest, published_packs: Collection[str]) 
         for distribution, _ in installed_pack_manifests()
     )
     for path in manifest.root.parent.glob("*/dinkster-pack.toml"):
-        pack = tomllib.loads(path.read_text(encoding="utf-8")).get("pack", {})
+        pack = tomllib.loads(read_text(path, encoding="utf-8")).get("pack", {})
         if isinstance(pack.get("name"), str):
             pack_names.add(canonicalize_name(pack["name"]))
     return pack_names
@@ -573,7 +575,7 @@ def _check_icon(manifest: PackManifest) -> list[Finding]:
     loader drops an invalid icon before the manifest model sees it, so
     the raw declaration is re-read from the TOML."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -611,6 +613,21 @@ def _check_icon(manifest: PackManifest) -> list[Finding]:
     ]
 
 
+def _check_removed(manifest: PackManifest) -> list[Finding]:
+    """[[pack.removed]] entries the loader drops, as errors."""
+    return [
+        Finding(
+            "error",
+            "removed.invalid",
+            problem,
+            "give each [[pack.removed]] entry only from and a note "
+            "(the loader would warn and drop this entry)",
+            str(manifest.path),
+        )
+        for problem in manifest.removed_problems
+    ]
+
+
 def _check_blueprints(manifest: PackManifest) -> list[Finding]:
     """Publish-time gate for [[pack.blueprints]], via the SAME validator
     the loader applies (warn-and-drop there, error here) so the linter and
@@ -620,7 +637,7 @@ def _check_blueprints(manifest: PackManifest) -> list[Finding]:
     UTF-8, well-formed JSON, size caps, duplicate ids - never workflow
     document semantics, which are frontend-owned."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -696,7 +713,7 @@ def _check_assets(manifest: PackManifest) -> list[Finding]:
     source presence, path containment - never whether the pack's code
     actually loads the asset (declarations are distribution records)."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -761,7 +778,7 @@ def _check_templates(manifest: PackManifest) -> list[Finding]:
     surviving [[pack.assets]] declarations, or the template's acquisition
     plan can never be constructed."""
     try:
-        with open(manifest.path, "rb") as fh:
+        with open_read(manifest.path, "rb") as fh:
             document = tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError):
         return []  # load_manifest already succeeded or reported; not our lane
@@ -859,7 +876,6 @@ def _scan_sources(manifest: PackManifest, pack_names: Collection[str]) -> list[F
             manifest.types_entry,
             manifest.arm_nodes_entry,
             manifest.source_staging_entry,
-            manifest.workgroup_handler_entry,
         )
         if entry is not None
     }
@@ -877,7 +893,7 @@ def _scan_sources(manifest: PackManifest, pack_names: Collection[str]) -> list[F
         relative = path.relative_to(manifest.root)
         test_source = "tests" in relative.parts[:-1]
         try:
-            source = path.read_text(encoding="utf-8", errors="replace")
+            source = read_text(path, encoding="utf-8", errors="replace")
         except OSError:
             continue
         imports: list[tuple[str, str | None, int]] = []
@@ -1074,6 +1090,16 @@ def _probe_findings(report: dict[str, Any], manifest: PackManifest) -> list[Find
                 "message above is the contract being violated",
             )
         )
+    for problem in report["numeric_limit_problems"]:
+        findings.append(
+            Finding(
+                severity="warning",
+                code="schema.circular-numeric-limit",
+                message=problem["message"],
+                fix="make the limit independent of the value it limits, including "
+                "through automatic fields and derived formulas",
+            )
+        )
     for problem in report["replacement_errors"]:
         findings.append(
             Finding(
@@ -1210,8 +1236,8 @@ def _probe_findings(report: dict[str, Any], manifest: PackManifest) -> list[Find
                 code="types.unregistered",
                 message=f"schemas reference type '{atom}' but neither core "
                 f"nor this pack's types entry registers it",
-                fix="register it in entry.types, or depend on the pack that "
-                "does - unregistered types fail at wrap time",
+                fix="register it in entry.types, or list another pack's type in "
+                "[pack] uses-types - unregistered types fail at wrap time",
             )
         )
     return findings
@@ -1245,7 +1271,7 @@ def _check_extension_consumers(manifest: PackManifest) -> list[Finding]:
                 code="extension.capability-unconsumed",
                 message=f"pack '{manifest.name}' declares capability '{capability}', "
                 "but no runtime consumer implements it",
-                fix="remove the capability until a backend runtime consumer implements it",
+                fix="remove the capability until a runtime implementation supports it",
             )
         )
     return findings
@@ -1277,6 +1303,7 @@ def diagnose_static(
     findings.extend(_check_reserved_namespaces(manifest))
     findings.extend(_check_icon(manifest))
     findings.extend(_check_blueprints(manifest))
+    findings.extend(_check_removed(manifest))
     findings.extend(_check_assets(manifest))
     findings.extend(_check_templates(manifest))
     findings.extend(_check_extension_consumers(manifest))
@@ -1431,7 +1458,7 @@ def _check_pack(
                 "error",
                 "catalog.missing",
                 "the runtime probe did not return a schema catalog",
-                "use the execution environment matching this backend release",
+                "use the execution environment matching this engine release",
             )
         )
 
@@ -1489,18 +1516,28 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if sys.platform == "win32":
+        system = platform.system()
+        worker_platform = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(
+            system, "unknown"
+        )
+        if worker_platform == "linux" and "microsoft" in platform.release().lower():
+            worker_platform = "linux-wsl"
+        mechanism = "unknown"
+        if worker_platform == "windows":
             from .windows_sandbox import check_windows_sandbox
 
+            mechanism = "windows-process-container"
             windows = check_windows_sandbox()
             available, detail = windows.available, windows.detail
-        elif sys.platform == "darwin":
+        elif worker_platform == "macos":
             from .seatbelt import detect_seatbelt
 
+            mechanism = "seatbelt"
             seatbelt = detect_seatbelt()
             available = seatbelt.available and seatbelt.sandbox_exec is not None
             detail = "Pack sandboxing is available" if available else seatbelt.detail
-        else:
+        elif worker_platform in {"linux", "linux-wsl"}:
+            mechanism = "bubblewrap"
             capability = detect_bubblewrap()
             available = (
                 capability.available and capability.bwrap is not None and capability.user_namespaces
@@ -1510,10 +1547,15 @@ def main(argv: list[str] | None = None) -> int:
                 detail = "pack sandbox requires bubblewrap user and PID namespaces; " + detail
             if available:
                 detail = "Pack sandboxing is available"
+        else:
+            available, detail = False, "The worker platform is not supported."
         report = {
             "format": "dinkster.sandbox-readiness/1",
             "available": available,
             "detail": detail,
+            "platform": worker_platform,
+            "mechanism": mechanism,
+            "status": "unknown" if worker_platform == "unknown" else "ok",
         }
         print(json.dumps(report) if as_json else report["detail"])
         return 0

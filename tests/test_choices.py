@@ -252,7 +252,9 @@ def test_compose_surfaces_lazy_choices(tmp_path: Path) -> None:
                 resp = await client.get("/api/choices/cp.boom")
                 assert resp.status == 502
                 assert resp.headers["Cache-Control"] == "no-store"
-                assert "provider failed" in (await resp.json())["error"]
+                refusal = await resp.json()
+                assert refusal["error"] == "choice-provider-failed"
+                assert "provider failed" in refusal["message"]
                 resp = await client.get("/api/choices/cp.bad")
                 assert resp.status == 502
 
@@ -279,7 +281,7 @@ def test_lazy_choice_timeout_and_recovery(tmp_path: Path, monkeypatch: pytest.Mo
     A fresh invocation then succeeds without relying on provider speed."""
 
     async def scenario() -> None:
-        from dinkster_server import app as server_app
+        from dinkster_server.routes import catalog
         from dinkster_workers import session
         from dinkster_workers.boundary import read_frame
 
@@ -314,7 +316,7 @@ def test_lazy_choice_timeout_and_recovery(tmp_path: Path, monkeypatch: pytest.Mo
 
         clocked_asyncio = SimpleNamespace(**vars(asyncio))
         clocked_asyncio.wait_for = controlled_wait_for
-        monkeypatch.setattr(server_app, "asyncio", clocked_asyncio)
+        monkeypatch.setattr(catalog, "asyncio", clocked_asyncio)
         monkeypatch.setattr(session, "read_frame", observed_read)
         counter = tmp_path / "count"
         composer = ServingComposer(
@@ -338,14 +340,16 @@ def test_lazy_choice_timeout_and_recovery(tmp_path: Path, monkeypatch: pytest.Mo
                 choices=composition.choices,
                 lazy_choices=composition.lazy_choices,
             )
-            monkeypatch.setattr("dinkster_server.app.LAZY_CHOICE_TIMEOUT_SECONDS", 0.2)
+            monkeypatch.setattr(catalog, "LAZY_CHOICE_TIMEOUT_SECONDS", 0.2)
             client = TestClient(TestServer(app))
             await client.start_server()
             try:
                 resp = await client.get("/api/choices/cp.slow")
                 assert resp.status == 504
                 assert resp.headers["Cache-Control"] == "no-store"
-                assert "timed out" in (await resp.json())["error"]
+                refusal = await resp.json()
+                assert refusal["error"] == "choice-list-timeout"
+                assert "timed out" in refusal["message"]
                 # Deliver the first result only after its fetch was cancelled.
                 release_reply.set()
                 await asyncio.wait_for(late_reply.wait(), 5)
@@ -407,7 +411,9 @@ def test_lazy_choice_dead_owner_serves_503(tmp_path: Path) -> None:
                     await asyncio.sleep(0.05)
                 assert resp.status == 503
                 assert resp.headers["Cache-Control"] == "no-store"
-                assert "not connected" in (await resp.json())["error"]
+                refusal = await resp.json()
+                assert refusal["error"] == "choice-owner-unavailable"
+                assert "not connected" in refusal["message"]
             finally:
                 await client.close()
         finally:
@@ -418,7 +424,7 @@ def test_lazy_choice_dead_owner_serves_503(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("adopted", [False, True])
 def test_lazy_choices_wait_for_full_free_before_activating_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adopted: bool
+    tmp_path: Path, adopted: bool
 ) -> None:
     manifest = write_choice_manifest(
         tmp_path / "cp",
@@ -436,8 +442,6 @@ def test_lazy_choices_wait_for_full_free_before_activating_worker(
                 await finish.wait()
                 return await super().full_release()
 
-        pool = BlockingPool()
-        monkeypatch.setattr("dinkster.compose.default_pool", lambda: pool)
         composer = ServingComposer(
             worker_env={**WORKER_ENV, "CHOICEPACK_LAZY_COUNTER": str(tmp_path / "count")}
         )
@@ -451,6 +455,7 @@ def test_lazy_choices_wait_for_full_free_before_activating_worker(
             worker = composer._records["choicepack"].worker
             assert worker.cold
             composition = composer.composition
+            composition._registry.register_resident_table(BlockingPool())
             app = create_app(
                 composition.make_engine,
                 composition.schemas,

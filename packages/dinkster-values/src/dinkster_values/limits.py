@@ -18,10 +18,24 @@ PACK_WHEEL_EXPANDED_LIMIT_BYTES = 256 * MEBIBYTE
 PACK_WHEEL_MANIFEST_LIMIT_BYTES = MEBIBYTE
 # Explicit saved-file claims accommodate the admitted image batch size.
 SAVED_ARTIFACT_CLAIM_LIMIT = 4096
-# Protect the engine JSON parser from unbounded request materialization.
-ENGINE_JOB_SUBMISSION_LIMIT_BYTES = MEBIBYTE
-# Keep event WebSocket frame parsing bounded at the engine transport tier.
-ENGINE_EVENT_FRAME_LIMIT_BYTES = 4 * MEBIBYTE
+# Event frames include JSON envelopes and optional encoded preview bytes.
+# This transport ceiling is independent of worker blob/materialization limits.
+# aiohttp's parser ceiling is exclusive, so receive limits use this size + 1.
+ENGINE_EVENT_FRAME_LIMIT_BYTES = 64 * MEBIBYTE
+ENGINE_EVENT_QUEUE_LIMIT_BYTES = 2 * ENGINE_EVENT_FRAME_LIMIT_BYTES
+
+# Recorded image and mask edit limits (format, geometry, and window bounds).
+MEDIA_EDIT_LIMIT = 256
+MEDIA_MAX_DIMENSION = 16_384
+MEDIA_MAX_BATCH = 65_536
+MEDIA_MAX_TOTAL_PIXELS = 2**32
+MEDIA_INLINE_LIMIT = 256 * 1024
+MEDIA_HEADER_LIMIT = MEBIBYTE
+MEDIA_DEFAULT_WINDOW_BYTES = 64 * MEBIBYTE
+MEDIA_MAX_WINDOW_BYTES = 512 * MEBIBYTE
+MEDIA_MATERIALIZE_LIMIT_BYTES = 4 * GIBIBYTE
+MEDIA_ARRAY_ASSET_LIMIT_BYTES = 4 * GIBIBYTE
+MEDIA_MAX_ARRAY_SHARDS = 256
 
 # Materialization capacity limits retained until their owners reserve measured
 # working sets through MemoryGovernor.
@@ -52,4 +66,5 @@ MEDIA_IMAGE_UPLOAD_LIMIT_BYTES = 256 * MEBIBYTE
 MEDIA_AUDIO_UPLOAD_LIMIT_BYTES = GIBIBYTE
 MEDIA_VIDEO_UPLOAD_LIMIT_BYTES = GIBIBYTE
 MEDIA_MODEL3D_UPLOAD_LIMIT_BYTES = GIBIBYTE
+LATENT_UPLOAD_LIMIT_BYTES = GIBIBYTE
 LATENT_UPLOAD_HEADROOM_BYTES = GIBIBYTE

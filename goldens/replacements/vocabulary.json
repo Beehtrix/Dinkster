@@ -1,16 +1,17 @@
 {
   "schemas": [
     {
-      "schemaVersion": 1,
+      "schemaVersion": 3,
       "nodeType": "fixture.legacy",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [
+      "interface": [],
+      "body": [
         {
-          "role": "input",
+          "kind": "input",
           "id": "image",
           "type": {
             "kind": "concrete",
@@ -21,7 +22,7 @@
           "required": true
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "strength",
           "type": {
             "kind": "concrete",
@@ -32,7 +33,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "mode",
           "type": {
             "kind": "concrete",
@@ -43,7 +44,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "label",
           "type": {
             "kind": "concrete",
@@ -54,7 +55,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "enabled",
           "type": {
             "kind": "concrete",
@@ -65,7 +66,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "frames",
           "type": {
             "kind": "list",
@@ -79,7 +80,7 @@
           "required": false
         },
         {
-          "role": "output",
+          "kind": "output",
           "id": "result",
           "type": {
             "kind": "concrete",
@@ -89,7 +90,7 @@
           }
         },
         {
-          "role": "output",
+          "kind": "output",
           "id": "mask",
           "type": {
             "kind": "concrete",
@@ -101,16 +102,17 @@
       ]
     },
     {
-      "schemaVersion": 1,
+      "schemaVersion": 3,
       "nodeType": "fixture.modern",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [
+      "interface": [],
+      "body": [
         {
-          "role": "input",
+          "kind": "input",
           "id": "picture",
           "type": {
             "kind": "concrete",
@@ -121,7 +123,7 @@
           "required": true
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "intensity",
           "type": {
             "kind": "concrete",
@@ -136,7 +138,7 @@
           }
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "quality",
           "type": {
             "kind": "concrete",
@@ -147,7 +149,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "caption",
           "type": {
             "kind": "concrete",
@@ -158,7 +160,7 @@
           "required": false
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "frames",
           "type": {
             "kind": "list",
@@ -172,7 +174,7 @@
           "required": false
         },
         {
-          "role": "output",
+          "kind": "output",
           "id": "output",
           "type": {
             "kind": "concrete",
@@ -182,7 +184,7 @@
           }
         },
         {
-          "role": "output",
+          "kind": "output",
           "id": "alpha",
           "type": {
             "kind": "concrete",
@@ -306,16 +308,17 @@
       ]
     },
     {
-      "schemaVersion": 1,
+      "schemaVersion": 3,
       "nodeType": "fixture.alternate",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [
+      "interface": [],
+      "body": [
         {
-          "role": "input",
+          "kind": "input",
           "id": "source",
           "type": {
             "kind": "concrete",
@@ -326,7 +329,7 @@
           "required": true
         },
         {
-          "role": "input",
+          "kind": "input",
           "id": "amount",
           "type": {
             "kind": "concrete",
@@ -337,7 +340,7 @@
           "required": false
         },
         {
-          "role": "output",
+          "kind": "output",
           "id": "out",
           "type": {
             "kind": "concrete",
@@ -345,6 +348,200 @@
               "STRING"
             ]
           }
+        }
+      ]
+    },
+    {
+      "schemaVersion": 3,
+      "nodeType": "fixture.indexed-legacy",
+      "version": 1,
+      "displayName": "",
+      "category": "",
+      "description": "",
+      "idempotent": true,
+      "interface": [],
+      "body": [
+        {
+          "kind": "input",
+          "id": "inputcount",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "INT"
+            ]
+          },
+          "required": true,
+          "default": 2
+        },
+        {
+          "kind": "input",
+          "id": "item_1",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": true
+        },
+        {
+          "kind": "input",
+          "id": "item_2",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "item_3",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "item_4",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "input",
+          "id": "extra",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          },
+          "required": false
+        },
+        {
+          "kind": "output",
+          "id": "result",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "schemaVersion": 3,
+      "nodeType": "fixture.indexed-modern",
+      "version": 1,
+      "displayName": "",
+      "category": "",
+      "description": "",
+      "idempotent": true,
+      "interface": [],
+      "body": [
+        {
+          "kind": "group",
+          "id": "items",
+          "value": {
+            "kind": "input",
+            "id": "item",
+            "type": {
+              "kind": "concrete",
+              "types": [
+                "STRING"
+              ]
+            },
+            "required": true
+          },
+          "keys": {
+            "numbered": {
+              "prefix": "item",
+              "start": 0,
+              "pad": 0
+            }
+          },
+          "grows": "link",
+          "minMembers": 1,
+          "maxMembers": 4
+        },
+        {
+          "kind": "output",
+          "id": "output",
+          "type": {
+            "kind": "concrete",
+            "types": [
+              "STRING"
+            ]
+          }
+        }
+      ],
+      "replacements": [
+        {
+          "from": "fixture.indexed-legacy",
+          "cases": [
+            {
+              "to": "fixture.indexed-modern",
+              "discardInputs": [
+                "inputcount",
+                "extra"
+              ],
+              "discardInputRanges": [
+                {
+                  "prefix": "item_",
+                  "first": 3,
+                  "last": 4
+                }
+              ],
+              "notices": [
+                {
+                  "when": {
+                    "kind": "indexedInputUnconnected",
+                    "prefix": "item_",
+                    "first": 2,
+                    "countInput": "inputcount",
+                    "max": 4,
+                    "defaultCount": 2
+                  },
+                  "text": "Unwired indexed inputs are skipped."
+                },
+                {
+                  "when": {
+                    "kind": "inputConnected",
+                    "input": "extra"
+                  },
+                  "text": "The extra wire is not kept.",
+                  "inputs": [
+                    "extra"
+                  ]
+                }
+              ],
+              "inputFamilies": {
+                "items": {
+                  "kind": "indexed",
+                  "memberPrefix": "item",
+                  "memberFirst": 0,
+                  "memberInput": "item",
+                  "sourcePrefix": "item_",
+                  "sourceFirst": 1,
+                  "count": 2
+                }
+              },
+              "outputs": {
+                "output": "result"
+              }
+            }
+          ]
         }
       ]
     }

@@ -15,10 +15,14 @@ document's existing connections.
 ## 1. Single-target replacement invariants
 
 - One `ReplacementRule` migrates one source type; guarded cases
-  evaluate top-down, first match wins, last case unconditional.
+  evaluate top-down, first match wins, and no match keeps the source unchanged.
 - Without helpers, a case is 1->1: `to` names ONE target type;
   `inputs` maps target input id -> MappingSource (copy/value/link/constant,
   closed transforms); `outputs` maps target output id -> source output id.
+- An explicit `copy` may preserve a declared inactive non-family input's
+  stored value, controller, and connection without selecting its branch.
+  Saved documents retain that state; executable graphs omit inactive inputs
+  and their seed policies. Other mapping kinds still require active inputs.
 - The frontend `NodeReplacePlan` is 1->1 IN PLACE: the source node id
   SURVIVES as the target node's id. Everything downstream of that
   invariant - staleness guards (`from` type check, `boundaryGuard`),

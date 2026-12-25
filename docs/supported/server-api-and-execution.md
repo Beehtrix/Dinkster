@@ -1,5 +1,19 @@
 ## Server API and execution
 
+- People can move a verified current file in writable output or imports to
+  private, same-filesystem Trash without confirming. This includes uploads,
+  pasted frames and manually placed files. Remove from library hides a linked
+  path across scans without modifying the original. Operators can opt a writable
+  linked folder on the same filesystem into physical Trash. Undo uses Restore.
+  Agent grants remain limited to verified generated publications.
+  Restore requires an unoccupied original path. Removing a location does not
+  remove other copies or vault content, so disk use and workflow availability
+  depend on what remains.
+- Trash requires current asset read access and separate `assets:delete`,
+  `assets:restore` and `assets:purge` permissions for moving, restoring and
+  permanent deletion respectively. All three default off for agents. Empty
+  Trash deletes only confirmed item IDs. Operators set retention for new moves
+  (seven days by default, or Never); the running engine expires due items.
 - Supervisor, station and fleet ingress listeners reject unlisted, malformed,
   missing or duplicate HTTP Host headers with `421 host-not-allowed`, including
   WebSocket upgrades. Loopback IP literals and the configured listen hostname
@@ -49,9 +63,11 @@
   Grants persist across controlled restarts. New grants default to read-only;
   writable access remains explicit. Remote connections and separately configured
   server launches do not gain mount-edit authority.
-- Schema wire version 1 with stored output descriptors, compact-storage and
-  stream input declarations, alpha and mask policies, range-aware inputs, and
-  chunk-safe declarations scoped to supported dynamic-combo options. Stream
+- Schema wire version 3, which carries each node's body tree, with literal
+  or formula-selected output preview renditions, described
+  rows, compact-storage and stream input declarations, alpha and mask
+  policies, range-aware inputs, and chunk-safe declarations scoped to
+  supported choice options. Stream
   execution is not exposed until a node pack supplies matching value codecs
 - Resident-resource consumers follow the validated producer execution arm
   without a node-name or native-arm-name allowlist; malformed, unknown, and
@@ -80,6 +96,35 @@
   lift through wrappers. Hosts without enumerable validation facts omit this
   metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
+- With a workflow-enabled Dinkster release, use
+  `dinkster workflow check FILE --engine URL --project ID` or replace `check`
+  with `run`. Use an existing project and an HTTPS engine origin (HTTP only
+  on loopback). Set `DINKSTER_ENGINE_TOKEN` for a bearer-protected engine.
+  Repeat `--target n0.n1` for occurrence keys (outer instance first, `.`
+  inside an ID encoded as `%2E`); omit it for the workflow outputs.
+  The compiler detects a native document, ComfyUI workflow JSON (`nodes` and
+  `links`) or ComfyUI API export (a map of node IDs to `class_type` and
+  `inputs`). Pass the export itself, not a server request wrapping `prompt`.
+  A numeric ComfyUI node ID such as `3` becomes `n3`. For nonnumeric IDs or
+  conversion helpers, inspect the imported document before selecting targets.
+  The compiler applies installed conversion rules and safe replacements in
+  memory. Review ambiguous conversions, missing inputs and import warnings
+  in the editor and save a native file. The CLI does not rewrite or upload
+  the file, acquire missing assets or grant permissions. Checking
+  sends the prepared graph to `POST /api/workflows/check` with the same
+  `jobs:submit` authorization and admission checks as a run. It never queues
+  a job and cannot guarantee runtime success. A run submits once, then reads
+  job status. JSON results include diagnostics and, for finished jobs, the
+  job reference, state and output descriptors. Interrupting the command does
+  not cancel a job. Check history before retrying an unknown outcome.
+- Whole-workflow bodies on `POST /api/jobs`, `POST /api/workflows/check`, `POST /api/workflows/plan` and
+  `POST /api/sessions` share the `workflow` request policy, defaulting to
+  104857600 bytes. Operators set `--workflow-body-limit BYTES` on
+  `dinkster-serve` or `dinkster-station` (for ingress submission); the ingress
+  and its destination engine can have different limits. Declared control
+  bodies retain their 1048576-byte default. A 413 names the effective byte
+  limit; the catalog records the policy name and default, not a host override.
+  JSON bodies above 1048576 bytes decode and parse off the event loop.
 - A development snapshot's node catalog carries `dinkster.development` with
   `mode: development`, `reproducible: false` and an explanation. Captured runtime
   artifacts remain restorable; resolving source ranges again is not reproducible.
@@ -91,6 +136,15 @@
 - String outputs have a lossless UTF-8 `text` rendition through `/api/values`.
   Long paths and documents can be read in full without the status descriptor's
   256-character inline preview limit. Retrieval retains job/scope authority.
+- VIDEO discovery can advertise `playback: original-or-preview-v1`. A result read
+  with that playback mode, `rendition=preview/pts-v1` and its exact `fingerprint`
+  streams an already-proven unchanged asset original, or renders the existing
+  bounded preview. Edits, composite values and missing private proof retain the
+  bounded path. Every range checks current result and source access, verifies the
+  opened source and uses no-store delivery. Discovery grants no source authority.
+  Ordinary preview limits remain 120 seconds, 1024-pixel edge and 32 MiB. Native
+  same-origin cookie playback and credential-preserving streaming bridges avoid
+  buffering originals; transports without either keep bounded preview/poster.
 - Library-backed completed-value renditions retain vault read ownership until
   rendering settles, including after request cancellation and before a source
   descriptor opens. Independent readers keep their own lifetime. This does not
@@ -139,12 +193,14 @@
   updates return their owner; project-filtered library browsing selects only
   that owner's workflows, and its cursor binds the project and media type.
 - Saved workflows can belong to a project; putting one in another project
-  requires a copy. Project pack needs combine packs actually used by saved
-  workflows with explicitly added packs. Engines recompute needs from verified
+  requires a copy. New and Default projects enable every installed pack unless
+  the user explicitly selects a narrower set. Project pack needs combine packs
+  actually used by saved workflows with the selected packs. Engines recompute needs from verified
   workflow bytes, using saved node attribution or installed host attribution for
   unstamped nodes. Unrecognized workflows remain unknown rather than guessed.
   Project needs also report the running environment's installed pack IDs and
-  versions, including disabled packs and versionless local packs. These facts
+  versions, including disabled packs and versionless local packs, whether any
+  installed nodes exist, and whether the caller may change the project. These facts
   do not enable packs or approve software changes.
   `/api/nodes?project=ID` publishes only that project's enabled packs and core
   nodes; without a project it retains the installed catalog. Removing an extra
@@ -230,7 +286,12 @@
   selecting one file does not scan or retire its siblings.
   Outside, revoked, excluded, missing and unsafe paths return an explicit
   refusal without revealing host paths. Authentication, malformed requests and
-  server failures remain distinct errors, not upload-fallback signals.
+  server failures remain distinct errors, not upload-fallback signals. With
+  mount changes enabled, a separate operator-authorized file import can copy
+  an absolute regular file into the selected project import folder using
+  bounded chunks, the engine's upload limits and byte-derived classification.
+  Latents retain their validated scoped vault storage. Native import never
+  grants the source directory or puts its host path in the returned asset.
 - Setup, environment-managed snapshot serving, and serving with mount changes
   enabled initialize a writable
   `<library-root>/imports` folder and a selected writable
@@ -243,13 +304,20 @@
   New default folders become available to existing projects without resetting
   folder order, exclusions, project-only grants or output selections.
 - Managed environments can persist separate generic and classified image, audio,
-  video and model3d upload byte caps through `dinkster-env uploads`. Defaults
-  remain unchanged; overrides may lower but never bypass transport/media
-  ceilings. Declared and chunked lengths enforce the effective caps, oversized
+  video and model3d upload byte caps through `dinkster-env uploads`. Engines with
+  no saved policy enforce the default caps; existing saved lower limits remain
+  enabled. The off-by-default "No upload size limit" setting is enabled with
+  `uploads --no-upload-size-limit`, while standalone engines use
+  `--no-upload-size-limit`. An absent or null override policy does not disable
+  limits for remote browsers. Operator-authorized native file copies and browsers
+  proving private loopback access omit default caps but keep saved caps. Proof
+  grants no authentication, filesystem or content-kind permissions. Overrides may lower but never raise
+  enabled ceilings. Declared and chunked lengths enforce the effective caps, oversized
   requests return 413 without publishing partial assets, and restart retains
-  the policy. `GET /api/assets/upload-limits` reports the same effective caps
-  for clients. Codec, digest and decoded-media validation remain mandatory;
-  structured latent/image-document safety budgets are independent.
+  the policy. `GET /api/assets/upload-limits` and `/api/nodes`'s
+  `dinkster.uploadLimits` report null when uncapped or the effective caps when
+  enabled, including latents. Codec, digest, parser-integrity and decoded-media
+  validation remain mandatory; latent disk headroom is reserved as bytes stream.
 - Named file and classified media uploads in the managed server use original
   filenames in the configured imports folder, with collision-safe numbering and no durable
   vault duplicate. Requests can select another writable project folder and
@@ -311,18 +379,21 @@
   With fixed pack sandboxes, folder grant edits persist as restart-required
   changes without altering live worker authority or restarting the server.
 - Shared model locations accept `always-on`, `default-on` and `opt-in`
-  visibility in `model-settings.json`. Omitted visibility is `default-on`.
+  visibility in the account model settings. Omitted visibility is `default-on`.
   Project folder lists and filename selection honor those defaults and saved
   project choices. An always-on model location cannot be disabled through
   project folder updates. Changing the shared mode updates project selection
   without deleting model files or changing read-only filesystem grants.
   Operators can read and replace shared locations through `/api/models/settings`
-  using its revision to reject stale edits. A location can name a complete
+  using its revision to reject stale edits, and can POST a path to
+  `/api/models/inspect` before adding it to learn which model sub-folders it
+  holds, without reading files. A location can name a complete
   ComfyUI-layout root or one existing category directory. Read-only-only
   configurations have no download default. Per-project location switches
   include all category mounts together. Removing a location leaves its files
   on disk. With fixed sandboxes, saved grant and visibility edits remain
-  restart-required; live project selection and disabled-folder preflight keep
+  restart-required, which the settings answer announces in advance as
+  `changesNeedRestart`; live project selection and disabled-folder preflight keep
   the running grants' settings until restart. Project folder updates return
   a restart-required conflict while shared model settings are pending, so an
   unrelated project switch cannot partially change a running location. Mount Browse,
@@ -353,8 +424,9 @@
   source suggestions, even before hashing.
   Operators can PUT `{asset, kind}` to `/api/models/hidden/{project}` to hide
   an admitted individual model without deleting its bytes or changing folder grants.
-  Model settings return the hidden names and opaque identities; DELETE `{identity}`
-  on the same route unhides an existing preference, including an unavailable file.
+  Model settings return the hidden names and opaque identities; DELETE with an
+  `identity` query parameter and no body on the same route unhides an existing
+  preference, including an unavailable file.
   Verified content identities hide matching copies; unhashed files use their current
   file revision, surviving restart and hash enrichment but not replacement bytes.
   Hiding applies only to the selected project, suppresses browse/picker entries and
@@ -367,23 +439,39 @@
   Operators with asset-read authority can POST `name`, `kind`, `project` and
   `scope` to `/api/models/downloads/plan`, optionally with a `source` HTTPS
   Hugging Face resolve URL or Civitai model/download URL without credentials.
+  An optional `asset` is an exact asset reference whose name must match `name`.
+  Its BLAKE3 digest is authoritative: local readiness requires that identity in
+  the project's enabled model kind, and the consented transfer verifies it
+  before publishing bytes or provenance. A same-named file with another hash
+  is not ready. Plans and transfers never submit a workflow run.
   The selected filename must match the needed model. Explicit sources can
   resolve files absent from the template catalog or select among ambiguous
   declarations. Civitai model links can specify `modelVersionId`; matching
   files across versions require a further source choice. Review shows the
   fixed revision/version, provider SHA-256, exact size, reported license and
-  physical destination. Civitai size comes from transfer headers, not rounded
+  physical destination. Downloadable plans include `destinationSpace`: either
+  `status: available`, `freeBytes` and an opaque `filesystem` identity, or
+  `status: unavailable` without a byte count. Free bytes are an observation,
+  not a reservation, and zero means measured zero. Missing destination folders
+  use their nearest existing ancestor's filesystem. Selected sizes sharing a
+  filesystem are summed before comparison; aliases do not create extra capacity.
+  Civitai size comes from transfer headers, not rounded
   `sizeKB`; review opens the response without consuming its body. No model
   file is written or BLAKE3 identity manufactured before explicit consent.
   Civitai access refusals are distinct from Hugging Face sign-in or grants;
   Hugging Face credentials are never sent to Civitai. Local files take
-  precedence; disabled folders, missing writable destinations and ambiguous or
-  absent declarations return distinct states. Plans expire after 15 minutes.
+  precedence; local names ambiguous under the same binding rules as execution
+  return `duplicate` without a source lookup or download plan. A `model-hidden`
+  answer includes `hiddenIdentities`, the matching opaque project preferences
+  accepted by the existing hidden-model DELETE operation, including revision-only
+  preferences for an exact model stored under another filename. Disabled folders,
+  missing writable destinations and ambiguous or absent declarations return
+  distinct states. Plans expire after 15 minutes.
   Operators with asset-read authority can POST `project`, `scope` and up to 256
   `models` (`name`, `kind`) to `/api/models/presence` to learn, in order, whether
   each name binds for that project: `local`, `model-hidden`, `folder-disabled`
-  (with `disabledLocations`), `duplicate` when more than one file in the
-  project's folders has the name, so it binds none of them, or `missing`, which
+  (with `disabledLocations`), `duplicate` when local name binding is ambiguous,
+  or `missing`, which
   says whether the download plan accepts the name (`plannable`). It reads only local folders, as plans do before
   any source lookup, and holds no plan.
   Operators can GET `/api/models/providers/huggingface?scope=local` with
@@ -461,11 +549,17 @@
 - Inbound authentication with operator-managed static Bearer credentials,
   identity-service Ed25519 JWTs verified against cached JWKS, or both with
   static credentials tried first
+- GET `/api/auth/authority` returns only the current caller's `principalId`,
+  effective scoped `grants`, `local` scope semantics and nullable `sessionId`.
+  The no-store response reflects permission switches and current delegation
+  authority on each request. It is a snapshot for control visibility, not an
+  authorization lease; mutation routes still enforce current authority.
 - User-delegated agents retain credentials across restarts with optional
-  expiry and explicit revocation. Authenticated servers require a recently
-  verified user JWT; signing in resumes the same delegation under the user's
-  current grants and permission toggles. Auth-off agents do not require JWT
-  freshness. Explicitly helper-backed hosts share permission overrides and
+  expiry and explicit revocation. A delegation acts while its owner holds
+  authority: a static credential always, a native account while signed in, an
+  identity JWT until its expiry; signing in again resumes the same delegation
+  under the user's current grants and permission toggles. Minting needs
+  sign-in. Explicitly helper-backed hosts share permission overrides and
   delegation revocations across engines and restarts. Stale permission edits
   return 409; unavailable authorization storage returns 503 without using cached
   grants. Human-kind credentials, whether JWT or static, remain usable during an
@@ -600,7 +694,22 @@
   Pure list construction and element selection retain cross-run cache reuse.
 - Memory governance: budgets, headroom, reservations with renewal,
   governed shedding, admission waiting, and item details with Aimdo model-weight
-  page residency when the active Aimdo build exposes it
+  page residency when the active Aimdo build exposes it. The execution cache
+  is a governed consumer named `execution-cache`: a reservation that does not
+  fit and `POST /cache/trim` evict its least recently used results before
+  worker consumers release anything, and an enabled disk layer receives each
+  evicted result first without holding up the run. RAM follows ComfyUI's
+  active and inactive available-RAM thresholds, checked after each node and
+  before RAM reservations; see `execution-cache-ram` in
+  [settings](../settings-api.md). `GET /memory/status` reports the cache's RAM,
+  cap, and disk state and usage under `executionCache`, and the thresholds with the
+  current reading under `ramHeadroom`, on every governed host.
+- Routes listed in the route catalog
+  (`dinkster_protocol/http_routes.json`, with each route's listener -
+  `engine` or `supervisor` - audience and capability) answer every error as `{"error": code, "message": sentence}`;
+  a malformed path parameter, query value, or JSON body answers 400
+  `invalid-request`, and unknown query and body fields are ignored so
+  clients and peers on other versions keep working.
 - Memory status HTTP and live events include worker torch allocated/reserved,
   process RSS and registered pinned-host bytes when available, plus GPU name
   and optional UUID-matched NVML utilization, temperature and power. Device
@@ -622,7 +731,8 @@
   execution caches and live workers' declared memory consumers without
   starting dormant workers. Results report each worker and consumer;
   persistent caches and assets remain intact, and the queue stays paused.
-- Remote workers: `dinkster-serve --remote-workers remotes.toml` composes
+- Remote workers: `<library-root>/remotes.toml` (or the direct server's
+  `python -m dinkster.serve --remote-workers PATH`) configures
   `dinkster_workers.service` daemons on other machines; their node types
   execute remotely with per-remote `@name` device budgets
 - Remote worker TLS: daemon `--tls-cert`/`--tls-key` plus `tls_ca_file`
@@ -641,8 +751,9 @@
   idle, a silent holder is evicted so a crashed engine never wedges the
   daemon, a competing engine is refused with the holder's name, and the
   engine declares a silent daemon dead on the same clock
-- Per-job placement hints select `local` or a configured remote for top-level
-  nodes and complete region bodies; worker discovery and per-node execution
+- Per-job placement hints select `local` or a configured remote by document
+  path. A region choice covers its body except where a deeper path overrides
+  it. Iterations share the same choice. Worker discovery and per-node execution
   attribution are exposed through the server API
 - Remote worker asset staging: declared pack assets and job-referenced
   input assets a dispatched node needs are pulled onto the daemon

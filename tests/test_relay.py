@@ -21,9 +21,10 @@ from dinkster_memory import (
     GovernorReservationService,
     MemoryGovernor,
     PressureSignal,
+    Shedder,
 )
 from dinkster_memory.resident import ResidentPool
-from dinkster_schema import Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Node, NodeSchema, Output, TypeExpr
 from dinkster_values import (
     COST_META_KEY,
     ResourcePins,
@@ -55,9 +56,10 @@ def core_registry() -> TypeRegistry:
 
 @asynccontextmanager
 async def hosted_pool(
-    pool: ResidentPool,
+    pool: Shedder,
     guard: ReleaseGuard,
     *,
+    governor: MemoryGovernor | None = None,
     node_types: Mapping[str, type[Node]] | None = None,
     process_resource_tasks: set[asyncio.Task[None]] | None = None,
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
@@ -94,6 +96,7 @@ async def hosted_pool(
         pack="pool",
         codec=ValueCodec(parent_registry),
         release_guard=guard,
+        governor=governor,
     )
     try:
         await session.begin(reader, writer, timeout=2)
@@ -107,6 +110,35 @@ async def hosted_pool(
         finally:
             server.close()
             await server.wait_closed()
+
+
+def test_worker_scratch_pool_returns_only_measured_bytes_before_admission() -> None:
+    class Scratch:
+        held = 800
+
+        def footprint_devices(self) -> tuple[str, ...]:
+            return (VRAM0,)
+
+        def footprint(self, device: str) -> int:
+            return self.held if device == VRAM0 else 0
+
+        async def shed(self, pressure: PressureSignal) -> int:
+            # Some discarded pages stay in the allocator's spare pool.
+            self.held -= min(pressure.bytes_needed, 150)
+            return pressure.bytes_needed
+
+    async def scenario() -> None:
+        governor = MemoryGovernor()
+        async with hosted_pool(Scratch(), ReleaseGuard(ResourcePins(), ()), governor=governor):
+            assert await eventually(lambda: governor.footprint(VRAM0) == 800)
+            assert governor.status()[VRAM0]["budgetBytes"] is None
+            governor.set_budget(VRAM0, 1000)
+            assert await governor.shed(VRAM0, 200) == 150
+            assert governor.footprint(VRAM0) == 650
+            async with governor.reserve(VRAM0, 450, timeout=2):
+                assert governor.available(VRAM0) == 0
+
+    run_scenario(scenario())
 
 
 def write_manifest(tmp_path: Path) -> Path:
@@ -204,7 +236,20 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({VRAM0: 1000, "ram": 1000})
         registry = core_registry()
-        worker = relay_worker(tmp_path, registry, governor)
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_load"\n')
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            reservations=GovernorReservationService(governor),
+        )
+        available: list[int | None] = []
+        governor.subscribe_reserved(
+            lambda device, total: available.append(governor.available(device))
+        )
         await worker.start()
         try:
             # Registered from the hello handshake, before any invocation:
@@ -214,8 +259,9 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
             engine = make_engine(registry, worker)
             await engine.run(load_graph(vram=400, ram=300), ["load"])
 
-            # The post-invocation report lands: declared costs on both lanes.
-            assert await eventually(lambda: consumer_footprint(governor, VRAM0) == 400)
+            # The 500-byte load becomes a 300-byte resident, never 1000 free.
+            assert available == [500, 700]
+            assert consumer_footprint(governor, VRAM0) == 400
             assert consumer_footprint(governor, "ram") == 300
 
             # The detail contract crossed too: stable ID, human name.
@@ -232,6 +278,46 @@ def test_relay_announces_reports_and_details(tmp_path: Path) -> None:
         # Close unregisters the proxies: the dead worker's bytes are gone
         # from the governor's view, not frozen at their last report.
         assert CONSUMER not in governor.status()[VRAM0]["consumers"]  # type: ignore[operator]
+
+    run_scenario(scenario())
+
+
+def test_allocator_reclaims_on_mapped_gpu_within_existing_grant(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        governor = MemoryGovernor({VRAM1: 1000})
+        calls = []
+
+        class Peer:
+            def footprint(self, device: str) -> int:
+                return 300 if device == VRAM1 else 0
+
+            async def shed(self, pressure: PressureSignal) -> int:
+                calls.append((pressure.device, pressure.bytes_needed, governor.reserved(VRAM1)))
+                return 125
+
+        governor.register_shedder(Peer())
+        registry = core_registry()
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_stream"\n')
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            reservations=GovernorReservationService(governor),
+            device_map=DeviceMap({"cuda:0": "cuda:1"}),
+        )
+        await worker.start()
+        try:
+            graph = Graph(nodes={"hold": GraphNode("mem.hold", {"milliseconds": 0})})
+            result = await make_engine(registry, worker).run(graph, ["hold"])
+            assert calls == [(VRAM1, 200, 700)]
+            assert result.outputs["hold"]["done"].resolve() == "125"
+            assert result.outputs["hold"]["grant"].resolve() == 700
+            assert governor.reserved(VRAM1) == 0
+        finally:
+            await worker.close()
 
     run_scenario(scenario())
 
@@ -275,12 +361,20 @@ def test_vram_shed_crosses_and_rescores_immediately(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_compat_vram_reservation_gates_isolated_admission(tmp_path: Path) -> None:
-    """The compat planner's child-local request crosses the real lease
-    protocol and is refused by a parent budget smaller than the model."""
+@pytest.mark.parametrize("probe_failure", [False, True])
+def test_compat_vram_reservation_gates_isolated_admission(
+    tmp_path: Path, probe_failure: bool
+) -> None:
+    """A failed parent admission must reply even if a device probe raises."""
+
+    def unavailable(_: str) -> int:
+        raise OSError("device query failed")
 
     async def scenario() -> None:
-        governor = MemoryGovernor({VRAM0: 300, "ram": 1000})
+        governor = MemoryGovernor(
+            {VRAM0: 500 if probe_failure else 300, "ram": 1000},
+            free_vram=unavailable if probe_failure else None,
+        )
         registry = core_registry()
         worker = IsolatedWorker(
             write_reserved_manifest(tmp_path),
@@ -305,6 +399,8 @@ def test_compat_vram_reservation_gates_isolated_admission(tmp_path: Path) -> Non
             )
             assert result.error is not None
             assert "memory admission failed" in result.error.message
+            if probe_failure:
+                assert "OSError" in result.error.message
             assert governor.reserved(VRAM0) == 0
         finally:
             await worker.close()
@@ -494,7 +590,7 @@ def test_full_release_settles_completed_invocation_cleanup(
                 return NodeSchema(
                     node_type="test.calculate",
                     idempotent=False,
-                    outputs=(OutputSpec("value", TypeExpr.concrete("INT")),),
+                    body=(Output("value", TypeExpr.concrete("INT")),),
                 )
 
             @classmethod
@@ -651,21 +747,71 @@ def test_full_release_refuses_pinned_resident(
     run_scenario(scenario())
 
 
-def test_group_full_release_stays_busy_until_cancelled_thread_settles(tmp_path: Path) -> None:
+@pytest.fixture
+def manifests(tmp_path: Path) -> list[Path]:
+    paths: list[Path] = []
+    for pack in ("alpha", "beta"):
+        root = tmp_path / pack
+        root.mkdir()
+        manifest = root / "dinkster-pack.toml"
+        manifest.write_text(
+            f'[pack]\nname = "{pack}"\npublisher = "dinkster"\n'
+            'type-namespaces = ["mem"]\n\n[pack.entry]\n'
+            'nodes = "memorypack_nodes:NODES"\n'
+            'types = "memorypack_nodes:register_types"\n'
+            'consumers = "memorypack_nodes:memory_consumers"\n'
+        )
+        paths.append(manifest)
+    return paths
+
+
+@pytest.mark.parametrize("full_release", [False, True])
+def test_group_charges_one_pool_across_member_lifetimes(
+    manifests: list[Path], full_release: bool
+) -> None:
     async def scenario() -> None:
-        manifests: list[Path] = []
-        for pack in ("alpha", "beta"):
-            root = tmp_path / pack
-            root.mkdir()
-            manifest = root / "dinkster-pack.toml"
-            manifest.write_text(
-                f'[pack]\nname = "{pack}"\npublisher = "dinkster"\n'
-                'type-namespaces = ["mem"]\n\n[pack.entry]\n'
-                'nodes = "memorypack_nodes:NODES"\n'
-                'types = "memorypack_nodes:register_types"\n'
-                'consumers = "memorypack_nodes:memory_consumers"\n'
-            )
-            manifests.append(manifest)
+        registry = core_registry()
+        governor = MemoryGovernor({"ram": 1000, VRAM0: 1000})
+        group = GroupIsolatedWorker(
+            "shared",
+            manifests,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            release_guard=ReleaseGuard(ResourcePins(), ()),
+        )
+        await group.start()
+        try:
+            for name, available in (("alpha", 700), ("beta", 400)):
+                engine = make_engine(registry, cast("Any", group.members[name]))
+                await engine.run(
+                    load_graph(name, vram=200 if full_release else 0, ram=300), ["load"]
+                )
+                assert await eventually(
+                    lambda target=available: governor.available("ram") == target
+                )
+            await cast("Any", group.members["alpha"])._session.close()
+            assert governor.available("ram") == 400
+            if full_release:
+                assert governor.available(VRAM0) == 600
+                beta = group.members["beta"]
+                token = beta.instance_token
+                assert token is not None
+                assert (await beta.full_release("free-group", token)).status == "complete"
+                assert governor.available(VRAM0) == 1000
+            else:
+                assert await governor.shed("ram", 600) == 600
+            assert governor.available("ram") == 1000
+        finally:
+            await group.close()
+
+    run_scenario(scenario())
+
+
+def test_group_full_release_stays_busy_until_cancelled_thread_settles(
+    tmp_path: Path, manifests: list[Path]
+) -> None:
+    async def scenario() -> None:
         registry = core_registry()
         group = GroupIsolatedWorker(
             "shared",
@@ -894,7 +1040,10 @@ def test_fresh_shared_resident_result_survives_competing_release(
     monkeypatch: pytest.MonkeyPatch, device: str, nbytes: int
 ) -> None:
     async def scenario() -> None:
-        pool = ResidentPool(cost_of=lambda obj: {COST_META_KEY: {"ram": 300, VRAM0: 400}})
+        unloaded: list[object] = []
+        pool = ResidentPool(
+            cost_of=lambda obj: {COST_META_KEY: {"ram": 300, VRAM0: 400}}, unload=unloaded.append
+        )
 
         class View:
             _dinkster_resident_owner = object()
@@ -916,7 +1065,7 @@ def test_fresh_shared_resident_result_survives_competing_release(
                 return NodeSchema(
                     node_type="test.load",
                     idempotent=False,
-                    outputs=(OutputSpec("model", TypeExpr.concrete("test.model")),),
+                    body=(Output("model", TypeExpr.concrete("test.model")),),
                 )
 
             @classmethod
@@ -969,7 +1118,9 @@ def test_fresh_shared_resident_result_survives_competing_release(
                     )
                     assert await shedding == 0
                 assert pool.footprint(device) == nbytes
+                assert not unloaded
                 assert await proxy.shed(PressureSignal(device, nbytes)) == nbytes
+                assert len(unloaded) == 2
             finally:
                 finish.set()
                 if running is not None:
@@ -1064,6 +1215,12 @@ def test_device_map_translates_snapshot_and_gates_wrong_silicon(
             # Snapshot keys crossed into the parent's namespace.
             assert await eventually(lambda: consumer_footprint(governor, VRAM1) == 400)
             assert consumer_footprint(governor, VRAM0) == 0
+            status = governor.status()
+            assert "unmeasuredProcessConsumers" not in status.get(VRAM0, {})
+            missing = status[VRAM1]["unmeasuredProcessConsumers"]
+            assert isinstance(missing, list) and len(missing) == 1
+            assert missing[0].endswith(":zero-cost")
+            assert governor.available(VRAM1) == 600
 
             # Pressure on the parent's cuda:0 has no counterpart inside this
             # child; forwarding the string through would unload the wrong

@@ -12,7 +12,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import WSMsgType, web
-from aiohttp.abc import AbstractStreamWriter
+from dinkster_store.http_endpoints import install_fallback
+from dinkster_store.http_policy import FrontendFileResponse
 from yarl import URL
 
 _HOP_BY_HOP = frozenset(
@@ -112,14 +113,6 @@ async def _proxy_websocket(
     return browser
 
 
-class _FrontendFileResponse(web.FileResponse):
-    async def prepare(self, request: web.BaseRequest) -> AbstractStreamWriter | None:
-        # FileResponse's sibling selection ignores encoding weights and the managed policy.
-        headers = request.headers.copy()
-        headers.popall("Accept-Encoding", None)
-        return await super().prepare(request.clone(headers=headers))
-
-
 def install_frontend(
     app: web.Application,
     *,
@@ -134,8 +127,7 @@ def install_frontend(
         raise web.HTTPNotFound()
 
     # Owned API routes precede these fallbacks; neither frontend source owns API misses.
-    app.router.add_route("*", "/api", missing_api)
-    app.router.add_route("*", "/api/{path:.*}", missing_api)
+    install_fallback(app, missing_api, "/api")
 
     if development_url is not None:
         parsed = urlparse(development_url)
@@ -192,7 +184,7 @@ def install_frontend(
                 )
 
         app.cleanup_ctx.append(proxy_context)
-        app.router.add_route("*", "/{path:.*}", proxy)
+        install_fallback(app, proxy)
         return
 
     root = cast("Path", bundle).resolve()
@@ -202,14 +194,14 @@ def install_frontend(
     async def static(request: web.Request) -> web.StreamResponse:
         if request.method not in {"GET", "HEAD"}:
             raise web.HTTPNotFound()
-        asset = _safe_asset(root, request.match_info["path"])
+        asset = _safe_asset(root, request.match_info["tail"])
         content_type = (
             "text/javascript"
             if asset.suffix.lower() in {".js", ".mjs"}
             else mimetypes.guess_type(asset.name)[0]
         )
-        return _FrontendFileResponse(
+        return FrontendFileResponse(
             asset, headers={"Content-Type": content_type or "application/octet-stream"}
         )
 
-    app.router.add_route("*", "/{path:.*}", static)
+    install_fallback(app, static)

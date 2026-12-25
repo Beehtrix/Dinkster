@@ -11,7 +11,35 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-from .environment_state import EnvironmentError, read_document
+from filelock import FileLock, Timeout
+
+from .environment_state import EnvironmentError, dinkster_home, read_document
+
+
+def home_upload_origins(installation: Path | None) -> tuple[str, ...]:
+    """Home publishes its bound frontend origins only for its selected installation."""
+    if installation is None:
+        return ()
+    guard = dinkster_home() / ".upload-proof.lock"
+    if not guard.is_file():
+        return ()
+    try:
+        with FileLock(guard, timeout=0):
+            return ()
+    except Timeout:
+        pass
+    try:
+        record = read_document(dinkster_home() / "home.json")
+    except (OSError, ValueError):
+        return ()
+    if record.get("uploadInstallation") != str(installation.resolve()):
+        return ()
+    origins = record.get("uploadOrigins")
+    return (
+        tuple(origin for origin in cast("list[object]", origins) if isinstance(origin, str))
+        if isinstance(origins, list)
+        else ()
+    )
 
 
 def read_runtime_offline(value: object) -> bool:

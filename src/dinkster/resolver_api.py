@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from typing import cast
 
 from aiohttp import web
 from dinkster_assets import (
@@ -13,26 +11,21 @@ from dinkster_assets import (
     ResolverSubscriptionStore,
 )
 from dinkster_server import STATE_KEY
+from dinkster_server.routes.resolver import (
+    RESOLVER_CONTROLS_KEY,
+    RefreshBody,
+    ResolverControls,
+    SubscribeBody,
+    SubscriptionParams,
+    routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 __all__ = ["RESOLVER_INDEXES_KEY", "add_resolver_index_routes"]
 
 RESOLVER_INDEXES_KEY: web.AppKey[ResolverSubscriptionStore] = web.AppKey(
     "dinkster_resolver_indexes"
 )
-
-
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
-
-
-async def _json_body(request: web.Request) -> dict[str, object] | web.Response:
-    try:
-        raw = cast("object", await request.json())
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if not isinstance(raw, dict):
-        return _json_error(400, "request body must be an object")
-    return cast("dict[str, object]", raw)
 
 
 def _publish(app: web.Application) -> None:
@@ -48,56 +41,50 @@ async def handle_resolver_indexes_list(request: web.Request) -> web.Response:
     try:
         subscriptions = await asyncio.to_thread(store.subscriptions)
     except ResolverSubscriptionError as exc:
-        return _json_error(503, str(exc))
+        raise EndpointError(503, "service-unavailable", str(exc)) from exc
     return web.json_response(
         {"subscriptions": [subscription.descriptor() for subscription in subscriptions]}
     )
 
 
-async def handle_resolver_index_subscribe(request: web.Request) -> web.Response:
-    body = await _json_body(request)
-    if isinstance(body, web.Response):
-        return body
-    if set(body) != {"source"} or not isinstance(body.get("source"), str):
-        return _json_error(400, "request body requires only a string 'source' field")
+async def handle_resolver_index_subscribe(
+    request: web.Request, body: SubscribeBody
+) -> web.Response:
     store = request.app[RESOLVER_INDEXES_KEY]
     try:
-        subscription = await asyncio.to_thread(store.subscribe, cast("str", body["source"]))
+        subscription = await asyncio.to_thread(store.subscribe, body.source)
     except (ResolverIndexError, ResolverSubscriptionError) as exc:
-        return _json_error(400, str(exc))
+        raise EndpointError(400, "invalid-request", str(exc)) from exc
     _publish(request.app)
     return web.json_response(subscription.descriptor(), status=201)
 
 
-async def handle_resolver_index_unsubscribe(request: web.Request) -> web.Response:
+async def handle_resolver_index_unsubscribe(
+    request: web.Request, params: SubscriptionParams
+) -> web.Response:
     store = request.app[RESOLVER_INDEXES_KEY]
-    subscription_id = request.match_info["subscriptionId"]
+    subscription_id = params.subscription_id
     try:
         removed = await asyncio.to_thread(store.unsubscribe, subscription_id)
     except ResolverSubscriptionError as exc:
-        return _json_error(503, str(exc))
+        raise EndpointError(503, "service-unavailable", str(exc)) from exc
     if not removed:
-        return _json_error(404, f"unknown resolver index subscription: {subscription_id}")
+        raise EndpointError(
+            404, "not-found", f"unknown resolver index subscription: {subscription_id}"
+        )
     _publish(request.app)
     return web.json_response({"removed": subscription_id})
 
 
-async def handle_resolver_indexes_refresh(request: web.Request) -> web.Response:
-    body = await _json_body(request)
-    if isinstance(body, web.Response):
-        return body
-    unknown = set(body) - {"id"}
-    subscription_id = body.get("id")
-    if unknown or (subscription_id is not None and not isinstance(subscription_id, str)):
-        return _json_error(400, "request body accepts only an optional string 'id' field")
+async def handle_resolver_indexes_refresh(request: web.Request, body: RefreshBody) -> web.Response:
     store = request.app[RESOLVER_INDEXES_KEY]
     try:
         refreshed = await asyncio.to_thread(
             store.refresh,
-            cast("str | None", subscription_id),
+            body.id,
         )
     except ResolverSubscriptionError as exc:
-        return _json_error(404, str(exc))
+        raise EndpointError(404, "not-found", str(exc)) from exc
     if refreshed:
         _publish(request.app)
     return web.json_response({"refreshed": refreshed})
@@ -113,12 +100,13 @@ def add_resolver_index_routes(
     if not app[STATE_KEY].settings.features["resolver"]["enabled"]:
         return
     app[RESOLVER_INDEXES_KEY] = store
-    app.router.add_get("/api/assets/resolver-indexes", handle_resolver_indexes_list)
-    app.router.add_post("/api/assets/resolver-indexes", handle_resolver_index_subscribe)
-    app.router.add_post("/api/assets/resolver-indexes/refresh", handle_resolver_indexes_refresh)
-    app.router.add_delete(
-        "/api/assets/resolver-indexes/{subscriptionId}", handle_resolver_index_unsubscribe
+    app[RESOLVER_CONTROLS_KEY] = ResolverControls(
+        list=handle_resolver_indexes_list,
+        subscribe=handle_resolver_index_subscribe,
+        unsubscribe=handle_resolver_index_unsubscribe,
+        refresh=handle_resolver_indexes_refresh,
     )
+    install_routes(app, routes)
 
     async def refresh_on_startup(app: web.Application) -> None:
         try:

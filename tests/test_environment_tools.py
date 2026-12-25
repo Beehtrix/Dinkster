@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -15,6 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import ClientError
+from botocore.response import StreamingBody
 from test_environment_artifacts import _mirror
 from test_environment_generations import _standalone_tree
 
@@ -228,12 +231,15 @@ def test_tools_publication_authenticates_and_preserves_channel_selections(
         return fetch(sources, name, destination, digest, size)
 
     def upload(client, source, key, **kwargs):
+        assert key in {"tools/index.json", "channels/nightly.json"}
         destination = mirror / key
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(source.read_bytes())
 
+    store = _ToolsStore(mirror)
+    monkeypatch.setenv("R2_BUCKET", "test")
     monkeypatch.setattr(publisher.subprocess, "run", github)
-    monkeypatch.setattr(publisher, "object_store", lambda: None)
+    monkeypatch.setattr(publisher, "object_store", lambda: store)
     monkeypatch.setattr(publisher, "check_collision", lambda *args: None)
     monkeypatch.setattr(publisher, "write_index", lambda client, path, scope: path.write_text("[]"))
     monkeypatch.setattr(publisher, "fetch_artifact", fetch_artifact)
@@ -253,6 +259,122 @@ def test_tools_publication_authenticates_and_preserves_channel_selections(
         }
         selection.pop("signature", None)
         assert signed == dict(selection, channel="nightly")
+
+
+class _ToolsStore:
+    def __init__(self, root: Path):
+        self.root = root
+        self.types: dict[str, str] = {}
+        self.puts: list[str] = []
+
+    def get_object(self, *, Bucket, Key):
+        path = self.root / Key
+        if not path.exists():
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        data = path.read_bytes()
+        return {
+            "Body": StreamingBody(io.BytesIO(data), len(data)),
+            "ContentLength": len(data),
+            "ContentType": self.types.get(Key),
+        }
+
+    def put_object(self, *, Bucket, Key, Body, ContentType, IfNoneMatch):
+        assert IfNoneMatch == "*" and Bucket == "test"
+        self.puts.append(Key)
+        path = self.root / Key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(Body.read())
+        self.types[Key] = ContentType
+
+
+def test_tools_resume_after_lost_response_without_replacing_old_objects(
+    tools_publication, tmp_path, monkeypatch
+):
+    from scripts.publish_environment_channel import check_collision, write_index
+    from scripts.publish_tools_release import mirror_tools
+
+    monkeypatch.setenv("R2_BUCKET", "test")
+    output, archives = tools_publication
+    manifest = output / "tools-manifest.json"
+    label = json.loads(manifest.read_bytes())["label"]
+    prefix = f"tools/{label}-{sha256(manifest)[:8]}"
+    files = [output / name for name in archives] + [manifest, output / "SHA256SUMS"]
+    store = _ToolsStore(tmp_path / "mirror")
+    put = store.put_object
+
+    def lost(**kwargs):
+        put(**kwargs)
+        raise TimeoutError
+
+    monkeypatch.setattr(store, "put_object", lost)
+    with pytest.raises(TimeoutError):
+        mirror_tools(store, prefix, files)
+    assert store.puts == [f"{prefix}/tools-manifest.json"]
+    monkeypatch.setattr(store, "put_object", put)
+
+    def pages(**kwargs):
+        return [
+            {"Contents": [{"Key": k, "Size": (store.root / k).stat().st_size} for k in store.puts]}
+        ]
+
+    monkeypatch.setattr(
+        store, "get_paginator", lambda _: SimpleNamespace(paginate=pages), raising=False
+    )
+    check_collision(store, "sha256:" + sha256(manifest), "tools")
+    mirror_tools(store, prefix, files)
+    assert store.types == {
+        f"{prefix}/tools-manifest.json": "application/json",
+        f"{prefix}/SHA256SUMS": "text/plain",
+        **{f"{prefix}/{name}": "application/octet-stream" for name in archives},
+    }
+    for old_type in (None, "binary/octet-stream", "application/octet-stream"):
+        store.types = dict.fromkeys(store.puts, old_type) if old_type else {}
+        mirror_tools(store, prefix, files)
+    assert len(store.puts) == len(files)
+    index = tmp_path / "index.json"
+    write_index(store, index, "tools")
+    assert [r["path"] for r in json.loads(index.read_bytes())] == [prefix]
+    check_collision(store, "sha256:" + hashlib.sha256(b"next release").hexdigest(), "tools")
+
+
+def test_conflicting_tools_stop_before_creating_any_missing_object(tmp_path, monkeypatch):
+    from scripts.publish_tools_release import mirror_tools
+
+    monkeypatch.setenv("R2_BUCKET", "test")
+    store = _ToolsStore(tmp_path / "mirror")
+    checksum = tmp_path / "SHA256SUMS"
+    checksum.write_bytes(b"data")
+    mirror_tools(store, "tools/fixture", [checksum])
+    store.types[store.puts[0]] = "text/html"
+    with pytest.raises(ValueError, match="media type"):
+        mirror_tools(store, "tools/fixture", [tmp_path / "missing.zip", checksum])
+    assert len(store.puts) == 1
+
+
+@pytest.mark.parametrize("peer", [b"same", b"evil"])
+def test_tools_race_requires_identical_readback(tmp_path, monkeypatch, peer):
+    from scripts.publish_tools_release import mirror_tools
+
+    monkeypatch.setenv("R2_BUCKET", "test")
+    path = tmp_path / "SHA256SUMS"
+    path.write_bytes(b"same")
+    store = _ToolsStore(tmp_path / "mirror")
+    put = store.put_object
+
+    def race(**kwargs):
+        assert kwargs["IfNoneMatch"] == "*"
+        kwargs["Body"] = io.BytesIO(peer)
+        put(**kwargs)
+        raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject")
+
+    monkeypatch.setattr(store, "put_object", race)
+    if peer == b"same":
+        mirror_tools(store, "tools/fixture", [path])
+    else:
+        with pytest.raises(ValueError, match="conflicting tools object"):
+            mirror_tools(store, "tools/fixture", [path])
+    assert store.puts == ["tools/fixture/SHA256SUMS"]
 
 
 @pytest.fixture
@@ -280,6 +402,119 @@ def tools_publication(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
         (output / name).write_bytes(data)
     build_tools_release.build(tmp_path, output)
     return output, payloads
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize("nightly_exists", [True, False])
+def test_stable_publication_only_writes_stable(
+    tools_publication: tuple[Path, dict[str, bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nightly_exists: bool,
+):
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+    from dinkster_supervisor.environment_channel_signatures import verify_channel
+
+    from scripts import publish_environment_channel as publisher
+    from tests.fixtures.environments.build import KEY
+
+    mirror = tmp_path / "mirror"
+    base, engine, channel = _mirror(mirror)
+    release = mirror / "engine" / channel["engine"]["release"][7:]
+    engine.update(version="0.4.0", tag="v0.4.0")
+    (release / "release-manifest.json").write_text(json.dumps(engine), encoding="ascii")
+    base_path = mirror / "base/fixture-cpu" / base["id"][7:] / "manifest.json"
+    nightly = mirror / "channels/nightly.json"
+    before = nightly.read_bytes()
+    if not nightly_exists:
+        nightly.unlink()
+    output, _ = tools_publication
+    path = output / "tools-manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["commit"] = engine["commit"]
+    path.write_text(json.dumps(manifest), encoding="ascii")
+    label = f"{manifest['label']}-{sha256(path)[:8]}"
+    shutil.copytree(output, mirror / "tools" / label)
+    for name, value in {
+        "GITHUB_REPOSITORY": "Kosinkadink/Dinkster",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/tags/v{engine['version']}",
+        "GITHUB_SHA": engine["commit"],
+        "GITHUB_TOKEN": "test-only",
+        "R2_ACCESS_KEY_ID": "test-only",
+        "R2_SECRET_ACCESS_KEY": "test-only",
+        "R2_ACCOUNT_ID": "test-only",
+        "R2_BUCKET": "test-only",
+        "R2_PUBLIC_BASE_URL": str(mirror),
+        "DINKSTER_CHANNEL_SIGNING_KEY": KEY.private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+        ).decode("ascii"),
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    def upload(client, source, key, **kwargs):
+        assert key == "channels/stable.json"
+        (mirror / key).write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(publisher, "object_store", object)
+    monkeypatch.setattr(publisher, "mirror_engine", lambda *args: None)
+    monkeypatch.setattr(publisher, "upload", upload)
+    monkeypatch.setattr(
+        publisher,
+        "urlopen",
+        lambda *a, **kw: io.BytesIO((release / "release-manifest.json").read_bytes()),
+    )
+    publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
+    stable = verify_channel((mirror / "channels/stable.json").read_bytes(), "stable")
+    assert stable["minimumDesktopVersion"] == "0.7.1"
+    tools = stable["tools"]
+    assert isinstance(tools, dict) and tools["label"] == label
+    assert nightly.read_bytes() == before if nightly_exists else not nightly.exists()
+
+
+def test_release_pair_binds_both_publishers_to_reviewed_bytes(tools_publication, monkeypatch):
+    from dinkster_supervisor.security.signatures import canonical
+
+    from scripts.staging.release_pair import release_pair
+
+    output, _ = tools_publication
+    native = (output / "tools-manifest.json").read_bytes()
+    tools = json.loads(native)
+    commit = tools["commit"]
+    version = "9.1.3.dev42"
+    label = f"2026-01-01-{version}"
+    engine = canonical(dict(version=version, label=label, commit=commit))
+    digest = hashlib.sha256(engine).hexdigest()
+    tools_digest = hashlib.sha256(native).hexdigest()
+    producer = dict(version=version, commit=commit, supervisor=tools["version"])
+    key = f"snapshots/{version}/manifest.json"
+    selection = dict(producers=dict(engine=producer), objects={key: dict(sha256=digest)})
+    transfer = [dict(key=key, sha256=digest)]
+    approval = canonical(
+        dict(
+            transfer=transfer,
+            sha256=hashlib.sha256(canonical(transfer)).hexdigest(),
+            seal=dict(commit=commit),
+            tools=tools_digest,
+        )
+    )
+    reviewed = hashlib.sha256(approval).hexdigest()
+    monkeypatch.setattr(subprocess, "check_output", lambda *_: canonical(selection))
+    source, pair = release_pair(approval, reviewed, engine, native)
+    assert source == commit
+    assert {name: json.loads(data) for name, data in pair.items()} == {
+        f"main-{label}-{digest[:8]}": dict(version=version, commit=commit, manifest=digest),
+        f"tools-{tools['label']}-{tools_digest[:8]}": dict(
+            version=tools["version"], sourceCommit=commit, manifest=tools_digest
+        ),
+    }
+    for inputs in (
+        (approval + b" ", engine, native),
+        (approval, engine + b" ", native),
+        (approval, engine, native + b" "),
+    ):
+        with pytest.raises(ValueError):
+            release_pair(inputs[0], reviewed, inputs[1], inputs[2])
 
 
 def test_independent_tools_versions_keep_the_supervisor_release_line(

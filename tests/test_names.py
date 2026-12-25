@@ -15,7 +15,19 @@ from dinkster_schema import (
     claim_covers,
     claims_conflict,
     reserved_root,
+    validate_claim,
 )
+
+
+def test_no_claim_can_cover_a_pack_rule_key() -> None:
+    """The replacement table keys a pack's removed-node rules "pack:<id>"
+    next to served node types; no pack may serve such an id."""
+    for claim in ("pack:", "pack:alpha", "pack:alpha.node"):
+        assert validate_claim(claim) is not None
+    for claim in ("pack", "Pack", "pack.alpha", "alpha"):
+        assert validate_claim(claim) is None
+        assert not claim_covers(claim, "pack:alpha")
+        assert not claim_covers(claim, "pack:alpha.node")
 
 
 def test_coverage_is_dot_bounded() -> None:

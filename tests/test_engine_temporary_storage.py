@@ -13,10 +13,10 @@ from dinkster_assets.produced import ProducedAssetInventory
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -37,8 +37,7 @@ class EchoAsset(Node):
         asset = TypeExpr.concrete("ASSET")
         return NodeSchema(
             node_type="test.echo_asset",
-            inputs=(InputSpec("asset", asset),),
-            outputs=(OutputSpec("asset", asset),),
+            body=(Input("asset", asset), Output("asset", asset)),
         )
 
     @classmethod
@@ -153,6 +152,7 @@ def test_clear_keeps_active_inputs_and_other_engines_on_one_library(
         second = make_library(shared, tmp_path / "engine-two" / "temporary")
         one, two = first.temporary_vaults[0], second.temporary_vaults[0]
         queued = write(one, b"queued input")
+        first.store.grant_asset("local", queued, b"queued input")
         unrelated = write(one, b"unrelated preview")
         other = write(two, b"another engine preview")
         uploaded = write(first.vault, b"uploaded source", temporary=False)

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import importlib
 import importlib.util
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -36,17 +38,22 @@ from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any, NamedTuple, TypeAlias, cast
+from uuid import uuid4
 
 from dinkster_assets import (
     AssetError,
+    AssetRef,
     AssetVault,
     DeclaredAsset,
     FetchAborted,
+    LocalAssetRef,
     install_declared_assets,
     resolver_from_env,
     use_declared_asset_pack,
 )
 from dinkster_assets.declared import use_produced_output_job
+from dinkster_assets.model import LocalAssetResolver
+from dinkster_assets.privacy import check_secret_data, protect_secret_outputs
 from dinkster_assets.scratch import hold_produced_vault
 from dinkster_memory import (
     DEFAULT_ACCELERATOR_HEADROOM_BYTES,
@@ -58,33 +65,37 @@ from dinkster_memory import (
     PressureSignal,
     ReleasableConsumer,
     ReleaseCandidate,
+    ReservationRequest,
+    ReservationService,
     Shedder,
 )
+from dinkster_memory.reservations import invocation_grants, plan_for_invocation
 from dinkster_protocol import (
-    WORKGROUP_CAPABILITY,
     AdmissionInvocation,
     AdmissionWorker,
     AttentionCapabilityEvidence,
     AttentionRouteToken,
-    BeginWorkGroup,
-    CommitWorkGroup,
     CompatGateDiagnostic,
     CompositionMode,
     ContributionSurfaceDescriptor,
     ExtensionScope,
+    Invocation,
     InvocationEvent,
     InvocationResult,
     LazyStatusInvocation,
     LazyStatusWorker,
     NodeError,
-    PrepareReplica,
-    ReplicaRefused,
-    RunWorkUnit,
-    WorkGroupMessage,
-    WorkGroupRefused,
-    WorkUnitFailed,
     attention_capability_evidence_to_wire,
     attention_route_token_to_wire,
+)
+from dinkster_protocol.lookups import (
+    LOOKUP_TIME_LIMIT,
+    LookupCallError,
+    lookup_answer_to_wire,
+    lookup_arguments,
+    lookup_functions,
+    lookup_marks,
+    lookup_marks_to_wire,
 )
 from dinkster_protocol.pack_surfaces import (
     PACK_EVENTS_SURFACE,
@@ -106,12 +117,17 @@ from dinkster_schema import (
     schema_to_wire,
     validate_name,
 )
+from dinkster_schema.reporting import PROGRESS_EVENT, use_private_output
 from dinkster_values import (
+    IMAGE_TYPE,
+    MASK_TYPE,
+    TRANSPORT_NETWORK_COMPACT,
     InvalidRenditionRequest,
     RenditionUnavailable,
     TypeRegistry,
     Value,
     default_decode,
+    encode_image_array_compact,
     process_instance_token,
     register_core_types,
     stamp_resource_producer_arm,
@@ -126,12 +142,17 @@ from .boundary import (
     BoundaryError,
     ValueCodec,
     ValueStore,
+    WorkerHandleStore,
+    create_segment,
+    create_segment_from_encoding,
     decode_invocation,
     encode_result,
     read_frame,
     release_segment,
     write_frame,
 )
+from .device_memory import cuda_telemetry_snapshot
+from .error_hints import private_node_error
 from .execution import (
     ExecutionContext,
     SourceStagingProvider,
@@ -139,9 +160,11 @@ from .execution import (
     use_execution_context,
 )
 from .governed import ReservationPlanner
+from .host_memory import HostMemoryClient
 from .in_process import (
     InProcessWorker,
     attention_route_token_matches_capabilities,
+    await_task_settlement,
     validated_choice_values,
 )
 from .manifest import (
@@ -156,30 +179,30 @@ from .manifest import (
     validate_registration_claims,
     vision_provider_to_wire,
 )
+from .pack_functions import run_pack_function
+from .pack_wheel import import_root_modules
+from .pressure import AllocatorPressure
 from .produced_assets import (
     image_document_values,
     offer_source_assets,
     rendition_values,
     source_asset_files,
 )
-from .relay import consumer_item_to_wire
+from .relay import consumer_snapshot, trim_private_pool
+from .reservations import (
+    ConversionRelease,
+    ReservationPlanError,
+    limit_requests,
+    use_conversion_reservations,
+)
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
 from .staging import AssetStagingService, StageAsset
 from .transport import connect_endpoint
-from .workgroup_session import (
-    WORKGROUP_FRAME_TYPE,
-    WORKGROUP_HELLO_FIELD,
-    WorkGroupCommandHandler,
-    handle_workgroup_command,
-    workgroup_command_from_frame,
-    workgroup_frame,
-)
 
 log = logging.getLogger("dinkster.workers.host")
 _ACCELERATOR_BUDGETS_ENV = "DINKSTER_ACCELERATOR_BUDGETS"
 _ACCELERATOR_HEADROOM_ENV = "DINKSTER_ACCELERATOR_HEADROOM_BYTES"
-_AIMDO_HEADROOM_TARGET_ENV = "COMFY_AIMDO_HEADROOM_TARGET"
 
 
 def _legacy_checkpoint_conversion_capable() -> bool:
@@ -210,9 +233,7 @@ def _convert_legacy_checkpoint(path: Path, logical_name: str) -> tuple[str, str 
 
 
 _accelerator_headroom_base: int | None = None
-_aimdo_bootstrap_headroom_base: int | None = None
-_aimdo_headroom_extra_bytes = 0
-_MISSING = object()
+_aimdo_headroom_enabled = False
 
 PackLoad: TypeAlias = tuple[
     InProcessWorker, TypeRegistry, list[type[Node]], dict[str, InProcessWorker]
@@ -253,28 +274,25 @@ def _discover_attention_runtime(
 
 def _bootstrap_aimdo(enabled: bool, *, simple_vram_headroom: int | None = None) -> bool:
     """Bootstrap Aimdo and retain the headroom state used by worker controls."""
-    global _aimdo_bootstrap_headroom_base, _aimdo_headroom_extra_bytes
-    _aimdo_headroom_extra_bytes = 0
-    succeeded, _aimdo_bootstrap_headroom_base = bootstrap_aimdo(
+    global _aimdo_headroom_enabled
+    succeeded, applied = bootstrap_aimdo(
         enabled,
         simple_vram_headroom=simple_vram_headroom,
     )
+    _aimdo_headroom_enabled = succeeded and applied is not None
     return succeeded
 
 
-def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object = _MISSING) -> None:
+def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     """Apply one physical-headroom update and AIMDO reservation projection.
 
     ``extra_bytes`` deliberately includes every granted reservation on the
     mapped device, including this worker's own grant. That safe overestimate
     protects the granted-but-not-yet-allocated window. ``base_bytes`` replaces
-    the process-global bootstrap base when present; omitting it retains the
-    current base for compatibility with older parent frames.
+    the process-global bootstrap base.
     """
-    global _accelerator_headroom_base, _aimdo_bootstrap_headroom_base
-    global _aimdo_headroom_extra_bytes
-    base = _accelerator_headroom_base
-    if base is None:
+    global _accelerator_headroom_base
+    if _accelerator_headroom_base is None:
         return
     if isinstance(extra_bytes, bool) or not isinstance(extra_bytes, int):
         log.warning("ignored malformed aimdoHeadroom extraBytes %r", extra_bytes)
@@ -282,24 +300,18 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object = _MISSING) -
     if extra_bytes < 0:
         log.warning("ignored negative aimdoHeadroom extraBytes %d", extra_bytes)
         return
-    if base_bytes is not _MISSING:
-        if isinstance(base_bytes, bool) or not isinstance(base_bytes, int):
-            log.warning("ignored malformed aimdoHeadroom baseBytes %r", base_bytes)
-            return
-        if base_bytes < 0:
-            log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
-            return
-        base = base_bytes
-    _accelerator_headroom_base = base
-    _aimdo_headroom_extra_bytes = extra_bytes
-    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base)
-    if _aimdo_bootstrap_headroom_base is None:
+    if isinstance(base_bytes, bool) or not isinstance(base_bytes, int):
+        log.warning("ignored malformed aimdoHeadroom baseBytes %r", base_bytes)
         return
-    _aimdo_bootstrap_headroom_base = AcceleratorMemoryPolicy(
-        physical_headroom_bytes=base
-    ).minimum_free_bytes
-    target = _aimdo_bootstrap_headroom_base + _aimdo_headroom_extra_bytes
-    os.environ[_AIMDO_HEADROOM_TARGET_ENV] = str(target)
+    if base_bytes < 0:
+        log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
+        return
+    _accelerator_headroom_base = base_bytes
+    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base_bytes)
+    if _aimdo_headroom_enabled:
+        policy = AcceleratorMemoryPolicy(physical_headroom_bytes=base_bytes)
+        control = importlib.import_module("comfy_aimdo.control")
+        control.set_simple_vram_headroom(policy.minimum_free_bytes + extra_bytes)
 
 
 def _parse_vram_budget(entry: str) -> tuple[int, int]:
@@ -340,6 +352,133 @@ def _node_classes(entry: str, value: object) -> list[type[Node]]:
     return classes
 
 
+TYPE_PROVIDERS_ENV = "DINKSTER_TYPE_PROVIDERS"
+"""JSON object mapping each used type id to the manifest of the pack that
+stores it in this composition: ``{"type": {"manifest": PATH, "part": PART}}``."""
+
+
+def type_providers_to_env(providers: Mapping[str, PackManifest]) -> str:
+    return json.dumps(
+        {
+            type_id: {"manifest": str(provider.path), "part": provider.part}
+            for type_id, provider in sorted(providers.items())
+        },
+        sort_keys=True,
+    )
+
+
+def type_providers_from_env(raw: str | None) -> dict[str, PackManifest]:
+    """Read the providers the composer chose; an unreadable manifest is skipped
+    here and surfaces when that type's values are refused for lacking storing."""
+    if not raw:
+        return {}
+    document = cast("dict[str, dict[str, str | None]]", json.loads(raw))
+    loaded: dict[tuple[str, str | None], PackManifest | None] = {}
+    providers: dict[str, PackManifest] = {}
+    for type_id, entry in document.items():
+        key = (str(entry["manifest"]), entry.get("part"))
+        if key not in loaded:
+            try:
+                loaded[key] = load_manifest(Path(key[0]), part=key[1])
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "cannot read the storing pack for %s at %s", type_id, key[0]
+                )
+                loaded[key] = None
+        if (provider := loaded[key]) is not None:
+            providers[type_id] = provider
+    return providers
+
+
+def _unloadable_storing(message: str) -> Callable[..., Any]:
+    def refuse(*_args: object) -> Any:
+        raise ValueError(message)
+
+    return refuse
+
+
+def load_type_providers(
+    registry: TypeRegistry, providers: Mapping[str, PackManifest], user: PackManifest
+) -> None:
+    """Load the types registration of each pack that stores a used type.
+
+    Only the provider's types entry runs here, never its nodes. When it
+    cannot load, its types refuse every value at the wire with the import
+    error and both pack names; this worker never falls back to its own
+    storing, so one run never holds a type stored two ways. Both packs share
+    one module namespace, so a top-level module name both import roots define
+    is refused rather than resolved to one pack's file for both."""
+    grouped: dict[Path, tuple[PackManifest, list[str]]] = {}
+    for type_id, provider in providers.items():
+        grouped.setdefault(provider.path, (provider, []))[1].append(type_id)
+    for provider, type_ids in grouped.values():
+        if all(
+            type_id in registry and registry.storing_pack(type_id) == provider.execution_id
+            for type_id in type_ids
+        ):
+            continue
+        staged = registry.copy()
+        allow_bare = provider.publisher == "dinkster"
+        try:
+            if provider.path != user.path and (
+                shared := import_root_modules(provider) & import_root_modules(user)
+            ):
+                raise ManifestError(
+                    f"both packs define top-level modules {sorted(shared)!r}; "
+                    "keep each pack's modules inside its own import package"
+                )
+            # Appended, so the using pack's own modules keep precedence.
+            roots: list[str] = []
+            add_pack_root_to_import_path(provider, roots)
+            sys.path.extend(root for root in roots if root not in sys.path)
+            with staged.registering_pack(
+                provider.execution_id,
+                provider.type_namespaces,
+                allow_bare=allow_bare,
+                uses=provider.uses_types,
+            ):
+                if provider.types_entry is not None:
+                    register = resolve_entry(provider.types_entry)
+                    if not callable(register):
+                        raise ManifestError(f"entry '{provider.types_entry}' is not callable")
+                    register(staged)
+        except Exception as exc:  # noqa: BLE001 - reported at the wire instead
+            reason = f"{type(exc).__name__}: {exc}"
+            refusals = {
+                type_id: _unloadable_storing(
+                    f"type {type_id!r} is stored by pack {provider.name!r}, but that "
+                    f"pack's types registration cannot load in pack {user.name!r}'s "
+                    f"worker: {reason}"
+                )
+                for type_id in type_ids
+            }
+            # Same claims and uses as the provider itself, so its refusing
+            # registration wins the storing choice exactly as its codec would.
+            with registry.registering_pack(
+                provider.execution_id,
+                provider.type_namespaces,
+                allow_bare=allow_bare,
+                uses=tuple(type_id for type_id in type_ids if type_id in provider.uses_types),
+            ):
+                for type_id, refuse in refusals.items():
+                    registry.register(
+                        type_id, encode=refuse, decode=refuse, validate_encoded=refuse
+                    )
+        else:
+            registry.replace_from(staged)
+
+
+def worker_registry(manifest: PackManifest) -> TypeRegistry:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    # External packs can consume portable media but cannot claim bare type ids.
+    if manifest.publisher != "dinkster":
+        from dinkster_inference_wire.media_wire import register_media_types
+
+        register_media_types(registry, resolver=resolver_from_env())
+    return registry
+
+
 def load_pack(
     manifest: PackManifest,
     *,
@@ -347,6 +486,8 @@ def load_pack(
     import_from_pack_root: bool = False,
     registry: TypeRegistry | None = None,
     saved_preview_vault: AssetVault | None = None,
+    type_providers: Mapping[str, PackManifest] | None = None,
+    reservations: ReservationService | None = None,
 ) -> tuple[
     InProcessWorker,
     TypeRegistry,
@@ -371,6 +512,7 @@ def load_pack(
                 manifest.arm_nodes_entry,
                 manifest.choices_entry,
                 manifest.consumers_entry,
+                manifest.reservations_entry,
             )
             if entry is not None
         )
@@ -416,13 +558,21 @@ def load_pack(
 
     with use_declared_asset_pack(manifest.name), context():
         if registry is None:
-            registry = TypeRegistry()
-            register_core_types(registry)
+            registry = worker_registry(manifest)
+        if type_providers:
+            load_type_providers(registry, type_providers, manifest)
+        if registry.used_type_ids(manifest.execution_id) or any(
+            registry.owner_of(type_id) == manifest.execution_id for type_id in registry.type_ids()
+        ):
+            # Another in-process pack loaded this pack's types as their storing
+            # pack; its own load registers them again from the same entry.
+            registry.remove_pack_types(manifest.execution_id)
         previous_types = frozenset(registry.type_ids())
         with registry.registering_pack(
             manifest.execution_id,
             manifest.type_namespaces,
             allow_bare=manifest.publisher == "dinkster",
+            uses=manifest.uses_types,
         ):
             if manifest.types_entry is not None:
                 register = resolve_pack_entry(manifest.types_entry)
@@ -444,10 +594,16 @@ def load_pack(
         # served per fetch by the in-process worker itself.
         choices = load_choices(manifest, resolve=resolve_pack_entry)
         consumers = load_consumers(manifest, resolve=resolve_pack_entry)
+        # Boundary workers acquire their lease in serve_connection instead.
+        planner = (
+            load_planner(manifest, resolve=resolve_pack_entry) if reservations is not None else None
+        )
         worker = InProcessWorker(
             build_node_types(node_classes),
             registry,
             pack_context=worker_context,
+            reservations=reservations,
+            planner=planner,
             saved_preview_vault=saved_preview_vault,
             attention_capabilities=attention_capabilities,
             attention_route_token=attention_route_token,
@@ -461,11 +617,13 @@ def load_pack(
                 tid
                 for tid in registry.type_ids()
                 if tid not in previous_types
+                and tid not in registry.used_type_ids(manifest.execution_id)
                 and not any(
                     dependency.pack == registry.owner_of(tid)
                     for dependency in manifest.dependencies
                 )
             ),
+            schemas=default_schemas,
         )
         arm_workers: dict[str, InProcessWorker] = {}
         declared_arms = dict(manifest.arms)
@@ -490,6 +648,7 @@ def load_pack(
                         f"entry '{manifest.arm_nodes_entry}' arm {arm!r} node types "
                         "must exactly match [pack.arms]"
                     )
+                arm_schemas: dict[str, NodeSchema] = {}
                 for node_type, cls in node_types.items():
                     default_schema = default_schemas.get(node_type)
                     if default_schema is None:
@@ -497,45 +656,38 @@ def load_pack(
                             f"arm {arm!r} node type {node_type!r} is absent from "
                             f"the default nodes entry '{manifest.nodes_entry}'"
                         )
-                    arm_signature = schema_signature(cls.schema())
+                    built_arm_schema = cls.schema()
+                    arm_signature = schema_signature(built_arm_schema)
                     if arm_signature != schema_signature(default_schema):
                         raise ManifestError(
                             f"arm {arm!r} node type {node_type!r} does not match "
                             "the default body's schema signature"
                         )
+                    arm_schemas[node_type] = built_arm_schema
                 arm_workers[arm] = InProcessWorker(
                     node_types,
                     registry,
                     pack_context=worker_context,
+                    reservations=reservations,
+                    planner=planner,
                     saved_preview_vault=saved_preview_vault,
                     attention_capabilities=attention_capabilities,
                     attention_route_token=attention_route_token,
                     attention_runtime=attention_runtime,
+                    schemas=arm_schemas,
                 )
     return worker, registry, node_classes, arm_workers
 
 
-def load_planner(manifest: PackManifest) -> ReservationPlanner | None:
+def load_planner(
+    manifest: PackManifest, *, resolve: Callable[[str], object] = resolve_entry
+) -> ReservationPlanner | None:
     if manifest.reservations_entry is None:
         return None
-    planner = resolve_entry(manifest.reservations_entry)
+    planner = resolve(manifest.reservations_entry)
     if not callable(planner):
         raise ManifestError(f"entry '{manifest.reservations_entry}' is not callable")
     return cast("ReservationPlanner", planner)
-
-
-def load_workgroup_handler(manifest: PackManifest) -> WorkGroupCommandHandler | None:
-    if manifest.workgroup_handler_entry is None:
-        return None
-    factory = resolve_entry(manifest.workgroup_handler_entry)
-    if not callable(factory):
-        raise ManifestError(f"entry '{manifest.workgroup_handler_entry}' is not callable")
-    handler = factory()
-    if not callable(handler):
-        raise ManifestError(
-            f"entry '{manifest.workgroup_handler_entry}' must return a callable handler"
-        )
-    return cast("WorkGroupCommandHandler", handler)
 
 
 def load_consumers(
@@ -545,7 +697,9 @@ def load_consumers(
 ) -> dict[str, Shedder]:
     """The pack's governed memory consumers, keyed by name. Names travel in
     the hello handshake and become the governor-facing identities of the
-    parent's relay proxies."""
+    parent's relay proxies. A plain Shedder may trim only private storage
+    without invalidating values. Consumers that unload or drop referenced
+    objects must implement ReleasableConsumer for the parent's pin gate."""
     if manifest.consumers_entry is None:
         return {}
     factory = resolve(manifest.consumers_entry)
@@ -785,18 +939,21 @@ async def serve(
 ) -> None:
     manifest = load_manifest(Path(manifest_path), part=part)
     add_pack_root_to_import_path(manifest, sys.path)
-    worker, registry, node_classes, arm_workers = load_pack(manifest)
+    worker, registry, _node_classes, arm_workers = load_pack(
+        manifest, type_providers=type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
+    )
     with use_declared_asset_pack(manifest.name):
         planner = load_planner(manifest)
         consumers = worker.memory_consumers
         telemetry = load_telemetry(manifest)
+        if telemetry is None and manifest.sandbox.gpu:
+            telemetry = cuda_telemetry_snapshot
         schema_reload = load_schema_reload(manifest)
         source_staging = load_source_staging(manifest)
-        choices = load_choices(manifest)
+        choices = LoadedChoices(dict(worker.combo_choices), dict(worker.lazy_choices))
         skips = load_skips(manifest)
         extension_contributions = load_extension_contributions(manifest)
-        workgroup_handler = load_workgroup_handler(manifest)
-        schemas = build_schemas(node_classes)
+        schemas = dict(worker.schemas)
     codec = ValueCodec(registry, shm_threshold=shm_threshold, use_shm=use_shm)
     reader, writer = await connect_endpoint(endpoint)
     with use_declared_asset_pack(manifest.name):
@@ -820,8 +977,17 @@ async def serve(
             vision_providers=manifest.vision_providers,
             generation_providers=manifest.generation_providers,
             codec=codec,
-            workgroup_handler=workgroup_handler,
         )
+
+
+class _ProcessMemory:
+    def __init__(self) -> None:
+        self.pools: dict[int, int] = {}
+        self.revisions = itertools.count(1)
+        self.holds: dict[object, Callable[[], set[str]]] = {}
+
+    def held(self) -> set[str]:
+        return {ref for read in self.holds.values() for ref in read()}
 
 
 async def serve_many(
@@ -838,10 +1004,11 @@ async def serve_many(
     process_maintenance_operations: set[tuple[object, str]] = set()
     loaded: list[tuple[Any, ...]] = []
     selectors = tuple(parts) if parts else (None,) * len(manifest_paths)
+    type_providers = type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
     for path, part in zip(manifest_paths, selectors, strict=True):
         manifest = load_manifest(Path(path), part=part)
         add_pack_root_to_import_path(manifest, sys.path)
-        pack_load = load_pack(manifest)
+        pack_load = load_pack(manifest, type_providers=type_providers)
         with use_declared_asset_pack(manifest.name):
             loaded.append(
                 (
@@ -852,11 +1019,12 @@ async def serve_many(
                     load_telemetry(manifest),
                     load_schema_reload(manifest),
                     load_source_staging(manifest),
-                    load_choices(manifest),
+                    LoadedChoices(
+                        dict(pack_load[0].combo_choices), dict(pack_load[0].lazy_choices)
+                    ),
                     load_skips(manifest),
                     load_extension_contributions(manifest),
-                    load_workgroup_handler(manifest),
-                    build_schemas(pack_load[2]),
+                    dict(pack_load[0].schemas),
                 )
             )
 
@@ -867,6 +1035,15 @@ async def serve_many(
                 registry.inherit_types(peer_registry)
 
     connected = asyncio.Barrier(len(loaded))
+    # Handle descriptors name this process, so every pack conversation shares one store.
+    process_handle_store = WorkerHandleStore()
+    process_memory = _ProcessMemory()
+    # The allocator belongs to the process. Sampling and decoding must refresh
+    # the models pack's snapshot even when the loader never runs again.
+    probes = [item[4] for item in loaded if item[4] is not None]
+    process_probe = probes[0] if len(probes) == 1 else None
+    if not probes and any(item[0].sandbox.gpu for item in loaded):
+        process_probe = cuda_telemetry_snapshot
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -880,7 +1057,6 @@ async def serve_many(
             choices,
             skips,
             extensions,
-            workgroup_handler,
             schemas,
         ) = item
         reader, writer = await connect_endpoint(endpoint)
@@ -901,7 +1077,7 @@ async def serve_many(
                 schemas=schemas,
                 planner=planner,
                 consumers=consumers,
-                telemetry=telemetry,
+                telemetry=telemetry if telemetry is not None else process_probe,
                 schema_reload=schema_reload,
                 source_staging=source_staging,
                 choices=choices.static,
@@ -913,10 +1089,11 @@ async def serve_many(
                 vision_providers=manifest.vision_providers,
                 generation_providers=manifest.generation_providers,
                 codec=ValueCodec(registry, shm_threshold=shm_threshold, use_shm=use_shm),
-                workgroup_handler=workgroup_handler,
                 process_resource_tasks=process_resource_tasks,
                 process_acknowledged_invocations=process_acknowledged_invocations,
                 process_maintenance_operations=process_maintenance_operations,
+                shared_handle_store=process_handle_store,
+                process_memory=process_memory,
             )
 
     await asyncio.gather(
@@ -952,7 +1129,6 @@ async def serve_connection(
     vision_providers: Sequence[VisionProvider] | None = None,
     generation_providers: Sequence[GenerationProvider] | None = None,
     hello_extra: Mapping[str, object] | None = None,
-    workgroup_handler: WorkGroupCommandHandler | None = None,
     asset_staging: AssetStagingService | None = None,
     declared_assets: Sequence[DeclaredAsset] = (),
     value_store: ValueStore | None = None,
@@ -960,8 +1136,16 @@ async def serve_connection(
     process_resource_tasks: set[asyncio.Task[None]] | None = None,
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
     process_maintenance_operations: set[tuple[object, str]] | None = None,
+    machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
+    enable_soft_handles: bool | None = None,
+    shared_handle_store: WorkerHandleStore | None = None,
+    process_memory: _ProcessMemory | None = None,
+    host_memory: HostMemoryClient | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
+
+    ``machine_proof`` answers the engine's nonce with this machine's account
+    proof (``assertion`` and ``signature``), or None while it has none.
 
     This is the whole worker-side protocol: hello, invocations, leases, the
     memory relay, and the ram-release gate. ``serve`` (the launched child)
@@ -977,6 +1161,12 @@ async def serve_connection(
     # honestly on every device the governor cares about.
     if source_staging is not None:
         source_staging.sweep()
+    use_soft_handles = (
+        enable_soft_handles
+        if enable_soft_handles is not None
+        else (codec.uses_shm and resume is None)
+    )
+    handle_store = codec.ensure_handle_store(shared_handle_store) if use_soft_handles else None
     declared_devices: set[str] = set()
     send_lock = asyncio.Lock()
     sent_segments: dict[str, SharedMemory] = {}
@@ -989,10 +1179,9 @@ async def serve_connection(
     # cancelStage stops the download at the next chunk boundary and the
     # vault writer rolls the partial file back to nothing.
     stage_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
-    # Memory leases in flight: requestId -> future resolving to None (granted)
-    # or a denial message. requestId is the invocationId, so the parent can
-    # correlate leases with cancellations without extra bookkeeping.
-    pending_grants: dict[str, asyncio.Future[str | None]] = {}
+    pending_secrets: dict[tuple[str, str], asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
+    # Base and conversion leases have separate replies within one invocation.
+    pending_grants: dict[tuple[str, str], asyncio.Future[str | dict[str, int]]] = {}
     # Resource references named by results still in flight to the parent:
     # invocationId -> resource ids. Registered before the result frame is
     # sent, then cleared by the parent's validated resultAck or cancellation.
@@ -1020,34 +1209,23 @@ async def serve_connection(
         task.add_done_callback(resource_tasks.discard)
         return task
 
-    async def await_task_settlement(task: asyncio.Future[Any]) -> Any:
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-            except Exception:
-                pass
-        if cancelled:
-            if not task.cancelled():
-                task.exception()
-            raise asyncio.CancelledError
-        return task.result()
-
     async def run_sync_resource(
         call: Callable[..., object], /, *args: object, **kwargs: object
     ) -> Any:
         task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
         return await await_task_settlement(task)
 
-    def held_resource_ids() -> set[str]:
+    def local_holds() -> set[str]:
         held: set[str] = set()
         for refs in inflight_result_refs.values():
             held.update(refs)
         for refs in inflight_control_refs.values():
             held.update(refs)
         return held
+
+    if process_memory is not None:
+        process_memory.holds[connection_token] = local_holds
+    held_resource_ids = local_holds if process_memory is None else process_memory.held
 
     def finish_resumable_cancellation(invocation_id: str) -> None:
         inflight_result_refs.pop(invocation_id, None)
@@ -1075,6 +1253,7 @@ async def serve_connection(
             else:
                 await write_frame(writer, header, blobs)
 
+    pressure = AllocatorPressure(send)
     blob_transfer = (
         BlobTransfer(
             value_store,
@@ -1123,19 +1302,13 @@ async def serve_connection(
         in this process's namespace; the parent translates at receipt."""
         report: dict[str, object] = {}
         for name, consumer in consumers.items():
-            devices = set(declared_devices)
-            body: dict[str, object] = {}
-            if isinstance(consumer, DetailedConsumer):
-                items = tuple(consumer.details())
-                for item in items:
-                    devices.update(item.bytes_by_residency)
-                body["items"] = [consumer_item_to_wire(item) for item in items]
-            footprints: dict[str, int] = {}
-            for device in devices:
-                nbytes = consumer.footprint(device)
-                if nbytes:
-                    footprints[device] = nbytes
-            body["footprints"] = footprints
+            body = consumer_snapshot(
+                consumer,
+                declared_devices | host_memory.devices if host_memory else declared_devices,
+                details=True,
+            )
+            if process_memory is not None:
+                body["revision"] = next(process_memory.revisions)
             report[name] = body
         return report
 
@@ -1166,17 +1339,20 @@ async def serve_connection(
                 measured[device] = wire
         return measured
 
+    async def memory_snapshot(release: int | None = None) -> dict[str, object]:
+        report = build_report()
+        if host_memory is not None:
+            await host_memory.report(report, release=release)
+        header: dict[str, object] = {"consumers": report}
+        if telemetry is not None:
+            header["measured"] = measure()
+        return header
+
     async def send_report() -> None:
         if not consumers and telemetry is None:
             return
-        header: dict[str, object] = {
-            "type": "memoryReport",
-            "consumers": build_report(),
-        }
-        if telemetry is not None:
-            header["measured"] = measure()
         with contextlib.suppress(Exception):
-            await send(header)
+            await send({"type": "memoryReport", **await memory_snapshot()})
 
     hello: dict[str, object] = {
         "type": "hello",
@@ -1186,6 +1362,8 @@ async def serve_connection(
         "registeredTypes": list(worker.registered_types),
         "residentTypes": list(worker.resident_types),
         "lazyStatus": True,
+        "imageStorageFloat16": True,
+        **({"softHandles": True} if use_soft_handles else {}),
         # This process lifetime's identity: the same token resident codecs
         # stamp as RESOURCE_OWNER_META_KEY on the envelopes they produce, so
         # the parent can map an owner token back to a live session (and know
@@ -1231,6 +1409,12 @@ async def serve_connection(
         hello["compatSkips"] = {
             node_name: diagnostic.to_wire() for node_name, diagnostic in skips.items()
         }
+    lookups = lookup_functions(schemas)
+    if lookups:
+        # The marks of the lookups this pack's schemas declare: which asset
+        # kinds and runs make an answer old. The schema wire carries only the
+        # function's name, so the parent learns the marks from the pack itself.
+        hello["lookups"] = lookup_marks_to_wire(lookup_marks(lookups))
     if extension_contributions:
         hello["extensionContributions"] = [
             {
@@ -1247,6 +1431,8 @@ async def serve_connection(
         # vault-less daemon still answers assetQuery honestly and refuses
         # stageAssets with a per-digest reason.
         hello["assetStaging"] = True
+    if machine_proof is not None:
+        hello["machineProof"] = True
     if declared_assets:
         # The pack's [[pack.assets]] declarations ride the handshake so the
         # engine - which never sees the daemon's manifest - can compute
@@ -1259,38 +1445,25 @@ async def serve_connection(
         hello["generationProviders"] = [
             generation_provider_to_wire(item) for item in generation_providers
         ]
-    if hello_extra and WORKGROUP_HELLO_FIELD in hello_extra:
-        raise ValueError(f"{WORKGROUP_HELLO_FIELD} is owned by the workgroup handler")
     if hello_extra:
         hello.update(hello_extra)
-    if workgroup_handler is not None:
-        advertised_obj: object = getattr(
-            workgroup_handler,
-            "workgroup_capabilities",
-            (WORKGROUP_CAPABILITY,),
-        )
-        if type(advertised_obj) is not tuple:
-            raise ValueError("workgroup handler capabilities must be unique strings")
-        advertised = cast("tuple[object, ...]", advertised_obj)
-        if (
-            WORKGROUP_CAPABILITY not in advertised
-            or any(type(capability) is not str for capability in advertised)
-            or len(advertised) != len(set(advertised))
-        ):
-            raise ValueError("workgroup handler capabilities must be unique strings")
-        hello[WORKGROUP_HELLO_FIELD] = list(cast("tuple[str, ...]", advertised))
-    hello["memoryConsumers"] = {
+    memory_consumers: dict[str, dict[str, object]] = {
         name: {
             "details": isinstance(consumer, DetailedConsumer),
             "fullRelease": isinstance(consumer, (FullReleaseConsumer, FullReleasableConsumer)),
         }
         for name, consumer in consumers.items()
     }
+    if process_memory is not None:
+        pools = process_memory.pools
+        for name, pool in consumers.items():
+            memory_consumers[name]["pool"] = pools.setdefault(id(pool), len(pools))
+    hello["memoryConsumers"] = memory_consumers
     if telemetry is not None:
         # Measured device memory rides the handshake so the parent sees
         # ground truth before the first invocation; refreshed by every
-        # memoryReport/memoryReleaseResult. Present (possibly empty) exactly
-        # when the pack declares a telemetry entry.
+        # memoryReport/memoryReleaseResult. GPU workers without a pack
+        # probe report physical capacity without creating a CUDA context.
         hello["measured"] = measure()
     if schema_reload is not None:
         hello["schemaReload"] = True
@@ -1317,6 +1490,54 @@ async def serve_connection(
     if schema_reload_task is not None:
         schema_reload_task.add_done_callback(schema_reload_done)
 
+    async def secret_values(invocation: Invocation) -> dict[str, str]:
+        values: dict[str, str] = {}
+        requested: set[str] = set()
+        for spec in invocation.effective_schema.inputs:
+            if not spec.secret:
+                continue
+            named = invocation.inputs.get(spec.id)
+            if named is None:
+                continue
+            name = named.resolve()
+            if type(name) is not str or name in requested:
+                continue
+            requested.add(name)
+            value = await read_secret(invocation.invocation_id, spec.id)
+            if value is not None:
+                values[name] = value
+        return values
+
+    async def read_secret(invocation_id: str, input_id: str) -> str | None:
+        request_id = uuid4().hex
+        key = (invocation_id, request_id)
+        future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending_secrets[key] = future
+        try:
+            await send(
+                {
+                    "type": "resolveSecret",
+                    "invocationId": invocation_id,
+                    "requestId": request_id,
+                    "inputId": input_id,
+                }
+            )
+            reply, payloads = await asyncio.wait_for(future, 30)
+            if reply.get("available") is True:
+                if len(payloads) != 1:
+                    raise BoundaryError("secret reply is malformed")
+                try:
+                    return payloads[0].decode("utf-8")
+                except UnicodeError:
+                    raise BoundaryError("secret reply is malformed") from None
+            if reply.get("available") is not False or payloads:
+                raise BoundaryError("secret reply is malformed")
+            return None
+        finally:
+            pending_secrets.pop(key, None)
+
     async def send_error(invocation_id: str, header: dict[str, Any], message: str) -> None:
         await send(
             {
@@ -1337,9 +1558,44 @@ async def serve_connection(
     ) -> None:
         invocation_id = str(header["invocationId"])
         reserve_sent = False
+        host_grants: dict[str, int] = {}
+        conversion_reservations: list[str] = []
+        released_conversions: set[str] = set()
         staging_session: SourceStagingSession | None = None
         staging_lock = threading.RLock()
         staging_closed = threading.Event()
+
+        async def suspend_memory() -> None:
+            nonlocal reserve_sent
+            if not reserve_sent:
+                return
+            grants.clear()
+            pressure.release(invocation_id)
+            release: dict[str, object] = {"type": "memoryRelease", "requestId": invocation_id}
+            try:
+                snapshot = await memory_snapshot(host_grants.pop("", None))
+            except Exception:  # noqa: BLE001 - a broken pack probe must not strand the lease
+                log.warning("worker could not report memory at release", exc_info=True)
+                snapshot = {}
+            try:
+                await send({**release, **snapshot})
+            except BoundaryError:
+                # An oversized or unserializable report fails before any frame bytes are sent.
+                await send(release)
+            reserve_sent = False
+
+        async def release_conversion(reservation_id: str) -> None:
+            if reservation_id not in released_conversions:
+                if host_memory is not None and reservation_id in host_grants:
+                    await host_memory.release(host_grants.pop(reservation_id))
+                await send(
+                    {
+                        "type": "memoryRelease",
+                        "requestId": invocation_id,
+                        "reservationId": reservation_id,
+                    }
+                )
+                released_conversions.add(reservation_id)
 
         def materialize_source(asset: Any, kind: str, category: str) -> str:
             nonlocal staging_session
@@ -1372,17 +1628,26 @@ async def serve_connection(
         # leaked thread after the result is sent go nowhere.
         event_tasks: list[asyncio.Task[None]] = []
         event_window_open = True
+        private = False
         event_loop = asyncio.get_running_loop()
         produced_context = contextlib.ExitStack()
+        private_context = contextlib.ExitStack()
 
         async def send_event(event: InvocationEvent) -> None:
+            data = dict(event.data)
+            if private:
+                if event.name != PROGRESS_EVENT or any(
+                    type(data.get(key)) is not int for key in ("step", "total")
+                ):
+                    return
+                data = {"step": data["step"], "total": data["total"]}
             frame: dict[str, object] = {
                 "type": "invocationEvent",
                 "invocationId": invocation_id,
                 "name": event.name,
-                "data": dict(event.data),
+                "data": data,
             }
-            event_blobs = [event.blob] if event.blob is not None else []
+            event_blobs = [event.blob] if event.blob is not None and not private else []
             with contextlib.suppress(Exception):
                 await send(frame, event_blobs)
 
@@ -1406,6 +1671,11 @@ async def serve_connection(
                 )
             consumed: list[str] = []
             invocation = decode_invocation(codec, header, blobs, consumed)
+            private = any(spec.secret for spec in invocation.effective_schema.inputs)
+            private_context.enter_context(use_private_output(private))
+            credentials = await secret_values(invocation)
+            private_context.enter_context(protect_secret_outputs(credentials.values()))
+            invocation = replace(invocation, resolve_secret=credentials.get if private else None)
             produced_context.enter_context(
                 use_produced_output_job(
                     invocation.job_ref or invocation.invocation_id, invocation.attempt_id
@@ -1441,48 +1711,79 @@ async def serve_connection(
                     "attention route token does not match worker startup evidence",
                 )
                 return
-            parent_manages_reservations = getattr(
-                workgroup_handler,
-                "parent_manages_invocation_reservations",
-                lambda: False,
-            )
             requests = (
-                ()
-                if parent_manages_reservations()
-                else tuple(planner(invocation))
+                plan_for_invocation(planner, invocation, produced_context)
                 if planner is not None
                 else ()
             )
+            grants = (
+                produced_context.enter_context(invocation_grants(pressure.hook(invocation_id)))
+                if planner is not None
+                else {}
+            )
 
-            async def reserve_memory() -> str | None:
+            async def reserve_memory(
+                batch: Sequence[ReservationRequest] = requests, reservation_id: str = ""
+            ) -> str | None:
                 nonlocal reserve_sent
-                if not requests:
+                if not batch:
                     return None
-                grant: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-                pending_grants[invocation_id] = grant
-                reserve_sent = True
-                await send(
-                    {
-                        "type": "memoryReserve",
-                        "requestId": invocation_id,
-                        "requests": [
-                            {"residency": r.residency, "nbytes": r.nbytes} for r in requests
-                        ],
-                    }
+                key = (invocation_id, reservation_id)
+                grant: asyncio.Future[str | dict[str, int]] = (
+                    asyncio.get_running_loop().create_future()
                 )
+                pending_grants[key] = grant
+                if not reservation_id:
+                    reserve_sent = True
                 try:
-                    return await grant
+                    await send(
+                        {
+                            "type": "memoryReserve",
+                            "requestId": invocation_id,
+                            **({"reservationId": reservation_id} if reservation_id else {}),
+                            "requests": [
+                                {
+                                    "residency": r.residency,
+                                    "nbytes": r.nbytes,
+                                    "minimumBytes": r.required,
+                                    "reusableBytes": r.reusable_bytes,
+                                    "deviceCapacity": r.device_capacity,
+                                    "workingSet": r.working_set,
+                                }
+                                for r in batch
+                            ],
+                        }
+                    )
+                    result = await grant
+                    if isinstance(result, str):
+                        return result
+                    limited = limit_requests(batch, result)
+                    if host_memory is not None:
+                        host_grants[reservation_id], result = await host_memory.reserve(
+                            limited, wait=not reservation_id
+                        )
+                    if not reservation_id:
+                        grants.update(result)
+                    return None
                 finally:
-                    pending_grants.pop(invocation_id, None)
-
-            async def suspend_memory() -> None:
-                if requests:
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
+                    pending_grants.pop(key, None)
 
             async def resume_memory() -> None:
                 denial = await reserve_memory()
                 if denial is not None:
                     raise RuntimeError(f"memory admission failed: {denial}")
+
+            async def reserve_conversion(extra: Sequence[ReservationRequest]) -> ConversionRelease:
+                reservation_id = str(len(conversion_reservations) + 1)
+                conversion_reservations.append(reservation_id)
+                denial = await reserve_memory(extra, reservation_id)
+                if denial is not None:
+                    raise ReservationPlanError(f"image storage memory admission failed: {denial}")
+
+                async def release() -> None:
+                    await release_conversion(reservation_id)
+
+                return release
 
             async def prepare_control_values(values: Mapping[str, Value]) -> Mapping[str, Value]:
                 arm = pack_name if invocation.arm is None else f"{pack_name}@{invocation.arm}"
@@ -1517,62 +1818,49 @@ async def serve_connection(
             run_contexts[invocation_id] = run_context
             invocation = replace(invocation, run_control=run_context)
             started = time.perf_counter()
-            workgroup_cancelled = getattr(workgroup_handler, "invocation_cancelled", None)
-            with use_execution_context(
-                ExecutionContext(
-                    arm=invocation.arm,
-                    expected_execution_identity=invocation.expected_execution_identity,
-                    extension_snapshot_digest=invocation.extension_snapshot_digest,
-                    fp8_matmul=invocation.fp8_matmul,
-                    diffusion_dtype=invocation.diffusion_dtype,
-                    text_dtype=invocation.text_dtype,
-                    vae_dtype=invocation.vae_dtype,
-                    attention_policy=invocation.attention_policy,
-                    attention_route_token=invocation.attention_route_token,
-                    attention_capabilities=(
-                        selected_worker.attention_capabilities
-                        if invocation.attention_route_token is not None
-                        else None
-                    ),
-                    attention_runtime=(
-                        selected_worker.attention_runtime
-                        if invocation.attention_route_token is not None
-                        else None
-                    ),
-                    single_job_multi_gpu_execution=invocation.single_job_multi_gpu_execution,
-                    preview_mode=invocation.preview_mode,
-                    preview_animation=invocation.preview_animation,
-                    cancelled=lambda: (
-                        cancellation.is_set()
-                        or (workgroup_cancelled is not None and workgroup_cancelled(invocation_id))
-                    ),
-                    node_id=invocation.node_id,
-                    job_ref=invocation.job_ref,
-                    export_snapshot=invocation.export_snapshot,
-                    asset_folders=invocation.asset_folders,
-                    materialize_source=(materialize_source if source_staging is not None else None),
-                )
-            ):
-                before_invocation = getattr(workgroup_handler, "before_invocation", None)
-                after_invocation = getattr(workgroup_handler, "after_invocation", None)
-                if (before_invocation is None) != (after_invocation is None):
-                    raise RuntimeError("workgroup invocation hooks must be paired")
-                if before_invocation is not None:
-                    await before_invocation(invocation_id)
-                try:
-                    result = await selected_worker.invoke(invocation, on_event=on_event)
-                except BaseException as error:
-                    if after_invocation is not None:
-                        await after_invocation(
-                            invocation_id,
-                            f"{type(error).__name__}: {error}",
-                        )
-                    raise
-                if after_invocation is not None:
-                    await after_invocation(
-                        invocation_id,
-                        None if result.error is None else result.error.message,
+            with (
+                use_conversion_reservations(reserve_conversion),
+                use_execution_context(
+                    ExecutionContext(
+                        arm=invocation.arm,
+                        expected_execution_identity=invocation.expected_execution_identity,
+                        extension_snapshot_digest=invocation.extension_snapshot_digest,
+                        fp8_matmul=invocation.fp8_matmul,
+                        diffusion_dtype=invocation.diffusion_dtype,
+                        text_dtype=invocation.text_dtype,
+                        vae_dtype=invocation.vae_dtype,
+                        attention_policy=invocation.attention_policy,
+                        attention_route_token=invocation.attention_route_token,
+                        attention_capabilities=(
+                            selected_worker.attention_capabilities
+                            if invocation.attention_route_token is not None
+                            else None
+                        ),
+                        attention_runtime=(
+                            selected_worker.attention_runtime
+                            if invocation.attention_route_token is not None
+                            else None
+                        ),
+                        preview_mode=invocation.preview_mode,
+                        preview_animation=invocation.preview_animation,
+                        image_storage_float16=invocation.image_storage_float16,
+                        cancelled=cancellation.is_set,
+                        node_id=invocation.node_id,
+                        job_ref=invocation.job_ref,
+                        export_snapshot=invocation.export_snapshot,
+                        asset_folders=invocation.asset_folders,
+                        materialize_source=(
+                            materialize_source if source_staging is not None else None
+                        ),
                     )
+                ),
+            ):
+                result = await selected_worker.invoke(invocation, on_event=on_event)
+                if private and result.error is not None:
+                    result = InvocationResult(
+                        error=private_node_error(result.error, invocation.effective_schema)
+                    )
+                check_secret_data(result)
             execute_ms = (time.perf_counter() - started) * 1000.0
             await flush_events()
             if result.outputs is not None:
@@ -1613,13 +1901,19 @@ async def serve_connection(
                 else []
             )
             conversation_checkpoint = codec.conversation_checkpoint()
-            out_header, out_blobs, out_segments = encode_result(
-                codec,
-                result,
-                invocation_id,
-                execute_ms,
-                document_sources=document_sources,
-            )
+            with codec.allow_deferred_outputs(
+                invocation.allow_deferred_outputs
+                and not private
+                and not result.image_documents
+                and result.expansion is None
+            ):
+                out_header, out_blobs, out_segments = encode_result(
+                    codec,
+                    result,
+                    invocation_id,
+                    execute_ms,
+                    document_sources=document_sources,
+                )
             pending_blobs: list[tuple[str, bytes | Path]] = list(codec.take_pending_store_blobs())
             pending_blobs.extend(source_files)
             optional_files = (
@@ -1661,8 +1955,10 @@ async def serve_connection(
                         error=NodeError(
                             invocation.node_id,
                             invocation.node_type,
-                            f"source staging cleanup failed: {exc}",
-                            traceback=traceback.format_exc(),
+                            "Secret execution failed"
+                            if private
+                            else f"source staging cleanup failed: {exc}",
+                            traceback="" if private else traceback.format_exc(),
                         )
                     )
                 else:
@@ -1671,7 +1967,9 @@ async def serve_connection(
                             result.error.node_id,
                             result.error.node_type,
                             result.error.message,
-                            traceback=(
+                            traceback=""
+                            if private
+                            else (
                                 result.error.traceback
                                 + "\nSource staging cleanup also failed:\n"
                                 + traceback.format_exc()
@@ -1693,13 +1991,14 @@ async def serve_connection(
             if result_send_locked:
                 result_transfer_lock.release()
                 result_send_locked = False
+            for reservation_id in conversion_reservations:
+                await release_conversion(reservation_id)
+            conversion_reservations.clear()
             receipt = result_receipts.get(invocation_id)
             if receipt is not None:
                 # The parent waits for this reservation before decoding/adopting.
                 # Execution is over, but produced-byte ownership lasts until its ack.
-                if reserve_sent:
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
-                    reserve_sent = False
+                await suspend_memory()
                 await receipt
         except asyncio.CancelledError:
             raise  # engine gave up; nothing to report
@@ -1716,8 +2015,8 @@ async def serve_connection(
             error = NodeError(
                 node_id=str(header.get("nodeId", "")),
                 node_type=str(header.get("nodeType", "")),
-                message=f"worker host error: {exc}",
-                traceback=primary_traceback + cleanup_traceback,
+                message="Secret execution failed" if private else f"worker host error: {exc}",
+                traceback="" if private else primary_traceback + cleanup_traceback,
             )
             with contextlib.suppress(Exception):
                 await send(
@@ -1734,62 +2033,63 @@ async def serve_connection(
                     }
                 )
         finally:
-            result_receipts.pop(invocation_id, None)
-            produced_context.close()
-            context = run_contexts.pop(invocation_id, None)
-            if context is not None:
-                context.close()
-            inflight_control_refs.pop(invocation_id, None)
-            if result_send_locked:
-                result_transfer_lock.release()
-            # Refuse late calls synchronously before cleanup can suspend. A
-            # disconnect may cancel this task again while to_thread is still
-            # queued, but copied execution contexts must never reopen staging.
-            staging_closed.set()
-            cleanup_task = asyncio.create_task(asyncio.to_thread(close_staging))
             try:
-                await await_task_settlement(cleanup_task)
-            except asyncio.CancelledError:
-                # The invocation remains resource-active until off-loop
-                # cleanup actually settles, even when its caller is gone.
-                if not cleanup_task.cancelled() and isinstance(
-                    (error := cleanup_task.exception()), Exception
-                ):
-                    log.warning(
-                        "source staging cleanup failed after cancellation",
-                        exc_info=error,
-                    )
-            except Exception:
-                # Normal and host-error paths already applied cleanup failure
-                # precedence above; the idempotent final attempt is best effort.
-                pass
-            # Close the event window on every exit so no orphaned send task
-            # outlives its invocation. On the normal path flush_events()
-            # already drained these; on cancellation, cancel rather than
-            # await - a frame is buffered whole before write_frame's only
-            # suspension (drain), so cancelling a send cannot tear a frame.
-            event_window_open = False
-            pending_events = [t for t in event_tasks if not t.done()]
-            for task in pending_events:
-                task.cancel()
-            if pending_events:
-                await asyncio.gather(*pending_events, return_exceptions=True)
-            if reserve_sent:
-                # Idempotent on the parent: releases a held lease, or tells a
-                # still-acquiring one to let go the moment it is granted. Sent
-                # on every exit path, including cancellation mid-grant.
-                with contextlib.suppress(Exception):
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
-            cancellation_events.pop(invocation_id, None)
-            resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
-            # Invocations are what change consumer state (a loader admitted a
-            # resident): refresh the parent's snapshot after cleanup. A report
-            # drain may suspend while the parent requests full release.
-            await send_report()
-            tasks.pop(invocation_id, None)
-            terminal_invocations.discard(invocation_id)
-            if resume is not None and cancellation.is_set():
-                finish_resumable_cancellation(invocation_id)
+                result_receipts.pop(invocation_id, None)
+                produced_context.close()
+                context = run_contexts.pop(invocation_id, None)
+                if context is not None:
+                    context.close()
+                inflight_control_refs.pop(invocation_id, None)
+                if result_send_locked:
+                    result_transfer_lock.release()
+                # Refuse late calls synchronously before cleanup can suspend. A
+                # disconnect may cancel this task again while to_thread is still
+                # queued, but copied execution contexts must never reopen staging.
+                staging_closed.set()
+                cleanup_task = asyncio.create_task(asyncio.to_thread(close_staging))
+                try:
+                    await await_task_settlement(cleanup_task)
+                except asyncio.CancelledError:
+                    # The invocation remains resource-active until off-loop
+                    # cleanup actually settles, even when its caller is gone.
+                    if not cleanup_task.cancelled() and isinstance(
+                        (error := cleanup_task.exception()), Exception
+                    ):
+                        log.warning(
+                            "source staging cleanup failed after cancellation",
+                            exc_info=None if private else error,
+                        )
+                except Exception:
+                    # Normal and host-error paths already applied cleanup failure
+                    # precedence above; the idempotent final attempt is best effort.
+                    pass
+                # Close the event window on every exit so no orphaned send task
+                # outlives its invocation. On the normal path flush_events()
+                # already drained these; on cancellation, cancel rather than
+                # await - a frame is buffered whole before write_frame's only
+                # suspension (drain), so cancelling a send cannot tear a frame.
+                event_window_open = False
+                pending_events = [t for t in event_tasks if not t.done()]
+                for task in pending_events:
+                    task.cancel()
+                if pending_events:
+                    await asyncio.gather(*pending_events, return_exceptions=True)
+                for reservation_id in conversion_reservations:
+                    with contextlib.suppress(Exception):
+                        await release_conversion(reservation_id)
+                cancellation_events.pop(invocation_id, None)
+                resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
+                if reserve_sent:
+                    with contextlib.suppress(Exception):
+                        await suspend_memory()
+                else:
+                    await send_report()
+                tasks.pop(invocation_id, None)
+                terminal_invocations.discard(invocation_id)
+                if resume is not None and cancellation.is_set():
+                    finish_resumable_cancellation(invocation_id)
+            finally:
+                private_context.close()
 
     async def run_admission(header: dict[str, Any], blobs: list[bytes]) -> None:
         request_id = str(header.get("requestId", ""))
@@ -1844,7 +2144,9 @@ async def serve_connection(
             "requestId": request_id,
         }
         cancelled = False
+        private = False
         produced_context = contextlib.ExitStack()
+        private_context = contextlib.ExitStack()
         try:
             vault_root = os.environ.get("DINKSTER_ASSET_VAULT")
             if vault_root and os.access(vault_root, os.W_OK):
@@ -1855,6 +2157,10 @@ async def serve_connection(
                 raise ValueError("lazy-protocol-skew: request id mismatch")
             consumed: list[str] = []
             ordinary = decode_invocation(codec, header, blobs, consumed)
+            private = any(spec.secret for spec in ordinary.effective_schema.inputs)
+            private_context.enter_context(use_private_output(private))
+            credentials = await secret_values(ordinary)
+            private_context.enter_context(protect_secret_outputs(credentials.values()))
             if consumed:
                 await send({"type": "shmAck", "segments": consumed})
             raw_hidden = cast("object", header.get("connectedUndemandedInputs"))
@@ -1870,6 +2176,7 @@ async def serve_connection(
                 node_id=ordinary.node_id,
                 node_type=ordinary.node_type,
                 available_inputs=ordinary.inputs,
+                resolve_secret=credentials.get if private else None,
                 connected_undemanded_inputs=tuple(cast("list[str]", raw_hidden)),
                 effective_schema=ordinary.effective_schema,
                 executor=ordinary.executor,
@@ -1888,13 +2195,33 @@ async def serve_connection(
                 raise ValueError("lazy-dispatch-unsupported: alternate body arm")
             result = await cast("LazyStatusWorker", worker).check_lazy_status(invocation)
             if result.error is not None:
+                error = (
+                    private_node_error(result.error, invocation.effective_schema)
+                    if private
+                    else result.error
+                )
+                check_secret_data(error)
                 reply["error"] = {
-                    "nodeId": result.error.node_id,
-                    "nodeType": result.error.node_type,
-                    "message": result.error.message,
-                    "traceback": result.error.traceback,
+                    "nodeId": error.node_id,
+                    "nodeType": error.node_type,
+                    "message": error.message,
+                    "traceback": error.traceback,
+                    "hints": [
+                        {
+                            "code": hint.code,
+                            "message": hint.message,
+                            **(
+                                {"suggestion": hint.suggestion}
+                                if hint.suggestion is not None
+                                else {}
+                            ),
+                            **({"inputId": hint.input_id} if hint.input_id is not None else {}),
+                        }
+                        for hint in error.hints
+                    ],
                 }
             else:
+                check_secret_data(result)
                 requested_inputs: list[str] = []
                 for index, item in enumerate(result.requested_inputs or ()):
                     if not isinstance(item, str):
@@ -1918,24 +2245,29 @@ async def serve_connection(
             reply["error"] = {
                 "nodeId": str(header.get("nodeId", "")),
                 "nodeType": str(header.get("nodeType", "")),
-                "message": f"lazy-protocol-malformed: {exc}",
-                "traceback": traceback.format_exc(),
+                "message": "Secret execution failed"
+                if private
+                else f"lazy-protocol-malformed: {exc}",
+                "traceback": "" if private else traceback.format_exc(),
             }
         finally:
-            produced_context.close()
-            if not cancelled:
-                try:
-                    await send(reply)
-                except Exception:  # noqa: BLE001 - the parent must observe terminal failure
-                    # This is the sole terminal frame for the request. If it
-                    # cannot be serialized or sent, end the conversation so
-                    # the parent's read loop fails and drains its pending
-                    # lazy-status future instead of awaiting it forever.
-                    log.exception("failed to send terminal lazy-status reply")
-                    writer.close()
-                    with contextlib.suppress(Exception):
-                        await writer.wait_closed()
-            tasks.pop(request_id, None)
+            try:
+                produced_context.close()
+                if not cancelled:
+                    try:
+                        await send(reply)
+                    except Exception:  # noqa: BLE001 - the parent must observe terminal failure
+                        # This is the sole terminal frame for the request. If it
+                        # cannot be serialized or sent, end the conversation so
+                        # the parent's read loop fails and drains its pending
+                        # lazy-status future instead of awaiting it forever.
+                        log.exception("failed to send terminal lazy-status reply")
+                        writer.close()
+                        with contextlib.suppress(Exception):
+                            await writer.wait_closed()
+                tasks.pop(request_id, None)
+            finally:
+                private_context.close()
 
     async def run_asset_query(header: dict[str, Any]) -> None:
         request_id = str(header.get("requestId", ""))
@@ -1971,6 +2303,28 @@ async def serve_connection(
                 )
             except Exception as exc:
                 reply["error"] = f"{type(exc).__name__}: {exc}"
+        await send(reply)
+
+    async def run_machine_proof(header: dict[str, Any]) -> None:
+        assert machine_proof is not None
+        reply: dict[str, object] = {
+            "type": "machineProofResult",
+            "requestId": str(header.get("requestId", "")),
+        }
+        nonce = header.get("nonce")
+        proof = None
+        try:
+            raw = (
+                base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))
+                if type(nonce) is str
+                else b""
+            )
+            if len(raw) == 32:
+                proof = await machine_proof(raw)
+        except Exception:  # noqa: BLE001 - an unavailable proof leaves the peer unproven
+            log.warning("machine proof unavailable", exc_info=True)
+        if proof is not None:
+            reply.update(assertion=proof["assertion"], signature=proof["signature"])
         await send(reply)
 
     async def run_stage_assets(header: dict[str, Any], abort: threading.Event) -> None:
@@ -2106,7 +2460,7 @@ async def serve_connection(
             await send(reply)
 
     async def run_release_query(header: dict[str, Any]) -> None:
-        """Propose unload or release candidates for the parent's gate.
+        """Trim worker-local pools or propose referenced items for the parent's gate.
 
         Residents named by results still in flight to the parent are
         excluded here AND at commit: the parent cannot pin a stub it has
@@ -2123,6 +2477,14 @@ async def serve_connection(
         )
         candidates: Sequence[ReleaseCandidate] = ()
         consumer = consumers.get(name)
+        if (
+            consumer is not None
+            and not isinstance(consumer, (ReleasableConsumer, DetailedConsumer))
+            and items_raw is None
+        ):
+            freed = await trim_private_pool(consumer, device, int(header.get("bytesNeeded", 0)))
+            await send_release_result(request_id, freed, [])
+            return
         if isinstance(consumer, ReleasableConsumer) and (
             items is None or isinstance(consumer, DetailedConsumer)
         ):
@@ -2222,6 +2584,9 @@ async def serve_connection(
             released = [
                 resource_by_item[item_id] for item_id in outcome if item_id in resource_by_item
             ]
+        await send_release_result(request_id, freed, released)
+
+    async def send_release_result(request_id: str, freed: int, released: list[str]) -> None:
         with contextlib.suppress(Exception):
             await send(
                 {
@@ -2229,8 +2594,7 @@ async def serve_connection(
                     "requestId": request_id,
                     "freedBytes": freed,
                     "released": released,
-                    "consumers": build_report(),
-                    **({"measured": measure()} if telemetry is not None else {}),
+                    **await memory_snapshot(),
                 }
             )
 
@@ -2272,7 +2636,6 @@ async def serve_connection(
             )
         active_work = bool(
             cancellation_events
-            or workgroup_tasks
             or inflight_result_refs
             or any(not task.done() for task in resource_tasks)
         )
@@ -2320,7 +2683,6 @@ async def serve_connection(
         held = held_resource_ids()
         active_work = bool(
             cancellation_events
-            or workgroup_tasks
             or inflight_result_refs
             or any(not task.done() for task in resource_tasks)
         )
@@ -2475,6 +2837,8 @@ async def serve_connection(
                         }
                     )
             reply["consumers"] = results
+            # The parent must apply the new footprint before it sees completion.
+            await send({"type": "memoryReport", **await memory_snapshot()})
             await send(reply)
         finally:
             full_release_commits.discard(operation_id)
@@ -2508,8 +2872,8 @@ async def serve_connection(
 
     shed_tasks: set[asyncio.Task[None]] = set()
     full_release_tasks: set[asyncio.Task[None]] = set()
-    workgroup_tasks: set[asyncio.Task[None]] = set()
     route_tasks: dict[str, asyncio.Task[None]] = {}
+    function_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
     rendition_tasks: dict[str, asyncio.Task[None]] = {}
     rendition_receipts: dict[str, asyncio.Future[None]] = {}
     pack_routes = {route.id: route for _, item in extension_contributions for route in item.routes}
@@ -2534,6 +2898,57 @@ async def serve_connection(
             reply["error"] = "pack-route-failed"
         finally:
             route_tasks.pop(request_id, None)
+        await send(reply)
+
+    lookup_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def call_asset(wire: object) -> object:
+        """The AssetRef a lookup or button call receives; check an unchecked local file first."""
+        data = cast("Mapping[str, object]", wire)
+        resolver = resolver_from_env()
+        try:
+            if data.get("verification") == "unverified":
+                local = LocalAssetRef.from_wire(
+                    data, resolver if isinstance(resolver, LocalAssetResolver) else None
+                )
+                verified = local.verified()
+                if verified is None:
+                    raise LookupCallError("lookup-file-unchecked", "the local file is not checked")
+                return verified
+            return AssetRef.from_wire(data, resolver)
+        except AssetError as exc:
+            raise LookupCallError("lookup-invalid-arguments", str(exc)) from None
+
+    async def run_lookup(header: Mapping[str, Any]) -> None:
+        request_id = str(header.get("requestId", ""))
+        reply: dict[str, object] = {"type": "lookupResult", "requestId": request_id}
+        name = str(header.get("function", ""))
+        try:
+            function = lookups.get(name)
+            if function is None:
+                raise LookupCallError("lookup-unknown", f"no declared lookup {name!r}")
+            raw_args = header.get("args")
+            if not isinstance(raw_args, list):
+                raise LookupCallError("lookup-invalid-arguments", "args must be a list")
+            arguments = await run_sync_resource(
+                lookup_arguments, function, cast("list[object]", raw_args), asset=call_asset
+            )
+            async with asyncio.timeout(LOOKUP_TIME_LIMIT):
+                answer = await run_sync_resource(function, *arguments)
+                if inspect.isawaitable(answer):
+                    answer = await cast("Awaitable[object]", answer)
+            reply["answer"] = lookup_answer_to_wire(function, answer)
+        except LookupCallError as exc:
+            reply["error"] = exc.code
+            log.warning("lookup %s: %s", name, exc.detail or exc.code)
+        except TimeoutError:
+            reply["error"] = "lookup-timeout"
+            log.warning("lookup %s: no answer within %gs", name, LOOKUP_TIME_LIMIT)
+        except Exception:
+            reply["error"] = "lookup-failed"
+            log.warning("lookup %s raised", name, exc_info=True)
+        finally:
+            lookup_tasks.pop(request_id, None)
         await send(reply)
 
     def requested_rendition(header: Mapping[str, Any]):
@@ -2595,6 +3010,10 @@ async def serve_connection(
                     worker.registry.render, value, spec.kind, parameters or None
                 )
                 reply["mime"] = rendition.mime
+                if rendition.frame_index is not None:
+                    reply["frameIndex"] = rendition.frame_index
+                if rendition.frame_time is not None:
+                    reply["frameTime"] = rendition.frame_time
                 reply["dataBlob"] = 0
                 result_blobs.append(rendition.data)
                 outputs = await run_sync_resource(rendition_values, worker.registry, rendition)
@@ -2637,18 +3056,58 @@ async def serve_connection(
         if "error" in reply:
             await send({key: reply[key] for key in ("type", "requestId", "error", "message")})
 
-    async def run_workgroup(command: WorkGroupMessage) -> None:
-        assert workgroup_handler is not None
-        for reply in await handle_workgroup_command(workgroup_handler, command):
-            await send(reply)
-
-    def workgroup_done(task: asyncio.Task[None]) -> None:
-        workgroup_tasks.discard(task)
-        if not task.cancelled():
-            error = task.exception()
-            if error is not None:
-                log.error("workgroup command handler failed", exc_info=error)
-                writer.close()
+    async def run_materialize_handle(header: Mapping[str, Any]) -> None:
+        request_id = str(header.get("requestId", ""))
+        handle_id = str(header.get("handleId", ""))
+        profile = str(header.get("profile", "local_shm"))
+        reply: dict[str, object] = {"type": "handleMaterialized", "requestId": request_id}
+        out_blobs: list[bytes] = []
+        out_segments: list[SharedMemory] = []
+        try:
+            if handle_store is None:
+                raise BoundaryError("soft handles are not enabled on this connection")
+            entry = handle_store.get(handle_id)
+            spec = worker.registry.spec(entry.type_id)
+            if (
+                profile == TRANSPORT_NETWORK_COMPACT
+                and entry.type_id in (IMAGE_TYPE, MASK_TYPE)
+                and spec.declared_codec
+            ):
+                data = cast("bytes", await run_sync_resource(encode_image_array_compact, entry.obj))
+                reply["transport"] = "inline"
+                reply["blob"] = 0
+                out_blobs.append(data)
+            elif codec.uses_shm and resume is None:
+                if spec.prepare_buffer_encoding is not None:
+                    encoding = spec.prepare_buffer_encoding(entry.obj)
+                    seg = await run_sync_resource(create_segment_from_encoding, encoding)
+                    out_segments.append(seg)
+                    reply["transport"] = "shm"
+                    reply["segment"] = seg.name
+                    reply["size"] = encoding.size
+                else:
+                    data = cast("bytes", await run_sync_resource(spec.encode, entry.obj))
+                    seg = await run_sync_resource(create_segment, data)
+                    out_segments.append(seg)
+                    reply["transport"] = "shm"
+                    reply["segment"] = seg.name
+                    reply["size"] = len(data)
+            else:
+                data = cast("bytes", await run_sync_resource(spec.encode, entry.obj))
+                reply["transport"] = "inline"
+                reply["blob"] = 0
+                out_blobs.append(data)
+            await send(reply, out_blobs, out_segments)
+        except Exception as exc:  # noqa: BLE001
+            for seg in out_segments:
+                release_segment(seg)
+            await send(
+                {
+                    "type": "handleMaterialized",
+                    "requestId": request_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
 
     try:
         while True:
@@ -2658,41 +3117,6 @@ async def serve_connection(
             header, blobs = frame
             kind = header.get("type")
             maintenance_active = bool(maintenance_operations)
-            if maintenance_active and kind == WORKGROUP_FRAME_TYPE:
-                command = workgroup_command_from_frame(header, blobs)
-                refusal: WorkGroupMessage | None = None
-                if type(command) is PrepareReplica:
-                    refusal = ReplicaRefused(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        reason="worker memory maintenance is active",
-                    )
-                elif type(command) in {BeginWorkGroup, CommitWorkGroup}:
-                    refusal = WorkGroupRefused(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        reason="worker memory maintenance is active",
-                    )
-                elif type(command) is RunWorkUnit:
-                    refusal = WorkUnitFailed(
-                        worker=command.worker,
-                        replica=command.replica,
-                        group=command.group,
-                        attempt=command.attempt,
-                        device=command.device,
-                        unit=command.unit,
-                        slot=command.slot,
-                        reason="worker memory maintenance is active",
-                    )
-                if refusal is not None:
-                    await send(workgroup_frame(refusal))
-                    continue
             if maintenance_active and kind == "invoke":
                 await send_error(
                     str(header.get("invocationId", "")),
@@ -2742,6 +3166,15 @@ async def serve_connection(
                     }
                 )
                 continue
+            if maintenance_active and kind == "lookup":
+                await send(
+                    {
+                        "type": "lookupResult",
+                        "requestId": str(header.get("requestId", "")),
+                        "error": "lookup-failed",
+                    }
+                )
+                continue
             if kind == "packRoute":
                 request_id = str(header.get("requestId", ""))
                 if request_id in route_tasks:
@@ -2751,6 +3184,53 @@ async def serve_connection(
                 )
             elif kind == "cancelPackRoute":
                 task = route_tasks.get(str(header.get("requestId", "")))
+                if task is not None:
+                    task.cancel()
+            elif kind == "packFunction":
+                request_id = str(header.get("requestId", ""))
+                if request_id in function_tasks:
+                    raise BoundaryError("duplicate pack function request id")
+                if maintenance_active:
+                    await send(
+                        {
+                            "type": "packFunctionResult",
+                            "requestId": request_id,
+                            "code": "unavailable",
+                            "message": "The pack is busy. Try again in a moment.",
+                        }
+                    )
+                    continue
+                function_cancelled = threading.Event()
+                function_task = track_resource_task(
+                    asyncio.create_task(
+                        run_pack_function(
+                            header,
+                            schemas,
+                            send,
+                            function_cancelled,
+                            asset=call_asset,
+                            resolve_secret=read_secret,
+                        )
+                    )
+                )
+                function_tasks[request_id] = (function_task, function_cancelled)
+                function_task.add_done_callback(
+                    lambda _, request_id=request_id: function_tasks.pop(request_id, None)
+                )
+            elif kind == "cancelPackFunction":
+                running = function_tasks.get(str(header.get("requestId", "")))
+                if running is not None:
+                    running[1].set()
+                    running[0].cancel()
+            elif kind == "lookup":
+                request_id = str(header.get("requestId", ""))
+                if request_id in lookup_tasks:
+                    raise BoundaryError("duplicate lookup request id")
+                lookup_tasks[request_id] = track_resource_task(
+                    asyncio.create_task(run_lookup(header))
+                )
+            elif kind == "cancelLookup":
+                task = lookup_tasks.get(str(header.get("requestId", "")))
                 if task is not None:
                     task.cancel()
             elif kind in ("resolveRendition", "renderRendition"):
@@ -2788,6 +3268,11 @@ async def serve_connection(
                 tasks[invocation_id] = track_resource_task(
                     asyncio.create_task(run_invocation(header, blobs, cancellation))
                 )
+            elif kind == "secretResult":
+                key = (str(header.get("invocationId")), str(header.get("requestId")))
+                future = pending_secrets.get(key)
+                if future is not None and not future.done():
+                    future.set_result((header, blobs))
             elif kind == "runControlResult":
                 invocation_id = header.get("invocationId")
                 if type(invocation_id) is not str:
@@ -2819,14 +3304,6 @@ async def serve_connection(
                 for key in cancellations:
                     finish_resumable_cancellation(key.invocation_id)
                 await resume.complete_rebind(response, requested, last_sequences)
-            elif kind == WORKGROUP_FRAME_TYPE:
-                if workgroup_handler is None:
-                    raise BoundaryError("workgroup frame received without a negotiated handler")
-                command = workgroup_command_from_frame(header, blobs)
-                workgroup_task = asyncio.create_task(run_workgroup(command))
-                track_resource_task(workgroup_task)
-                workgroup_tasks.add(workgroup_task)
-                workgroup_task.add_done_callback(workgroup_done)
             elif kind == "validateAdmission":
                 request_id = str(header.get("requestId", ""))
                 if not request_id or request_id in tasks:
@@ -2880,6 +3357,12 @@ async def serve_connection(
                 query_task = asyncio.create_task(run_asset_query(header))
                 shed_tasks.add(query_task)
                 query_task.add_done_callback(shed_tasks.discard)
+            elif kind == "machineProof":
+                if machine_proof is None:
+                    raise BoundaryError("machineProof received without an announced machine proof")
+                proof_task = asyncio.create_task(run_machine_proof(header))
+                shed_tasks.add(proof_task)
+                proof_task.add_done_callback(shed_tasks.discard)
             elif kind == "fetchChoices":
                 if not lazy_choices:
                     raise BoundaryError("fetchChoices received without announced lazy choices")
@@ -2930,21 +3413,24 @@ async def serve_connection(
                     cancel_task = asyncio.create_task(complete_cancel(task, cancel_key))
                     shed_tasks.add(cancel_task)
                     cancel_task.add_done_callback(shed_tasks.discard)
+            elif kind == "memoryPressureResult":
+                pressure.reply(header)
             elif kind == "memoryGrant":
+                reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:
-                    resume.grant_received(header.get("requestId"))
-                grant_future = pending_grants.get(str(header.get("requestId")))
+                    resume.grant_received(header.get("requestId"), reservation_id)
+                grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
-                    grant_future.set_result(None)
+                    if not reservation_id:
+                        pressure.grant(header)
+                    grant_future.set_result(header.get("granted", {}))
             elif kind == "aimdoHeadroom":
-                if "baseBytes" in header:
-                    _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
-                else:
-                    _handle_aimdo_headroom(header.get("extraBytes"))
+                _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
             elif kind == "memoryDeny":
+                reservation_id = str(header.get("reservationId", ""))
                 if resume is not None:
-                    resume.grant_received(header.get("requestId"))
-                grant_future = pending_grants.get(str(header.get("requestId")))
+                    resume.grant_received(header.get("requestId"), reservation_id)
+                grant_future = pending_grants.get((str(header.get("requestId")), reservation_id))
                 if grant_future is not None and not grant_future.done():
                     grant_future.set_result(str(header.get("message", "denied")))
             elif kind == "memoryDevices":
@@ -3048,14 +3534,26 @@ async def serve_connection(
                     segment = sent_segments.pop(str(name), None)
                     if segment is not None:
                         release_segment(segment)
+            elif kind == "releaseHandles":
+                raw_ids = header.get("handleIds", ())
+                if handle_store is not None and isinstance(raw_ids, list):
+                    for raw_id in cast("list[object]", raw_ids):
+                        if isinstance(raw_id, str):
+                            handle_store.release(raw_id, codec)
+            elif kind == "materializeHandle":
+                mat_task = asyncio.create_task(run_materialize_handle(header))
+                shed_tasks.add(mat_task)
+                mat_task.add_done_callback(shed_tasks.discard)
             elif kind == "shutdown":
                 break
     finally:
+        codec.clear_handles()
+        pressure.close()
         pending = (
             list(tasks.values())
             + list(shed_tasks)
-            + list(workgroup_tasks)
             + list(route_tasks.values())
+            + [task for task, _ in function_tasks.values()]
             + list(rendition_tasks.values())
             + [task for task, _ in stage_tasks.values()]
             + ([schema_reload_task] if schema_reload_task is not None else [])
@@ -3064,6 +3562,8 @@ async def serve_connection(
             cancellation.set()
         for _, stage_abort in stage_tasks.values():
             stage_abort.set()
+        for _, function_cancelled in function_tasks.values():
+            function_cancelled.set()
         for task in pending:
             task.cancel()
         pending_settlement = asyncio.gather(*pending, return_exceptions=True)
@@ -3079,6 +3579,8 @@ async def serve_connection(
         for operation_id in tuple(full_release_operations - full_release_commits):
             full_release_operations.discard(operation_id)
             maintenance_operations.discard((connection_token, operation_id))
+        if process_memory is not None:
+            process_memory.holds.pop(connection_token, None)
         stage_tasks.clear()
         if blob_transfer is not None:
             blob_transfer.close()
@@ -3175,14 +3677,13 @@ def main() -> None:
     os.environ.pop(_ACCELERATOR_HEADROOM_ENV, None)
     if _accelerator_headroom_base is not None:
         os.environ[_ACCELERATOR_HEADROOM_ENV] = str(_accelerator_headroom_base)
-    os.environ.pop(_AIMDO_HEADROOM_TARGET_ENV, None)
     simple_vram_headroom = None
     if aimdo_armed:
         assert _accelerator_headroom_base is not None
         simple_vram_headroom = AcceleratorMemoryPolicy(
             physical_headroom_bytes=_accelerator_headroom_base
         ).minimum_free_bytes
-    _bootstrap_aimdo(
+    initialized = _bootstrap_aimdo(
         args.aimdo_init or aimdo_armed,
         simple_vram_headroom=simple_vram_headroom,
     )
@@ -3192,7 +3693,7 @@ def main() -> None:
             f"{index}={nbytes}" for index, nbytes in sorted(vram_budgets.items())
         )
     # Only validated argv, including its default, selects the worker policy.
-    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm
+    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm if initialized else "off"
     # Pin the pack bootstrap's argv to the explicit parent-supplied ComfyUI
     # arguments. This happens after this host parsed its own CLI and applies
     # even to the empty tuple, so no ambient worker argument can leak into

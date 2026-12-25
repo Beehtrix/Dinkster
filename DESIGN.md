@@ -671,7 +671,9 @@ are transport-neutral; sandboxing is a launcher ladder:
 
 - **Plain subprocess** (all platforms, the default): dependency isolation and
   crash containment. This is what most users need - pack A's numpy cannot break
-  pack B's.
+  pack B's. A catalog-backed worker (or process group) whose process dies is
+  started again when the next run plans one of its nodes; the catalog keeps the
+  replacement's declarations identical, so nothing is republished.
 - **bwrap on Linux**: deny-by-default read-only binds, GPU/network/env grants
   only by policy, private tmpfs. Two Dinkster choices: a requested sandbox never
   silently degrades to a plain subprocess (unavailable raises with
@@ -789,24 +791,21 @@ deliberately NOT a node - zip semantics live in a region's binding over element
 ports, hard error on length mismatch. Combinators are dumb nodes producing list
 values - zero engine involvement, so packs ship their own. Generic (type-variable)
 interfaces solve at the worker boundary from the authoritative runtime type ids
-on input envelopes, never at document time, so elaboration stays pure and
-validation stays advisory.
+on input envelopes, so elaboration stays pure. Validation runs the same solver
+over the input types it can already see and rejects a node whose variable they
+bind two ways, because that node could only fail after its upstream ran.
 
 **Repetition as graph regions.** Mapping is never implicit; it is a visible
 region boundary in the document, and the engine gets exactly one primitive:
 *expand this subgraph once per binding set, with an optional sequential state
-chain* - the same expansion machinery as dynamic outputs (3.1). Three region
-kinds as validation profiles over that one primitive:
-
-- **Map** binds elements of zipped (or cross-product) list inputs; non-list
-  inputs are visible broadcast constants; no carried state means iterations may
-  run in parallel.
-- **Fold** declares state port pairs; iteration N's state feeds N+1; the final
-  state exits the region. Accumulation is carried state or a built-in gather -
-  no special node types.
-- **While** is a fold with a boolean continue output and a mandatory,
-  engine-enforced max-iteration cap; reaching the cap with continue still true
-  is a loud error, never silent truncation.
+chain* - the same expansion machinery as dynamic outputs (3.1). The one region
+kind, **Repeat**, runs once per element binding of zipped, cross-product or
+broadcast list inputs, or a counted number of times. Non-list inputs are
+visible broadcast constants. State port pairs carry iteration N's state into
+N+1, and the final state exits the region; accumulation is carried state or a
+built-in gather - no special node types. An optional boolean Until output,
+checked after each round, stops early; the count or list length is the only
+limit. Without state or Until, rounds may run in parallel.
 
 Because each iteration is an ordinary invocation, existing invariants pay rent
 with no new rules: per-item caching (change one element of a 40-item list, one
@@ -819,7 +818,7 @@ zero-or-one-element list is "execute this subgraph, or don't". Regions emit
 expansion/finish events; list output descriptors carry runtime length - length
 is data, never schema. Node authors stay oblivious (H9): no node ever knows it
 is inside a region, so every existing node works in one on day one. Bounds
-(H11): map/fold/while and core combinators ship as core; raw expansion is not a
+(H11): Repeat and core combinators ship as core; raw expansion is not a
 public extension API - packs extend via combinators and ordinary nodes.
 
 The division of labor is strict: the **value level** (`list<T>`) carries

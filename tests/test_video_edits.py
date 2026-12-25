@@ -80,3 +80,20 @@ def test_composed_trims_intersect_current_clip_without_reading_source() -> None:
         {"trim": {"start_time": -1, "duration": 0}},
     )
     assert effective_video_facts(clip)["duration"] == 1
+
+
+@pytest.mark.parametrize("timing", ["preserve", "pack"])
+def test_video_selection_does_not_reject_from_estimated_count(timing: str) -> None:
+    clip = _clip(
+        {"select_range": {"start": 2, "stop": 5, "timing": timing}},
+        frame_count=1,
+        frame_count_kind="estimated",
+    )
+    facts = effective_video_facts(clip)
+    assert facts["frame_count"] is None
+    assert facts["frame_count_kind"] == "unknown"
+    assert facts["duration"] is None
+    with pytest.raises(ValueError, match="start=2.*allowed range"):
+        effective_video_facts(
+            _clip({"select_range": {"start": 2, "stop": 5, "timing": timing}}, frame_count=1)
+        )

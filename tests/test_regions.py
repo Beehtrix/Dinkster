@@ -1,6 +1,6 @@
 """Explicit graph regions (DESIGN 3.13): the single repetition primitive.
 
-Map/fold/while as validation profiles over one engine expansion;
+Repeat over element lists or a count, with optional state and Until;
 zip/cross/broadcast bindings; gather/compact/state/flatten outputs; per-iteration
 caching through ordinary input fingerprints; whole-region absence; the wire
 shape frontends submit.
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Literal, cast
 
 import pytest
@@ -19,12 +20,15 @@ from dinkster_engine import Engine, EngineEvent, ExecutionError
 from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
+    SEEDS_NODE_ID,
+    AbsentInput,
     Graph,
     GraphNode,
     GraphWireError,
     Link,
     RegionNode,
     RegionOutput,
+    SeedField,
     graph_from_wire,
     graph_to_wire,
     has_errors,
@@ -32,24 +36,31 @@ from dinkster_graph import (
     snapshot_graph,
     validate,
 )
-from dinkster_graph.model import BindingMode
 from dinkster_schema import (
     ABSENT,
     AbsentOutput,
+    Choice,
     ComboWidget,
-    InputFamilyOptionSource,
-    InputFamilySpec,
-    InputSpec,
+    Group,
+    Input,
+    MappingSource,
+    Named,
     Node,
     NodeSchema,
-    OutputSpec,
+    NumberWidget,
+    Option,
+    Output,
+    ReplacementCase,
+    ReplacementRule,
     SelectorSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
 )
+from dinkster_schema.nest import Item, Members
 from dinkster_values import (
     ABSENT_ORIGIN_META_KEY,
+    ABSENT_REASON_META_KEY,
     ABSENT_STANDS_FOR_META_KEY,
     TypeRegistry,
     Value,
@@ -73,8 +84,11 @@ class ListElement(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="std.list.element",
-            inputs=(InputSpec("list", TypeExpr.list_of(GENERIC)), InputSpec("index", INT)),
-            outputs=(OutputSpec("item", GENERIC),),
+            body=(
+                Input("list", TypeExpr.list_of(GENERIC)),
+                Input("index", INT),
+                Output("item", GENERIC, optional=True),
+            ),
             input_values=True,
         )
 
@@ -85,60 +99,61 @@ class ListElement(Node):
         return cls.outputs(item=children[index])
 
 
+ROUTE_KEYS = Named(("first", "second", "false", "true", "unselected", "selected"))
+
+
 class RouteSwitch(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="dinkster.route.switch",
-            inputs=(InputSpec("index", INT, default=0),),
-            input_families=(
-                InputFamilySpec("values", (InputSpec("value", GENERIC, lazy=True),), min_members=1),
+            body=(
+                Input("index", INT, default=0),
+                Group(
+                    "values",
+                    value=Input("value", GENERIC, lazy=True),
+                    keys=ROUTE_KEYS,
+                    min_members=1,
+                ),
+                Output("value", GENERIC),
             ),
-            outputs=(OutputSpec("value", GENERIC),),
         )
 
     @classmethod
-    def check_lazy_status(
-        cls, *, index: int, values: Mapping[str, object | None]
-    ) -> tuple[str, ...]:
-        suffix, value = tuple(values.items())[index]
-        return (f"values.{suffix}",) if value is None else ()
+    def check_lazy_status(cls, *, index: int, values: Members[Item]) -> tuple[str, ...]:
+        member = values[index]
+        return (f"values.{member.key}",) if member.value is None else ()
 
     @classmethod
-    def execute(cls, *, index: int, values: Mapping[str, object | None]) -> Mapping[str, object]:
-        return cls.outputs(value=tuple(values.values())[index])
+    def execute(cls, *, index: int, values: Members[Item]) -> Mapping[str, object]:
+        return cls.outputs(value=values[index].value)
 
 
 class RouteSwitchByName(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
+        names = ("stable_left", "stable_right")
         return NodeSchema(
             node_type="dinkster.route.switch_by_name",
-            editor_role="named-route-switch",
-            inputs=(
-                InputSpec(
-                    "choice",
-                    COMBO,
-                    widget=ComboWidget(
-                        option_source=InputFamilyOptionSource(input_family="values")
-                    ),
+            body=(
+                Input("choice", COMBO, widget=ComboWidget(options=names)),
+                Group(
+                    "values",
+                    value=Input("value", GENERIC, lazy=True),
+                    keys=Named(names),
+                    min_members=1,
                 ),
+                Output("value", GENERIC),
             ),
-            input_families=(
-                InputFamilySpec("values", (InputSpec("value", GENERIC, lazy=True),), min_members=1),
-            ),
-            outputs=(OutputSpec("value", GENERIC),),
         )
 
     @classmethod
-    def check_lazy_status(
-        cls, *, choice: str, values: Mapping[str, object | None]
-    ) -> tuple[str, ...]:
-        return (f"values.{choice}",) if values[choice] is None else ()
+    def check_lazy_status(cls, *, choice: str, values: Members[Item]) -> tuple[str, ...]:
+        return (f"values.{choice}",) if values.as_dict()[choice] is None else ()
 
     @classmethod
-    def execute(cls, *, choice: str, values: Mapping[str, object | None]) -> Mapping[str, object]:
-        return cls.outputs(value=values[choice])
+    def execute(cls, *, choice: str, values: Members[Item]) -> Mapping[str, object]:
+        return cls.outputs(value=values.as_dict()[choice])
 
 
 class RouteGate(Node):
@@ -146,8 +161,11 @@ class RouteGate(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="dinkster.route.gate",
-            inputs=(InputSpec("condition", BOOL), InputSpec("value", GENERIC, lazy=True)),
-            outputs=(OutputSpec("value", GENERIC, optional=True),),
+            body=(
+                Input("condition", BOOL),
+                Input("value", GENERIC, lazy=True),
+                Output("value", GENERIC, optional=True),
+            ),
         )
 
     @classmethod
@@ -164,30 +182,22 @@ class ValueSelect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="dinkster.value.select",
-            inputs=(
-                InputSpec("condition", BOOL),
-                InputSpec("on_false", GENERIC, lazy=True),
-                InputSpec("on_true", GENERIC, lazy=True),
+            body=(
+                Input("condition", TypeExpr.union("INT", "BOOLEAN"), required=False),
+                Group(
+                    "branch",
+                    value=Input("branch", GENERIC, required=False, lazy=True),
+                    keys=Named(("on_false", "on_true")),
+                    min_members=1,
+                ),
+                Output("value", GENERIC),
             ),
-            outputs=(OutputSpec("value", GENERIC),),
-            selector=SelectorSpec("condition", {"false": "on_false", "true": "on_true"}),
+            selector=SelectorSpec("condition", "branch"),
         )
 
     @classmethod
-    def check_lazy_status(
-        cls, *, condition: bool, on_false: object | None, on_true: object | None
-    ) -> tuple[str, ...]:
-        if condition and on_true is None:
-            return ("on_true",)
-        if not condition and on_false is None:
-            return ("on_false",)
-        return ()
-
-    @classmethod
-    def execute(
-        cls, *, condition: bool, on_false: object | None, on_true: object | None
-    ) -> Mapping[str, object]:
-        return cls.outputs(value=on_true if condition else on_false)
+    def execute(cls, *, condition: object, branch: Members[Item]) -> Mapping[str, object]:
+        raise AssertionError("the engine resolves a selector without invoking it")
 
 
 class AddOne(Node):
@@ -197,8 +207,7 @@ class AddOne(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.add_one",
-            inputs=(InputSpec("value", INT),),
-            outputs=(OutputSpec("out", INT),),
+            body=(Input("value", INT), Output("out", INT)),
         )
 
     @classmethod
@@ -214,8 +223,7 @@ class AddPair(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.add_pair",
-            inputs=(InputSpec("a", INT), InputSpec("b", INT)),
-            outputs=(OutputSpec("out", INT),),
+            body=(Input("a", INT), Input("b", INT), Output("out", INT)),
         )
 
     @classmethod
@@ -229,8 +237,7 @@ class Mul(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.mul",
-            inputs=(InputSpec("a", INT), InputSpec("b", INT)),
-            outputs=(OutputSpec("out", INT),),
+            body=(Input("a", INT), Input("b", INT), Output("out", INT)),
         )
 
     @classmethod
@@ -243,8 +250,7 @@ class IsEven(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.is_even",
-            inputs=(InputSpec("value", INT),),
-            outputs=(OutputSpec("result", BOOL),),
+            body=(Input("value", INT), Output("result", BOOL)),
         )
 
     @classmethod
@@ -257,8 +263,7 @@ class BelowLimit(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.below_limit",
-            inputs=(InputSpec("value", INT), InputSpec("limit", INT)),
-            outputs=(OutputSpec("result", BOOL),),
+            body=(Input("value", INT), Input("limit", INT), Output("result", BOOL)),
         )
 
     @classmethod
@@ -271,8 +276,7 @@ class ListIdentity(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.list_identity",
-            inputs=(InputSpec("value", TypeExpr.list_of(INT)),),
-            outputs=(OutputSpec("value", TypeExpr.list_of(INT)),),
+            body=(Input("value", TypeExpr.list_of(INT)), Output("value", TypeExpr.list_of(INT))),
         )
 
     @classmethod
@@ -287,8 +291,12 @@ class CounterStep(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.counter_step",
-            inputs=(InputSpec("count", INT), InputSpec("limit", INT)),
-            outputs=(OutputSpec("next", INT), OutputSpec("keep_going", BOOL)),
+            body=(
+                Input("count", INT),
+                Input("limit", INT),
+                Output("next", INT),
+                Output("keep_going", BOOL),
+            ),
         )
 
     @classmethod
@@ -303,8 +311,7 @@ class MaybeDouble(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.maybe_double",
-            inputs=(InputSpec("value", INT),),
-            outputs=(OutputSpec("out", INT, optional=True),),
+            body=(Input("value", INT), Output("out", INT, optional=True)),
         )
 
     @classmethod
@@ -321,8 +328,7 @@ class MaybeList(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.maybe_list",
-            inputs=(InputSpec("produce", BOOL),),
-            outputs=(OutputSpec("values", TypeExpr.list_of(INT), optional=True),),
+            body=(Input("produce", BOOL), Output("values", TypeExpr.list_of(INT), optional=True)),
         )
 
     @classmethod
@@ -337,8 +343,7 @@ class FailOnOdd(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.fail_on_odd",
-            inputs=(InputSpec("value", INT),),
-            outputs=(OutputSpec("out", INT),),
+            body=(Input("value", INT), Output("out", INT)),
         )
 
     @classmethod
@@ -358,8 +363,7 @@ class Sleeper(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.region_sleeper",
-            inputs=(InputSpec("value", INT),),
-            outputs=(OutputSpec("out", INT),),
+            body=(Input("value", INT), Output("out", INT)),
             io_bound=True,  # a wait, not compute: overlaps freely
         )
 
@@ -377,8 +381,7 @@ class GenericIdentity(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.generic_identity",
-            inputs=(InputSpec("value", GENERIC),),
-            outputs=(OutputSpec("value", GENERIC),),
+            body=(Input("value", GENERIC), Output("value", GENERIC)),
         )
 
     @classmethod
@@ -428,7 +431,7 @@ def port(port_id: str) -> Link:
 def map_region(**overrides: object) -> RegionNode:
     """A canonical map region: add one to every element."""
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "body": Graph(nodes={"add": GraphNode("test.add_one", {"value": port("item")})}),
         "ports": {"item": INT},
         "inputs": {"item": [10, 20, 30]},
@@ -442,7 +445,7 @@ def map_region(**overrides: object) -> RegionNode:
 def broadcast_region(**overrides: object) -> RegionNode:
     """A canonical broadcast map region: add aligned list elements."""
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "binding": "broadcast",
         "body": Graph(
             nodes={"add": GraphNode("test.add_pair", {"a": port("left"), "b": port("right")})}
@@ -458,7 +461,7 @@ def broadcast_region(**overrides: object) -> RegionNode:
 
 def flatten_region(**overrides: object) -> RegionNode:
     fields: dict[str, object] = {
-        "kind": "map",
+        "kind": "repeat",
         "body": Graph(nodes={}),
         "ports": {"items": TypeExpr.list_of(INT)},
         "inputs": {"items": [[1], [2, 3], [4, 5, 6]]},
@@ -472,7 +475,7 @@ def flatten_region(**overrides: object) -> RegionNode:
 def fold_region(**overrides: object) -> RegionNode:
     """A canonical fold region: sum elements through a state chain."""
     fields: dict[str, object] = {
-        "kind": "fold",
+        "kind": "repeat",
         "body": Graph(
             nodes={"acc": GraphNode("test.add_pair", {"a": port("total"), "b": port("item")})}
         ),
@@ -486,29 +489,6 @@ def fold_region(**overrides: object) -> RegionNode:
     return RegionNode(**fields)  # type: ignore[arg-type]
 
 
-def while_region(**overrides: object) -> RegionNode:
-    """A canonical while region: count up to a limit."""
-    fields: dict[str, object] = {
-        "kind": "while",
-        "body": Graph(
-            nodes={
-                "step": GraphNode(
-                    "test.counter_step",
-                    {"count": port("count"), "limit": port("limit")},
-                )
-            }
-        ),
-        "ports": {"count": INT, "limit": INT},
-        "inputs": {"count": 0, "limit": 5},
-        "state_ports": ("count",),
-        "outputs": {"count": RegionOutput(Link("step", "next"), mode="state")},
-        "continue_source": Link("step", "keep_going"),
-        "max_iterations": 100,
-    }
-    fields.update(overrides)
-    return RegionNode(**fields)  # type: ignore[arg-type]
-
-
 # -- wire roundtrips ---------------------------------------------------------
 
 
@@ -517,7 +497,7 @@ def test_map_region_wire_roundtrip() -> None:
     wire = graph_to_wire(graph)
     assert graph_from_wire(wire) == graph
     region = wire["nodes"]["m"]["region"]
-    assert region["kind"] == "map"
+    assert region["kind"] == "repeat"
     assert region["elementPorts"] == ["item"]
     assert "binding" not in region  # zip is the default, omitted on the wire
     assert region["ports"]["item"] == {"kind": "concrete", "types": ["INT"]}
@@ -546,20 +526,17 @@ def test_implicit_region_index_wire_roundtrip() -> None:
     assert graph_from_wire(wire) == graph
 
 
-def test_fold_and_while_region_wire_roundtrip() -> None:
-    graph = Graph(nodes={"f": fold_region(), "w": while_region()})
+def test_state_region_wire_roundtrip() -> None:
+    graph = Graph(nodes={"f": fold_region()})
     wire = graph_to_wire(graph)
     assert graph_from_wire(wire) == graph
-    w = wire["nodes"]["w"]["region"]
-    assert w["statePorts"] == ["count"]
-    assert w["maxIterations"] == 100
-    assert w["continueSource"] == {"node": "step", "output": "keep_going"}
+    assert wire["nodes"]["f"]["region"]["statePorts"] == ["total"]
 
 
 def test_nested_region_wire_roundtrip() -> None:
     inner = map_region(inputs={"item": port("row")})
     outer = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"inner": inner}),
         ports={"row": TypeExpr.list_of(INT)},
         inputs={"row": [[1, 2], [3, 4]]},
@@ -596,8 +573,6 @@ def test_last_output_and_rerun_cache_policy_wire_roundtrip() -> None:
         ({"kind": "loop"}, "unknown kind"),
         ({"binding": "diagonal"}, "unknown binding"),
         ({"cachePolicy": "sometimes"}, "cache policy"),
-        ({"maxIterations": True}, "maxIterations"),
-        ({"maxIterations": "5"}, "maxIterations"),
         ({"elementPorts": "item"}, "elementPorts"),
         ({"ports": {"item": {"kind": "nope", "types": []}}}, "malformed port type"),
         ({"outputs": {"r": {"source": {"node": "add"}, "mode": "gather"}}}, "source"),
@@ -616,7 +591,7 @@ def test_snapshot_graph_deep_copies_regions() -> None:
     inputs: dict[str, object] = {"item": [1, 2]}
     body_inputs: dict[str, object] = {"value": port("item")}
     region = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"add": GraphNode("test.add_one", body_inputs)}),
         ports={"item": INT},
         inputs=inputs,
@@ -674,8 +649,8 @@ def codes(graph: Graph, targets: list[str]) -> dict[str, list[str]]:
 
 
 def test_valid_regions_pass_validation() -> None:
-    graph = Graph(nodes={"m": map_region(), "f": fold_region(), "w": while_region()})
-    diags = validate(graph, schemas(), ["m", "f", "w"])
+    graph = Graph(nodes={"m": map_region(), "f": fold_region()})
+    diags = validate(graph, schemas(), ["m", "f"])
     assert not has_errors(diags), [d.message for d in diags]
 
 
@@ -696,25 +671,9 @@ def test_element_port_requires_declaration_and_input() -> None:
     assert "missing-input" in by_code
 
 
-def test_kind_profiles_are_enforced() -> None:
-    bad_map = map_region(
-        ports={"item": INT, "s": INT},
-        inputs={"item": [1], "s": 0},
-        state_ports=("s",),
-        outputs={
-            "results": RegionOutput(Link("add", "out")),
-            "s": RegionOutput(Link("add", "out"), mode="state"),
-        },
-    )
-    assert "region-shape" in codes(Graph(nodes={"m": bad_map}), ["m"])
-
-    bad_while = while_region(continue_source=None, max_iterations=None)
-    shape = codes(Graph(nodes={"w": bad_while}), ["w"])["region-shape"]
-    assert len(shape) == 2  # missing continue source AND missing cap
-
-    for binding in ("cross", "broadcast"):
-        bound_while = while_region(binding=cast("BindingMode", binding))
-        assert "region-shape" in codes(Graph(nodes={"w": bound_while}), ["w"])
+def test_repeat_needs_items_or_a_count() -> None:
+    region = map_region(element_ports=())
+    assert "limit-missing" in codes(Graph(nodes={"m": region}), ["m"])
 
 
 def test_state_chain_must_close() -> None:
@@ -845,7 +804,7 @@ def test_nested_region_bodies_validate_recursively() -> None:
         body=Graph(nodes={"add": GraphNode("test.add_one", {"value": port("ghost")})}),
     )
     outer = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(nodes={"inner": inner, "broken": broken_inner}),
         ports={"row": TypeExpr.list_of(INT)},
         inputs={"row": [[1]]},
@@ -870,8 +829,7 @@ def test_output_only_map_executes_declared_sink(items: list[int], nested: bool) 
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.sink",
-                inputs=(InputSpec("value", INT),),
-                outputs=(),
+                body=(Input("value", INT),),
                 output_node=True,
                 idempotent=False,
             )
@@ -973,7 +931,7 @@ def test_map_gather_preserves_generic_payload_type_and_exact_values(
     async def scenario() -> None:
         value_type = TypeExpr.concrete(type_id)
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"identity": GraphNode("test.generic_identity", {"value": port("item")})}
             ),
@@ -1000,7 +958,7 @@ def test_fold_state_preserves_heterogeneous_list_backed_value() -> None:
         heterogeneous_type_id = "test.heterogeneous"
         heterogeneous = TypeExpr.concrete(heterogeneous_type_id)
         region = RegionNode(
-            kind="fold",
+            kind="repeat",
             body=Graph(
                 nodes={"identity": GraphNode("test.generic_identity", {"value": port("carry")})}
             ),
@@ -1042,8 +1000,8 @@ def test_map_region_selects_lazy_branch_per_iteration() -> None:
                         "dinkster.value.select",
                         {
                             "condition": port("choose"),
-                            "on_false": Link("false", "out"),
-                            "on_true": Link("true", "out"),
+                            "branch.on_false": Link("false", "out"),
+                            "branch.on_true": Link("true", "out"),
                         },
                     ),
                 }
@@ -1076,8 +1034,8 @@ def test_region_selector_can_demand_direct_body_port() -> None:
                         "dinkster.value.select",
                         {
                             "condition": port("choose"),
-                            "on_false": port("left"),
-                            "on_true": port("right"),
+                            "branch.on_false": port("left"),
+                            "branch.on_true": port("right"),
                         },
                     )
                 }
@@ -1186,7 +1144,7 @@ def test_named_route_selects_stable_member_ids_per_iteration() -> None:
         )
 
         assert result.outputs["m"]["results"].resolve() == [8, 14, 8]
-        assert sorted(result.executed) == [
+        assert sorted((*result.executed, *result.cached)) == [
             "m[0]/left",
             "m[0]/route",
             "m[1]/right",
@@ -1194,7 +1152,10 @@ def test_named_route_selects_stable_member_ids_per_iteration() -> None:
             "m[2]/left",
             "m[2]/route",
         ]
-        assert result.cached == ()
+        assert "m[1]/right" in result.executed
+        assert "m[1]/route" in result.executed
+        assert len(result.executed) == 4
+        assert len(result.cached) == 2
 
     run_scenario(scenario())
 
@@ -1229,7 +1190,7 @@ def test_lazy_gate_preserves_gather_absence_and_explicit_compaction() -> None:
         gathered_result = await engine.run(Graph(nodes={"m": gathered}), ["m"])
         compact_result = await engine.run(Graph(nodes={"m": compact}), ["m"])
 
-        assert is_absent(gathered_result.outputs["m"]["results"])
+        assert gathered_result.outputs["m"]["results"].resolve() == [2, None]
         assert compact_result.outputs["m"]["results"].resolve() == [2]
         assert "m[1]/add" not in gathered_result.executed
         assert "m[1]/add" not in compact_result.executed
@@ -1249,8 +1210,8 @@ def test_fold_region_selects_lazy_branch_from_prior_state() -> None:
                         "dinkster.value.select",
                         {
                             "condition": Link("even", "result"),
-                            "on_false": Link("multiply", "out"),
-                            "on_true": Link("add", "out"),
+                            "branch.on_false": Link("multiply", "out"),
+                            "branch.on_true": Link("add", "out"),
                         },
                     ),
                 }
@@ -1271,45 +1232,6 @@ def test_fold_region_selects_lazy_branch_from_prior_state() -> None:
     run_scenario(scenario())
 
 
-def test_while_region_selects_lazy_continuation_branch() -> None:
-    async def scenario() -> None:
-        region = while_region(
-            body=Graph(
-                nodes={
-                    "next": GraphNode("test.add_one", {"value": port("count")}),
-                    "even": GraphNode("test.is_even", {"value": Link("next", "out")}),
-                    "short": GraphNode(
-                        "test.below_limit", {"value": Link("next", "out"), "limit": 3}
-                    ),
-                    "long": GraphNode(
-                        "test.below_limit", {"value": Link("next", "out"), "limit": 4}
-                    ),
-                    "select": GraphNode(
-                        "dinkster.value.select",
-                        {
-                            "condition": Link("even", "result"),
-                            "on_false": Link("short", "result"),
-                            "on_true": Link("long", "result"),
-                        },
-                    ),
-                }
-            ),
-            outputs={"count": RegionOutput(Link("next", "out"), mode="state")},
-            continue_source=Link("select", "value"),
-        )
-
-        result = await make_engine(extra_nodes=(ValueSelect,)).run(
-            Graph(nodes={"w": region}), ["w"]
-        )
-
-        assert result.outputs["w"]["count"].resolve() == 3
-        assert "w[0]/long" not in result.executed
-        assert "w[1]/short" not in result.executed
-        assert "w[2]/long" not in result.executed
-
-    run_scenario(scenario())
-
-
 def test_lazy_map_failure_cancels_selected_sibling_iteration() -> None:
     class CoordinatedBranch(Node):
         started: asyncio.Event
@@ -1319,8 +1241,7 @@ def test_lazy_map_failure_cancels_selected_sibling_iteration() -> None:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.coordinated_branch",
-                inputs=(InputSpec("fail", BOOL),),
-                outputs=(OutputSpec("value", INT),),
+                body=(Input("fail", BOOL), Output("value", INT)),
                 io_bound=True,
             )
 
@@ -1349,8 +1270,8 @@ def test_lazy_map_failure_cancels_selected_sibling_iteration() -> None:
                         "dinkster.value.select",
                         {
                             "condition": port("choose"),
-                            "on_false": Link("fail", "value"),
-                            "on_true": Link("block", "value"),
+                            "branch.on_false": Link("fail", "value"),
+                            "branch.on_true": Link("block", "value"),
                         },
                     ),
                 }
@@ -1379,8 +1300,7 @@ def test_lazy_demanded_region_prepares_its_body_types() -> None:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.lazy-region-consumer",
-                inputs=(InputSpec("value", INT, lazy=True),),
-                outputs=(OutputSpec("value", INT),),
+                body=(Input("value", INT, lazy=True), Output("value", INT)),
             )
 
         @classmethod
@@ -1503,7 +1423,7 @@ def test_map_region_zero_items_yields_typed_empty_list() -> None:
     run_scenario(scenario())
 
 
-def test_region_index_counts_map_fold_and_while_iterations() -> None:
+def test_region_index_counts_rounds_with_and_without_state() -> None:
     async def scenario() -> None:
         map_loop = map_region(
             body=Graph(nodes={}),
@@ -1515,19 +1435,12 @@ def test_region_index_counts_map_fold_and_while_iterations() -> None:
                 "indexes": RegionOutput(port(REGION_INDEX_PORT_ID)),
             }
         )
-        while_loop = while_region(
-            outputs={
-                "count": RegionOutput(Link("step", "next"), mode="state"),
-                "indexes": RegionOutput(port(REGION_INDEX_PORT_ID)),
-            }
-        )
-        graph = Graph(nodes={"map": map_loop, "fold": fold_loop, "while": while_loop})
+        graph = Graph(nodes={"map": map_loop, "fold": fold_loop})
 
-        result = await make_engine().run(graph, ["map", "fold", "while"])
+        result = await make_engine().run(graph, ["map", "fold"])
 
         assert result.outputs["map"]["indexes"].resolve() == [0, 1, 2]
         assert result.outputs["fold"]["indexes"].resolve() == [0, 1, 2, 3]
-        assert result.outputs["while"]["indexes"].resolve() == [0, 1, 2, 3, 4]
 
     run_scenario(scenario())
 
@@ -1535,7 +1448,7 @@ def test_region_index_counts_map_fold_and_while_iterations() -> None:
 def test_nested_region_index_belongs_to_the_immediate_region() -> None:
     async def scenario() -> None:
         inner = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={}),
             ports={"item": INT},
             inputs={"item": port("row")},
@@ -1543,7 +1456,7 @@ def test_nested_region_index_belongs_to_the_immediate_region() -> None:
             outputs={"indexes": RegionOutput(port(REGION_INDEX_PORT_ID))},
         )
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[10, 20], [30, 40, 50]]},
@@ -1561,7 +1474,7 @@ def test_nested_region_index_belongs_to_the_immediate_region() -> None:
 def test_declared_index_state_shadows_the_implicit_region_index() -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="while",
+            kind="repeat",
             body=Graph(
                 nodes={
                     "step": GraphNode(
@@ -1570,17 +1483,16 @@ def test_declared_index_state_shadows_the_implicit_region_index() -> None:
                     )
                 }
             ),
-            ports={"index": INT, "limit": INT},
-            inputs={"index": 10, "limit": 13},
+            ports={"index": INT, "limit": INT, "times": INT},
+            inputs={"index": 10, "limit": 13, "times": 3},
             state_ports=("index",),
+            count_port="times",
             outputs={"index": RegionOutput(Link("step", "next"), mode="state")},
-            continue_source=Link("step", "keep_going"),
-            max_iterations=5,
         )
 
-        result = await make_engine().run(Graph(nodes={"while": region}), ["while"])
+        result = await make_engine().run(Graph(nodes={"r": region}), ["r"])
 
-        assert result.outputs["while"]["index"].resolve() == 13
+        assert result.outputs["r"]["index"].resolve() == 13
 
     run_scenario(scenario())
 
@@ -1616,7 +1528,7 @@ def test_zip_binding_requires_equal_lengths() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"add": GraphNode("test.add_pair", {"a": port("xs"), "b": port("ys")})}
             ),
@@ -1625,8 +1537,17 @@ def test_zip_binding_requires_equal_lengths() -> None:
             element_ports=("xs", "ys"),
             outputs={"sums": RegionOutput(Link("add", "out"))},
         )
-        with pytest.raises(ExecutionError, match="equal-length"):
-            await engine.run(Graph(nodes={"m": region}), ["m"])
+        assert has_errors(validate(Graph(nodes={"m": region}), build_schemas(NODES), ["m"]))
+        region = replace(region, inputs={"xs": Link("xs", "value"), "ys": Link("ys", "value")})
+        graph = Graph(
+            nodes={
+                "xs": GraphNode("test.list_identity", {"value": [1, 2, 3]}),
+                "ys": GraphNode("test.list_identity", {"value": [10, 20]}),
+                "m": region,
+            }
+        )
+        with pytest.raises(ExecutionError, match=r"These lists have different lengths\."):
+            await engine.run(graph, ["m"])
 
     run_scenario(scenario())
 
@@ -1654,12 +1575,14 @@ def test_broadcast_binding_promotes_singleton_across_all_iterations() -> None:
     run_scenario(scenario())
 
 
-def test_broadcast_mixed_empty_lists_fail_naming_empty_ports() -> None:
+def test_broadcast_mixed_empty_lists_fail_explaining_missing_last_item() -> None:
     async def scenario() -> None:
         AddPair.calls.clear()
         engine = make_engine()
         region = broadcast_region(inputs={"left": [], "right": [10]})
-        with pytest.raises(ExecutionError, match="empty element ports: left"):
+        with pytest.raises(
+            ExecutionError, match=r"One list is empty, so there is no last item to repeat\."
+        ):
             await engine.run(Graph(nodes={"m": region}), ["m"])
         assert AddPair.calls == []
 
@@ -1684,7 +1607,7 @@ def test_cross_binding_is_deterministic_cartesian_product() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"mul": GraphNode("test.mul", {"a": port("xs"), "b": port("ys")})}),
             ports={"xs": INT, "ys": INT},
             inputs={"xs": [1, 2, 3], "ys": [10, 100, 1000, 10000]},
@@ -1699,16 +1622,6 @@ def test_cross_binding_is_deterministic_cartesian_product() -> None:
         assert len(values) == 12  # 3 x 4, last port varying fastest
         assert values[:4] == [10, 100, 1000, 10000]
         assert values[4:8] == [20, 200, 2000, 20000]
-
-    run_scenario(scenario())
-
-
-def test_map_binding_count_respects_max_iterations() -> None:
-    async def scenario() -> None:
-        engine = make_engine()
-        region = map_region(inputs={"item": [1, 2, 3]}, max_iterations=2)
-        with pytest.raises(ExecutionError, match="max_iterations"):
-            await engine.run(Graph(nodes={"m": region}), ["m"])
 
     run_scenario(scenario())
 
@@ -1731,42 +1644,6 @@ def test_fold_with_zero_elements_returns_initial_state() -> None:
         region = fold_region(inputs={"item": [], "total": 42})
         result = await engine.run(Graph(nodes={"f": region}), ["f"])
         assert result.outputs["f"]["total"].resolve() == 42
-
-    run_scenario(scenario())
-
-
-def test_while_region_iterates_until_continue_false() -> None:
-    async def scenario() -> None:
-        events: list[EngineEvent] = []
-        engine = make_engine(events)
-        result = await engine.run(Graph(nodes={"w": while_region()}), ["w"])
-        assert result.outputs["w"]["count"].resolve() == 5
-        assert [e.detail["iteration"] for e in events if e.kind == "region_iteration_started"] == [
-            0,
-            1,
-            2,
-            3,
-            4,
-        ]
-        assert [e.detail["iteration"] for e in events if e.kind == "region_iteration_finished"] == [
-            0,
-            1,
-            2,
-            3,
-            4,
-        ]
-        finished = next(e for e in events if e.kind == "region_finished")
-        assert finished.detail["iterations"] == 5
-
-    run_scenario(scenario())
-
-
-def test_while_region_cap_with_continue_true_is_loud() -> None:
-    async def scenario() -> None:
-        engine = make_engine()
-        region = while_region(max_iterations=3)  # limit 5 is unreachable
-        with pytest.raises(ExecutionError, match="max_iterations=3"):
-            await engine.run(Graph(nodes={"w": region}), ["w"])
 
     run_scenario(scenario())
 
@@ -1839,31 +1716,6 @@ def test_region_index_participates_in_cache_identity_when_consumed() -> None:
     run_scenario(scenario())
 
 
-def test_stateless_fold_executes_in_iteration_order() -> None:
-    async def scenario() -> None:
-        AddPair.calls.clear()
-        region = RegionNode(
-            kind="fold",
-            body=Graph(
-                nodes={
-                    "add": GraphNode(
-                        "test.add_pair",
-                        {"a": port("item"), "b": port(REGION_INDEX_PORT_ID)},
-                    )
-                }
-            ),
-            ports={"item": INT},
-            inputs={"item": [30, 10, 20]},
-            element_ports=("item",),
-            outputs={"results": RegionOutput(Link("add", "out"))},
-        )
-        result = await make_engine().run(Graph(nodes={"f": region}), ["f"])
-        assert AddPair.calls == [(30, 0), (10, 1), (20, 2)]
-        assert result.outputs["f"]["results"].resolve() == [30, 11, 22]
-
-    run_scenario(scenario())
-
-
 @pytest.mark.parametrize("items", [[4, 8, 15], []])
 def test_last_output_returns_final_value_or_typed_absence(items: list[int]) -> None:
     async def scenario() -> None:
@@ -1884,9 +1736,14 @@ def test_last_output_returns_final_value_or_typed_absence(items: list[int]) -> N
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(("cache_policy", "calls_per_run"), [("reuse", 3), ("rerun", 3)])
+@pytest.mark.parametrize(
+    ("cache_policy", "calls_on_first", "calls_after_second"),
+    [("reuse", 1, 1), ("rerun", 3, 6)],
+)
 def test_region_cache_policy_applies_to_each_occurrence_across_runs(
-    cache_policy: Literal["reuse", "rerun"], calls_per_run: int
+    cache_policy: Literal["reuse", "rerun"],
+    calls_on_first: int,
+    calls_after_second: int,
 ) -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
@@ -1896,11 +1753,14 @@ def test_region_cache_policy_applies_to_each_occurrence_across_runs(
 
         first = await engine.run(graph, ["m"])
         assert first.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert len(AddOne.ran) == calls_per_run
+        assert len(AddOne.ran) == calls_on_first
+        if cache_policy == "reuse":
+            assert len(first.executed) == 1
+            assert len(first.cached) == 2
 
         second = await engine.run(graph, ["m"])
         assert second.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert len(AddOne.ran) == calls_per_run * (1 if cache_policy == "reuse" else 2)
+        assert len(AddOne.ran) == calls_after_second
         if cache_policy == "reuse":
             assert len(second.cached) == 3
         else:
@@ -1921,7 +1781,7 @@ def test_execution_no_cache_overrides_nested_region_reuse() -> None:
 
         assert warmup.outputs["m"]["results"].resolve() == [8, 8, 8]
         assert result.outputs["m"]["results"].resolve() == [8, 8, 8]
-        assert AddOne.ran == [7, 7, 7, 7, 7, 7]
+        assert AddOne.ran == [7, 7, 7, 7]
         assert len(result.executed) == 3
         assert result.cached == ()
 
@@ -1935,7 +1795,7 @@ def test_inner_reuse_overrides_outer_rerun() -> None:
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={
                     "inner": inner,
@@ -1963,23 +1823,23 @@ def test_inner_reuse_overrides_outer_rerun() -> None:
         assert second.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
         assert first.outputs["outer"]["outer_probes"].resolve() == [100, 101]
         assert second.outputs["outer"]["outer_probes"].resolve() == [100, 101]
-        assert sorted(AddOne.ran) == [0, 0, 1, 1]
+        assert sorted(AddOne.ran) == [0, 1]
         assert sorted(AddPair.calls) == [(0, 100), (0, 100), (1, 100), (1, 100)]
-        assert len(first.executed) == 6
+        assert len(first.executed) == 4
+        assert len(first.cached) == 2
         assert len(second.executed) == 2
-        assert first.cached == ()
         assert len(second.cached) == 4
 
     run_scenario(scenario())
 
 
-def test_native_nested_reuse_scopes_identical_inputs_by_iteration_occurrence() -> None:
+def test_native_nested_reuse_coalesces_identical_inputs_across_iterations() -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[7, 7], [7, 7]]},
@@ -1994,22 +1854,22 @@ def test_native_nested_reuse_scopes_identical_inputs_by_iteration_occurrence() -
 
         assert first.outputs["outer"]["rows"].resolve() == [[8, 8], [8, 8]]
         assert second.outputs["outer"]["rows"].resolve() == [[8, 8], [8, 8]]
-        assert AddOne.ran == [7, 7, 7, 7]
-        assert len(first.executed) == 4
-        assert first.cached == ()
+        assert AddOne.ran == [7]
+        assert len(first.executed) == 1
+        assert len(first.cached) == 3
         assert second.executed == ()
         assert len(second.cached) == 4
 
     run_scenario(scenario())
 
 
-def test_nested_reuse_matches_comfyui_iteration_inputs() -> None:
+def test_nested_reuse_coalesces_matching_iteration_inputs() -> None:
     async def scenario() -> None:
         AddOne.ran.clear()
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")}, cache_policy="reuse")
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[0, 1], [0, 1]]},
@@ -2024,9 +1884,9 @@ def test_nested_reuse_matches_comfyui_iteration_inputs() -> None:
 
         assert first.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
         assert second.outputs["outer"]["rows"].resolve() == [[1, 2], [1, 2]]
-        assert sorted(AddOne.ran) == [0, 0, 1, 1]
-        assert len(first.executed) == 4
-        assert first.cached == ()
+        assert sorted(AddOne.ran) == [0, 1]
+        assert len(first.executed) == 2
+        assert len(first.cached) == 2
         assert second.executed == ()
         assert len(second.cached) == 4
 
@@ -2059,22 +1919,61 @@ def test_absent_region_input_skips_the_whole_region() -> None:
     run_scenario(scenario())
 
 
-def test_absent_body_output_makes_whole_gather_absent() -> None:
+def test_region_input_whose_wire_gives_nothing_skips_the_whole_region() -> None:
     async def scenario() -> None:
+        AddOne.ran.clear()
         engine = make_engine()
-        region = RegionNode(
-            kind="map",
-            body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
-            ports={"item": INT},
-            inputs={"item": [2, 3, 4]},  # 3 is odd: its output is absent
-            element_ports=("item",),
-            outputs={"results": RegionOutput(Link("maybe", "out"))},
-        )
-        result = await engine.run(Graph(nodes={"m": region}), ["m"])
+        graph = Graph(nodes={"m": map_region(inputs={"item": AbsentInput("the list was removed")})})
+        result = await engine.run(graph, ["m"])
         out = result.outputs["m"]["results"]
-        assert is_absent(out)  # no holes, no compaction: the whole gather
-        origin = out.meta.get(ABSENT_ORIGIN_META_KEY)
-        assert origin == "m[1]/maybe/out"  # names the iteration that decided
+        assert is_absent(out)
+        assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "m/item"
+        assert out.meta.get(ABSENT_REASON_META_KEY) == "the list was removed"
+        assert AddOne.ran == []
+        assert "m" in result.skipped
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("generic_gate", [False, True])
+def test_gather_absence_preserves_repeat_positions(generic_gate: bool) -> None:
+    async def scenario() -> None:
+        engine = make_engine(extra_nodes=(ListElement, RouteGate))
+        body = (
+            GraphNode("dinkster.route.gate", {"value": port("item"), "condition": port("keep")})
+            if generic_gate
+            else GraphNode("test.maybe_double", {"value": port("item")})
+        )
+        output = "value" if generic_gate else "out"
+        region = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"maybe": body}),
+            ports={"item": INT, "keep": BOOL},
+            inputs={"item": [2, 3, 4], "keep": [True, False, True]},
+            element_ports=("item", "keep"),
+            outputs={"results": RegionOutput(Link("maybe", output))},
+        )
+        graph = Graph(
+            nodes={
+                "m": region,
+                "first": GraphNode("std.list.element", {"list": Link("m", "results"), "index": 0}),
+                "missing": GraphNode(
+                    "std.list.element", {"list": Link("m", "results"), "index": 1}
+                ),
+                "last": GraphNode("std.list.element", {"list": Link("m", "results"), "index": 2}),
+            }
+        )
+        result = await engine.run(graph, ["m", "first", "missing", "last"])
+        out = result.outputs["m"]["results"]
+        first, last = (2, 4) if generic_gate else (4, 8)
+        assert out.type_id == "list<INT>"
+        assert out.resolve() == [first, None, last]
+        assert result.outputs["first"]["item"].resolve() == first
+        assert result.outputs["last"]["item"].resolve() == last
+        missing = result.outputs["missing"]["item"]
+        assert is_absent(missing)
+        assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
+        assert missing.meta.get(ABSENT_STANDS_FOR_META_KEY) == "INT"
 
     run_scenario(scenario())
 
@@ -2082,7 +1981,7 @@ def test_absent_body_output_makes_whole_gather_absent() -> None:
 def test_compact_gather_omits_absent_iterations_in_order() -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": [6, 3, 2, 5, 4]},
@@ -2101,7 +2000,7 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
     async def scenario() -> None:
         events: list[EngineEvent] = []
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"fail": GraphNode("test.fail_on_odd", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": [2, 3, 4]},
@@ -2114,12 +2013,13 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
             event.kind == "region_iteration_started" and event.detail["iteration"] == 1
             for event in events
         )
-        failed_iteration_finished = any(
-            event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        failed_iteration_finished = [
+            event.detail
             for event in events
-        )
+            if event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        ]
         assert failed_iteration_started
-        assert not failed_iteration_finished
+        assert failed_iteration_finished == [{"iteration": 1, "status": "failed"}]
 
     run_scenario(scenario())
 
@@ -2128,7 +2028,7 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
 def test_compact_gather_all_absent_or_zero_iterations_is_typed_empty(items: list[int]) -> None:
     async def scenario() -> None:
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": items},
@@ -2143,7 +2043,7 @@ def test_compact_gather_all_absent_or_zero_iterations_is_typed_empty(items: list
     run_scenario(scenario())
 
 
-def test_compact_gather_is_legal_for_fold_and_while() -> None:
+def test_compact_gather_is_legal_with_state() -> None:
     async def scenario() -> None:
         fold = fold_region(
             body=Graph(
@@ -2161,31 +2061,13 @@ def test_compact_gather_is_legal_for_fold_and_while() -> None:
         fold_result = await make_engine().run(Graph(nodes={"f": fold}), ["f"])
         assert fold_result.outputs["f"]["present"].resolve() == [4, 8]
 
-        while_loop = while_region(
-            body=Graph(
-                nodes={
-                    "step": GraphNode(
-                        "test.counter_step",
-                        {"count": port("count"), "limit": port("limit")},
-                    ),
-                    "maybe": GraphNode("test.maybe_double", {"value": Link("step", "next")}),
-                }
-            ),
-            outputs={
-                "count": RegionOutput(Link("step", "next"), mode="state"),
-                "present": RegionOutput(Link("maybe", "out"), mode="compact"),
-            },
-        )
-        while_result = await make_engine().run(Graph(nodes={"w": while_loop}), ["w"])
-        assert while_result.outputs["w"]["present"].resolve() == [4, 8]
-
     run_scenario(scenario())
 
 
 def test_nested_compact_gathers_preserve_region_boundaries() -> None:
     async def scenario() -> None:
         inner = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
             ports={"item": INT},
             inputs={"item": port("row")},
@@ -2193,7 +2075,7 @@ def test_nested_compact_gathers_preserve_region_boundaries() -> None:
             outputs={"present": RegionOutput(Link("maybe", "out"), mode="compact")},
         )
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[3, 2, 6], [1, 5], [8, 7]]},
@@ -2208,26 +2090,18 @@ def test_nested_compact_gathers_preserve_region_boundaries() -> None:
 
 def test_absent_body_output_makes_whole_flatten_absent() -> None:
     async def scenario() -> None:
-        inner = RegionNode(
-            kind="map",
-            body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
-            ports={"item": INT},
-            inputs={"item": port("row")},
-            element_ports=("item",),
-            outputs={"values": RegionOutput(Link("maybe", "out"))},
+        region = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"maybe": GraphNode("test.maybe_list", {"produce": port("produce")})}),
+            ports={"produce": BOOL},
+            inputs={"produce": [True, False, True]},
+            element_ports=("produce",),
+            outputs={"values": RegionOutput(Link("maybe", "values"), mode="flatten")},
         )
-        outer = RegionNode(
-            kind="map",
-            body=Graph(nodes={"inner": inner}),
-            ports={"row": TypeExpr.list_of(INT)},
-            inputs={"row": [[2], [3], [4]]},
-            element_ports=("row",),
-            outputs={"values": RegionOutput(Link("inner", "values"), mode="flatten")},
-        )
-        result = await make_engine().run(Graph(nodes={"o": outer}), ["o"])
+        result = await make_engine().run(Graph(nodes={"o": region}), ["o"])
         out = result.outputs["o"]["values"]
         assert is_absent(out)
-        assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "o[1]/inner[0]/maybe/out"
+        assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "o[1]/maybe/values"
 
     run_scenario(scenario())
 
@@ -2254,7 +2128,7 @@ def test_broadcast_ports_pass_unchanged_into_every_iteration() -> None:
     async def scenario() -> None:
         engine = make_engine()
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(
                 nodes={"add": GraphNode("test.add_pair", {"a": port("item"), "b": port("offset")})}
             ),
@@ -2276,7 +2150,7 @@ def test_nested_regions_execute() -> None:
         engine = make_engine()
         inner = map_region(inputs={"item": port("row")})
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[1, 2], [3, 4, 5]]},
@@ -2304,7 +2178,7 @@ def test_occurrence_ids_compose_and_terminate_exactly_once() -> None:
         engine = make_engine(events)
         inner = map_region(inputs={"item": port("row")})
         outer = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph(nodes={"inner": inner}),
             ports={"row": TypeExpr.list_of(INT)},
             inputs={"row": [[1, 2], [3, 4, 5]]},
@@ -2341,5 +2215,401 @@ def test_occurrence_ids_compose_and_terminate_exactly_once() -> None:
         assert set(started) <= set(terminated), set(started) - set(terminated)
         for node_id in result.executed:
             assert terminated.get(node_id) == 1, f"{node_id} never terminated"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("times", [0, 3])
+def test_repeat_count_feeds_back_state(times: int, wired: bool) -> None:
+    async def scenario() -> None:
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"add": GraphNode("test.add_one", {"value": port("value")})}),
+            ports={"times": INT, "value": INT},
+            inputs={"times": Link("source", "out") if wired else times, "value": 10},
+            count_port="times",
+            state_ports=("value",),
+            outputs={
+                "value": RegionOutput(Link("add", "out"), "state"),
+                "scan": RegionOutput(Link("add", "out")),
+                "last": RegionOutput(Link("add", "out"), "last"),
+            },
+        )
+        graph = Graph(
+            nodes={"source": GraphNode("test.add_one", {"value": times - 1}), "r": repeat}
+        )
+        result = await make_engine().run(graph_from_wire(graph_to_wire(graph)), ["r"])
+        assert result.outputs["r"]["value"].resolve() == (13 if times else 10)
+        assert result.outputs["r"]["scan"].resolve() == ([11, 12, 13] if times else [])
+        if times:
+            assert result.outputs["r"]["last"].resolve() == 13
+        else:
+            assert is_absent(result.outputs["r"]["last"])
+        assert ("source" in result.executed) == wired
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("items,expected", [([2, 3, 8], [3, 4]), ([0, 2], [1, 3]), ([], [])])
+@pytest.mark.parametrize("skipped", [False, True])
+def test_repeat_until_stops_after_each_item(
+    items: list[int], expected: list[int], skipped: bool
+) -> None:
+    async def scenario() -> None:
+        repeat = replace(
+            map_region(),
+            kind="repeat",
+            inputs={"item": items},
+            body=Graph(
+                nodes={
+                    "add": GraphNode("test.add_one", {"value": port("item")}),
+                    "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
+                    "gate": GraphNode(
+                        "dinkster.route.gate", {"condition": False, "value": Link("even", "result")}
+                    ),
+                }
+            ),
+            until_source=Link("gate", "value") if skipped else Link("even", "result"),
+        )
+        events: list[EngineEvent] = []
+        result = await make_engine(events, extra_nodes=(RouteGate,)).run(
+            Graph(nodes={"r": repeat}), ["r"]
+        )
+        actual = [item + 1 for item in items] if skipped else expected
+        assert result.outputs["r"]["results"].resolve() == actual
+        assert [
+            {key: e.detail[key] for key in ("iterations", "stoppedAtLimit")}
+            for e in events
+            if e.kind == "region_finished"
+        ] == [{"iterations": len(actual), "stoppedAtLimit": False}]
+
+    run_scenario(scenario())
+
+
+def test_repeat_until_limit_returns_results_to_downstream() -> None:
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"even": GraphNode("test.is_even", {"value": port("value")})}),
+            ports={"value": INT, "times": INT},
+            inputs={"value": 3, "times": 2},
+            count_port="times",
+            until_source=Link("even", "result"),
+            outputs={
+                "rounds": RegionOutput(port("index")),
+                "last": RegionOutput(port("index"), "last"),
+            },
+        )
+        graph = Graph(
+            nodes={"r": repeat, "after": GraphNode("test.add_one", {"value": Link("r", "last")})}
+        )
+        result = await make_engine(events).run(graph, ["after", "r"])
+        assert result.outputs["r"]["rounds"].resolve() == [0, 1]
+        assert result.outputs["after"]["out"].resolve() == 2
+        finished = [
+            {key: event.detail[key] for key in ("iterations", "stoppedAtLimit")}
+            for event in events
+            if event.kind == "region_finished"
+        ]
+        assert finished == [{"iterations": 2, "stoppedAtLimit": True}]
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("count,until", [(-1, False), (-1, True), (0, True)])
+def test_repeat_bad_count_refuses_before_round_zero(wired: bool, count: int, until: bool) -> None:
+    async def scenario() -> None:
+        region = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"even": GraphNode("test.is_even", {"value": port("index")})}),
+            ports={"times": INT},
+            inputs={"times": Link("count", "out") if wired else count},
+            count_port="times",
+            until_source=Link("even", "result") if until else None,
+            outputs={"values": RegionOutput(port("index"))},
+        )
+        graph = Graph(nodes={"r": region, "count": GraphNode("test.add_one", {"value": count - 1})})
+        events: list[EngineEvent] = []
+        if wired:
+            with pytest.raises(ExecutionError) as error:
+                await make_engine(events).run(graph, ["r"])
+            assert error.value.error.node_id == "r"
+            assert error.value.error.hints[0].code == "bad-count"
+            assert not any(e.kind == "region_iteration_started" for e in events)
+        else:
+            assert "bad-count" in codes(graph, ["r"])
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("sequential", [False, True])
+def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) -> None:
+    class SeedValue(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.seed_value",
+                replacements=(
+                    ReplacementRule(
+                        from_type="test.old_seed",
+                        cases=(
+                            ReplacementCase.build(
+                                "test.seed_value",
+                                inputs={"value": MappingSource.copy("outside")},
+                                outputs={"value": "value"},
+                            ),
+                        ),
+                    ),
+                ),
+                body=(
+                    Input("value", INT, widget=NumberWidget(min=0, max=65535), seed=True),
+                    Input(
+                        "stepped",
+                        INT,
+                        default=9,
+                        widget=NumberWidget(min=3, max=55, step=4, offset=1),
+                        seed=True,
+                    ),
+                    Input("seed", INT, default=7, after_run="increment"),
+                    Output("value", INT),
+                    Output("stepped", INT),
+                    Output("ordinary", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, value: int, stepped: int, seed: int) -> Mapping[str, object]:
+            return cls.outputs(value=value, stepped=stepped, ordinary=seed)
+
+    async def scenario() -> None:
+        body = Graph(
+            nodes={
+                "source": GraphNode("test.seed_value", {"value": 7, "stepped": 9, "seed": 7}),
+                "receiver": GraphNode("test.seed_value", {"value": Link("source", "value")}),
+                "fixed": GraphNode("test.old_seed", {"outside": 7}, fixed_seed_inputs=("outside",)),
+            }
+        )
+        inner = RegionNode(
+            kind="repeat",
+            body=body,
+            ports={"times": INT, **({"state": INT} if sequential else {})},
+            inputs={"times": 3 if nested else 4, **({"state": 0} if sequential else {})},
+            count_port="times",
+            state_ports=("state",) if sequential else (),
+            outputs={
+                "seeds": RegionOutput(Link("source", "value")),
+                "stepped": RegionOutput(Link("source", "stepped")),
+                "received": RegionOutput(Link("receiver", "value")),
+                "fixed": RegionOutput(Link("fixed", "value")),
+                "ordinary": RegionOutput(Link("source", "ordinary")),
+                **({"state": RegionOutput(port("state"), "state")} if sequential else {}),
+            },
+        )
+        region = inner
+        if nested:
+            region = RegionNode(
+                kind="repeat",
+                body=Graph(nodes={"inner": inner}),
+                ports={"times": INT},
+                inputs={"times": 2},
+                count_port="times",
+                outputs={
+                    name: RegionOutput(Link("inner", name), "flatten")
+                    for name in ("seeds", "stepped", "received", "fixed", "ordinary")
+                },
+            )
+        graph = graph_from_wire(graph_to_wire(Graph(nodes={"r": region})))
+        expected = [7, 7569, 17525, 19150, 64960, 15374] if nested else [7, 37824, 26238, 20600]
+        events: list[EngineEvent] = []
+        engine = make_engine(events, extra_nodes=(SeedValue,))
+        for _ in range(2):
+            events.clear()
+            result = await engine.run(graph, ["r"])
+            outputs = result.outputs["r"]
+            assert outputs["seeds"].resolve() == expected
+            assert outputs["stepped"].resolve() == (
+                [9, 41, 41, 53, 9, 53] if nested else [9, 17, 9, 5]
+            )
+            assert outputs["received"].resolve() == expected
+            assert outputs["fixed"].resolve() == [7] * len(expected)
+            assert outputs["ordinary"].resolve() == [7] * len(expected)
+            records = [
+                cast("Mapping[str, object]", event.detail["data"])
+                for event in events
+                if event.kind == "node_event" and event.detail.get("name") == "round_seed"
+            ]
+            paths = (
+                [(i, j) for i in range(2) for j in range(3)] if nested else [(i,) for i in range(4)]
+            )
+            assert sorted(
+                (tuple(cast("list[int]", record["roundNumbers"])), record["value"])
+                for record in records
+                if record["inputId"] == "value"
+            ) == list(zip(paths, expected, strict=True))
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    "source_state", ["running", "skipped", "omitted", "wired", "absent", "grouped"]
+)
+def test_seed_field_taps_share_round_values_without_source_execution(source_state: str) -> None:
+    class SeedSource(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            seed = Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=65535))
+            if source_state == "grouped":
+                return NodeSchema(
+                    node_type="test.seed_source",
+                    body=(
+                        Choice(
+                            "mode",
+                            (
+                                Option(
+                                    "small",
+                                    (
+                                        Input(
+                                            "seed",
+                                            INT,
+                                            seed=True,
+                                            widget=NumberWidget(min=0, max=15),
+                                        ),
+                                    ),
+                                ),
+                                Option(
+                                    "large", (Group("seeds", value=seed, keys=Named(("first",))),)
+                                ),
+                            ),
+                        ),
+                        Output("value", INT),
+                    ),
+                )
+            return NodeSchema(
+                node_type="test.seed_source",
+                body=(
+                    seed,
+                    Input("required", INT),
+                    Output("value", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, seed: int, required: int) -> Mapping[str, object]:
+            return cls.outputs(value=seed)
+
+    class SeedReceiver(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.seed_receiver",
+                body=(
+                    Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=15)),
+                    Output("value", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, seed: int) -> Mapping[str, object]:
+            return cls.outputs(value=seed)
+
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        engine = make_engine(events, extra_nodes=(SeedSource, SeedReceiver))
+        binding = Link(SEEDS_NODE_ID, "source-seed")
+        incoming: object = binding
+        if source_state == "wired":
+            incoming = port("index")
+        elif source_state == "absent":
+            incoming = AbsentInput("upstream gave nothing")
+        nodes = {
+            "receiver": GraphNode("test.seed_receiver", {"seed": incoming}),
+            "plain": GraphNode("test.add_pair", {"a": incoming, "b": 0}),
+        }
+        omitted = source_state in ("omitted", "grouped")
+        if not omitted:
+            nodes["source"] = GraphNode(
+                "test.seed_source",
+                {
+                    "seed": incoming,
+                    "required": AbsentInput("source skipped") if source_state == "skipped" else 1,
+                },
+            )
+        body = Graph(
+            nodes,
+            seed_fields={
+                "source-seed": SeedField(
+                    "source",
+                    "test.seed_source",
+                    "mode.seeds.first" if source_state == "grouped" else "seed",
+                    7,
+                    GraphNode(
+                        "test.seed_source",
+                        {"mode.seeds.first": None},
+                        slot_variants={"mode": "large"},
+                    )
+                    if source_state == "grouped"
+                    else None,
+                ),
+            }
+            if source_state not in ("wired", "absent")
+            else {},
+        )
+        outputs = {
+            "seed": RegionOutput(Link("receiver", "value")),
+            "plain": RegionOutput(Link("plain", "out")),
+        }
+        if not omitted:
+            outputs["source"] = RegionOutput(Link("source", "value"))
+        else:
+            outputs["source"] = RegionOutput(binding)
+        graph = graph_from_wire(
+            graph_to_wire(
+                Graph(
+                    {
+                        "loop": RegionNode(
+                            kind="repeat",
+                            body=body,
+                            ports={"times": INT},
+                            inputs={"times": 3},
+                            count_port="times",
+                            outputs=outputs,
+                        )
+                    }
+                )
+            )
+        )
+        result = await engine.run(graph, ["loop"], cache_enabled=False)
+        expected = [0, 1, 2] if source_state == "wired" else [7, 37824, 26238]
+        for name in ("seed", "plain"):
+            if source_state == "absent":
+                children = list_children(result.outputs["loop"][name])
+                assert children is not None and len(children) == 3
+                assert all(is_absent(child) for child in children)
+                assert all(
+                    f"loop[{i}]/{node}" in result.skipped
+                    for i in range(3)
+                    for node in ("source", "receiver", "plain")
+                )
+            else:
+                assert result.outputs["loop"][name].resolve() == expected
+        records = [
+            event
+            for event in events
+            if event.kind == "node_event" and event.detail.get("name") == "round_seed"
+        ]
+        assert len(records) == (0 if source_state in ("wired", "absent") else 3)
+        assert {event.node_id for event in records} == (
+            set()
+            if source_state in ("wired", "absent")
+            else {f"loop[{i}]/source" for i in range(3)}
+        )
+        if source_state == "skipped":
+            assert all(f"loop[{i}]/source" in result.skipped for i in range(3))
+        if omitted:
+            assert result.outputs["loop"]["source"].resolve() == expected
 
     run_scenario(scenario())

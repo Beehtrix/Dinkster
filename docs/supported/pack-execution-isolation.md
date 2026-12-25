@@ -89,12 +89,12 @@
 - First-party runtime packs install shared inference, asset and audio codecs in
   their workers. Pack dependencies order composition; isolated workers do not
   share a registry. Family-specific codecs retain their producer's identity,
-  including SAM3 tracking values consumed by WAN.
+  while SAM3 tracking and WAN share the regions value contract.
 - Typed asset references can target a type declared by an isolated pack without
   loading its codec in the engine. Envelope-aware nodes can forward values
   without decoding payloads, including foundation list selection of images.
 - Dinkster-specific built-in socket types use bare uppercase ids, including
-  ASSET, AUDIO_RECORD, CURVE, REGION, DETECTION, RESOURCE and VIDEO_DOCUMENT. Schemas,
+  ASSET, AUDIO, CURVE, REGION and VIDEO. Schemas,
   codecs and generators share their canonical spelling module. The internal
   core.absent execution envelope is not a socket type.
 - Packs can use the canonical `INTERP_MODEL` socket for process-resident

@@ -31,7 +31,14 @@ from dinkster_assets import (
     parse_resolver_index,
 )
 from dinkster_assets import resolver_subscription as resolver_transport
-from dinkster_server import RuntimeSettings, ServerLibrary, create_app
+from dinkster_library import LibraryClient
+from dinkster_server import (
+    SETTING_DEFAULTS,
+    SETTINGS_CATEGORIES,
+    RuntimeSettings,
+    ServerLibrary,
+    create_app,
+)
 from test_server import SCHEMAS, make_engine
 
 from dinkster.guess_api import add_guess_routes
@@ -55,20 +62,11 @@ def resolver_settings() -> RuntimeSettings:
             "worker-comfy-args": (),
             "jobs": {"maxRunningJobs": 1},
             "logging": {"level": "info", "overrides": {}},
+            "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+            "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+            "agent-presence-seconds": None,
         },
-        {
-            category: "default"
-            for category in (
-                "memory-budgets",
-                "memory-headroom",
-                "aimdo-policy",
-                "dtype-policy",
-                "fp8-matmul",
-                "worker-comfy-args",
-                "jobs",
-                "logging",
-            )
-        },
+        {category: "default" for category in SETTINGS_CATEGORIES},
         features={"resolver": {"enabled": True}},
     )
 
@@ -120,6 +118,12 @@ def valid_document() -> dict[str, object]:
     return resolver_document(resolver_entry())
 
 
+@pytest.fixture
+def helper(tmp_path: Path) -> Iterator[LibraryClient]:
+    with LibraryClient(tmp_path / "library") as client:
+        yield client
+
+
 def test_parse_resolver_index_round_trip_and_region_priority(
     valid_document: dict[str, object],
 ) -> None:
@@ -141,50 +145,9 @@ def test_parse_resolver_index_round_trip_and_region_priority(
     assert parse_resolver_index(json.dumps(index.to_wire())) == index
 
 
-def test_provenance_named_sources_are_replaceable_isolated_and_persistent(
-    tmp_path: Path,
+def test_local_subscriptions_replace_remove_and_reload(
+    tmp_path: Path, helper: LibraryClient
 ) -> None:
-    path = tmp_path / "provenance.json"
-    store = ProvenanceStore(path)
-    store.add(
-        ProvenanceRecord(
-            MODEL_DIGEST,
-            ("https://official.example/model",),
-            license="official",
-        )
-    )
-    store.replace_source(
-        "resolver-index:first",
-        (
-            ProvenanceRecord(
-                MODEL_DIGEST,
-                ("https://first.example/model",),
-                note="first",
-            ),
-        ),
-    )
-    store.replace_source(
-        "resolver-index:second",
-        (ProvenanceRecord(MODEL_DIGEST, ("https://second.example/model",)),),
-    )
-    assert store.sources(MODEL_DIGEST) == (
-        "https://official.example/model",
-        "https://first.example/model",
-        "https://second.example/model",
-    )
-    assert store.remove_source("resolver-index:first")
-    assert store.sources(MODEL_DIGEST) == (
-        "https://official.example/model",
-        "https://second.example/model",
-    )
-    reloaded = ProvenanceStore(path)
-    assert reloaded.source_names() == ("resolver-index:second",)
-    assert reloaded.get(MODEL_DIGEST).license == "official"  # type: ignore[union-attr]
-
-
-def test_local_subscriptions_replace_remove_and_reload(tmp_path: Path) -> None:
-    provenance_path = tmp_path / "provenance.json"
-    subscriptions_path = tmp_path / "resolver-indexes.json"
     first_path = tmp_path / "first.json"
     second_path = tmp_path / "second.json"
     write_document(first_path, resolver_document(resolver_entry()))
@@ -198,9 +161,9 @@ def test_local_subscriptions_replace_remove_and_reload(tmp_path: Path) -> None:
             )
         ),
     )
-    provenance = ProvenanceStore(provenance_path)
+    provenance = ProvenanceStore(helper)
     provenance.add(ProvenanceRecord(MODEL_DIGEST, ("https://official.example/model",)))
-    store = ResolverSubscriptionStore(subscriptions_path, provenance, region="cn")
+    store = ResolverSubscriptionStore(helper, region="cn")
     first = store.subscribe(str(first_path))
     second = store.subscribe(str(second_path))
     assert provenance.sources(MODEL_DIGEST) == (
@@ -216,19 +179,20 @@ def test_local_subscriptions_replace_remove_and_reload(tmp_path: Path) -> None:
         "https://second.example/cn",
         "https://second.example/default",
     )
-    reloaded_provenance = ProvenanceStore(provenance_path)
-    reloaded = ResolverSubscriptionStore(subscriptions_path, reloaded_provenance, region="cn")
+    reloaded_provenance = ProvenanceStore(helper)
+    reloaded = ResolverSubscriptionStore(helper, region="cn")
     assert [subscription.id for subscription in reloaded.subscriptions()] == [second.id]
     assert reloaded_provenance.sources(MODEL_DIGEST) == provenance.sources(MODEL_DIGEST)
 
 
 def test_local_refresh_replaces_entries_and_preserves_last_good_on_error(
     tmp_path: Path,
+    helper: LibraryClient,
 ) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
+    provenance = ProvenanceStore(helper)
+    store = ResolverSubscriptionStore(helper)
     subscription = store.subscribe(str(source))
 
     write_document(
@@ -252,11 +216,13 @@ def test_local_refresh_replaces_entries_and_preserves_last_good_on_error(
     assert provenance.sources(OTHER_DIGEST) == ("https://models.example/replacement",)
 
 
-def test_unsubscribe_rolls_back_when_subscription_persistence_fails(tmp_path: Path) -> None:
+def test_unsubscribe_rolls_back_when_subscription_persistence_fails(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
+    provenance = ProvenanceStore(helper)
+    store = ResolverSubscriptionStore(helper)
     subscription = store.subscribe(str(source))
 
     with (
@@ -269,67 +235,12 @@ def test_unsubscribe_rolls_back_when_subscription_persistence_fails(tmp_path: Pa
     assert provenance.sources(MODEL_DIGEST) == ("https://models.example/default.safetensors",)
 
 
-def test_refresh_rolls_back_prior_sources_when_later_source_update_fails(
-    tmp_path: Path,
+def test_filename_suggestions_are_exact_case_sensitive_basenames(
+    tmp_path: Path, helper: LibraryClient
 ) -> None:
-    first_path = tmp_path / "first.json"
-    second_path = tmp_path / "second.json"
-    write_document(first_path, resolver_document(resolver_entry()))
-    write_document(
-        second_path,
-        resolver_document(
-            resolver_entry(
-                digest=OTHER_DIGEST,
-                name="other.safetensors",
-                urls=["https://models.example/other"],
-            )
-        ),
-    )
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
-    store.subscribe(str(first_path))
-    store.subscribe(str(second_path))
-    write_document(
-        first_path,
-        resolver_document(resolver_entry(urls=["https://models.example/first-updated"])),
-    )
-    write_document(
-        second_path,
-        resolver_document(
-            resolver_entry(
-                digest=OTHER_DIGEST,
-                name="other.safetensors",
-                urls=["https://models.example/second-updated"],
-            )
-        ),
-    )
-    replace_source = provenance.replace_source
-    calls = 0
-
-    def fail_second_update(source_name: str, records: tuple[ProvenanceRecord, ...]) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise OSError("disk full")
-        replace_source(source_name, records)
-
-    with (
-        patch.object(provenance, "replace_source", side_effect=fail_second_update),
-        pytest.raises(OSError, match="disk full"),
-    ):
-        store.refresh()
-
-    assert provenance.sources(MODEL_DIGEST) == ("https://models.example/default.safetensors",)
-    assert provenance.sources(OTHER_DIGEST) == ("https://models.example/other",)
-
-
-def test_filename_suggestions_are_exact_case_sensitive_basenames(tmp_path: Path) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry(name="folder/Model.safetensors")))
-    store = ResolverSubscriptionStore(
-        tmp_path / "subscriptions.json",
-        ProvenanceStore(tmp_path / "provenance.json"),
-    )
+    store = ResolverSubscriptionStore(helper)
     store.subscribe(str(source))
     assert [item.digest for item in store.suggest("foo\\bar\\Model.safetensors")] == [MODEL_DIGEST]
     assert store.suggest("model.safetensors") == ()
@@ -337,7 +248,7 @@ def test_filename_suggestions_are_exact_case_sensitive_basenames(tmp_path: Path)
 
 
 def test_hosted_subscription_revalidates_with_etag_at_most_every_six_hours(
-    tmp_path: Path,
+    helper: LibraryClient,
 ) -> None:
     async def scenario() -> None:
         now = [100.0]
@@ -365,10 +276,9 @@ def test_hosted_subscription_revalidates_with_etag_at_most_every_six_hours(
         server = TestServer(app)
         await server.start_server()
         try:
-            provenance = ProvenanceStore(tmp_path / "provenance.json")
+            provenance = ProvenanceStore(helper)
             store = ResolverSubscriptionStore(
-                tmp_path / "subscriptions.json",
-                provenance,
+                helper,
                 clock=lambda: now[0],
                 fetch_timeout=2.0,
             )
@@ -426,7 +336,9 @@ async def resolver_http_server(
 
 
 @pytest.mark.parametrize("part", ["headers", "chunk-framing", "body"])
-def test_refresh_deadline_interrupts_trickling_http_response(tmp_path: Path, part: str) -> None:
+def test_refresh_deadline_interrupts_trickling_http_response(
+    helper: LibraryClient, part: str
+) -> None:
     async def scenario() -> None:
         finished = asyncio.Event()
         sent = 0
@@ -461,11 +373,7 @@ def test_refresh_deadline_interrupts_trickling_http_response(tmp_path: Path, par
         server = await asyncio.start_server(serve, "127.0.0.1", 0)
         async with server:
             port = server.sockets[0].getsockname()[1]
-            store = ResolverSubscriptionStore(
-                tmp_path / "subscriptions.json",
-                ProvenanceStore(tmp_path / "provenance.json"),
-                fetch_timeout=0.2,
-            )
+            store = ResolverSubscriptionStore(helper, fetch_timeout=0.2)
             with pytest.raises(ResolverSubscriptionError) as refusal:
                 await asyncio.to_thread(store.subscribe, f"http://127.0.0.1:{port}/index")
             try:
@@ -519,13 +427,14 @@ class _IncompleteResponse:
 )
 def test_resolver_acquisition_is_digest_safe(
     tmp_path: Path,
+    helper: LibraryClient,
     served: bytes,
     expected_status: str,
 ) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
+    provenance = ProvenanceStore(helper)
+    store = ResolverSubscriptionStore(helper)
     store.subscribe(str(source))
     vault = AssetVault(tmp_path / "vault")
     with patch(
@@ -545,12 +454,12 @@ def test_resolver_acquisition_is_digest_safe(
 
 @pytest.mark.parametrize("failure", [OSError("disk full"), AssetError("helper unavailable")])
 def test_acquisition_survives_provenance_persistence_failure(
-    tmp_path: Path, failure: Exception
+    tmp_path: Path, helper: LibraryClient, failure: Exception
 ) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance).subscribe(str(source))
+    provenance = ProvenanceStore(helper)
+    ResolverSubscriptionStore(helper).subscribe(str(source))
     vault = AssetVault(tmp_path / "vault")
     with (
         patch(
@@ -568,15 +477,7 @@ def test_acquisition_survives_provenance_persistence_failure(
     assert vault.has(MODEL_DIGEST)
 
 
-@pytest.mark.parametrize("helper_backed", [False, True])
-def test_resolver_management_and_filename_guess_api(
-    tmp_path: Path, request: pytest.FixtureRequest, helper_backed: bool
-) -> None:
-    from dinkster_library import LibraryClient
-
-    helper = LibraryClient(tmp_path / "shared-library") if helper_backed else None
-    if helper is not None:
-        request.addfinalizer(helper.close)
+def test_resolver_management_and_filename_guess_api(tmp_path: Path, helper: LibraryClient) -> None:
     source = tmp_path / "index.json"
     components: list[dict[str, object]] = [
         {
@@ -596,10 +497,8 @@ def test_resolver_management_and_filename_guess_api(
             )
         ),
     )
-    provenance = ProvenanceStore(helper if helper is not None else tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(
-        helper if helper is not None else tmp_path / "subscriptions.json", provenance
-    )
+    provenance = ProvenanceStore(helper)
+    store = ResolverSubscriptionStore(helper)
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "vault"),
         store=LibraryStore(tmp_path / "library.sqlite"),
@@ -624,12 +523,6 @@ def test_resolver_management_and_filename_guess_api(
             assert response.status == 200
             assert (await response.json())["subscriptions"][0]["entryCount"] == 1
 
-            response = await client.get(f"/api/assets/{MODEL_DIGEST}/sources")
-            assert response.status == 200
-            provenance_wire = await response.json()
-            assert provenance_wire["sources"] == ["https://models.example/default.safetensors"]
-            assert provenance_wire["metadata"]["components"] == components
-
             response = await client.post(
                 "/api/assets/guess",
                 json={"names": ["foo/bar/Model.safetensors", "model.safetensors"]},
@@ -653,35 +546,40 @@ def test_resolver_management_and_filename_guess_api(
                 json={"names": ["Model.safetensors"]},
             )
             assert (await response.json())["matches"][0]["candidates"] == []
-            if helper is not None:
-                response = await client.post(
-                    "/api/assets/resolver-indexes", json={"source": str(source)}
-                )
-                assert response.status == 201
-                active = await response.json()
-                helper.close()
-                response = await client.get("/api/assets/resolver-indexes")
-                assert response.status == 503
-                assert (await response.json())["error"] == "library helper pipe closed"
-                response = await client.delete(f"/api/assets/resolver-indexes/{active['id']}")
-                assert response.status == 503
-                assert (await response.json())["error"] == "library helper pipe closed"
-                response = await client.post(
-                    "/api/assets/guess", json={"names": ["Model.safetensors"]}
-                )
-                assert response.status == 200
-                assert (await response.json())["matches"][0]["candidates"] == []
+            response = await client.post(
+                "/api/assets/resolver-indexes", json={"source": str(source)}
+            )
+            assert response.status == 201
+            active = await response.json()
+            helper.close()
+            response = await client.get("/api/assets/resolver-indexes")
+            assert response.status == 503
+            assert await response.json() == {
+                "error": "service-unavailable",
+                "message": "library helper pipe closed",
+            }
+            response = await client.delete(f"/api/assets/resolver-indexes/{active['id']}")
+            assert response.status == 503
+            assert await response.json() == {
+                "error": "service-unavailable",
+                "message": "library helper pipe closed",
+            }
+            response = await client.post("/api/assets/guess", json={"names": ["Model.safetensors"]})
+            assert response.status == 200
+            assert (await response.json())["matches"][0]["candidates"] == []
         finally:
             await client.close()
 
     run_scenario(scenario())
 
 
-def test_resolver_api_refreshes_local_subscriptions_on_startup(tmp_path: Path) -> None:
+def test_resolver_api_refreshes_local_subscriptions_on_startup(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
-    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
+    provenance = ProvenanceStore(helper)
+    store = ResolverSubscriptionStore(helper)
     store.subscribe(str(source))
     write_document(
         source,
@@ -712,13 +610,10 @@ def test_resolver_api_refreshes_local_subscriptions_on_startup(tmp_path: Path) -
 
 
 def test_resolver_api_startup_refresh_persistence_failure_is_nonfatal(
-    tmp_path: Path,
+    helper: LibraryClient,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    store = ResolverSubscriptionStore(
-        tmp_path / "subscriptions.json",
-        ProvenanceStore(tmp_path / "provenance.json"),
-    )
+    store = ResolverSubscriptionStore(helper)
 
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS, settings=resolver_settings())
@@ -736,12 +631,12 @@ def test_resolver_api_startup_refresh_persistence_failure_is_nonfatal(
     assert "resolver index startup refresh failed: disk full" in caplog.text
 
 
-def test_refresh_does_not_overwrite_concurrent_subscription_mutation(tmp_path: Path) -> None:
+def test_refresh_does_not_overwrite_concurrent_subscription_mutation(
+    tmp_path: Path, helper: LibraryClient
+) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document())
-    store = ResolverSubscriptionStore(
-        tmp_path / "subscriptions.json", ProvenanceStore(tmp_path / "provenance.json")
-    )
+    store = ResolverSubscriptionStore(helper)
     subscription = store.subscribe(str(source))
     write_document(source, resolver_document(resolver_entry(name="updated.safetensors")))
     started, release = threading.Event(), threading.Event()
@@ -772,10 +667,9 @@ def test_refresh_does_not_overwrite_concurrent_subscription_mutation(tmp_path: P
     assert store.subscriptions() == (mutated,)
 
 
-def test_official_bootstrap_identity_configuration_and_unsubscribe(tmp_path: Path) -> None:
+def test_official_bootstrap_identity_configuration_and_unsubscribe(helper: LibraryClient) -> None:
     async def scenario() -> None:
-        state = tmp_path / "subscriptions.json"
-        store = ResolverSubscriptionStore(state, ProvenanceStore(tmp_path / "provenance.json"))
+        store = ResolverSubscriptionStore(helper)
 
         async def index(_: web.Request) -> web.Response:
             return web.json_response(resolver_document(), headers={"ETag": '"one"'})
@@ -785,18 +679,18 @@ def test_official_bootstrap_identity_configuration_and_unsubscribe(tmp_path: Pat
                 store.bootstrap_official, url, "community-models"
             )
             assert subscription is not None and subscription.complete_snapshot
-            saved = state.read_bytes()
+            saved = helper.call("changes")
             assert (
                 await asyncio.to_thread(store.bootstrap_official, url, "community-models")
                 == subscription
             )
-            assert state.read_bytes() == saved
+            assert helper.call("changes") == saved
             with pytest.raises(ResolverSubscriptionError, match="configuration differs"):
                 await asyncio.to_thread(
                     store.bootstrap_official, url + "?different=1", "community-models"
                 )
             assert store.unsubscribe(subscription.id)
-            reloaded = ResolverSubscriptionStore(state, ProvenanceStore(tmp_path / "reloaded.json"))
+            reloaded = ResolverSubscriptionStore(helper)
             assert (
                 await asyncio.to_thread(reloaded.bootstrap_official, url, "community-models")
                 is None
@@ -806,7 +700,9 @@ def test_official_bootstrap_identity_configuration_and_unsubscribe(tmp_path: Pat
 
 
 @pytest.mark.parametrize("failure", ["identity", "json", "partial", "save"])
-def test_official_bootstrap_failure_is_atomic_and_retryable(tmp_path: Path, failure: str) -> None:
+def test_official_bootstrap_failure_is_atomic_and_retryable(
+    helper: LibraryClient, failure: str
+) -> None:
     async def scenario() -> None:
         failing = True
 
@@ -822,8 +718,7 @@ def test_official_bootstrap_failure_is_atomic_and_retryable(tmp_path: Path, fail
                 return web.Response(status=500)
             return web.json_response(document)
 
-        state = tmp_path / "subscriptions.json"
-        store = ResolverSubscriptionStore(state, ProvenanceStore(tmp_path / "provenance.json"))
+        store = ResolverSubscriptionStore(helper)
         async with resolver_http_server(index) as url:
             with ExitStack() as stack:
                 if failure == "save":
@@ -832,7 +727,7 @@ def test_official_bootstrap_failure_is_atomic_and_retryable(tmp_path: Path, fail
                     )
                 with pytest.raises((ResolverIndexError, ResolverSubscriptionError, OSError)):
                     await asyncio.to_thread(store.bootstrap_official, url, "community-models")
-            assert not state.exists() and not store.subscriptions()
+            assert not store.subscriptions()
             failing = False
             assert (
                 await asyncio.to_thread(store.bootstrap_official, url, "community-models")
@@ -844,7 +739,7 @@ def test_official_bootstrap_failure_is_atomic_and_retryable(tmp_path: Path, fail
 
 @pytest.mark.parametrize("terminal_null", [False, True])
 def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
-    tmp_path: Path, terminal_null: bool
+    helper: LibraryClient, terminal_null: bool
 ) -> None:
     async def scenario() -> None:
         now = [100.0]
@@ -854,12 +749,12 @@ def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
         ]
         mode = "initial"
         requests: list[tuple[str, str | None]] = []
-        saved = b""
+        saved: dict[str, object] = {}
         cursor = "opaque+/=&?%# cursor"
         query = "limit=1&search=a%2fb+z&tag=a&tag=b&blank=&flag"
-        state = tmp_path / "subscriptions.json"
-        provenance = ProvenanceStore(tmp_path / "provenance.json")
-        store = ResolverSubscriptionStore(state, provenance, clock=lambda: now[0])
+        provenance = ProvenanceStore(helper)
+        store = ResolverSubscriptionStore(helper, clock=lambda: now[0])
+        before = helper.call("changes")
 
         async def index(request: web.Request) -> web.Response:
             assert "Authorization" not in request.headers
@@ -874,10 +769,10 @@ def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
                 assert request.query["cursor"] == cursor
                 assert request.headers.get("If-None-Match") is None
                 if mode == "initial":
-                    assert not state.exists()
+                    assert helper.call("changes") == before
                     page_entries = entries[1:]
                 else:
-                    assert state.read_bytes() == saved
+                    assert helper.call("changes") == saved
                     assert provenance.sources(str(entries[2]["digest"]))
                     page_entries = entries[1:2]
                 terminal = {**resolver_document(*page_entries), "providerProtocol": 1}
@@ -899,7 +794,7 @@ def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
             )
             assert len(subscription.index.entries) == 3
             assert subscription.etag == ""
-            saved = state.read_bytes()
+            saved = helper.call("changes")
             mode = "remove"
             now[0] += RESOLVER_REVALIDATE_SECONDS
             (refreshed,) = await asyncio.to_thread(store.refresh)
@@ -910,8 +805,9 @@ def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
                 str(row["digest"]) for row in entries[:2]
             ]
             assert not provenance.sources(str(entries[2]["digest"]))
-            assert "nextCursor" not in state.read_text()
-            reloaded = ResolverSubscriptionStore(state, provenance, clock=lambda: now[0])
+            state = helper.call("sources.resolvers.state", revisions={})
+            assert "nextCursor" not in json.dumps(state)
+            reloaded = ResolverSubscriptionStore(helper, clock=lambda: now[0])
             assert reloaded.subscriptions()[0].etag == ""
             assert reloaded.subscriptions()[0] == after
             mode = "not-modified"
@@ -956,7 +852,7 @@ def test_cursor_refresh_refetches_all_pages_despite_unchanged_first_page_etag(
     ],
 )
 def test_failed_cursor_refresh_retains_http_state(
-    tmp_path: Path, failure: str, message: str
+    helper: LibraryClient, failure: str, message: str
 ) -> None:
     async def scenario() -> None:
         entry = resolver_entry()
@@ -966,9 +862,8 @@ def test_failed_cursor_refresh_retains_http_state(
         first = {**resolver_document(resolver_entry(digest=OTHER_DIGEST)), "nextCursor": "next"}
         first["providerProtocol"] = 1
         second = {**resolver_document(entry), "providerProtocol": 1}
-        state_path = tmp_path / "subscriptions.json"
-        provenance = ProvenanceStore(tmp_path / "provenance.json")
-        store = ResolverSubscriptionStore(state_path, provenance, clock=lambda: now[0])
+        provenance = ProvenanceStore(helper)
+        store = ResolverSubscriptionStore(helper, clock=lambda: now[0])
 
         async def index(request: web.Request) -> web.StreamResponse:
             assert "Authorization" not in request.headers
@@ -1053,7 +948,7 @@ def test_failed_cursor_refresh_retains_http_state(
             assert retained.etag == prior.etag
             assert provenance.sources(MODEL_DIGEST)
             assert not provenance.sources(OTHER_DIGEST)
-            reloaded = ResolverSubscriptionStore(state_path, provenance, clock=lambda: now[0])
+            reloaded = ResolverSubscriptionStore(helper, clock=lambda: now[0])
             assert reloaded.subscriptions() == store.subscriptions()
 
     run_scenario(scenario())
@@ -1074,7 +969,7 @@ def test_failed_cursor_refresh_retains_http_state(
     ],
 )
 def test_resolver_api_official_bootstrap_with_fixture_provider(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: str
+    helper: LibraryClient, caplog: pytest.LogCaptureFixture, mode: str
 ) -> None:
     async def scenario() -> None:
         async def index(_: web.Request) -> web.Response:
@@ -1087,8 +982,7 @@ def test_resolver_api_official_bootstrap_with_fixture_provider(
                 document["description"] = "r\u00e9solver"
             return web.json_response(document)
 
-        state = tmp_path / "subscriptions.json"
-        store = ResolverSubscriptionStore(state, ProvenanceStore(tmp_path / "provenance.json"))
+        store = ResolverSubscriptionStore(helper)
         async with resolver_http_server(index) as url:
             app = create_app(make_engine, SCHEMAS, settings=resolver_settings())
             source = None if mode == "absent" else url
@@ -1127,7 +1021,7 @@ def test_resolver_api_official_bootstrap_with_fixture_provider(
                     assert subscription["entryCount"] == 1
                     assert "official resolver bootstrap refused" not in caplog.text
                 else:
-                    assert not subscriptions and not state.exists()
+                    assert not subscriptions
                     assert "official resolver bootstrap refused" in caplog.text
                     if mode == "url-encoding":
                         assert "percent-encode" in caplog.text
@@ -1142,18 +1036,18 @@ def test_resolver_api_official_bootstrap_with_fixture_provider(
     ["", " ", " custom license ", *["x" * n for n in (256, 300, 512, 513, 4096)]],
     ids=["empty", "space", "custom-padded", "256", "300", "512", "513", "4096"],
 )
-def test_license_metadata_survives_refresh_and_reload(tmp_path: Path, license_text: str) -> None:
+def test_license_metadata_survives_refresh_and_reload(
+    tmp_path: Path, helper: LibraryClient, license_text: str
+) -> None:
     source = tmp_path / "resolver.json"
-    state = tmp_path / "subscriptions.json"
-    provenance = ProvenanceStore(tmp_path / "provenance.json")
     now = [100.0]
     entry = {**resolver_entry(), "license": license_text, "gated": True}
     write_document(source, resolver_document(entry))
-    store = ResolverSubscriptionStore(state, provenance, clock=lambda: now[0])
+    store = ResolverSubscriptionStore(helper, clock=lambda: now[0])
     subscription = store.subscribe(str(source))
     assert subscription.index.entries[0].license == license_text
     assert subscription.index.entries[0].gated
-    assert ResolverSubscriptionStore(state, provenance).subscriptions() == (subscription,)
+    assert ResolverSubscriptionStore(helper).subscriptions() == (subscription,)
     for value in ("other metadata", license_text):
         entry["license"] = value
         write_document(source, resolver_document(entry))
@@ -1162,4 +1056,4 @@ def test_license_metadata_survives_refresh_and_reload(tmp_path: Path, license_te
         current = store.subscriptions()[0]
         assert current.index.entries[0].license == value
         assert current.index.entries[0].gated
-        assert ResolverSubscriptionStore(state, provenance).subscriptions() == (current,)
+        assert ResolverSubscriptionStore(helper).subscriptions() == (current,)

@@ -1,4 +1,4 @@
-"""Closed JSON contracts for pixel boxes and normalized placement elements.
+"""Closed JSON contract for pixel and normalized placement elements.
 
 Pixel coordinates retain their numeric kinds and frame nesting. Normalized
 elements use thousandths in ymin/xmin/ymax/xmax order; only consumers with
@@ -10,10 +10,9 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from functools import partial
 from typing import cast
 
-from .builtin_types import BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE
+from .builtin_types import COMFY_ARRAY_TYPE
 from .registry import TypeRegistry, TypeSpec
 
 
@@ -69,11 +68,11 @@ def _quad(value: object) -> list[object]:
     return result
 
 
-def _box(value: object, *, normalized: bool) -> None:
+def _box(value: object) -> None:
     if type(value) is not dict:
         raise ValueError("a box must be a declared JSON object")
     box = cast("dict[str, object]", value)
-    if normalized and "bbox" in box:
+    if "bbox" in box:
         if set(box) - {"bbox", "desc", "type", "text", "color_palette"}:
             raise ValueError("unknown normalized element field")
         _quad(box["bbox"])
@@ -100,11 +99,7 @@ def _box(value: object, *, normalized: bool) -> None:
         _metadata(box["metadata"])
 
 
-def _coerce_boxes(value: object, *, normalized: bool) -> object:
-    if not normalized and type(value) is dict:
-        box = cast("dict[str, object]", value)
-        _box(box, normalized=False)
-        return box
+def _coerce_boxes(value: object) -> object:
     if type(value) is not list:
         raise ValueError("boxes must be a flat or per-frame JSON list")
     items = cast("list[object]", value)
@@ -114,9 +109,9 @@ def _coerce_boxes(value: object, *, normalized: bool) -> object:
             if type(item) is not list:
                 raise ValueError("box frames must not mix nesting levels")
             for box in cast("list[object]", item):
-                _box(box, normalized=normalized)
+                _box(box)
         else:
-            _box(item, normalized=normalized)
+            _box(item)
     return items
 
 
@@ -129,50 +124,40 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _encode_boxes(value: object, *, normalized: bool) -> bytes:
-    _coerce_boxes(value, normalized=normalized)
+def _encode_boxes(value: object) -> bytes:
+    _coerce_boxes(value)
     return b"json:" + json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
 
 
-def _decode_boxes(data: bytes, *, normalized: bool) -> object:
+def _decode_boxes(data: bytes) -> object:
     if not data.startswith(b"json:"):
         raise ValueError("boxes require JSON framing, never pickle")
     try:
         value = json.loads(data[5:].decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("invalid box JSON payload") from exc
-    return _coerce_boxes(value, normalized=normalized)
-
-
-def validate_bounding_box_encoded(data: bytes, _metadata: Mapping[str, object]) -> None:
-    """Pure admission for single, flat or per-frame pixel boxes."""
-    _decode_boxes(data, normalized=False)
+    return _coerce_boxes(value)
 
 
 def validate_placement_array_encoded(data: bytes, _metadata: Mapping[str, object]) -> None:
     """Pure admission for flat or per-frame pixel/normalized placements."""
-    _decode_boxes(data, normalized=True)
+    _decode_boxes(data)
 
 
 def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
-    """Register JSON-only boxes and placements without replacing first authority."""
-    specs: list[TypeSpec] = []
-    for type_id, normalized, validator in (
-        (BOUNDING_BOX_TYPE, False, validate_bounding_box_encoded),
-        (COMFY_ARRAY_TYPE, True, validate_placement_array_encoded),
-    ):
-        specs.append(
-            registry.spec(type_id)
-            if type_id in registry
-            else registry.register(
-                type_id,
-                encode=partial(_encode_boxes, normalized=normalized),
-                decode=partial(_decode_boxes, normalized=normalized),
-                coerce=partial(_coerce_boxes, normalized=normalized),
-                validate_encoded=validator,
-                asset_references_complete=True,
-            )
+    """Register JSON-only placements without replacing first authority."""
+    spec = (
+        registry.spec(COMFY_ARRAY_TYPE)
+        if COMFY_ARRAY_TYPE in registry
+        else registry.register(
+            COMFY_ARRAY_TYPE,
+            encode=_encode_boxes,
+            decode=_decode_boxes,
+            coerce=_coerce_boxes,
+            validate_encoded=validate_placement_array_encoded,
+            asset_references_complete=True,
         )
-    return tuple(specs)
+    )
+    return (spec,)

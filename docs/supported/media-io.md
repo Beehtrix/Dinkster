@@ -42,7 +42,7 @@
   and preserves optional camera and background values. Unlike ComfyUI's deprecated
   zero-output node, it declares these three outputs; rich preview composition
   from the sibling camera/background outputs is not verified.
-- Authored `LOAD_3D` viewport values retain camera, transform and JSON scene state.
+- Authored `json` viewport values retain camera, transform and scene state.
   Image, mask, normal and recording captures carry existing granted asset
   identities, rebound to the receiving host, rather than filesystem paths.
   Omitted captures and an empty recording remain distinct authored states.
@@ -142,12 +142,21 @@
   preserving complete camera fields and model order. Non-JSON extension data
   remains portable but makes the JSON rendition unavailable rather than dropping
   fields or substituting values
-- Typed PNG, JPEG, and WebP image loading with EXIF orientation, ICC-to-sRGB
+- Typed PNG, JPEG, GIF, and WebP image loading with EXIF orientation, ICC-to-sRGB
   conversion, alpha masks, bounded metadata inspection, and input- or
   output-category asset selection. Media outputs retain compact pixel or PCM
   storage with actual host-RAM byte accounting; ordinary typed consumers
   receive normalized float32 values at invocation, while inputs that declare
   compact-storage support receive the retained dtype unchanged
+- GIF admission budgets one logical canvas for frame-at-a-time use while
+  retaining encoded-size, dimension, structural-work and 4096-frame limits.
+  Loading an entire animation as IMAGE still requires the separate batch
+  working-set budget. Browser display uses bounded posters, MP4 playback and
+  indexed frame renditions rather than decoding the original GIF animation.
+  Single-frame GIFs display as stills. Missing or zero frame delays use 100 ms
+  consistently for facts, playback, Trim and execution; positive variable
+  delays stay unchanged. Metadata records the fallback-frame count separately
+  in `gifTiming`. Stored originals and source-copy downloads stay unchanged.
 - Public bound-image component decoding returns first-frame RGB float32 pixels
   or ordered frames with optional straight alpha under explicit source ownership,
   using the same PyAV precision, channel, alignment, and display-orientation

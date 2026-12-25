@@ -86,7 +86,9 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         raise ValueError("base Python is incompatible with the project")
     boundary = (root / "packages/dinkster-workers/src/dinkster_workers/boundary.py").read_text()
     protocol = re.search(r"(?m)^PROTOCOL_VERSION = ([0-9]+)$", boundary)
-    if protocol is None or manifest["workerProtocol"] != int(protocol[1]):
+    if protocol is None or manifest["workerProtocol"] not in project.get("tool", {}).get(
+        "dinkster", {}
+    ).get("base-worker-protocols", [int(protocol[1])]):
         raise ValueError("base worker protocol is incompatible with engine")
     interpreter = manifest["interpreter"]
     triple = {
@@ -185,7 +187,13 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         raise ValueError("base is missing a required torch wheel")
     for text in project["dependency-groups"]["engine-base"]:
         requirement = Requirement(text)
-        version = members.get(canonicalize_name(requirement.name))
+        name = canonicalize_name(requirement.name)
+        # The compiler follows the editor and ships in the engine overlay.
+        if name == "dinkster-workflow":
+            if name in manifest["replaces"] or name in members:
+                raise ValueError("base must not replace the workflow compiler")
+            continue
+        version = members.get(name)
         if version is None or not requirement.specifier.contains(Version(version.public)):
             raise ValueError(f"base is missing a compatible engine-base pin: {requirement.name}")
     return manifest

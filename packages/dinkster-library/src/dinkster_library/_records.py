@@ -3,21 +3,38 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from filelock import FileLock, Timeout
+from dinkster_store.primitives import open_read, open_sqlite
 
+from ._helper_locks import Coordination, database_identity
 from ._references import References
 from .client import LibraryError
 
 FORMAT = 2
-CODE_VERSION = 2
+CODE_VERSION = 4
+UNSUPPORTED_FORMAT = "The library format is not supported by these tools."
+
+
+def direct_engine_library(root: Path) -> bool:
+    """A library written before the helper format, which these tools do not read."""
+    if os.path.lexists(root / "library-format.json") or os.path.lexists(
+        root / "record-migration.json"
+    ):
+        return False
+    return any(
+        os.path.lexists(root / name)
+        for name in ("library.sqlite", "history.sqlite", "principals.sqlite")
+    )
 
 
 def object_value(value: object, name: str) -> dict[str, object]:
@@ -32,40 +49,65 @@ def project_id(value: object) -> str:
     return value
 
 
+def make_directory(path: Path, created: list[Path]) -> None:
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+        else:
+            created.append(directory)
+    if not path.is_dir():
+        raise NotADirectoryError(str(path))
+
+
 class Records:
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        environment: Mapping[str, str] | None = None,
+        retire_deleted: bool = True,
+        wait_noticed: bool = False,
+    ) -> None:
+        if direct_engine_library(root):
+            raise LibraryError("format", UNSUPPORTED_FORMAT)
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self._references = References(root)
         from ._resolvers import Resolvers
 
         self._resolvers = Resolvers(self)
-        self._attachment = FileLock(root / f"helper-{uuid.uuid4()}.lock")
+        self._coordination = Coordination(root, environment=environment, wait_noticed=wait_noticed)
         self._connection: sqlite3.Connection | None = None
         try:
-            # Admission and upgrades share this gate, so nobody can attach in the
-            # interval between checking the live holders and changing the format.
-            with FileLock(root / "records-format.lock"):
+            with self._coordination.admission():
                 marker = root / "library-format.json"
                 if marker.exists():
-                    required = object_value(json.loads(marker.read_text("utf-8")), "library format")
+                    with open_read(marker, encoding="utf-8") as stream:
+                        required = object_value(json.load(stream), "library format")
                     if required != {
                         "format": "dinkster.library-format/1",
                         "requiredCapabilities": ["library-helper/1"],
                         "libraryApi": 1,
                     }:
                         raise LibraryError("format", "This library requires newer library code")
-                journal = root / "record-migration.json"
-                if journal.exists():
-                    migration = object_value(
-                        json.loads(journal.read_text("utf-8")), "record migration journal"
-                    )
-                    if "publication" in migration and migration.get("complete") is not True:
-                        raise LibraryError(
-                            "migration", "Finish the interrupted library migration first"
-                        )
-                self._attachment.acquire()
-                self._connection = sqlite3.connect(root / "records.sqlite", timeout=30)
+                before = None
+                if os.path.lexists(root / "records.sqlite"):
+                    self._coordination.shared()
+                    before = database_identity(root)
+                else:
+                    self._coordination.exclusive("update")
+                self._connection = open_sqlite(
+                    root / "records.sqlite",
+                    timeout=max(0, self._coordination.deadline - time.monotonic()),
+                )
                 db = self._connection
                 current = db.execute("PRAGMA user_version").fetchone()[0]
                 if current not in (0, 1, FORMAT):
@@ -73,13 +115,60 @@ class Records:
                         "format",
                         f"This library needs format {current}; this helper carries {FORMAT}.",
                     )
-                if current != FORMAT:
-                    others = self.attachments(root)
-                    if others:
+                if current:
+                    minimum = db.execute("SELECT minimum_code FROM metadata").fetchone()[0]
+                    if minimum > CODE_VERSION:
                         raise LibraryError(
-                            "attached",
-                            "Stop other library helpers before upgrading: " + ", ".join(others),
+                            "format",
+                            f"This library needs library code {minimum} or later. "
+                            f"This helper carries {CODE_VERSION}.",
                         )
+                    initialized = (
+                        db.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                            "AND name IN ('coordination_schema','deleted_project_ids',"
+                            "'created_project_folders','created_project_directories')"
+                        ).fetchone()[0]
+                        == 4
+                    )
+                    pending_retirement = (
+                        retire_deleted
+                        and db.execute(
+                            "SELECT 1 FROM projects "
+                            "WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
+                    if (
+                        current == FORMAT
+                        and minimum == CODE_VERSION
+                        and initialized
+                        and not pending_retirement
+                        and self._coordination.state.get("state") in {"ordinary", "prepared"}
+                        and not self._coordination.state.get("backupsPending")
+                    ):
+                        self.identity = database_identity(root)
+                        if before is not None and self.identity[:2] != before[:2]:
+                            raise LibraryError(
+                                "binding", "The library database changed while opening"
+                            )
+                        return
+                # Drain never waits for admission while holding database handles.
+                db.close()
+                self._connection = None
+                if self._coordination.lifetime.shared:
+                    self._coordination.exclusive("update")
+                before = (
+                    database_identity(root) if os.path.lexists(root / "records.sqlite") else None
+                )
+                self._connection = open_sqlite(
+                    root / "records.sqlite",
+                    timeout=max(0, self._coordination.deadline - time.monotonic()),
+                )
+                db = self._connection
+                current = db.execute("PRAGMA user_version").fetchone()[0]
+                if current not in (0, 1, FORMAT):
+                    raise LibraryError("format", "This library requires newer library code")
                 if current == 0:
                     db.executescript(
                         "BEGIN IMMEDIATE;"
@@ -114,7 +203,7 @@ class Records:
                             )
                         )
                         backup_root.mkdir(parents=True)
-                        backup = sqlite3.connect(backup_root / "records.sqlite")
+                        backup = open_sqlite(backup_root / "records.sqlite")
                         try:
                             db.backup(backup)
                         finally:
@@ -129,6 +218,7 @@ class Records:
                     )
                 # Backup readers can prevent Windows deletion. Keep the library
                 # usable and retry maintenance on the next attachment.
+                backups_pending = False
                 try:
                     backups = sorted(
                         (root / "backups").glob("before-format-*/records.sqlite"),
@@ -138,16 +228,36 @@ class Records:
                         obsolete.unlink()
                         obsolete.parent.rmdir()
                 except OSError:
-                    pass
+                    backups_pending = True
                 db.execute("PRAGMA journal_mode=WAL")
-                with db:
+                retiring = (
+                    retire_deleted
+                    and db.execute(
+                        "SELECT 1 FROM projects WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+                with self._references.writing() if retiring else nullcontext(), db:
                     db.execute("BEGIN IMMEDIATE")
-                    # Additive tables leave older helpers' project records readable.
+                    # Additive tables do not change saved project documents.
                     # When a project was last opened lives beside its document, so
                     # recording an opening never advances its revision.
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS project_openings ("
                         "id TEXT PRIMARY KEY,opened TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS deleted_project_ids (id TEXT PRIMARY KEY)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS created_project_folders ("
+                        "mount TEXT PRIMARY KEY,project TEXT NOT NULL,path TEXT NOT NULL,"
+                        "device INTEGER NOT NULL,inode INTEGER NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS created_project_directories ("
+                        "path TEXT PRIMARY KEY,project TEXT NOT NULL,"
+                        "device TEXT NOT NULL,inode TEXT NOT NULL)"
                     )
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS resolver_configuration ("
@@ -241,6 +351,11 @@ class Records:
                         "document TEXT NOT NULL,PRIMARY KEY(scope,digest,kind))"
                     )
                     db.execute(
+                        "CREATE TABLE IF NOT EXISTS asset_grant_sources ("
+                        "scope TEXT NOT NULL,digest TEXT NOT NULL,source TEXT NOT NULL,"
+                        "PRIMARY KEY(scope,digest,source))"
+                    )
+                    db.execute(
                         "CREATE TABLE IF NOT EXISTS asset_observations ("
                         "id TEXT PRIMARY KEY,scope TEXT NOT NULL,digest TEXT NOT NULL,"
                         "original_name TEXT NOT NULL,stored_name TEXT NOT NULL,kind TEXT NOT NULL,"
@@ -285,7 +400,19 @@ class Records:
                         "ON finished_history(scope,finished DESC,run_id DESC)"
                     )
                     if self.get_project("default") is None:
-                        self._register("default", "Default")
+                        self.register_project("default", "Default")
+                    if retiring:
+                        from ._project_removal import retire_deleted_projects
+
+                        retire_deleted_projects(self)
+                    db.execute("CREATE TABLE IF NOT EXISTS coordination_schema (version INTEGER)")
+                    db.execute("DELETE FROM coordination_schema")
+                    db.execute("INSERT INTO coordination_schema VALUES (1)")
+                    db.execute("UPDATE metadata SET minimum_code=?", (CODE_VERSION,))
+                self.identity = database_identity(root)
+                if before is not None and self.identity[:2] != before[:2]:
+                    raise LibraryError("binding", "The library database changed while opening")
+                self._coordination.resume(backupsPending=backups_pending)
         except BaseException:
             self.close()
             raise
@@ -295,25 +422,60 @@ class Records:
         assert self._connection is not None
         return self._connection
 
-    def attachments(self, root: Path) -> list[str]:
-        holders: list[str] = []
-        for path in root.glob("helper-*.lock"):
-            if path == Path(self._attachment.lock_file):
-                continue
-            lock = FileLock(path)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
-                holders.append(path.stem)
-            else:
-                lock.release()
-        return holders
+    def needs_drain(self) -> bool:
+        if self._connection is None or self._references.reserved:
+            return False
+        try:
+            return database_identity(self.root) != self.identity or self._coordination.needs_drain()
+        except (OSError, LibraryError):
+            return True
+
+    def observe_identity(self) -> None:
+        current = database_identity(self.root)
+        if current[:2] != self.identity[:2]:
+            raise LibraryError("binding", "The library database changed during the operation")
+        self.identity = current
+
+    @property
+    def paused(self) -> bool:
+        return self._connection is None
+
+    def drain(self) -> None:
+        try:
+            self._references.suspend(self.db)
+            self.db.close()
+        except Exception as error:
+            # An uncertain close must terminate the helper, not release ownership.
+            raise RuntimeError("library handles could not be closed") from error
+        self._connection = None
+        self._coordination.lifetime.release()
+
+    def reopen(self) -> None:
+        replacement = Records(
+            self.root,
+            environment=self._coordination.environment,
+            wait_noticed=self._coordination.wait_noticed,
+        )
+        self._coordination = replacement._coordination
+        self._connection = replacement._connection
+        self.identity = replacement.identity
+        replacement._connection = None
+        try:
+            self._references.resume(self.db)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self._references.close()
-        if self._connection is not None:
-            self._connection.close()
-        self._attachment.release()
+        try:
+            self._references.close()
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+        except Exception as error:
+            raise RuntimeError("library handles could not be closed") from error
+        # A failed close retains native ownership until the helper exits.
+        self._coordination.lifetime.release()
 
     def get_project(self, identifier: str) -> dict[str, object] | None:
         row = self.db.execute(
@@ -373,7 +535,7 @@ class Records:
         document["lastOpenedAt"] = row[1]
         return document
 
-    def _save(self, document: dict[str, object]) -> dict[str, object]:
+    def save_project(self, document: dict[str, object]) -> dict[str, object]:
         stored = {
             key: value for key, value in document.items() if key not in ("folder", "lastOpenedAt")
         }
@@ -390,22 +552,137 @@ class Records:
         )
         return document
 
-    def _register(self, identifier: str, name: object) -> dict[str, object]:
+    def register_project(
+        self,
+        identifier: str,
+        name: object,
+        *,
+        files_folder: object = None,
+        created_folders: list[Path] | None = None,
+        default_files_folder: bool = False,
+    ) -> dict[str, object]:
         if not isinstance(name, str) or not name.strip():
             raise LibraryError("invalid", "project name must be nonempty")
+        uid = str(uuid.uuid4())
+        parent: Path | None = None
+        if files_folder is not None:
+            from ._settings import preference, remember_selected_directories
+
+            if not isinstance(files_folder, str) or not Path(files_folder).is_absolute():
+                raise LibraryError("invalid", "filesFolder must be an absolute folder path")
+            try:
+                parent = Path(files_folder).resolve()
+                grants = cast(
+                    "dict[str, object]", preference(self, "folders.grants.get", {})["folders"]
+                )
+                projects = cast(
+                    "dict[str, object]", preference(self, "folders.projects.get", {})["folders"]
+                )
+                grant_values = cast("dict[str, object]", grants["values"])
+                mounts = cast("dict[str, dict[str, object]]", grant_values.get("mounts", {}))
+                reserved = set(mounts) | {
+                    mount
+                    for (mount,) in self.db.execute("SELECT mount FROM created_project_folders")
+                }
+                additions: dict[str, object] = {}
+                selections: dict[str, str] = {}
+                for kind in ("output", "input"):
+                    folder = parent / kind
+                    if any(
+                        Path(cast(str, mount["path"])).resolve() == folder.resolve()
+                        for mount in mounts.values()
+                    ):
+                        raise LibraryError(
+                            "invalid", f"project {kind} folder is already a known folder"
+                        )
+                    mount_id = f"{identifier}-{kind}"
+                    suffix = 2
+                    while mount_id in reserved:
+                        mount_id = f"{identifier}-{kind}-{suffix}"
+                        suffix += 1
+                    additions[mount_id] = {"path": str(folder), "mode": "readwrite"}
+                    selections[f"{kind}s"] = mount_id
+                for kind in ("output", "input"):
+                    make_directory(
+                        parent / kind, created_folders if created_folders is not None else []
+                    )
+                    folder = parent / kind
+                    if created_folders is not None and folder in created_folders:
+                        identity = folder.stat(follow_symlinks=False)
+                        # Windows file IDs exceed SQLite's signed integer range; hex stays text.
+                        self.db.execute(
+                            "INSERT INTO created_project_folders VALUES (?,?,?,?,?)",
+                            (
+                                selections[f"{kind}s"],
+                                uid,
+                                str(folder),
+                                hex(identity.st_dev),
+                                hex(identity.st_ino),
+                            ),
+                        )
+                if (
+                    default_files_folder
+                    and created_folders is not None
+                    and parent in created_folders
+                ):
+                    identity = parent.stat(follow_symlinks=False)
+                    self.db.execute(
+                        "INSERT INTO created_project_directories VALUES (?,?,?,?) "
+                        "ON CONFLICT(path) DO UPDATE SET project=excluded.project,"
+                        "device=excluded.device,inode=excluded.inode",
+                        (str(parent), uid, hex(identity.st_dev), hex(identity.st_ino)),
+                    )
+                elif not default_files_folder:
+                    remember_selected_directories([str(parent)])
+                    self.db.execute(
+                        "DELETE FROM created_project_directories WHERE path=?", (str(parent),)
+                    )
+            except (OSError, ValueError) as exc:
+                raise LibraryError("invalid", f"cannot create project folders: {exc}") from exc
+            values = cast("dict[str, object]", projects["values"])
+            defaults: dict[str, object] = {
+                "version": 1,
+                "shared": list(mounts),
+                "projects": {},
+                "excluded": {},
+                "outputs": {},
+                "inputs": {},
+            }
+            membership = cast("dict[str, list[str]]", values.get("projects", {}))
+            preference(
+                self,
+                "folders.grants.patch",
+                {
+                    "revision": grants["revision"],
+                    "patch": {"mounts": additions},
+                },
+            )
+            preference(
+                self,
+                "folders.projects.patch",
+                {
+                    "revision": projects["revision"],
+                    "patch": {
+                        **{key: value for key, value in defaults.items() if key not in values},
+                        "projects": {identifier: [*membership.get(identifier, []), *additions]},
+                        **{key: {identifier: mount_id} for key, mount_id in selections.items()},
+                    },
+                },
+            )
         now = datetime.now(UTC).isoformat()
-        return self._save(
+        return self.save_project(
             {
                 "id": identifier,
-                "uid": str(uuid.uuid4()),
+                "uid": uid,
                 "name": name,
                 "created": now,
                 "modified": now,
                 "revision": 1,
-                "packs": {"extra": []},
+                "packs": {"extra": [], "allInstalled": True},
                 "environment": None,
                 "accountProject": None,
                 "deleted": False,
+                **({"filesFolder": str(parent)} if parent is not None else {}),
             }
         )
 
@@ -480,6 +757,11 @@ class Records:
             from ._settings import model_preferences
 
             return model_preferences(operation, arguments)
+        if operation.startswith("folders.removal."):
+            from ._folder_removal import folder_operation
+
+            with self._references.writing():
+                return folder_operation(self, operation, arguments)
         if operation.startswith(("settings.", "folders.", "cleanup.policy.")):
             from ._settings import preferences
 
@@ -508,12 +790,13 @@ class Records:
                 with self._references.writing():
                     return history(self, operation, arguments)
             return history(self, operation, arguments)
-        if operation in ("grants.get", "grants.put"):
+        if operation in ("grants.get", "grants.has", "grants.put", "grants.sources"):
             from .media import grants
 
-            if operation == "grants.get":
+            if operation != "grants.put":
                 return grants(self, operation, arguments)
-            with self._references.writing():
+            with self._references.writing(), self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 return grants(self, operation, arguments)
         if operation == "assets.record":
             from .catalog import record_asset
@@ -537,6 +820,14 @@ class Records:
             from ._browse import project_usage
 
             return project_usage(self, project_id(arguments.get("id")))
+        if operation == "projects.removal":
+            from ._project_removal import project_removal
+
+            if set(arguments) != {"id"}:
+                raise LibraryError("invalid", "project removal requires an id")
+            with self.db:
+                self.db.execute("BEGIN")
+                return project_removal(self, project_id(arguments["id"]))
         if operation == "records.list":
             from ._browse import list_records
 
@@ -546,7 +837,8 @@ class Records:
 
             if operation == "records.get":
                 return saved(self, operation, arguments)
-            with self._references.writing():
+            with self._references.writing(), self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 return saved(self, operation, arguments)
         if operation == "compatibility.affected":
             from ._compatibility import affected
@@ -591,6 +883,13 @@ class Records:
             return {"items": page, "cursor": page[-1]["id"] if len(documents) > limit else None}
         if operation == "projects.get":
             return {"project": self.get_project(project_id(arguments.get("id")))}
+        if operation == "projects.register":
+            from ._creation import create_project
+
+            if arguments.get("startWith", {"kind": "empty"}) == {"kind": "empty"}:
+                return create_project(self, arguments)
+            with self._references.writing():
+                return create_project(self, arguments)
         if operation == "projects.opened":
             identifier = project_id(arguments.get("id"))
             with self.db:
@@ -634,37 +933,30 @@ class Records:
                 "cursor": rows[-1][0] if rows else after,
             }
         if operation not in (
-            "projects.register",
             "projects.patch",
             "projects.delete",
-            "projects.restore",
         ):
             raise LibraryError("operation", f"unknown library operation: {operation}")
         identifier = project_id(arguments.get("id"))
-        with self.db:
+        with (
+            self._references.writing() if operation == "projects.delete" else nullcontext(),
+            self.db,
+        ):
             self.db.execute("BEGIN IMMEDIATE")
             document = self.get_project(identifier)
-            if operation == "projects.register":
-                return {
-                    "project": document
-                    if document is not None
-                    else self._register(identifier, arguments.get("name", identifier))
-                }
             if document is None:
                 raise LibraryError("missing", "project does not exist")
+            if "expectedUid" in arguments and arguments["expectedUid"] != document["uid"]:
+                raise LibraryError("missing", "project identity changed")
             revision = arguments.get("revision")
             if type(revision) is not int or revision != document["revision"]:
                 raise LibraryError("stale", "project changed; read it again before saving")
             if operation == "projects.delete":
                 if identifier == "default":
                     raise LibraryError("invalid", "the default project cannot be deleted")
-                patch: dict[str, object] = {"deleted": True}
-            elif operation == "projects.restore":
-                # Deleting removes no workflow or output record, so clearing the
-                # mark gives the project back everything it had.
-                if not document["deleted"]:
-                    raise LibraryError("invalid", "project is not deleted")
-                patch = {"deleted": False}
+                from ._project_removal import delete_project
+
+                return delete_project(self, document, arguments)
             else:
                 patch = object_value(arguments.get("patch"), "project patch")
                 if set(patch) - {"name", "packs", "environment", "accountProject"}:
@@ -677,15 +969,27 @@ class Records:
                     packs = object_value(patch["packs"], "packs patch")
                     extra = packs.get("extra")
                     if (
-                        set(packs) != {"extra"}
+                        set(packs) - {"extra", "allInstalled"}
                         or not isinstance(extra, list)
+                        or type(packs.get("allInstalled", False)) is not bool
                         or any(
                             not isinstance(pack, str) or not pack
                             for pack in cast("list[object]", extra)
                         )
                     ):
-                        raise LibraryError("invalid", "packs patch must contain an extra list")
-                    patch["packs"] = {**object_value(document["packs"], "packs"), **packs}
+                        raise LibraryError(
+                            "invalid",
+                            "packs patch requires an extra list and optional allInstalled boolean",
+                        )
+                    previous_packs = object_value(document["packs"], "packs")
+                    patch["packs"] = {
+                        **previous_packs,
+                        **packs,
+                        "allInstalled": packs.get(
+                            "allInstalled",
+                            previous_packs.get("allInstalled", not previous_packs["extra"]),
+                        ),
+                    }
                 for field, required in (
                     ("environment", {"id", "lastSnapshot", "lastRunAt"}),
                     ("accountProject", {"issuer", "id"}),
@@ -693,10 +997,15 @@ class Records:
                     if field not in patch or patch[field] is None:
                         continue
                     nested = object_value(patch[field], field)
-                    if set(nested) - required:
+                    allowed = required | {"displayName"} if field == "accountProject" else required
+                    if set(nested) - allowed:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     previous = document.get(field)
                     base = object_value(previous, field) if previous else {}
+                    if field == "accountProject" and any(
+                        nested.get(key, base.get(key)) != base.get(key) for key in required
+                    ):
+                        base = {key: value for key, value in base.items() if key != "displayName"}
                     if field == "environment" and nested.get("id", base.get("id")) != base.get(
                         "id"
                     ):
@@ -717,10 +1026,17 @@ class Records:
                         )
                     else:
                         valid = all(isinstance(value, str) and value for value in nested.values())
+                        name = merged.get("displayName")
+                        valid = valid and (
+                            name is None
+                            or isinstance(name, str)
+                            and bool(name.strip())
+                            and len(name) <= 2048
+                        )
                     if not valid:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     patch[field] = merged
             document.update(patch)
             document["revision"] = revision + 1
             document["modified"] = datetime.now(UTC).isoformat()
-            return {"project": self._save(document)}
+            return {"project": self.save_project(document)}

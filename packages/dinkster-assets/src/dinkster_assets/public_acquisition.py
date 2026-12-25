@@ -2,30 +2,20 @@
 
 from __future__ import annotations
 
-import contextlib
-import errno
-import importlib
-import json
 import math
-import os
-import threading
 import time
 import uuid
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_values import MEBIBYTE
 
 from .fetch import FetchResult
 from .identity import AssetError, require_digest
 
 PUBLIC_ACQUISITION_RECEIPT_VERSION = 1
-PUBLIC_ACQUISITION_MAX_RECEIPTS = 100_000
-PUBLIC_ACQUISITION_MAX_BYTES = 64 * MEBIBYTE
 PUBLIC_ACQUISITION_MAX_URL = 4096
 
 PublicSourceType = Literal[
@@ -47,66 +37,6 @@ _RECEIPT_FIELDS = {
     "finalUrl",
     "fetchedAt",
 }
-_RECEIPT_PATH_LOCKS_GUARD = threading.Lock()
-_RECEIPT_PATH_LOCKS: dict[str, threading.RLock] = {}
-
-
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
-
-    def flock(self, fd: int, operation: int, /) -> None: ...
-
-
-class _Msvcrt(Protocol):
-    LK_NBLCK: int
-    LK_UNLCK: int
-
-    def locking(self, fd: int, mode: int, nbytes: int, /) -> None: ...
-
-
-def _receipt_thread_lock(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _RECEIPT_PATH_LOCKS_GUARD:
-        return _RECEIPT_PATH_LOCKS.setdefault(key, threading.RLock())
-
-
-@contextlib.contextmanager
-def _receipt_file_lock(path: Path) -> Generator[None]:
-    """Serialize receipt read-modify-write across store instances and processes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
-    with _receipt_thread_lock(path), lock_path.open("a+b") as handle:
-        if handle.seek(0, os.SEEK_END) == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        if os.name == "nt":  # pragma: no cover - exercised on Windows CI
-            msvcrt = cast("_Msvcrt", importlib.import_module("msvcrt"))
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError as exc:
-                    if (
-                        exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-                        and getattr(exc, "winerror", None) != 33
-                    ):
-                        raise
-                    time.sleep(0.05)
-                else:
-                    break
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _opaque(value: object, field: str) -> str:
@@ -258,80 +188,18 @@ class PublicAcquisitionReceiptV1:
 
 
 class PublicAcquisitionReceiptStore:
-    """Verified receipts in a caller-owned helper or a legacy JSON document."""
+    """Verified receipts kept by a caller-owned library helper."""
 
     def __init__(
         self,
-        path: Path | str | LibraryClient,
+        helper: LibraryClient,
         *,
         clock: Callable[[], float] = time.time,
         id_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
     ) -> None:
-        self._helper = path if isinstance(path, LibraryClient) else None
+        self._helper = helper
         self._clock = clock
         self._id_factory = id_factory
-        self._lock = threading.RLock()
-        self._receipts: dict[str, PublicAcquisitionReceiptV1] = {}
-        if isinstance(path, LibraryClient):
-            return
-        self._path = Path(path)
-        self._receipts = self._load()
-
-    def _load(self) -> dict[str, PublicAcquisitionReceiptV1]:
-        try:
-            with self._path.open("rb") as handle:
-                if os.fstat(handle.fileno()).st_size > PUBLIC_ACQUISITION_MAX_BYTES:
-                    raise AssetError("public acquisition receipt store exceeds its byte limit")
-                data = handle.read(PUBLIC_ACQUISITION_MAX_BYTES + 1)
-        except FileNotFoundError:
-            return {}
-        except OSError as exc:
-            raise AssetError(f"cannot load public acquisition receipts: {exc}") from exc
-        if len(data) > PUBLIC_ACQUISITION_MAX_BYTES:
-            raise AssetError("public acquisition receipt store exceeds its byte limit")
-
-        def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-            result: dict[str, object] = {}
-            for key, value in pairs:
-                if key in result:
-                    raise AssetError(f"duplicate public acquisition receipt field {key!r}")
-                result[key] = value
-            return result
-
-        def reject_constant(value: str) -> object:
-            raise AssetError(f"invalid public acquisition receipt number {value}")
-
-        try:
-            loaded: object = json.loads(
-                data.decode("utf-8"),
-                object_pairs_hook=object_pairs,
-                parse_constant=reject_constant,
-            )
-        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-            raise AssetError(f"cannot load public acquisition receipts: {exc}") from exc
-        if not isinstance(loaded, Mapping):
-            raise AssetError("public acquisition receipt store must be an object")
-        document = cast("Mapping[str, object]", loaded)
-        if set(document) != {"publicAcquisitionReceipts", "receipts"}:
-            raise AssetError("public acquisition receipt store has unknown fields")
-        store_version = document["publicAcquisitionReceipts"]
-        if type(store_version) is not int or store_version != PUBLIC_ACQUISITION_RECEIPT_VERSION:
-            raise AssetError("unsupported public acquisition receipt store version")
-        rows_raw = document["receipts"]
-        if not isinstance(rows_raw, Sequence) or isinstance(rows_raw, (str, bytes)):
-            raise AssetError("public acquisition receipt store requires a receipt list")
-        rows = cast("Sequence[object]", rows_raw)
-        if len(rows) > PUBLIC_ACQUISITION_MAX_RECEIPTS:
-            raise AssetError("public acquisition receipt store exceeds its receipt limit")
-        receipts: dict[str, PublicAcquisitionReceiptV1] = {}
-        for position, row in enumerate(rows):
-            if not isinstance(row, Mapping):
-                raise AssetError(f"receipts[{position}] must be an object")
-            receipt = PublicAcquisitionReceiptV1.from_wire(cast("Mapping[str, object]", row))
-            if receipt.receipt_id in receipts:
-                raise AssetError("public acquisition receipt ids must be unique")
-            receipts[receipt.receipt_id] = receipt
-        return receipts
 
     def record(
         self,
@@ -359,64 +227,34 @@ class PublicAcquisitionReceiptStore:
             final_url=result.final_url,
             fetched_at=_timestamp(self._clock(), "receipt clock"),
         )
-        if self._helper is not None:
-            try:
-                stored = self._helper.call("sources.receipts.put", receipt=receipt.to_wire())
-            except LibraryError as error:
-                raise AssetError(str(error)) from error
-            if not stored["created"]:
-                raise AssetError("public acquisition receipt id already exists")
-            return receipt
-        with self._lock, _receipt_file_lock(self._path):
-            latest = self._load()
-            previous = self._receipts
-            self._receipts = latest
-            if len(self._receipts) >= PUBLIC_ACQUISITION_MAX_RECEIPTS:
-                raise AssetError("public acquisition receipt store is full")
-            if receipt.receipt_id in self._receipts:
-                raise AssetError("public acquisition receipt id already exists")
-            self._receipts[receipt.receipt_id] = receipt
-            try:
-                self._save()
-            except BaseException:
-                self._receipts = previous
-                raise
+        try:
+            stored = self._helper.call("sources.receipts.put", receipt=receipt.to_wire())
+        except LibraryError as error:
+            raise AssetError(str(error)) from error
+        if not stored["created"]:
+            raise AssetError("public acquisition receipt id already exists")
         return receipt
 
     def records(self, digest: str | None = None) -> tuple[PublicAcquisitionReceiptV1, ...]:
         if digest is not None:
             digest = require_digest(digest)
-        if self._helper is not None:
-            receipts: list[PublicAcquisitionReceiptV1] = []
-            cursor = None
-            while True:
-                try:
-                    page = self._helper.call(
-                        "sources.receipts.list", digest=digest, limit=100, cursor=cursor
-                    )
-                except LibraryError as error:
-                    raise AssetError(str(error)) from error
-                for row in cast("list[dict[str, object]]", page["items"]):
-                    # Parsing a v1 view must not rewrite the helper's raw extensions.
-                    receipts.append(
-                        PublicAcquisitionReceiptV1.from_wire(
-                            {key: row[key] for key in _RECEIPT_FIELDS}
-                        )
-                    )
-                cursor = page["cursor"]
-                if cursor is None:
-                    return tuple(receipts)
-        with self._lock:
-            return tuple(
-                sorted(
-                    (
-                        receipt
-                        for receipt in self._receipts.values()
-                        if digest is None or receipt.digest == digest
-                    ),
-                    key=lambda receipt: (receipt.fetched_at, receipt.receipt_id),
+        receipts: list[PublicAcquisitionReceiptV1] = []
+        cursor = None
+        while True:
+            try:
+                page = self._helper.call(
+                    "sources.receipts.list", digest=digest, limit=100, cursor=cursor
                 )
-            )
+            except LibraryError as error:
+                raise AssetError(str(error)) from error
+            for row in cast("list[dict[str, object]]", page["items"]):
+                # Parsing a v1 view must not rewrite the helper's raw extensions.
+                receipts.append(
+                    PublicAcquisitionReceiptV1.from_wire({key: row[key] for key in _RECEIPT_FIELDS})
+                )
+            cursor = page["cursor"]
+            if cursor is None:
+                return tuple(receipts)
 
     def matching(self, source: PublicAcquisitionSourceV1) -> tuple[PublicAcquisitionReceiptV1, ...]:
         return tuple(
@@ -428,30 +266,3 @@ class PublicAcquisitionReceiptStore:
             and receipt.source_revision == source.source_revision
             and receipt.listed_url in source.listed_urls
         )
-
-    def _save(self) -> None:
-        serialized = json.dumps(
-            {
-                "publicAcquisitionReceipts": PUBLIC_ACQUISITION_RECEIPT_VERSION,
-                "receipts": [
-                    receipt.to_wire()
-                    for receipt in sorted(
-                        self._receipts.values(),
-                        key=lambda receipt: (receipt.fetched_at, receipt.receipt_id),
-                    )
-                ],
-            },
-            indent=1,
-            allow_nan=False,
-        )
-        if len(serialized.encode("utf-8")) > PUBLIC_ACQUISITION_MAX_BYTES:
-            raise AssetError("public acquisition receipt store exceeds its byte limit")
-        temporary = self._path.with_name(self._path.name + f".tmp-{uuid.uuid4().hex}")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            temporary.write_text(serialized, "utf-8")
-            os.replace(temporary, self._path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                temporary.unlink()
-            raise

@@ -8,7 +8,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
 
 - POST   /api/sessions                    open a session:
                                           {scope, documentId, documentKind?, snapshot, title?}
-                                          -> 201 session descriptor
+                                          -> 201 session descriptor; 422
+                                          with the host's refusal when its
+                                          write check refuses the document
 - GET    /api/sessions?scope=             list one scope's sessions
 - GET    /api/sessions/{sessionId}        session descriptor; 404 gone
 - PUT    /api/sessions/{sessionId}/title  replace {title}, editor required;
@@ -30,19 +32,27 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           and never __proto__, joint
                                           pin - see _ACTOR_ID_RE),
                                           baseRevision,
-                                          patch) -> ordered envelope
+                                          patch, numericCorrections?) -> ordered envelope
                                           with server revision +
                                           timestamp; "replayed": true
                                           on idempotent resubmission;
                                           409 stale-base {revision} on
                                           a lost race (client rebases);
+                                          409 op-content-mismatch if a
+                                          retained opId changes correction
+                                          provenance; 400 numeric-corrections-invalid
+                                          for malformed provenance or an
+                                          owner without a changed number;
                                           an actorId is bound to the
                                           authenticated principal that
                                           first binds it, and another
                                           principal receives 409
                                           actor-principal-mismatch;
-                                          409 snapshot-required at the
-                                          retention cap; 406 on an
+                                          409 patch-conflict when the patch
+                                          does not apply to the session's
+                                          document; 422 with the
+                                          host's refusal when its write
+                                          check refuses the op; 406 on an
                                           unsupported protocolVersion;
                                           429 rate-limited with
                                           retryAfterMs above 60 ops/sec,
@@ -55,15 +65,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           {snapshotRevision} when N
                                           predates the retained log
 - GET    /api/sessions/{sessionId}/snapshot
-                                          {revision, document} checkpoint
-- PUT    /api/sessions/{sessionId}/snapshot
-                                          install a client-materialized
-                                          checkpoint {revision, document};
-                                          prunes covered ops; 409 when
-                                          the revision does not advance
-                                          the checkpoint or is ahead of
-                                          the session; 400 when kind
-                                          validation refuses the document
+                                          {revision, document}: the
+                                          document the server folded its
+                                          older ops into
 - GET    /api/sessions/{sessionId}/events WebSocket: session descriptor
                                           on connect, then every ordered
                                           op ("op" envelopes) live;
@@ -76,16 +80,18 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           dropped; agents also have a
                                           half-size sub-budget
 
+Every route is declared on ``routes`` (dinkster_store.http_endpoints), so
+refusals use the engine's one error shape ``{"error", "message", ...}``
+with the codes named above.
+
 Ops mutate through HTTP POST only - the WS is delivery plus ephemeral
 presence, never an ingestion path, so ordering has exactly one door.
 When mounted on an authenticated host, route-layer checks bind every
 session operation to the session's scope. The standalone package keeps
 its implicit local-superuser posture. Session ACL refusals are 403
-{"error": "session-role"}; operations and snapshots require editor,
+{"error": "session-role"}; operations and titles require editor,
 reads and event sockets require viewer, and close/ACL management require
-owner. Legacy persisted sessions without an owner retain open editor
-access, can be closed by editors, expose their ACL, and refuse ACL
-replacement with 409 no-owner.
+owner.
 """
 
 from __future__ import annotations
@@ -96,11 +102,19 @@ import math
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 from aiohttp import WSMsgType, web
+from dinkster_store.http_endpoints import (
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    JsonBody,
+    Routes,
+    install_routes,
+    invalid_request,
+)
 
 from .sessions import (
     DOCUMENT_KINDS,
@@ -108,15 +122,17 @@ from .sessions import (
     ActorLimitError,
     ActorPrincipalMismatchError,
     DocumentSession,
-    InvalidSnapshotError,
-    NoSessionOwnerError,
+    InvalidNumericCorrectionsError,
+    OpContentMismatchError,
+    PatchConflictError,
     ResyncRequiredError,
     SessionOp,
     SessionRoleError,
     SessionService,
-    SnapshotRequiredError,
     StaleBaseError,
     UnknownSessionError,
+    WriteCheck,
+    WriteRefusedError,
     validate_patch,
 )
 from .store import SessionStore
@@ -129,6 +145,11 @@ class ScopePrincipal(Protocol):
     @property
     def principal_id(self) -> str: ...
 
+    @property
+    def authority_id(self) -> str:
+        """Whose session roles apply: an agent's owner, otherwise the principal."""
+        ...
+
     def allows_in(self, scope: str, capability: str) -> bool: ...
 
     def scopes_for(self, capability: str) -> frozenset[str]: ...
@@ -137,6 +158,10 @@ class ScopePrincipal(Protocol):
 class _LocalPrincipal:
     @property
     def principal_id(self) -> str:
+        return "local"
+
+    @property
+    def authority_id(self) -> str:
         return "local"
 
     def allows_in(self, scope: str, capability: str) -> bool:
@@ -153,6 +178,17 @@ _PRINCIPAL_FOR_KEY: web.AppKey[Callable[[web.Request], ScopePrincipal]] = web.Ap
 _RESOLVE_SCOPE_KEY: web.AppKey[Callable[[Any, str, object | None], str]] = web.AppKey(
     "dinkster_collab_resolve_scope"
 )
+_DOCUMENT_ADMISSION_KEY: web.AppKey[Callable[[web.Request, str, str, object], None]] = web.AppKey(
+    "dinkster_collab_document_admission"
+)
+
+
+def _admission_check(request: web.Request) -> Callable[[str, str, object], None] | None:
+    check = request.app.get(_DOCUMENT_ADMISSION_KEY)
+    if check is None:
+        return None
+    return lambda scope, kind, document: check(request, scope, kind, document)
+
 
 _ACTOR_ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # used with fullmatch
 """actorId is ``[A-Za-z0-9_-]+`` and never ``__proto__``.
@@ -176,12 +212,95 @@ class _Subscriber:
     queue: asyncio.Queue[str]
     sender: asyncio.Task[None]
     principal_id: str
+    authority_id: str
     authorized: Callable[[], bool]
     can_edit: Callable[[], bool]
     authorization_reason: Callable[[], str] = lambda: "authorization-expired"
+    session_id: str = ""
+    identities: dict[str, dict[str, object]] = field(default_factory=dict[str, dict[str, object]])
 
 
 _SUBSCRIBERS_KEY = web.AppKey("dinkster_collab_subscribers", dict[str, set[_Subscriber]])
+
+
+class _PresenceNames:
+    """One guest number across every live membership on this engine."""
+
+    def __init__(self) -> None:
+        self.members: set[_Subscriber] = set()
+        self.guests: dict[tuple[str, str], int] = {}
+        self.next_number = 1
+        self.guest_count = 0
+
+    def identity(self, subscriber: _Subscriber, actor_id: str) -> dict[str, object]:
+        identity = dict(subscriber.identities[actor_id])
+        number = self.guests.get((subscriber.principal_id, actor_id))
+        if (
+            number is not None
+            and identity.get("kind") == "human"
+            and not identity.get("displayName")
+        ):
+            identity.update(guestNumber=number, guestCount=self.guest_count)
+        return identity
+
+    def update(
+        self, subscriber: _Subscriber, actor_id: str, identity: dict[str, object] | None
+    ) -> None:
+        previous = subscriber.identities.get(actor_id)
+        if identity is None:
+            subscriber.identities.pop(actor_id, None)
+        else:
+            subscriber.identities[actor_id] = identity
+            self.members.add(subscriber)
+        if previous != identity:
+            self.refresh()
+
+    def remove(self, subscriber: _Subscriber) -> None:
+        self.members.discard(subscriber)
+        self.refresh()
+
+    def refresh(self) -> None:
+        active = {
+            (member.principal_id, actor_id)
+            for member in self.members
+            if member.authorized()
+            for actor_id, identity in member.identities.items()
+            if identity.get("kind") == "human" and not identity.get("displayName")
+        }
+        self.guest_count = len(active)
+        if not active:
+            self.guests.clear()
+            self.next_number = 1
+        for key in active:
+            if key not in self.guests:
+                self.guests[key] = self.next_number
+                self.next_number += 1
+        # Only the count is engine-wide. Names are disclosed within the same
+        # shared session, never across unrelated documents or scopes.
+        for recipient in list(self.members):
+            if not recipient.authorized():
+                continue
+            people = {
+                actor_id: self.identity(member, actor_id)
+                for member in self.members
+                if member.session_id == recipient.session_id and member.authorized()
+                for actor_id in member.identities
+            }
+            encoded = json.dumps(
+                {
+                    "type": "presence",
+                    "actorId": "_people",
+                    "payload": {"v": 1, "people": people},
+                }
+            )
+            try:
+                recipient.queue.put_nowait(encoded)
+            except asyncio.QueueFull:
+                recipient.sender.cancel()
+                asyncio.create_task(recipient.ws.close())
+
+
+_PRESENCE_NAMES_KEY = web.AppKey("dinkster_collab_presence_names", _PresenceNames)
 
 
 @dataclass
@@ -200,7 +319,10 @@ class _TokenBucketLimiter:
         self._principal_buckets: dict[str, _Bucket] = {}
         self._agent_buckets: dict[str, _Bucket] = {}
 
-    def consume(self, principal_id: str, actor_kind: str) -> int | None:
+    def consume(self, principal_id: str, agent_id: str | None) -> int | None:
+        """Spend one token from ``principal_id``'s bucket and, for an agent,
+        from ``agent_id``'s half-rate bucket. Agents share their owner's
+        bucket, so adding agents never raises an owner's total."""
         now = self._clock()
         lifetime = self._burst / self._rate * 2
         self._principal_buckets = {
@@ -214,25 +336,30 @@ class _TokenBucketLimiter:
             if now - bucket.updated_at < lifetime
         }
 
-        def bucket(buckets: dict[str, _Bucket], burst: float, rate: float) -> _Bucket | None:
-            found = buckets.get(principal_id)
+        def bucket(
+            buckets: dict[str, _Bucket], key: str, burst: float, rate: float
+        ) -> _Bucket | None:
+            found = buckets.get(key)
             if found is None:
                 if len(buckets) >= 4096:
                     return None
                 found = _Bucket(burst, now)
-                buckets[principal_id] = found
+                buckets[key] = found
             else:
                 elapsed = max(0.0, now - found.updated_at)
                 found.tokens = min(burst, found.tokens + elapsed * rate)
                 found.updated_at = now
             return found
 
-        limits = [(bucket(self._principal_buckets, self._burst, self._rate), self._rate)]
-        if actor_kind == "agent":
+        limits = [
+            (bucket(self._principal_buckets, principal_id, self._burst, self._rate), self._rate)
+        ]
+        if agent_id is not None:
             limits.append(
                 (
                     bucket(
                         self._agent_buckets,
+                        agent_id,
                         max(1.0, self._burst * 0.5),
                         self._rate * 0.5,
                     ),
@@ -258,12 +385,14 @@ _OPS_LIMITER_KEY = web.AppKey("dinkster_collab_ops_limiter", _TokenBucketLimiter
 _PRESENCE_LIMITER_KEY = web.AppKey("dinkster_collab_presence_limiter", _TokenBucketLimiter)
 
 
-def _error(status: int, payload: dict[str, object]) -> web.Response:
-    return web.json_response(payload, status=status)
+routes = Routes("collab")
+"""The session surface's declared routes. Grants are per scope, so each
+handler checks the session's own scope; a route's capability is the
+coarse any-scope gate the host's auth middleware applies first."""
 
 
-def _bad_request(message: str) -> web.HTTPBadRequest:
-    return web.HTTPBadRequest(text=json.dumps({"error": message}), content_type="application/json")
+def _session_role_error() -> EndpointError:
+    return EndpointError(403, "session-role", "your role in this session does not allow this")
 
 
 def _principal(request: web.Request) -> ScopePrincipal:
@@ -275,7 +404,7 @@ def _local_scope(principal: ScopePrincipal, capability: str, explicit_scope: obj
     if explicit_scope is None:
         return "local"
     if not isinstance(explicit_scope, str) or not _valid_scope(explicit_scope):
-        raise _bad_request("scope must be a non-empty whitespace-free string")
+        raise invalid_request("scope must be a non-empty whitespace-free string")
     return explicit_scope
 
 
@@ -287,14 +416,21 @@ def _valid_scope(scope: str) -> bool:
     return bool(scope) and scope == scope.strip() and not any(ch.isspace() for ch in scope)
 
 
-async def _json_body(request: web.Request) -> dict[str, Any]:
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise _bad_request("request body must be JSON") from exc
-    if not isinstance(body, dict):
-        raise _bad_request("request body must be a JSON object")
-    return cast(dict[str, Any], body)
+def _object(body: JsonBody) -> dict[str, Any]:
+    value = body.value
+    if not isinstance(value, dict):
+        raise invalid_request("request body must be a JSON object")
+    return cast(dict[str, Any], value)
+
+
+def _valid_actor_id(actor_id: object) -> str:
+    if (
+        not isinstance(actor_id, str)
+        or not _ACTOR_ID_RE.fullmatch(actor_id)
+        or actor_id == "__proto__"
+    ):
+        raise invalid_request(_ACTOR_ID_PROBLEM)
+    return actor_id
 
 
 def _session_wire(session: DocumentSession, request: web.Request) -> dict[str, object]:
@@ -310,7 +446,7 @@ def _session_wire(session: DocumentSession, request: web.Request) -> dict[str, o
         "createdAt": session.created_at,
         "canEdit": principal.allows_in(session.scope, "sessions:write")
         and _can_access(
-            request.app[SESSIONS_KEY], session.session_id, principal.principal_id, "editor"
+            request.app[SESSIONS_KEY], session.session_id, principal.authority_id, "editor"
         ),
         **({"title": session.title} if session.title is not None else {}),
     }
@@ -319,8 +455,9 @@ def _session_wire(session: DocumentSession, request: web.Request) -> dict[str, o
 def _op_wire(session_id: str, op: SessionOp) -> dict[str, object]:
     """The pinned envelope, exactly: protocolVersion, sessionId, opId,
     actorId, baseRevision, server-assigned revision, forward patch,
-    server timestamp. Inverse patches never appear - they are client-local."""
-    return {
+    server timestamp and optional numeric correction provenance.
+    Inverse patches never appear - they are client-local."""
+    wire: dict[str, object] = {
         "protocolVersion": PROTOCOL_VERSION,
         "sessionId": session_id,
         "opId": op.op_id,
@@ -330,34 +467,36 @@ def _op_wire(session_id: str, op: SessionOp) -> dict[str, object]:
         "patch": [dict(entry) for entry in op.patch],
         "timestamp": op.timestamp,
     }
+    if op.numeric_corrections:
+        wire["numericCorrections"] = list(op.numeric_corrections)
+    return wire
+
+
+@dataclass(frozen=True)
+class SessionParams:
+    session_id: str
 
 
 def _get_session(
-    service: SessionService,
     request: web.Request,
+    params: SessionParams,
     capability: str,
     minimum_role: str | None = None,
 ) -> DocumentSession:
+    service = request.app[SESSIONS_KEY]
+    unknown = EndpointError(404, "unknown-session", "no such session")
     try:
-        session = service.get(request.match_info["session_id"])
+        session = service.get(params.session_id)
     except UnknownSessionError:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such session"}),
-            content_type="application/json",
-        ) from None
+        raise unknown from None
+    # A session outside the caller's grants does not exist for them.
     if not _principal(request).allows_in(session.scope, capability):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such session"}),
-            content_type="application/json",
-        )
+        raise unknown
     if minimum_role is not None:
         try:
-            service.require_role(session.session_id, _principal(request).principal_id, minimum_role)
+            service.require_role(session.session_id, _principal(request).authority_id, minimum_role)
         except SessionRoleError:
-            raise web.HTTPForbidden(
-                text=json.dumps({"error": "session-role"}),
-                content_type="application/json",
-            ) from None
+            raise _session_role_error() from None
     return session
 
 
@@ -371,13 +510,13 @@ def _can_access(
     return True
 
 
-async def _broadcast(request: web.Request, session_id: str, payload: dict[str, object]) -> None:
+async def _broadcast(app: web.Application, session_id: str, payload: dict[str, object]) -> None:
     """Queue best-effort fan-out without doing socket I/O in mutation paths.
 
     Each socket has a bounded sender queue. A dead or overflowing subscriber
     is dropped and closed rather than delaying an append response.
     """
-    subscribers = request.app[_SUBSCRIBERS_KEY].get(session_id)
+    subscribers = app[_SUBSCRIBERS_KEY].get(session_id)
     if not subscribers:
         return
     encoded = json.dumps(payload)
@@ -428,42 +567,60 @@ async def _send_frames(subscriber: _Subscriber, subscribers: set[_Subscriber]) -
             subscriber.queue.task_done()
 
 
-async def handle_create_session(request: web.Request) -> web.Response:
+@routes.post(
+    "/api/sessions",
+    audience={"frontend"},
+    capability="sessions:write",
+    body=JsonBody,
+    body_limit=WORKFLOW_BODY_LIMIT,
+)
+async def create_session(request: web.Request, *, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    body = await _json_body(request)
+    fields = _object(body)
     scope = request.app[_RESOLVE_SCOPE_KEY](
-        _principal(request), "sessions:write", body.get("scope")
+        _principal(request), "sessions:write", fields.get("scope")
     )
-    document_id = body.get("documentId")
+    document_id = fields.get("documentId")
     if not isinstance(document_id, str) or not document_id:
-        raise _bad_request("'documentId' must be a non-empty string")
-    document_kind = body.get("documentKind", "workflow")
+        raise invalid_request("'documentId' must be a non-empty string")
+    document_kind = fields.get("documentKind", "workflow")
     if not isinstance(document_kind, str) or document_kind not in DOCUMENT_KINDS:
-        raise _bad_request(f"'documentKind' must be one of {list(DOCUMENT_KINDS)}")
-    if "snapshot" not in body:
-        raise _bad_request("'snapshot' is required (the document at revision 0)")
-    if "title" in body and not isinstance(body["title"], str):
-        raise _bad_request("'title' must be a string")
+        raise invalid_request(f"'documentKind' must be one of {list(DOCUMENT_KINDS)}")
+    if "snapshot" not in fields:
+        raise invalid_request("'snapshot' is required (the document at revision 0)")
+    if "title" in fields and not isinstance(fields["title"], str):
+        raise invalid_request("'title' must be a string")
     try:
         session = service.create(
             scope=scope,
             document_id=document_id,
             document_kind=document_kind,
-            snapshot=body["snapshot"],
-            principal_id=_principal(request).principal_id,
-            title=body.get("title"),
+            snapshot=fields["snapshot"],
+            principal_id=_principal(request).authority_id,
+            admission_check=_admission_check(request),
+            title=fields.get("title"),
         )
+    except WriteRefusedError as exc:
+        raise _write_refused(exc) from exc
     except ValueError as exc:
-        raise _bad_request(str(exc)) from exc
+        raise invalid_request(str(exc)) from exc
     return web.json_response(_session_wire(session, request), status=201)
 
 
-async def handle_list_sessions(request: web.Request) -> web.Response:
+@dataclass(frozen=True)
+class ListQuery:
+    scope: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.scope is not None and not _valid_scope(self.scope):
+            raise ValueError("scope must be a non-empty whitespace-free string")
+
+
+@routes.get("/api/sessions", audience={"frontend"}, capability="sessions:read", query=ListQuery)
+async def list_sessions(request: web.Request, *, query: ListQuery) -> web.Response:
     service = request.app[SESSIONS_KEY]
     principal = _principal(request)
-    explicit_scope = request.query.get("scope")
-    if explicit_scope is not None and not _valid_scope(explicit_scope):
-        raise _bad_request("scope must be a non-empty whitespace-free string")
+    explicit_scope = query.scope
     scopes = (
         [explicit_scope]
         if explicit_scope is not None and principal.allows_in(explicit_scope, "sessions:read")
@@ -477,43 +634,80 @@ async def handle_list_sessions(request: web.Request) -> web.Response:
                 _session_wire(session, request)
                 for scope in scopes
                 for session in service.sessions(scope)
-                if _can_access(service, session.session_id, principal.principal_id, "viewer")
+                if _can_access(service, session.session_id, principal.authority_id, "viewer")
             ]
         }
     )
 
 
-async def handle_get_session(request: web.Request) -> web.Response:
-    session = _get_session(request.app[SESSIONS_KEY], request, "sessions:read", "viewer")
+@routes.get(
+    "/api/sessions/{sessionId}",
+    audience={"frontend"},
+    capability="sessions:read",
+    params=SessionParams,
+)
+async def get_session(request: web.Request, *, params: SessionParams) -> web.Response:
+    session = _get_session(request, params, "sessions:read", "viewer")
     return web.json_response(_session_wire(session, request))
 
 
-async def handle_put_title(request: web.Request) -> web.Response:
+@dataclass(frozen=True)
+class TitleBody:
+    title: str
+
+
+@routes.put(
+    "/api/sessions/{sessionId}/title",
+    audience={"frontend"},
+    capability="sessions:write",
+    params=SessionParams,
+    body=TitleBody,
+)
+async def rename_session(
+    request: web.Request, *, params: SessionParams, body: TitleBody
+) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    body = await _json_body(request)
-    session = _get_session(service, request, "sessions:write", "editor")
-    title = body.get("title")
-    if not isinstance(title, str):
-        raise _bad_request("'title' must be a string")
+    session = _get_session(request, params, "sessions:write", "editor")
     try:
         updated = service.rename(
-            session.session_id, title, principal_id=_principal(request).principal_id
+            session.session_id, body.title, principal_id=_principal(request).authority_id
         )
     except ValueError as exc:
-        raise _bad_request(str(exc)) from exc
-    await _broadcast(request, session.session_id, {"type": "session_title", "title": updated.title})
+        raise invalid_request(str(exc)) from exc
+    await _broadcast(
+        request.app, session.session_id, {"type": "session_title", "title": updated.title}
+    )
     return web.json_response(_session_wire(updated, request))
 
 
-async def handle_close_session(request: web.Request) -> web.Response:
+@routes.delete(
+    "/api/sessions/{sessionId}",
+    audience={"frontend"},
+    capability="sessions:write",
+    params=SessionParams,
+)
+async def close_session(request: web.Request, *, params: SessionParams) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:write")
+    session = _get_session(request, params, "sessions:write")
     try:
-        service.close(session.session_id, principal_id=_principal(request).principal_id)
+        service.close(session.session_id, principal_id=_principal(request).authority_id)
     except SessionRoleError:
-        return _error(403, {"error": "session-role"})
-    await _broadcast(request, session.session_id, {"type": "session_closed"})
-    subscribers = request.app[_SUBSCRIBERS_KEY].pop(session.session_id, set())
+        raise _session_role_error() from None
+    await _close_subscribers(request.app, session.session_id)
+    return web.json_response({"closed": True})
+
+
+async def close_scope(
+    app: web.Application, scope: str, *, created_before: float | None = None
+) -> None:
+    """Close a removed host resource's sessions and notify its connected clients."""
+    for session in app[SESSIONS_KEY].close_scope(scope, created_before=created_before):
+        await _close_subscribers(app, session.session_id)
+
+
+async def _close_subscribers(app: web.Application, session_id: str) -> None:
+    await _broadcast(app, session_id, {"type": "session_closed"})
+    subscribers = app[_SUBSCRIBERS_KEY].pop(session_id, set())
     if subscribers:
         await asyncio.gather(*(subscriber.queue.join() for subscriber in subscribers))
     for subscriber in list(subscribers):
@@ -522,75 +716,112 @@ async def handle_close_session(request: web.Request) -> web.Response:
             await subscriber.ws.close()
         except (ConnectionError, RuntimeError):
             pass
-    return web.json_response({"closed": True})
 
 
-async def handle_bind_actor(request: web.Request) -> web.Response:
+@dataclass(frozen=True)
+class ActorBody:
+    actor_id: str
+
+    def __post_init__(self) -> None:
+        _valid_actor_id(self.actor_id)
+
+
+def _actor_mismatch() -> EndpointError:
+    return EndpointError(
+        409, "actor-principal-mismatch", "this actor id belongs to another principal"
+    )
+
+
+def _actor_limit() -> EndpointError:
+    return EndpointError(429, "actor-limit", "this session has too many actors")
+
+
+# Binding is read access: a viewer binds the actor id its presence uses.
+@routes.post(
+    "/api/sessions/{sessionId}/actors",
+    audience={"frontend"},
+    capability="sessions:read",
+    params=SessionParams,
+    body=ActorBody,
+)
+async def bind_actor(
+    request: web.Request, *, params: SessionParams, body: ActorBody
+) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:read", "viewer")
-    body = await _json_body(request)
-    actor_id = body.get("actorId")
-    if (
-        not isinstance(actor_id, str)
-        or not _ACTOR_ID_RE.fullmatch(actor_id)
-        or actor_id == "__proto__"
-    ):
-        raise _bad_request(_ACTOR_ID_PROBLEM)
+    session = _get_session(request, params, "sessions:read", "viewer")
     try:
-        service.bind_actor(session.session_id, actor_id, _principal(request).principal_id)
+        principal = _principal(request)
+        service.bind_actor(
+            session.session_id,
+            body.actor_id,
+            principal.principal_id,
+            authority_id=principal.authority_id,
+        )
     except ActorPrincipalMismatchError:
-        return _error(409, {"error": "actor-principal-mismatch"})
+        raise _actor_mismatch() from None
     except ActorLimitError:
-        return _error(429, {"error": "actor-limit"})
-    return web.json_response({"actorId": actor_id})
+        raise _actor_limit() from None
+    return web.json_response({"actorId": body.actor_id})
 
 
-async def handle_append_op(request: web.Request) -> web.Response:
+def _write_refused(exc: WriteRefusedError) -> EndpointError:
+    fields = dict(exc.refusal)
+    code = fields.pop("error", "write-refused")
+    message = fields.pop("message", str(exc))
+    return EndpointError(422, str(code), str(message), **fields)
+
+
+# The op envelope carries a JSON patch, so the handler decodes it.
+@routes.post(
+    "/api/sessions/{sessionId}/ops",
+    audience={"frontend"},
+    capability="sessions:write",
+    params=SessionParams,
+    body=JsonBody,
+)
+async def append_op(request: web.Request, *, params: SessionParams, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:write", "editor")
-    body = await _json_body(request)
-    protocol = body.get("protocolVersion")
+    session = _get_session(request, params, "sessions:write", "editor")
+    envelope = _object(body)
+    protocol = envelope.get("protocolVersion")
     if protocol != PROTOCOL_VERSION:
         # An unsupported version is a loud, machine-readable refusal, never a
         # silent reinterpretation.
-        return _error(
+        raise EndpointError(
             406,
-            {
-                "error": "protocol-version-unsupported",
-                "requested": protocol,
-                "supported": [PROTOCOL_VERSION],
-            },
+            "protocol-version-unsupported",
+            f"protocol version {protocol!r} is not supported",
+            requested=protocol,
+            supported=[PROTOCOL_VERSION],
         )
-    op_id = body.get("opId")
+    op_id = envelope.get("opId")
     if not isinstance(op_id, str) or not op_id:
-        raise _bad_request("'opId' must be a non-empty string")
-    actor_id = body.get("actorId")
-    if (
-        not isinstance(actor_id, str)
-        or not _ACTOR_ID_RE.fullmatch(actor_id)
-        or actor_id == "__proto__"
-    ):
-        raise _bad_request(_ACTOR_ID_PROBLEM)
-    base_revision = body.get("baseRevision")
+        raise invalid_request("'opId' must be a non-empty string")
+    actor_id = _valid_actor_id(envelope.get("actorId"))
+    base_revision = envelope.get("baseRevision")
     if not isinstance(base_revision, int) or isinstance(base_revision, bool):
-        raise _bad_request("'baseRevision' must be an integer")
-    patch = body.get("patch")
+        raise invalid_request("'baseRevision' must be an integer")
+    patch = envelope.get("patch")
     problem = validate_patch(patch)
     if problem is not None:
-        raise _bad_request(problem)
+        raise invalid_request(problem)
     try:
         service.check_actor_principal(
             session.session_id, actor_id, _principal(request).principal_id
         )
     except ActorPrincipalMismatchError:
-        return _error(409, {"error": "actor-principal-mismatch"})
+        raise _actor_mismatch() from None
     except ActorLimitError:
-        return _error(429, {"error": "actor-limit"})
+        raise _actor_limit() from None
     principal = _principal(request)
     kind = getattr(principal, "kind", "human")
-    retry_after_ms = request.app[_OPS_LIMITER_KEY].consume(principal.principal_id, kind)
+    retry_after_ms = request.app[_OPS_LIMITER_KEY].consume(
+        principal.authority_id, principal.principal_id if kind == "agent" else None
+    )
     if retry_after_ms is not None:
-        return _error(429, {"error": "rate-limited", "retryAfterMs": retry_after_ms})
+        raise EndpointError(
+            429, "rate-limited", "too many ops; retry later", retryAfterMs=retry_after_ms
+        )
     try:
         op, replayed = service.append(
             session.session_id,
@@ -598,55 +829,75 @@ async def handle_append_op(request: web.Request) -> web.Response:
             actor_id=actor_id,
             base_revision=base_revision,
             patch=cast(list[dict[str, Any]], patch),
-            principal_id=_principal(request).principal_id,
+            principal_id=principal.principal_id,
+            authority_id=principal.authority_id,
             actor_kind=kind,
+            admission_check=_admission_check(request),
+            numeric_corrections=envelope.get("numericCorrections", ()),
         )
     except ActorPrincipalMismatchError:
-        return _error(409, {"error": "actor-principal-mismatch"})
+        raise _actor_mismatch() from None
+    except OpContentMismatchError:
+        raise EndpointError(
+            409, "op-content-mismatch", "this opId was already used with different content"
+        ) from None
+    except InvalidNumericCorrectionsError as exc:
+        raise EndpointError(400, "numeric-corrections-invalid", str(exc)) from exc
     except StaleBaseError as exc:
-        return _error(409, {"error": "stale-base", "revision": exc.revision})
-    except InvalidSnapshotError as exc:
-        return _error(400, {"error": "document-invalid", "message": str(exc)})
-    except SnapshotRequiredError as exc:
-        return _error(
+        raise EndpointError(
             409,
-            {
-                "error": "snapshot-required",
-                "revision": exc.revision,
-                "snapshotRevision": exc.snapshot_revision,
-            },
-        )
+            "stale-base",
+            "the session moved past this op's base revision",
+            revision=exc.revision,
+        ) from exc
+    except WriteRefusedError as exc:
+        raise _write_refused(exc) from exc
+    except PatchConflictError as exc:
+        raise EndpointError(
+            409, "patch-conflict", f"the patch does not apply to the session's document: {exc}"
+        ) from exc
     wire = _op_wire(session.session_id, op)
     if replayed:
         wire["replayed"] = True
     else:
         await _broadcast(
-            request, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
+            request.app, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
         )
     return web.json_response(wire)
 
 
-async def handle_ops_after(request: web.Request) -> web.Response:
+@dataclass(frozen=True)
+class OpsQuery:
+    after: int
+
+    def __post_init__(self) -> None:
+        if self.after < 0:
+            raise ValueError("'after' must be >= 0")
+
+
+@routes.get(
+    "/api/sessions/{sessionId}/ops",
+    audience={"frontend"},
+    capability="sessions:read",
+    params=SessionParams,
+    query=OpsQuery,
+)
+async def ops_after(
+    request: web.Request, *, params: SessionParams, query: OpsQuery
+) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:read", "viewer")
-    raw_after = request.query.get("after")
-    if raw_after is None:
-        raise _bad_request("'after' is required (revision cursor, integer >= 0)")
-    try:
-        after = int(raw_after)
-    except ValueError:
-        raise _bad_request("'after' must be an integer revision cursor") from None
-    if after < 0:
-        raise _bad_request("'after' must be >= 0")
+    session = _get_session(request, params, "sessions:read", "viewer")
     try:
         ops = service.ops_after(
-            session.session_id, after, principal_id=_principal(request).principal_id
+            session.session_id, query.after, principal_id=_principal(request).authority_id
         )
     except ResyncRequiredError as exc:
-        return _error(
+        raise EndpointError(
             410,
-            {"error": "resync-required", "snapshotRevision": exc.snapshot_revision},
-        )
+            "resync-required",
+            "the cursor predates the retained op log; load the snapshot",
+            snapshotRevision=exc.snapshot_revision,
+        ) from exc
     return web.json_response(
         {
             "protocolVersion": PROTOCOL_VERSION,
@@ -658,41 +909,29 @@ async def handle_ops_after(request: web.Request) -> web.Response:
     )
 
 
-async def handle_get_snapshot(request: web.Request) -> web.Response:
-    session = _get_session(request.app[SESSIONS_KEY], request, "sessions:read", "viewer")
+@routes.get(
+    "/api/sessions/{sessionId}/snapshot",
+    audience={"frontend"},
+    capability="sessions:read",
+    params=SessionParams,
+)
+async def get_snapshot(request: web.Request, *, params: SessionParams) -> web.Response:
+    session = _get_session(request, params, "sessions:read", "viewer")
     return web.json_response({"revision": session.snapshot_revision, "document": session.snapshot})
 
 
-async def handle_put_snapshot(request: web.Request) -> web.Response:
+@routes.get(
+    "/api/sessions/{sessionId}/events",
+    audience={"frontend"},
+    capability="sessions:read",
+    params=SessionParams,
+    socket_ticket=True,
+)
+async def session_events(request: web.Request, *, params: SessionParams) -> web.WebSocketResponse:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:write", "editor")
-    body = await _json_body(request)
-    revision = body.get("revision")
-    if not isinstance(revision, int) or isinstance(revision, bool):
-        raise _bad_request("'revision' must be an integer")
-    if "document" not in body:
-        raise _bad_request("'document' is required (the materialized state)")
-    try:
-        service.checkpoint(
-            session.session_id,
-            revision=revision,
-            document=body["document"],
-            principal_id=_principal(request).principal_id,
-        )
-    except InvalidSnapshotError as exc:
-        return _error(400, {"error": "document-invalid", "message": str(exc)})
-    except ValueError as exc:
-        return _error(409, {"error": "snapshot-invalid", "message": str(exc)})
-    session = service.get(session.session_id)
-    return web.json_response(
-        {"snapshotRevision": session.snapshot_revision, "revision": session.revision}
-    )
-
-
-async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
-    service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:read", "viewer")
+    session = _get_session(request, params, "sessions:read", "viewer")
     principal_id = _principal(request).principal_id
+    authority_id = _principal(request).authority_id
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
     # Capture before registration. Appends may run while ws.prepare
@@ -707,7 +946,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
     # closed-in-the-window check form ONE synchronous block - no awaits -
     # so a concurrent DELETE is strictly ordered against it: running
     # AFTER, its broadcast finds this subscriber registered and
-    # handle_close_session drains the queue before closing the socket;
+    # close_session drains the queue before closing the socket;
     # running BEFORE, the replay finds the session gone and this handler
     # synthesizes the terminal frame the broadcast could not have
     # reached it with. session_closed cannot fall between registration
@@ -720,10 +959,12 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
         queue=queue,
         sender=placeholder,
         principal_id=principal_id,
+        authority_id=authority_id,
+        session_id=session.session_id,
         authorized=lambda: _principal(request).allows_in(session.scope, "sessions:read"),
         can_edit=lambda: (
             _principal(request).allows_in(session.scope, "sessions:write")
-            and _can_access(service, session.session_id, principal_id, "editor")
+            and _can_access(service, session.session_id, authority_id, "editor")
         ),
         authorization_reason=lambda: (
             (
@@ -741,7 +982,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
     try:
         try:
             for op in service.ops_after(
-                session.session_id, captured_revision, principal_id=principal_id
+                session.session_id, captured_revision, principal_id=authority_id
             ):
                 queue.put_nowait(json.dumps({"type": "op", **_op_wire(session.session_id, op)}))
         except UnknownSessionError:
@@ -781,7 +1022,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                 # like any other malformed frame, never relayed.
                 continue
             try:
-                service.require_role(session.session_id, principal_id, "viewer")
+                service.require_role(session.session_id, authority_id, "viewer")
                 service.check_actor_principal(session.session_id, actor_id, principal_id)
             except (ActorPrincipalMismatchError, ActorLimitError):
                 continue
@@ -792,10 +1033,13 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                 await ws.close(code=1008)
                 break
             kind = getattr(principal, "kind", "human")
-            if request.app[_PRESENCE_LIMITER_KEY].consume(principal_id, kind) is not None:
+            agent_id = principal_id if kind == "agent" else None
+            if request.app[_PRESENCE_LIMITER_KEY].consume(authority_id, agent_id) is not None:
                 continue
             try:
-                service.bind_actor(session.session_id, actor_id, principal_id)
+                service.bind_actor(
+                    session.session_id, actor_id, principal_id, authority_id=authority_id
+                )
             except (ActorPrincipalMismatchError, SessionRoleError, UnknownSessionError):
                 continue
             relay: dict[str, object] = {"type": "presence", "actorId": actor_id}
@@ -805,16 +1049,29 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                     "identity" in payload or cast("dict[str, object]", payload).get("v") == 1
                 ):
                     payload = dict(cast(dict[str, object], payload))
+                    # The roster and guest ordinals are server-owned, not
+                    # client display hints that can impersonate another guest.
+                    payload.pop("people", None)
                     identity = payload.get("identity")
                     identity = (
                         dict(cast(dict[str, object], identity))
                         if isinstance(identity, dict)
                         else {}
                     )
-                    identity.update(kind=kind, owner=principal_id)
+                    identity.pop("guestNumber", None)
+                    identity.pop("guestCount", None)
+                    identity.update(kind=kind, owner=authority_id)
                     name = getattr(principal, "display_name", None)
-                    if name is not None:
+                    if isinstance(name, str) and name.strip():
                         identity["displayName"] = name
+                    elif kind == "human":
+                        identity.pop("displayName", None)
+                    names = request.app[_PRESENCE_NAMES_KEY]
+                    if payload.get("gone") is True:
+                        names.update(subscriber, actor_id, None)
+                    else:
+                        names.update(subscriber, actor_id, identity)
+                        identity = names.identity(subscriber, actor_id)
                     payload["identity"] = identity
                 relay["payload"] = payload
             encoded = json.dumps(relay)
@@ -829,6 +1086,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                     asyncio.create_task(peer.ws.close())
     finally:
         subscribers.discard(subscriber)
+        request.app[_PRESENCE_NAMES_KEY].remove(subscriber)
         subscriber.sender.cancel()
         if not subscribers:
             # A subscriber that lost the DELETE race recreated this
@@ -839,53 +1097,60 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-async def handle_get_acl(request: web.Request) -> web.Response:
+@routes.get(
+    "/api/sessions/{sessionId}/acl",
+    audience={"operator"},
+    capability="sessions:read",
+    params=SessionParams,
+)
+async def get_acl(request: web.Request, *, params: SessionParams) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:read")
+    session = _get_session(request, params, "sessions:read")
     default_role, entries = service.acl_policy(session.session_id)
-    if "owner" in entries.values() and not _can_access(
-        service, session.session_id, _principal(request).principal_id, "owner"
-    ):
-        return _error(403, {"error": "session-role"})
+    if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
+        raise _session_role_error()
     return web.json_response({"defaultRole": default_role, "entries": entries})
 
 
-async def handle_put_acl(request: web.Request) -> web.Response:
+# Entries map principal ids to roles, so the handler decodes the body.
+@routes.put(
+    "/api/sessions/{sessionId}/acl",
+    audience={"operator"},
+    capability="sessions:share",
+    params=SessionParams,
+    body=JsonBody,
+)
+async def put_acl(request: web.Request, *, params: SessionParams, body: JsonBody) -> web.Response:
     service = request.app[SESSIONS_KEY]
-    session = _get_session(service, request, "sessions:write")
-    _default_role, current_entries = service.acl_policy(session.session_id)
-    if "owner" not in current_entries.values():
-        return _error(409, {"error": "no-owner"})
-    if not _can_access(service, session.session_id, _principal(request).principal_id, "owner"):
-        return _error(403, {"error": "session-role"})
-    body = await _json_body(request)
-    default_role = body.get("defaultRole")
-    entries = body.get("entries")
+    session = _get_session(request, params, "sessions:share")
+    if not _can_access(service, session.session_id, _principal(request).authority_id, "owner"):
+        raise _session_role_error()
+    policy = _object(body)
+    default_role = policy.get("defaultRole")
+    entries = policy.get("entries")
     if not isinstance(default_role, str):
-        raise _bad_request("'defaultRole' must be a string")
+        raise invalid_request("'defaultRole' must be a string")
     if not isinstance(entries, dict):
-        raise _bad_request("'entries' must be an object of principal ids to roles")
+        raise invalid_request("'entries' must be an object of principal ids to roles")
     raw_entries = cast(dict[object, object], entries)
     if any(
         not isinstance(key, str) or not isinstance(role, str) for key, role in raw_entries.items()
     ):
-        raise _bad_request("'entries' must be an object of principal ids to roles")
+        raise invalid_request("'entries' must be an object of principal ids to roles")
     try:
         updated = service.replace_acl(
             session.session_id,
-            principal_id=_principal(request).principal_id,
+            principal_id=_principal(request).authority_id,
             default_role=default_role,
             entries=cast(dict[str, str], raw_entries),
         )
-    except NoSessionOwnerError:
-        return _error(409, {"error": "no-owner"})
     except SessionRoleError:
-        return _error(403, {"error": "session-role"})
+        raise _session_role_error() from None
     except ValueError as exc:
-        return _error(409, {"error": "acl-invalid", "message": str(exc)})
+        raise EndpointError(409, "acl-invalid", str(exc)) from exc
     subscribers = request.app[_SUBSCRIBERS_KEY].get(session.session_id, set())
     for subscriber in list(subscribers):
-        if _can_access(service, session.session_id, subscriber.principal_id, "viewer"):
+        if _can_access(service, session.session_id, subscriber.authority_id, "viewer"):
             try:
                 subscriber.queue.put_nowait(
                     json.dumps({"type": "session_permissions", "canEdit": subscriber.can_edit()})
@@ -905,6 +1170,7 @@ def add_session_routes(
     *,
     principal_for: Callable[[web.Request], ScopePrincipal] | None = None,
     resolve_scope: Callable[[Any, str, object | None], str] | None = None,
+    document_admission: Callable[[web.Request, str, str, object], None] | None = None,
     op_rate: float = 60.0,
     op_burst: int = 240,
     presence_rate: float = 100.0,
@@ -917,41 +1183,34 @@ def add_session_routes(
     app[SESSIONS_KEY] = service
     app[_PRINCIPAL_FOR_KEY] = principal_for or _local_principal_for
     app[_RESOLVE_SCOPE_KEY] = resolve_scope or _local_scope
+    if document_admission is not None:
+        app[_DOCUMENT_ADMISSION_KEY] = document_admission
     app[_SUBSCRIBERS_KEY] = {}
+    app[_PRESENCE_NAMES_KEY] = _PresenceNames()
     app[_OPS_LIMITER_KEY] = _TokenBucketLimiter(op_rate, op_burst, monotonic_clock)
     app[_PRESENCE_LIMITER_KEY] = _TokenBucketLimiter(presence_rate, presence_burst, monotonic_clock)
-    app.router.add_post("/api/sessions", handle_create_session)
-    app.router.add_get("/api/sessions", handle_list_sessions)
-    app.router.add_get("/api/sessions/{session_id}", handle_get_session)
-    app.router.add_delete("/api/sessions/{session_id}", handle_close_session)
-    app.router.add_put("/api/sessions/{session_id}/title", handle_put_title)
-    app.router.add_get("/api/sessions/{session_id}/acl", handle_get_acl)
-    app.router.add_put("/api/sessions/{session_id}/acl", handle_put_acl)
-    app.router.add_post("/api/sessions/{session_id}/actors", handle_bind_actor)
-    app.router.add_post("/api/sessions/{session_id}/ops", handle_append_op)
-    app.router.add_get("/api/sessions/{session_id}/ops", handle_ops_after)
-    app.router.add_get("/api/sessions/{session_id}/snapshot", handle_get_snapshot)
-    app.router.add_put("/api/sessions/{session_id}/snapshot", handle_put_snapshot)
-    app.router.add_get("/api/sessions/{session_id}/events", handle_session_events)
+    install_routes(app, routes)
 
 
 def install_session_extension(
     app: web.Application,
     *,
     database: Path | None,
-    snapshot_validator: Callable[[str, str, object], str | None],
     principal_for: Callable[[web.Request], ScopePrincipal],
     resolve_scope: Callable[[Any, str, object | None], str],
+    write_check: WriteCheck | None = None,
+    document_admission: Callable[[web.Request, str, str, object], None] | None = None,
 ) -> None:
     """Install collaboration state, routes, and persistence cleanup on a host app."""
     store = SessionStore(database) if database is not None else None
     try:
-        service = SessionService(store=store, snapshot_validator=snapshot_validator)
+        service = SessionService(store=store, write_check=write_check)
         add_session_routes(
             app,
             service,
             principal_for=principal_for,
             resolve_scope=resolve_scope,
+            document_admission=document_admission,
         )
     except BaseException:
         if store is not None:

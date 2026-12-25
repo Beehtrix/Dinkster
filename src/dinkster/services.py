@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 
@@ -38,6 +38,9 @@ class Services:
     gateway_base: str
     gateway_audience: str
     environment: str = "production"
+    # Admin-registered native client that may request machines:manage. Empty
+    # keeps the dynamically registered client and today's scope.
+    machine_client_id: str = ""
 
     def __post_init__(self) -> None:
         for name in ("identity_base", "catalog_base", "gateway_base"):
@@ -70,6 +73,7 @@ def resolve_services(
     catalog_base: str | None = None,
     gateway_base: str | None = None,
     gateway_audience: str | None = None,
+    machine_client_id: str | None = None,
 ) -> Services:
     """Resolve one hosted selection; explicit URL overrides are custom services.
 
@@ -80,6 +84,8 @@ def resolve_services(
         hosted = _HOSTED[name]
     except KeyError:
         raise ValueError(f"unknown services {name!r}; allowed: {', '.join(_HOSTED)}") from None
+    if machine_client_id:
+        hosted = replace(hosted, machine_client_id=machine_client_id)
     if all(
         value is None for value in (identity_base, catalog_base, gateway_base, gateway_audience)
     ):
@@ -92,4 +98,5 @@ def resolve_services(
         gateway_base=gateway_base or catalog,
         gateway_audience=hosted.gateway_audience if gateway_audience is None else gateway_audience,
         environment=hosted.environment,
+        machine_client_id=hosted.machine_client_id,
     )

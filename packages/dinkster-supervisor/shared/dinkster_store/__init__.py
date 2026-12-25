@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager, nullcontext
+from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import cast
+
+from dinkster_store.primitives import read_bytes
+
+from .primitives import atomic_write, lock_file
 
 _IDENTITY = re.compile(r"(?:sha256|blake3):[0-9a-f]{64}")
 _COMPONENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}")
@@ -88,46 +91,6 @@ def _sync_directory(directory: Path) -> None:
             os.close(descriptor)
 
 
-def _write(path: Path, data: bytes) -> None:
-    descriptor, temporary = tempfile.mkstemp(prefix=".objects-", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        _sync_directory(path.parent)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
-
-
-@contextmanager
-def _lock(root: Path) -> Generator[None]:
-    path = _unlinked(root, ".objects.lock")
-    with path.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _read(root: Path) -> dict[str, str]:
     # The durable journal is the committed allocation if index publication was interrupted.
     journal = _unlinked(root, _JOURNAL)
@@ -143,10 +106,10 @@ def _read(root: Path) -> dict[str, str]:
 
     try:
         try:
-            data = journal.read_bytes()
+            data = read_bytes(journal)
         except FileNotFoundError:
             try:
-                data = index.read_bytes()
+                data = read_bytes(index)
             except FileNotFoundError:
                 return {}
         value: object = json.loads(data, object_pairs_hook=unique)
@@ -176,8 +139,8 @@ def _publish(root: Path, objects: Mapping[str, str]) -> None:
     data = (
         json.dumps({"format": "dinkster.store-paths/1", "objects": objects}, sort_keys=True) + "\n"
     ).encode("ascii")
-    _write(_unlinked(root, _JOURNAL), data)
-    _write(_unlinked(root, _INDEX), data)
+    atomic_write(_unlinked(root, _JOURNAL), data)
+    atomic_write(_unlinked(root, _INDEX), data)
     _unlinked(root, _JOURNAL).unlink()
     _sync_directory(root)
 
@@ -211,7 +174,11 @@ def object_path(
     relative_path(label)
     if reserve:
         root.mkdir(parents=True, exist_ok=True)
-    with _lock(root) if reserve else nullcontext():
+    with (
+        lock_file(_unlinked(root, ".objects.lock"), timeout=10.0 if os.name == "nt" else None)
+        if reserve
+        else nullcontext()
+    ):
         objects = _read(root)
         path = existing(objects)
         if path is not None:

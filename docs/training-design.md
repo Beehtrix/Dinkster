@@ -74,7 +74,7 @@ named in that row; only execution policy and state differ.
 | Timestep/noise sampling, objective, target, loss shaping, accumulation, optimizer, scaler, EMA | **TRAINER-ONLY plugin surfaces** | Register these through the extension composition vocabulary, not model-family `forward`. Dinkster declares keyed-registry, ordered-list, exclusive, wrapper-chain, and observer vocabulary, but has not migrated existing seams onto it (`packages/dinkster-protocol/src/dinkster_protocol/extensions.py:106-134`). Training must implement and activate the surfaces listed in section 7. | Kohya's broad loss/optimizer/distributed policies are trainer concerns and lacks model EMA (`/home/kosin/node-analysis/dives/report-t2-kohya.md:117-129`). ai-toolkit's optimizer and EMA features confirm separate state and memory costs (`/home/kosin/node-analysis/dives/report-t3-ai-toolkit.md:221-223`). |
 | Validation and preview inference | **SHARED inference capability, DUAL-PATH nesting, TRAINER-ONLY cadence** | Invoke the same family/model definitions with a nested validation policy and a temporary governor reservation. Do not duplicate a trainer-local sampler. | Kohya borrows live modules but duplicates sampling orchestration (`/home/kosin/node-analysis/dives/report-t2-kohya.md:130-140,176-193`); ai-toolkit also previews from its loaded wrapper without checkpoint reload (`/home/kosin/node-analysis/dives/report-t3-ai-toolkit.md:224,232-240`). |
 | Session checkpoint and inference export | **TRAINER-ONLY state over SHARED artifacts/codecs** | Store a versioned candidate manifest and immutable shards through the asset/CAS layer, then select it through the durable session transaction; export adapters through shared external codecs. These are two products. | ComfyUI resume omits optimizer, scaler, scheduler, RNG, cursor, and metadata (`/home/kosin/node-analysis/dives/report-t1-comfyui-training.md:267-308`). Kohya saves fuller Accelerate state (`/home/kosin/node-analysis/dives/report-t2-kohya.md:128`), while ai-toolkit still has selection/provenance weaknesses (`/home/kosin/node-analysis/dives/report-t3-ai-toolkit.md:223`). |
-| Graph repetition and training orchestration | **SHARED graph primitive, TRAINER-ONLY session policy** | Use `RegionNode` map/fold/while. Fold and while carry state sequentially; while requires a boolean continuation and `max_iterations` (`packages/dinkster-graph/src/dinkster_graph/model.py:90-130`; `packages/dinkster-graph/src/dinkster_graph/validate.py:763-792`). The state value is an RPC-clean session handle and each iteration advances one checkpoint interval. | Graph composition should own validation, preview, early-stop, LR-policy, and curriculum topology without moving microbatch/autograd state into the graph. |
+| Graph repetition and training orchestration | **SHARED graph primitive, TRAINER-ONLY session policy** | Use a `RegionNode` Repeat with state ports. State makes rounds sequential; an optional boolean Until output stops early, and the count is the finite limit (`packages/dinkster-graph/src/dinkster_graph/model.py:90-130`; `packages/dinkster-graph/src/dinkster_graph/validate.py:763-792`). The state value is an RPC-clean session handle and each iteration advances one checkpoint interval. | Graph composition should own validation, preview, early-stop, LR-policy, and curriculum topology without moving microbatch/autograd state into the graph. |
 | Queue, identity, cancellation, history, event delivery, and replay | **SHARED graph-job transport plus training-session substrate** | The ordinary graph remains the queued job (`packages/dinkster-server/src/dinkster_server/queue.py:43-100`). Reuse live fanout and bounded per-job replay, but add a session-stable typed durable journal below graph runs; current `node_event` is explicitly droppable chatter (`packages/dinkster-server/src/dinkster_server/events.py:25-37,107-120`; `packages/dinkster-server/src/dinkster_server/app.py:582-621`). Session cancellation must translate graph cancellation into a worker safe-point request rather than raw task interruption. | ai-toolkit's detached jobs use SQLite flags and UI polling, which is the management plane to avoid (`/home/kosin/node-analysis/dives/report-t3-ai-toolkit.md:226-228,242-252`). |
 | Training worker process and hot session residency | **DUAL-PATH process, SHARED worker/governor substrate** | Extend the isolated-worker boundary: it already runs pack code in a child process, streams events, stamps a process-lifetime owner token, and relays worker memory consumers to the parent governor (`packages/dinkster-workers/src/dinkster_workers/isolated.py:1-28,74-140`; `packages/dinkster-workers/src/dinkster_workers/host.py:657-705`; `packages/dinkster-workers/src/dinkster_workers/session.py:229-250,430-450`). Training requires a dedicated process class and a session-scoped residency hold that outlives invocations. | Process isolation prevents inference workers from inheriting training autograd/global state, while one governor still sees hot model/optimizer/EMA/RNG bytes. |
 | Distributed rank ownership, sampler partition, reductions, checkpoint barriers | **TRAINER-ONLY semantics, host-supervised resources** | Extend job/resource planning with rank topology without putting DDP policy into inference modules. | Kohya has mature Accelerate/DeepSpeed support (`/home/kosin/node-analysis/dives/report-t2-kohya.md:128-129,174`); ai-toolkit's unprepared loaders demonstrate why process count alone is not distributed correctness (`/home/kosin/node-analysis/dives/report-t3-ai-toolkit.md:254-260`). |
@@ -85,10 +85,10 @@ named in that row; only execution policy and state differ.
 ### 3.1 Graph-orchestrated, worker-executed hybrid
 
 The user-facing orchestration unit is a normal Dinkster graph job. Session setup
-produces a typed handle; a fold or while region feeds that handle through an
-`AdvanceTraining` node and receives the next handle. Fold and while are already
-sequential state chains in the engine, and while checks its boolean continuation
-after each iteration with a mandatory finite cap
+produces a typed handle; a Repeat region with a state port feeds that handle
+through an `AdvanceTraining` node and receives the next handle. A Repeat with
+state is already a sequential state chain in the engine, and its optional Until
+output is checked after each round within a finite count
 (`packages/dinkster-graph/src/dinkster_graph/model.py:90-130`;
 `packages/dinkster-engine/src/dinkster_engine/engine.py:1348-1402`). The normative
 granularity is:
@@ -115,7 +115,7 @@ snapshot and config are pinned when the session is created. Neither pin
 substitutes for the other.
 
 ```text
-Graph RegionNode (fold / while, finite)
+Graph RegionNode (Repeat with state, finite)
         |
         | RPC-clean TrainingSessionHandle
         v
@@ -866,7 +866,7 @@ lifecycle, a graph, and individual cancellation
   retry-safe checkpoint interval and returns the next handle plus ordinary
   metric/artifact outputs. The interval must request at least one optimizer step;
   zero or negative advances are refused.
-- RegionNode fold/while carries the handle. Validation, preview, LR adjustment,
+- A RegionNode Repeat with state carries the handle. Validation, preview, LR adjustment,
   early stop, export, merge, and curricula remain ordinary graph nodes.
 - The existing graph submission/cancel API remains the user-facing execution
   surface. Read-only `GET /api/training/sessions/{id}`,
@@ -877,7 +877,7 @@ Every create/read/advance operation authorizes the current graph principal and
 scope against the session independently of handle possession. Per-advance policy
 inputs have a declared canonical schema, enter operation identity and the
 journal, and do not mutate session-scoped `configDigest` invariants. A replayed
-fold/while must derive byte-identical advance inputs from its immutable graph
+Repeat must derive byte-identical advance inputs from its immutable graph
 inputs and prior handles; nondeterministic policy nodes use named durable RNG
 state. A different operation id for an input that already committed is a lineage
 conflict, not permission to run a divergent interval.
@@ -892,7 +892,7 @@ database flag.
 ### 9.2 One durable typed event stream
 
 Current `InvocationEvent`/`node_event` is explicitly droppable chatter, and
-per-job replay is in-memory and soft-bounded
+per-job replay is in-memory, bounded and gap-detecting
 (`packages/dinkster-protocol/src/dinkster_protocol/__init__.py:100-115`;
 `packages/dinkster-server/src/dinkster_server/events.py:25-37,107-120`;
 `packages/dinkster-server/src/dinkster_server/app.py:582-621`). Correctness-critical
@@ -1173,8 +1173,8 @@ alternative.
     implement only after a demonstrated latency need.
 12. **Training as graph nodes? ACCEPTED HYBRID, not open for relitigation.**
     Training executes in a dedicated isolated training worker with its own
-    torch/autograd/process-global state. RegionNode fold/while orchestrates it
-    through sequential state ports and a mandatory finite cap for while
+    torch/autograd/process-global state. A RegionNode Repeat orchestrates it
+    through sequential state ports and a finite count
     (`packages/dinkster-graph/src/dinkster_graph/model.py:90-130`). One graph
     iteration is one checkpoint interval, never one microbatch. The graph
     carries only an RPC-clean session handle and composes validation, previews,

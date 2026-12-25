@@ -3,6 +3,13 @@
     "dev.features.widget_kinds": {
       "displayName": "\u529f\u80fd\uff1a\u63a7\u4ef6\u7c7b\u578b",
       "description": "\u5c1d\u8bd5\u9009\u62e9\u3001Markdown\u3001\u989c\u8272\u3001\u5217\u8868\u548c\u5e2e\u52a9\u6309\u94ae\u3002"
+    },
+    "dev.gallery.pair_lists": {
+      "displayName": "测试节点：配对列表",
+      "description": "测试节点。按位置配对，直到较短列表的末尾。",
+      "messages": {
+        "These lists have different lengths.": "这些列表的长度不同。"
+      }
     }
   },
   "blueprints": {

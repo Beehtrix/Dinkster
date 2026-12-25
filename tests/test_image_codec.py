@@ -110,6 +110,19 @@ def test_fingerprint_separates_type_dtype_shape_content() -> None:
     assert fingerprint(array) != fingerprint(array + 1.0)
 
 
+def test_empty_batch_fingerprints_preserve_media_identity() -> None:
+    for type_id, shape in (("IMAGE", (0, 7, 9, 3)), ("MASK", (0, 7, 9))):
+        array = np.empty(shape, dtype=np.float32)
+        fingerprint = image_array_fingerprint(type_id)
+        identity = fingerprint(array)
+        assert identity == fingerprint(array.copy())
+        assert identity == fingerprint(decode_image_array(encode_image_array(array)))
+        assert identity != fingerprint(np.empty((0, 9, 7, *shape[3:]), dtype=np.float32))
+        assert identity != fingerprint(array.astype(np.float64))
+        other_kind = "MASK" if type_id == "IMAGE" else "IMAGE"
+        assert identity != image_array_fingerprint(other_kind)(array)
+
+
 def test_render_batched_image_draws_first_element() -> None:
     batch = np.zeros((2, 3, 5, 3), dtype=np.float32)
     batch[0, :, :] = [1.0, 0.0, 0.0]  # first frame red, second black

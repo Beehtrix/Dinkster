@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
+from dinkster_store.primitives import open_sqlite
+
 from .catalog import validate_virtual_path
 from .identity import AssetError, require_digest
 from .json_metadata import freeze_json, thaw_json
@@ -389,7 +391,7 @@ class ResolutionStore:
 
     def __init__(self, path: Path | str) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = open_sqlite(path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         try:

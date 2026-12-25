@@ -1,0 +1,66 @@
+name: Upload one reviewed development receipt
+on:
+  push:
+    branches: [receipt-REPLACE_TRANSFER]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: REPLACE_SOURCE
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv sync --locked --only-group release-publication
+          uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 python -m scripts.staging.receipt receipt REPLACE_ANNOTATION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: checked-receipt
+          path: |
+            receipt/objects/
+            receipt/transfer.json
+          if-no-files-found: error
+          compression-level: 0
+  create:
+    needs: verify
+    if: needs.verify.outputs.digest == 'REPLACE_TRANSFER' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: REPLACE_SOURCE
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: uv sync --locked --only-group release-publication
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: checked-receipt
+          path: receipt
+      - name: Verify existing bytes and conditionally create missing objects
+        env:
+          REVIEWED_TRANSFER: REPLACE_TRANSFER
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+        run: .venv/bin/python -m scripts.staging.conditional

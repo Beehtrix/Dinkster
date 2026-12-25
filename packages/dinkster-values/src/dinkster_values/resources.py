@@ -20,8 +20,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
-from .builtin_types import RESOURCE_HANDLE_TYPE
-
 # RESOURCE_ID_META_KEY's canonical home is model.py (the traversal helpers
 # in lists.py need it below the registry layer); re-exported here where the
 # resource docs live.
@@ -165,9 +163,7 @@ def _decode_handle(data: bytes) -> object:
 
 def _require_handle(obj: object) -> ResourceHandle:
     if not isinstance(obj, ResourceHandle):
-        raise TypeError(
-            f"{RESOURCE_HANDLE_TYPE} values must be ResourceHandle, got {type(obj).__name__}"
-        )
+        raise TypeError(f"resource handle values must be ResourceHandle, got {type(obj).__name__}")
     return obj
 
 
@@ -200,9 +196,9 @@ def _handle_fingerprint(obj: object) -> str:
     return _require_handle(obj).resource_id
 
 
-def register_resource_handle_type(registry: TypeRegistry) -> None:
+def register_resource_handle_type(registry: TypeRegistry, type_id: str) -> None:
     registry.register(
-        RESOURCE_HANDLE_TYPE,
+        type_id,
         encode=_encode_handle,
         decode=_decode_handle,
         fingerprint=_handle_fingerprint,

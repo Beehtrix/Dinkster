@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_state import EnvironmentError, interpreter
 
 
@@ -33,9 +34,10 @@ def frontend_reference(value: object) -> dict[str, object]:
     if not isinstance(url, str):
         raise EnvironmentError("frontend selection requires its permanent PyPI wheel URL")
     parsed = urlsplit(url)
+    staged = ".dev" in version and url == f"{STAGING_ROOT}/objects/{sha}/{filename}"
     if (
         parsed.scheme != "https"
-        or parsed.hostname != "files.pythonhosted.org"
+        or (not staged and parsed.hostname != "files.pythonhosted.org")
         or parsed.username
         or parsed.password
         or parsed.query
@@ -55,8 +57,6 @@ def frontend_reference(value: object) -> dict[str, object]:
 
 def resolve_frontend(version: str) -> dict[str, object]:
     """Select a published wheel and read its API declaration from verified bytes."""
-    from .environment_downloads import fetch_artifact, read_metadata
-
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?", version) is None:
         raise EnvironmentError("frontend version must be an exact published release version")
     document = json.loads(
@@ -108,6 +108,13 @@ def select_frontend(
     if selected is None and "frontend" not in engine and "frontend" not in (channel or {}):
         return None
     row = frontend_reference(selected)
+    embedded = engine.get("frontend")
+    if (
+        isinstance(embedded, dict)
+        and str(cast("dict[str, object]", embedded).get("url")).startswith(STAGING_ROOT + "/")
+        and row != embedded
+    ):
+        raise EnvironmentError("staged editor and compiler must change together")
     api = engine.get("schemaApi")
     supported = cast("dict[str, int]", row["engineApi"])
     if type(api) is not int or not supported["min"] <= api <= supported["max"]:

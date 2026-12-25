@@ -21,15 +21,94 @@ abstract "gpu" lane - conservative, never wrong.
 
 from __future__ import annotations
 
+import atexit
+import ctypes
 import importlib
 import os
 import sys
 from collections.abc import Callable, Mapping
 from functools import cache
 from typing import Any, cast
+from uuid import UUID
 
 from dinkster_memory import MeasuredMemory
 from dinkster_values.resident import comfy_resident_meta as comfy_resident_meta
+
+
+def cuda_device_uuids() -> tuple[str, ...]:
+    """Enumerate CUDA's visible order without loading torch or creating a context."""
+    if (
+        os.environ.get("DINKSTER_ACCELERATOR") == "cpu"
+        or os.environ.get("CUDA_VISIBLE_DEVICES") == ""
+    ):
+        return ()
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError:
+        return ()
+    if driver.cuInit(0) != 0:
+        return ()
+    count = ctypes.c_int()
+    if driver.cuDeviceGetCount(ctypes.byref(count)) != 0:
+        raise RuntimeError("cannot enumerate CUDA devices")
+    identities: list[str] = []
+    for ordinal in range(count.value):
+        device = ctypes.c_int()
+        raw = ctypes.create_string_buffer(16)
+        if driver.cuDeviceGet(ctypes.byref(device), ordinal) or driver.cuDeviceGetUuid_v2(
+            raw, device
+        ):
+            raise RuntimeError(f"cannot identify cuda:{ordinal}")
+        identities.append(f"GPU-{UUID(bytes=raw.raw)}")
+    return tuple(identities)
+
+
+@cache
+def _nvml_driver() -> ctypes.CDLL | None:
+    # The execution host need not have Python GPU packages or a CUDA context.
+    try:
+        lib = ctypes.CDLL("nvml.dll" if os.name == "nt" else "libnvidia-ml.so.1")
+    except OSError:
+        return None
+    if lib.nvmlInit_v2():
+        return None
+    atexit.register(lib.nvmlShutdown)
+    return lib
+
+
+def cuda_free_bytes(device: str) -> int | None:
+    """Read current free VRAM for a local residency, in CUDA's visible order."""
+    prefix = "vram:cuda:"
+    if not device.startswith(prefix) or not device[len(prefix) :].isdecimal():
+        return None
+    ordinal = int(device[len(prefix) :])
+    identities = cuda_device_uuids()
+    if ordinal >= len(identities):
+        return None
+    reading = _cuda_memory(identities[ordinal])
+    return reading.free_bytes if reading else None
+
+
+def _cuda_memory(uuid: str) -> MeasuredMemory | None:
+    if (lib := _nvml_driver()) is None:
+        return None
+    handle = ctypes.c_void_p()
+    if lib.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(handle)):
+        return None
+    # nvmlMemory_t: total, free, used. Never cache the reading across a trim.
+    memory = (ctypes.c_ulonglong * 3)()
+    if lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(memory)):
+        return None
+    return MeasuredMemory(total_bytes=memory[0], free_bytes=memory[1])
+
+
+def cuda_telemetry_snapshot() -> Mapping[str, MeasuredMemory]:
+    """Physical capacity in visible CUDA order for workers without Torch."""
+    return {
+        f"vram:cuda:{ordinal}": reading
+        for ordinal, uuid in enumerate(cuda_device_uuids())
+        if (reading := _cuda_memory(uuid)) is not None
+    }
 
 
 def _optional_counter(read: Callable[[], object]) -> int | None:

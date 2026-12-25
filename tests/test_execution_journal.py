@@ -17,10 +17,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, graph_to_wire
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -140,6 +140,25 @@ def test_flush_persists_classified_wire_events(store: JournalStore) -> None:
     assert journal.scope_of("other") is None
 
 
+def test_terminal_replay_keeps_operation_boundaries_but_prunes_chatter(store: JournalStore) -> None:
+    journal = ExecutionJournal(store)
+    run = "sample"
+    journal.observe(log_event(run, 1, level="info"), scope="local")
+    for seq, state in enumerate(("running", "completed"), start=2):
+        wire = log_event(run, seq, level="info")
+        wire["data"] = {
+            "level": "info",
+            "message": state,
+            "operationId": "first",
+            "operationKind": "sampling",
+            "operationState": state,
+        }
+        journal.observe(wire, scope="local")
+    journal.observe(job_state(run, 4, "completed"), scope="local")
+    flush(journal)
+    assert [record.payload["seq"] for record in journal.read(run).records] == [2, 3, 4]
+
+
 def test_runs_beyond_keep_runs_expire_oldest_first(store: JournalStore) -> None:
     journal = ExecutionJournal(store, keep_runs=1)
     for run in ("run-1", "run-2"):
@@ -251,8 +270,7 @@ class Chatty(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="journal.chatty",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING), Output("out", STRING)),
             idempotent=False,  # never cached: events must fire every run
         )
 

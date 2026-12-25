@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Protocol, cast
 
-from dinkster_schema import NodeSchema, RunExecutionContext
+from dinkster_schema import NodeSchema, RunExecutionContext, TypeExpr
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import Value
 from dinkster_values.asset_folders import AssetFolderContext
@@ -106,15 +106,6 @@ from .extensions import (
     is_extension_snapshot_digest,
 )
 from .frontend_modules import FrontendContribution, FrontendModule
-from .multigpu import (
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuExecution,
-    SingleJobMultiGpuMode,
-    single_job_multi_gpu_config_from_wire,
-    single_job_multi_gpu_config_to_wire,
-    single_job_multi_gpu_execution_from_wire,
-    single_job_multi_gpu_execution_to_wire,
-)
 from .pack_surfaces import (
     JsonField,
     JsonObjectSchema,
@@ -147,56 +138,6 @@ from .training import (
     is_training_session_id,
     training_session_stream,
 )
-from .workgroup import (
-    MAX_REASON_BYTES,
-    MAX_WORKGROUP_REPLICAS,
-    MAX_WORKGROUP_UNITS,
-    WORKGROUP_CAPABILITY,
-    WORKGROUP_DATA_PLANE_CAPABILITY,
-    WORKGROUP_VERSION,
-    AbortWorkGroup,
-    BeginAdmission,
-    BeginWorkGroup,
-    CancelWorkGroup,
-    CommitWorkGroup,
-    DeviceResourceId,
-    DispatchWork,
-    GatherFailed,
-    GatherSucceeded,
-    PrepareReplica,
-    ReleaseWorkGroup,
-    ReplicaBinding,
-    ReplicaId,
-    ReplicaReady,
-    ReplicaRecipeId,
-    ReplicaRefused,
-    RequestCancellation,
-    RunWorkUnit,
-    SemanticSlot,
-    SettleFailure,
-    WorkerInstanceId,
-    WorkGroupAttempt,
-    WorkGroupCancelled,
-    WorkGroupDefinition,
-    WorkGroupEvent,
-    WorkGroupId,
-    WorkGroupLifecycle,
-    WorkGroupMessage,
-    WorkGroupPrepared,
-    WorkGroupProtocolError,
-    WorkGroupRefused,
-    WorkGroupReleased,
-    WorkGroupState,
-    WorkUnitDefinition,
-    WorkUnitFailed,
-    WorkUnitId,
-    WorkUnitProgress,
-    WorkUnitResult,
-    negotiate_workgroup_capabilities,
-    reduce_workgroup,
-    workgroup_message_from_wire,
-    workgroup_message_to_wire,
-)
 
 CacheKey = str
 
@@ -205,6 +146,7 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/image", "image/png", "png"),
         ("media/image", "image/jpeg", "jpg"),
         ("media/image", "image/webp", "webp"),
+        ("media/image", "image/gif", "gif"),
         ("media/audio", "audio/wav", "wav"),
         ("media/audio", "audio/flac", "flac"),
         ("media/audio", "audio/mpeg", "mp3"),
@@ -213,6 +155,8 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/audio", "audio/mp4", "m4a"),
         ("media/video", "video/mp4", "mp4"),
         ("media/video", "video/webm", "webm"),
+        ("media/video", "video/x-matroska", "mkv"),
+        ("media/video", "video/mp2t", "ts"),
     }
 )
 
@@ -389,6 +333,47 @@ def use_export_snapshot(snapshot: ExportSnapshot | None) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class MachineIdentity:
+    """A remote machine's account proof, verified against the identity issuer.
+
+    ``machine_id`` is the TLS identity the proof was made over and ``subject``
+    the account at ``issuer``. A value is approval only when the issuer has
+    just answered that ``assertion`` is active; it never outlives the
+    invocation that asked. ``enrollment_id`` is the issuer's enrollment the
+    assertion names, which the account can revoke there.
+    """
+
+    machine_id: str
+    issuer: str
+    subject: str
+    machine_class: str
+    assertion: str = field(repr=False)
+    enrollment_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AccountSecretResolver:
+    """An account's credential resolver and the machine trust of each value's owner.
+
+    Calling it resolves for this engine. A connection to another machine reads
+    ``resolve_owned``, which returns the value with its owner ("account",
+    "deployment", or None when nothing is stored), and discloses it only when
+    ``machine_trusted`` accepts that owner, the machine's authenticated identity
+    and the account proof the issuer approved for this invocation if any. A
+    deployment value thus follows the deployment's trust, never the requester's.
+    A plain callable resolver is never disclosed to another machine.
+    """
+
+    resolve_owned: Callable[[str], tuple[str | None, str | None]] = field(repr=False)
+    machine_trusted: Callable[[str | None, str | None, MachineIdentity | None], bool] = field(
+        repr=False
+    )
+
+    def __call__(self, name: str) -> str | None:
+        return self.resolve_owned(name)[0]
+
+
+@dataclass(frozen=True)
 class Invocation:
     """One node execution request.
 
@@ -398,11 +383,11 @@ class Invocation:
     static ones. It is derivable from the same pure elaboration over the same
     stored ids, so carrying it is a convenience, not a second source of truth.
 
-    output_members is the canonical family provenance for dynamic outputs:
-    ordered (family_id, (suffix, ...)) pairs taken from the document. The
-    worker builds the node-facing OutputInterface from it and cross-checks it
-    against effective_schema - it never re-derives membership by parsing
-    output ids, which would make a version-skewed worker silently trusted.
+    output_members is the stored membership of the body's groups of outputs:
+    ordered (group path, (member key, ...)) pairs taken from the document. The
+    worker flattens the body with it and cross-checks the result against
+    effective_schema - it never re-derives membership by parsing output ids,
+    which would make a version-skewed worker silently trusted.
     """
 
     invocation_id: str
@@ -410,8 +395,14 @@ class Invocation:
     node_type: str
     inputs: Mapping[str, Value]
     effective_schema: NodeSchema
+    input_types: Mapping[str, TypeExpr] = field(default_factory=dict[str, TypeExpr], kw_only=True)
+    """Linked record declarations for generic output solving. Runtime input
+    envelopes still determine the bound type; declarations retain absent
+    optional fields and empty container structure without loading values."""
     output_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
     connected_undemanded_inputs: tuple[str, ...] = ()
+    needed_outputs: tuple[str, ...] | None = field(default=None, kw_only=True)
+    """Elaborated output ids needed by this run; None requires every output."""
     executor: str | None = None
     """Host-side execution selection (stage 6 dispatch): the arm name the
     engine's plan_execution hook chose, or None when the node type is not
@@ -438,10 +429,6 @@ class Invocation:
     attention_policy: AttentionPolicy = "auto"
     attention_route_token: AttentionRouteToken | None = None
     """Worker-authenticated attention route evidence selected by the host."""
-    single_job_multi_gpu: SingleJobMultiGpuConfig | None = None
-    """Host-side run selection consumed by a same-host multi-GPU pool."""
-    single_job_multi_gpu_execution: SingleJobMultiGpuExecution | None = None
-    """Rank-local distributed facts resolved by the same-host pool."""
     extension_snapshot_digest: str | None = None
     """The extension generation pinned when this execution was admitted.
     It crosses the worker boundary as an opaque ``sha256:<hex>`` handle; the
@@ -453,8 +440,14 @@ class Invocation:
     media_sources: tuple[MediaSourceAuthority, ...] = ()
     """Exact current-run media authorities. They are execution data only and
     deliberately do not participate in graph, schema, or cache identity."""
+    preserve_image_precision: bool = False
+    """An upstream precision requirement shared with the invocation's cache identity."""
+    image_storage_float16: bool = False
+    """Workflow opt-in to reduced image storage, never reduced node computation."""
     saved_file_previews_enabled: bool = False
     """Host permission for lazy optional saved-file preview encoding."""
+    allow_deferred_outputs: bool = False
+    """Engine-scheduled intermediate invocation opt-in for soft-resident worker handles."""
     preview_mode: PreviewMode = "off"
     """This invocation's resolved sampling-preview spend. Execution data
     only: previews are droppable side effects, so the mode never joins
@@ -467,12 +460,39 @@ class Invocation:
     """Stable server-job identity used to fence resumable boundary work."""
     run_control: RunExecutionContext | None = field(default=None, compare=False, repr=False)
     """Host-local run binding. Worker connections relay calls, never this object."""
+    resolve_secret: Callable[[str], str | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Host-authenticated resolver; never encoded as an input or execution identity."""
 
     def __post_init__(self) -> None:
+        if self.needed_outputs is not None:
+            if (
+                type(self.needed_outputs) is not tuple
+                or not all(
+                    isinstance(name, str)
+                    for name in cast("tuple[object, ...]", self.needed_outputs)
+                )
+                or len(set(self.needed_outputs)) != len(self.needed_outputs)
+                or not set(self.needed_outputs) <= {out.id for out in self.effective_schema.outputs}
+            ):
+                raise ValueError(
+                    "Invocation.needed_outputs must contain unique declared output ids"
+                )
+        for input_id, declaration in self.input_types.items():
+            value = self.inputs.get(input_id)
+            if value is None or declaration.runtime_type_id() != value.type_id:
+                raise ValueError(f"Invocation.input_types disagrees with input '{input_id}'")
         if self.job_ref is not None and (type(self.job_ref) is not str or not self.job_ref):
             raise ValueError("Invocation.job_ref must be a non-empty string when present")
         if type(self.attempt_id) is not int or self.attempt_id < 1:
             raise ValueError("Invocation.attempt_id must be a positive integer")
+        if type(self.preserve_image_precision) is not bool:
+            raise ValueError("Invocation.preserve_image_precision must be a boolean")
+        if type(self.image_storage_float16) is not bool:
+            raise ValueError("Invocation.image_storage_float16 must be a boolean")
+        if type(self.allow_deferred_outputs) is not bool:
+            raise ValueError("Invocation.allow_deferred_outputs must be a boolean")
         validate_preview_mode(self.preview_mode)
         validate_preview_animation(self.preview_animation)
         if len(set(self.connected_undemanded_inputs)) != len(self.connected_undemanded_inputs):
@@ -500,13 +520,6 @@ class Invocation:
                 "expected_execution_identity"
             )
         resolve_attention_runtime_status(self.attention_policy, self.attention_route_token)
-        if (
-            self.single_job_multi_gpu is not None
-            and self.single_job_multi_gpu_execution is not None
-        ):
-            raise ValueError(
-                "Invocation cannot contain host and rank multi-GPU selections together"
-            )
 
 
 @dataclass(frozen=True)
@@ -532,6 +545,7 @@ class ErrorHint:
     code: str
     message: str
     suggestion: str | None = None
+    input_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -554,6 +568,8 @@ class SavedArtifact:
     media_type: str
     virtual_path: str
     preview: SavedArtifact | None = None
+    # Only the host that verified a fresh save may attest to its file identity.
+    publication: Mapping[str, object] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.preview is not None and (
@@ -654,6 +670,10 @@ class LazyStatusInvocation:
     attention_route_token: AttentionRouteToken | None = None
     extension_snapshot_digest: str | None = None
     asset_folders: AssetFolderContext | None = None
+    resolve_secret: Callable[[str], str | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Host-authenticated resolver, subject to the same worker trust check as execution."""
 
     def __post_init__(self) -> None:
         if self.extension_snapshot_digest is not None and not is_extension_snapshot_digest(
@@ -742,6 +762,9 @@ class LazyStatusWorker(Protocol):
 class CachedResult(Mapping[str, Value]):
     """One immutable cached invocation, including its replayable graph fragment.
 
+    ``warnings`` holds the data of each warning the node reported while it
+    made the result, in order and without its timestamp: a warning describes
+    the result, so a run that takes it from the cache shows it again.
     Mapping operations enumerate present values only. Expansion bindings
     share those envelopes, so retention, cost and invalidation see each
     value once rather than treating the graph as a second payload owner.
@@ -750,6 +773,7 @@ class CachedResult(Mapping[str, Value]):
     outputs: Mapping[str, Value]
     expansion: ExpandedReturn | None = None
     artifacts: tuple[SavedArtifact, ...] = ()
+    warnings: tuple[Mapping[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         expansion = self.expansion
@@ -757,6 +781,12 @@ class CachedResult(Mapping[str, Value]):
             expansion = self.outputs.expansion
         if not self.artifacts and isinstance(self.outputs, CachedResult):
             object.__setattr__(self, "artifacts", self.outputs.artifacts)
+        warnings = self.warnings
+        if not warnings and isinstance(self.outputs, CachedResult):
+            warnings = self.outputs.warnings
+        object.__setattr__(
+            self, "warnings", tuple(MappingProxyType(dict(item)) for item in warnings)
+        )
         result = InvocationResult(self.outputs, expansion=expansion)
         assert result.outputs is not None
         object.__setattr__(self, "outputs", MappingProxyType(dict(result.outputs)))
@@ -770,6 +800,28 @@ class CachedResult(Mapping[str, Value]):
 
     def __len__(self) -> int:
         return len(self.outputs)
+
+
+_transient_cache_writes: ContextVar[bool] = ContextVar(
+    "dinkster_transient_cache_writes", default=False
+)
+
+
+def is_transient_cache_write() -> bool:
+    """Whether the current cache write holds transient loop-step state that
+    should remain in memory without persisting or spilling to disk."""
+    return _transient_cache_writes.get()
+
+
+@contextmanager
+def use_transient_cache_writes(transient: bool = True) -> Generator[None]:
+    """Scope transient cache writes (inheriting an outer transient scope)."""
+    effective = _transient_cache_writes.get() or transient
+    token = _transient_cache_writes.set(effective)
+    try:
+        yield
+    finally:
+        _transient_cache_writes.reset(token)
 
 
 class CacheStore(Protocol):
@@ -805,6 +857,8 @@ from .result_algebra import (  # noqa: E402 - NodeError is the algebra's leaf er
 )
 
 __all__ = [
+    "AccountSecretResolver",
+    "MachineIdentity",
     "AssetFolderContext",
     "ExportSnapshot",
     "current_export_snapshot",
@@ -866,6 +920,8 @@ __all__ = [
     "BehaviorValue",
     "CacheKey",
     "CacheStore",
+    "is_transient_cache_write",
+    "use_transient_cache_writes",
     "CompatGateDiagnostic",
     "CompositionMode",
     "ContributionSurfaceDescriptor",
@@ -900,9 +956,6 @@ __all__ = [
     "validate_preview_animation",
     "validate_preview_mode",
     "SamplerRegistrySnapshot",
-    "SingleJobMultiGpuConfig",
-    "SingleJobMultiGpuExecution",
-    "SingleJobMultiGpuMode",
     "Worker",
     "RESULT_ALGEBRA_MAX_COUNT",
     "RESULT_ALGEBRA_MAX_DOCUMENT_BYTES",
@@ -946,10 +999,6 @@ __all__ = [
     "resolve_role_policy",
     "use_sampling_model_preparer",
     "validate_attention_policy",
-    "single_job_multi_gpu_config_from_wire",
-    "single_job_multi_gpu_config_to_wire",
-    "single_job_multi_gpu_execution_from_wire",
-    "single_job_multi_gpu_execution_to_wire",
     "TrainingEventName",
     "TrainingJournalEvent",
     "TrainingSessionHandle",
@@ -958,52 +1007,4 @@ __all__ = [
     "is_training_operation_id",
     "is_training_session_id",
     "training_session_stream",
-    "MAX_REASON_BYTES",
-    "MAX_WORKGROUP_REPLICAS",
-    "MAX_WORKGROUP_UNITS",
-    "WORKGROUP_CAPABILITY",
-    "WORKGROUP_VERSION",
-    "AbortWorkGroup",
-    "BeginAdmission",
-    "BeginWorkGroup",
-    "CancelWorkGroup",
-    "CommitWorkGroup",
-    "DeviceResourceId",
-    "DispatchWork",
-    "GatherFailed",
-    "GatherSucceeded",
-    "PrepareReplica",
-    "ReleaseWorkGroup",
-    "ReplicaBinding",
-    "ReplicaId",
-    "ReplicaReady",
-    "ReplicaRecipeId",
-    "ReplicaRefused",
-    "RequestCancellation",
-    "RunWorkUnit",
-    "SemanticSlot",
-    "SettleFailure",
-    "WorkerInstanceId",
-    "WorkGroupAttempt",
-    "WorkGroupCancelled",
-    "WorkGroupDefinition",
-    "WorkGroupEvent",
-    "WorkGroupId",
-    "WorkGroupLifecycle",
-    "WorkGroupMessage",
-    "WorkGroupPrepared",
-    "WorkGroupProtocolError",
-    "WorkGroupRefused",
-    "WorkGroupReleased",
-    "WorkGroupState",
-    "WorkUnitDefinition",
-    "WorkUnitFailed",
-    "WorkUnitId",
-    "WorkUnitProgress",
-    "WorkUnitResult",
-    "negotiate_workgroup_capabilities",
-    "reduce_workgroup",
-    "workgroup_message_from_wire",
-    "workgroup_message_to_wire",
-    "WORKGROUP_DATA_PLANE_CAPABILITY",
 ]

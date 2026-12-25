@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from typing import Literal
 
+from dinkster_store.primitives import open_sqlite
+
 
 def connect_journal(path: Path, *, mode: Literal["rwc", "rw", "ro"] = "rwc") -> sqlite3.Connection:
     """Keep WAL persistent while giving each connection a bounded busy wait.
@@ -15,7 +17,7 @@ def connect_journal(path: Path, *, mode: Literal["rwc", "rw", "ro"] = "rwc") -> 
     existing readable -wal/-shm sidecars or permission to create them in the
     containing directory; mode=ro does not make a live database immutable.
     """
-    db = sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=30)
+    db = open_sqlite(path, mode=mode, timeout=30)
     try:
         if mode != "ro":
             deadline = time.monotonic() + 30

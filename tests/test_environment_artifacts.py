@@ -68,6 +68,8 @@ def _mirror(
     root: Path,
     *,
     protocol: int = 11,
+    engine_protocol: int = 11,
+    base_protocols: list[int] | None = None,
     damaged_archive: bool = False,
     variant: str = "fixture-cpu",
     target: tuple[str, str] | None = None,
@@ -149,7 +151,8 @@ def _mirror(
         "tag": "main-" + "d" * 40,
         "commit": "d" * 40,
         "version": "0.4.0.dev1",
-        "workerProtocol": 11,
+        "workerProtocol": engine_protocol,
+        **({"baseWorkerProtocols": base_protocols} if base_protocols is not None else {}),
         "artifacts": [
             _artifact("constraints.txt", constraints),
             _artifact("fixture_engine-2.0-py3-none-any.whl", engine_wheel),
@@ -1257,10 +1260,26 @@ def test_engine_manifest_rejects_even_identical_duplicate_artifacts(tmp_path: Pa
         environment_artifacts.validate_manifest(data, expected, None)
 
 
-def test_refuses_protocol_mismatch_before_creating_a_store(tmp_path: Path):
-    _mirror(tmp_path / "mirror", protocol=12)
-    with pytest.raises(EnvironmentError, match="workerProtocol mismatch"):
-        discover((str(tmp_path / "mirror"),), "nightly")
+@pytest.mark.parametrize(
+    ("base_protocol", "accepted", "available"),
+    [(14, None, False), (14, [14, 15], True), (15, [14, 15], True), (16, [14, 15], False)],
+)
+def test_refuses_protocol_mismatch_before_creating_a_store(
+    tmp_path: Path, base_protocol: int, accepted: list[int] | None, available: bool
+):
+    base, _, _ = _mirror(
+        tmp_path / "mirror", protocol=base_protocol, engine_protocol=15, base_protocols=accepted
+    )
+    if available:
+        catalog = discover((str(tmp_path / "mirror"),), "nightly")
+        store = tmp_path / "store"
+        acquire(catalog, "fixture-cpu", store)
+        assert (object_path(store / "bases", base["id"]) / "manifest.json").is_file()
+        assert catalog.engine["workerProtocol"] == 15
+        assert catalog.bases["fixture-cpu"]["workerProtocol"] == base_protocol
+    else:
+        with pytest.raises(EnvironmentError, match="workerProtocol mismatch"):
+            discover((str(tmp_path / "mirror"),), "nightly")
 
 
 def test_unsigned_external_channel_is_refused_before_manifest_reads(
@@ -1290,14 +1309,22 @@ def test_part_hashes_do_not_substitute_for_verifying_extracted_wheel_hashes(tmp_
 
 
 @pytest.mark.parametrize("labelled", [False, True])
+@pytest.mark.parametrize("older_base", [False, True])
 def test_channel_builder_round_trips_both_channels_without_changing_publisher_inputs(
     tmp_path: Path,
     labelled: bool,
+    older_base: bool,
 ):
     mirror = tmp_path / "mirror"
-    base, engine, channel = _mirror(mirror, variant="linux-cpu")
+    base, engine, channel = _mirror(
+        mirror,
+        variant="linux-cpu",
+        protocol=14 if older_base else 15,
+        engine_protocol=15,
+        base_protocols=[14, 15],
+    )
     second = tmp_path / "second"
-    extra, _, _ = _mirror(second, variant="win-cpu")
+    extra, _, _ = _mirror(second, variant="win-cpu", protocol=15)
     shutil.copytree(second / "base/win-cpu", mirror / "base/win-cpu")
     release = mirror / "engine" / channel["engine"]["release"][7:]
     bases = [
@@ -1430,6 +1457,8 @@ def test_nightly_publication_advances_only_once_per_utc_day_unless_requested(
         monkeypatch.setenv(name, value)
     old_channel = mirror / "channels/main.json"
     old_channel.write_bytes(before)
+    stable = mirror / "channels/stable.json"
+    stable.write_bytes(b"untouched stable")
 
     class Store:
         def delete_object(self, *, Bucket, Key):
@@ -1492,118 +1521,8 @@ def test_nightly_publication_advances_only_once_per_utc_day_unless_requested(
     selected_bytes = channel_path.read_bytes()
     publisher.publish(release, [base_path], "nightly", "0.2.0")
     assert channel_path.read_bytes() == selected_bytes
-    assert not (mirror / "channels/main.json").exists()
-
-
-@pytest.mark.parametrize(
-    "state",
-    [
-        "legacy",
-        "missing",
-        "signed",
-        "delete-failure",
-        "unknown-key",
-        "tampered",
-        "unsigned-stable",
-        "readback",
-    ],
-)
-def test_stable_initializes_nightly_without_trusting_unsigned_selections(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
-):
-    from email.message import Message
-    from urllib.error import HTTPError
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-    from dinkster_supervisor.environment_channel_signatures import sign_channel, verify_channel
-
-    from scripts import publish_environment_channel as publisher
-    from tests.fixtures.environments.build import KEY
-
-    mirror = tmp_path / "mirror"
-    _, _, selection = _mirror(mirror)
-    stable = tmp_path / "stable.json"
-    stable_payload = dict(selection, minimumDesktopVersion="0.7.1", extension="stable authority")
-    stable.write_bytes(_channel_json(stable_payload, "stable"))
-    nightly = mirror / "channels/nightly.json"
-    # A legacy mirror's fields must never survive initialization.
-    previous: dict[str, object] = dict(
-        selection, minimumDesktopVersion="99.0.0", extension="untrusted mirror"
-    )
-    nightly.write_bytes(_json(dict(previous, signature=None)))
-    if state == "signed":
-        nightly.write_bytes(_channel_json(previous))
-    elif state == "unknown-key":
-        nightly.write_bytes(sign_channel(previous, "nightly", Ed25519PrivateKey.generate()))
-    elif state == "tampered":
-        nightly.write_bytes(_channel_json(previous).replace(b"99.0.0", b"98.0.0"))
-    elif state == "unsigned-stable":
-        stable.write_bytes(_json(stable_payload))
-    elif state == "missing":
-        nightly.unlink()
-    before = nightly.read_bytes() if nightly.exists() else None
-    old = mirror / "channels/main.json"
-    old.write_bytes(b"legacy alias")
-    monkeypatch.setenv("R2_BUCKET", "fixture")
-    monkeypatch.setenv(
-        "DINKSTER_CHANNEL_SIGNING_KEY",
-        KEY.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode("ascii"),
-    )
-    read = publisher.read_metadata
-
-    def read_metadata(root, name):
-        if name == "channels/nightly.json" and not nightly.exists():
-            raise DownloadError("missing") from HTTPError(
-                str(nightly), 404, "missing", Message(), None
-            )
-        return read(root, name)
-
-    def upload(client, source, key, **kwargs):
-        if state != "readback":
-            (mirror / key).write_bytes(source.read_bytes())
-
-    class Store:
-        fail = state == "delete-failure"
-
-        def delete_object(self, *, Bucket, Key):
-            if self.fail:
-                self.fail = False
-                raise OSError("alias deletion interrupted")
-            (mirror / Key).unlink(missing_ok=True)
-
-    monkeypatch.setattr(publisher, "read_metadata", read_metadata)
-    monkeypatch.setattr(publisher, "upload", upload)
-    if state in {"unknown-key", "tampered", "unsigned-stable", "readback"}:
-        with pytest.raises((EnvironmentError, ValueError)):
-            publisher.initialize_nightly(Store(), stable, str(mirror))
-        assert nightly.read_bytes() == before
-        assert old.read_bytes() == b"legacy alias"
-        return
-    client = Store()
-    if state == "delete-failure":
-        with pytest.raises(OSError, match="alias deletion interrupted"):
-            publisher.initialize_nightly(client, stable, str(mirror))
-        signed_before_retry = nightly.read_bytes()
-        assert old.exists()
-        publisher.initialize_nightly(client, stable, str(mirror))
-        assert nightly.read_bytes() == signed_before_retry
-        assert not old.exists()
-        return
-    publisher.initialize_nightly(client, stable, str(mirror))
-    if state == "signed":
-        assert nightly.read_bytes() == before
-        assert not old.exists()
-    else:
-        result = verify_channel(nightly.read_bytes(), "nightly")
-        assert result == dict(stable_payload, channel="nightly")
-        assert not old.exists()
-        assert verify_channel(stable.read_bytes(), "stable") == dict(
-            stable_payload, channel="stable"
-        )
-        initialized = nightly.read_bytes()
-        publisher.initialize_nightly(Store(), stable, str(mirror))
-        assert nightly.read_bytes() == initialized
+    assert old_channel.read_bytes() == before
+    assert stable.read_bytes() == b"untouched stable"
 
 
 @pytest.mark.parametrize(

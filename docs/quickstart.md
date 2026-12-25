@@ -7,8 +7,7 @@ macOS 14 or newer. Intel macOS is unsupported.
 
 ## Install
 
-Install [Node.js 26.12 or newer within 26.x](https://nodejs.org/), including npm, and
-[Git](https://git-scm.com/downloads). Clone Dinkster, then run one command:
+Install [Git](https://git-scm.com/downloads). Clone Dinkster, then run one command:
 
 ```sh
 git clone https://github.com/Kosinkadink/Dinkster.git
@@ -29,7 +28,7 @@ If uv is missing, the script installs it using the
 in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), without sudo,
 administrator rights, or shell-profile changes. Linux needs curl or wget
 for this download. The installed uv is available immediately to the script.
-The script builds the pinned frontend and prepares a contributor development
+The script installs the pinned frontend wheel and prepares a contributor development
 snapshot in the sibling `.<checkout-name>-development` environment, then opens the
 editor. Its Python, torch and tools are separate from the checkout's uv environment.
 It does not need the Desktop app or a separate frontend checkout. Windows verifies

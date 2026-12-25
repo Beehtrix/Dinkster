@@ -1,7 +1,7 @@
-"""dinkster-serve progressive pack startup, end to end.
+"""dinkster-serve pack startup, end to end.
 
 The real process: the port binds on a zero-node diagnostic surface, pack
-workers compose behind it, each announcement grows /api/nodes and bumps the
+workers compose behind it, one publication fills /api/nodes and bumps the
 epoch, /api/health narrates the in-flight composition, and a failing
 pack is recorded on /api/composition while the survivors serve (or, under
 --strict-packs, takes the whole process down with a nonzero exit) - never
@@ -10,7 +10,6 @@ a silently degraded surface: absence always has a queryable reason.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -20,13 +19,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pytest
 from supervisor_subprocess import _request_snapshot
 from test_compose import write_iso_manifest
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 
 TESTS_DIR = Path(__file__).parent
@@ -40,11 +40,8 @@ def _use_current_python_for_standard_pack_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     monkeypatch.setenv("DINKSTER_SERVING_PYTHON", sys.executable)
-    account = tmp_path_factory.mktemp("serve-account")
-    (account / "model-settings.json").write_text(
-        '{"version":1,"locations":[],"downloadLocation":null,"disabled":true}'
-    )
-    monkeypatch.setenv("DINKSTER_HOME", str(account))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path_factory.mktemp("serve-account")))
+    save_model_settings({"locations": [], "downloadLocation": None})
 
 
 @pytest.fixture
@@ -258,102 +255,6 @@ def test_parse_memory_budget() -> None:
             parse_memory_budget(bad)
 
 
-def test_parse_cuda_devices_requires_canonical_unique_indices() -> None:
-    from dinkster.serve import parse_cuda_devices
-
-    assert parse_cuda_devices("1,0") == (1, 0)
-    assert parse_cuda_devices("2,1,0") == (2, 1, 0)
-    for bad in ("", "0", "0,0", "0,-1", "0, 1", "00,1", "gpu0,1", "0,1,"):
-        with pytest.raises(argparse.ArgumentTypeError):
-            parse_cuda_devices(bad)
-
-
-_ADA = "0, GPU-aaaaaaaa-1111-2222-3333-444444444444, 8.9, NVIDIA GeForce RTX 4090"
-_PASCAL = "1, GPU-bbbbbbbb-5555-6666-7777-888888888888, 6.1, NVIDIA GeForce GTX 1080"
-_ALL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-
-
-def _probe_smi(monkeypatch: pytest.MonkeyPatch, rows: list[str] | None) -> None:
-    """nvidia-smi answering ``rows``, or absent entirely when None."""
-    from dinkster import serve
-
-    def run(command: list[str], **_kwargs: object) -> object:
-        assert command[0] == "nvidia-smi"
-        if rows is None:
-            raise FileNotFoundError("nvidia-smi")
-        return type("Completed", (), {"stdout": "\n".join(rows) + "\n"})()
-
-    monkeypatch.setattr(serve.subprocess, "run", run)
-    monkeypatch.setattr(serve.platform, "win32_ver", lambda: ("",))
-
-
-def test_native_compute_dtypes_single_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-
-
-def test_native_compute_dtypes_intersects_unordered_multi_gpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Without CUDA_VISIBLE_DEVICES the CUDA runtime's device order is not
-    # knowable from nvidia-smi, so every device must support the answer.
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    assert serve.detect_native_compute_dtypes((0,)) == frozenset({"float32"})
-
-
-def test_native_compute_dtypes_follows_visible_device_selection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    # Positions index into the visible pool, exactly as lane launch does.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
-    assert serve.detect_native_compute_dtypes((1,)) == _ALL_DTYPES
-    assert serve.detect_native_compute_dtypes((0, 1)) == frozenset({"float32"})
-
-
-@pytest.mark.parametrize(
-    ("rows", "visible", "indices"),
-    [
-        # No nvidia-smi: the accelerator is unidentified, stay permissive.
-        (None, None, ()),
-        # Probe ran but reported nothing.
-        ([], None, ()),
-        # A selector the probe cannot classify (MIG slice).
-        ([_ADA], "MIG-aaaaaaaa-1111-2222-3333-444444444444", ()),
-        # An executing index outside the visible pool: worker launch is
-        # the layer that refuses this, the probe must not crash serve.
-        ([_ADA], "0", (5,)),
-    ],
-)
-def test_native_compute_dtypes_falls_back_permissive(
-    monkeypatch: pytest.MonkeyPatch,
-    rows: list[str] | None,
-    visible: str | None,
-    indices: tuple[int, ...],
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, rows)
-    if visible is None:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    assert serve.detect_native_compute_dtypes(indices) == _ALL_DTYPES
-
-
 def test_settings_gate_unknown_is_startup_parser_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -436,7 +337,7 @@ def test_auth_file_malformed_refuses_serve_startup(
 
     path = tmp_path / "auth.toml"
     path.write_text("version = 1\ntokens = []\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--auth", str(path)])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)])
     with pytest.raises(SystemExit, match="tokens must be a non-empty"):
         serve.main()
 
@@ -447,7 +348,7 @@ def test_non_loopback_bind_without_authentication_refuses_startup(
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--host", "0.0.0.0"])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--host", "0.0.0.0"])
 
     with pytest.raises(SystemExit, match="2"):
         serve.main()
@@ -485,25 +386,22 @@ def test_partial_identity_auth_configuration_refuses_startup(
     assert "requires --identity-jwks-url" in capsys.readouterr().err
 
 
-def test_serve_single_job_and_replica_multi_gpu_are_mutually_exclusive(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ([], "cannot load requested pack 'absent-wheel'"),
+        (["--execution-python", "another-python"], "requires the serving interpreter"),
+        (["--generation", str(TESTS_DIR)], "cannot be combined with other pack sources"),
+    ],
+)
+def test_explicit_wheels_never_fall_back_to_other_pack_sources(
+    extra: list[str], error: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "dinkster-serve",
-            "--multi-gpu-devices",
-            "0,1",
-            "--single-job-multi-gpu-devices",
-            "0,1",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        serve.main()
-    assert exc.value.code == 2
+    with pytest.raises(SystemExit, match="2"):
+        serve.main(["--library-root", "", "--trusted-installed-pack", "absent-wheel", *extra])
+    assert error in capsys.readouterr().err
 
 
 def test_serve_is_governed_with_declared_budgets(tmp_path: Path) -> None:
@@ -609,6 +507,89 @@ def serve_with_library_command(port: int, library_root: Path, *extra: str) -> li
     ]
 
 
+def test_startup_explains_a_linked_cache_lock_without_a_traceback(tmp_path: Path) -> None:
+    cache = tmp_path / "execution-cache"
+    cache.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = cache / ".lock"
+    lock.hardlink_to(outside)
+    expected = (
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
+        "or has a second name. Close Dinkster, delete that file, and try again."
+    )
+    result = subprocess.run(
+        serve_command(free_port(), "--no-default-packs", "--execution-cache-dir", str(cache)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert result.stderr.splitlines()[-1] == expected
+    assert "Traceback" not in result.stdout + result.stderr
+    assert outside.read_bytes() == b"unrelated" and lock.stat().st_nlink == 2
+
+
+@pytest.mark.parametrize("frontend", ["absent", "bundle", "dev", "explicit"])
+def test_upload_proof_requires_a_served_or_explicitly_trusted_frontend(
+    tmp_path: Path, published_library: Path, frontend: str
+) -> None:
+    port = free_port()
+    origin = f"http://127.0.0.1:{port}"
+    outward_origin = "https://supervisor.example"
+    bundle = tmp_path / "frontend"
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<!doctype html><title>Editor</title>")
+    extra = {
+        "absent": [],
+        "bundle": ["--frontend-root", str(bundle)],
+        "dev": ["--frontend-dev", origin],
+        "explicit": ["--trusted-upload-origin", origin],
+    }[frontend]
+    # Installed/sibling bundles must not mask the deliberately API-only cases.
+    command = [
+        sys.executable,
+        "-c",
+        "from dinkster import serve; serve.discover_frontend_bundle = lambda: None; serve.main()",
+        *serve_with_library_command(port, published_library, "--no-default-packs", *extra)[3:],
+    ]
+    process, log = start_logged_serve(
+        command,
+        tmp_path,
+        env={
+            **os.environ,
+            "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps([outward_origin]),
+        },
+    )
+    error: BaseException | None = None
+    try:
+        wait_for_composition(process, port)
+
+        async def scenario() -> None:
+            async with aiohttp.ClientSession() as session:
+                for candidate, permitted in (
+                    (origin, frontend != "absent"),
+                    (outward_origin, frontend in {"bundle", "dev"}),
+                    ("https://unrelated.example", False),
+                ):
+                    response = await session.post(
+                        origin + "/api/assets/local-upload-challenge",
+                        headers={
+                            "X-Dinkster-Upload-Session": "a" * 64,
+                            "X-Dinkster-Upload-Origin": candidate,
+                        },
+                        json={"origin": candidate},
+                    )
+                    assert response.status == (200 if permitted else 400), await response.text()
+
+        run_scenario(scenario())
+    except BaseException as caught:
+        error = caught
+        raise
+    finally:
+        stop_logged_serve(process, log, error)
+
+
 def test_video_preview_pack_route_event_and_module_end_to_end(tmp_path: Path) -> None:
     import hashlib
 
@@ -648,7 +629,7 @@ from dinkster_api.v1 import (
     VIDEO_TYPE,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     register_video_value_type,
     video_from_source,
@@ -657,7 +638,7 @@ class Source(Node):
     @classmethod
     def define_schema(cls):
         return NodeSchema(node_type="preview-source.clip",
-                          outputs=(OutputSpec("video", TypeExpr.concrete(VIDEO_TYPE)),))
+                          body=(Output("video", TypeExpr.concrete(VIDEO_TYPE)),))
     @classmethod
     def execute(cls):
         source = Path(__file__).with_name("clip.mp4").read_bytes()
@@ -964,7 +945,7 @@ def test_serve_explicit_generation_uses_only_its_sources(
 ) -> None:
     import venv
 
-    from dinkster_assets import MountConfiguration, MountDef, dump_mounts
+    from dinkster_assets import MountConfiguration, MountDef
     from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
@@ -1011,9 +992,12 @@ def test_serve_explicit_generation_uses_only_its_sources(
                 output_path,
                 "readwrite" if expected_output else "read",
             )
-            (library_root / "mounts.toml").write_text(
-                dump_mounts((existing_mount,), output_mount=expected_output), encoding="utf-8"
-            )
+            # Seeding must not create account preferences before serve publishes them.
+            seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+            with LibraryClient(library_root, environment=seeding) as helper:
+                MountConfiguration.load(helper).save(
+                    (existing_mount,), output_mount=expected_output
+                )
     port = free_port()
     log = tmp_path / "server.log"
     with log.open("wb") as output:
@@ -1157,104 +1141,6 @@ def child_pids(parent: subprocess.Popen[bytes]) -> tuple[int, ...]:
     return tuple(int(pid) for pid in children.read_text("ascii").split())
 
 
-@pytest.mark.parametrize("startup", ["managed", "direct", "explicit-state"])
-def test_start_publishes_legacy_records_before_serving(tmp_path: Path, startup: str) -> None:
-    from dinkster_assets import LibraryStore, digest_bytes
-    from dinkster_graph import Graph, GraphNode, graph_to_wire
-    from dinkster_store import library_lock
-
-    library = tmp_path / "library"
-    store = LibraryStore(library / "library.sqlite")
-    try:
-        record = store.create(
-            "local", "Preserved workflow", digest_bytes(b"workflow"), "application/json"
-        )
-    finally:
-        store.close()
-    (library / "settings.json").write_text('{"jobs":{"maxRunningJobs":3}}')
-    port = free_port()
-    manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
-    engine = "sha256:" + "ab" * 32
-    command = [
-        sys.executable,
-        str(library_lock.__file__),
-        str(library),
-        "test engine",
-        "--engine-state",
-        str(tmp_path / "engine"),
-        "1",
-        json.dumps({"engine": engine, "readers": [engine]}),
-        "--",
-        *serve_with_library_command(port, library, *pack_args)[3:],
-    ]
-    if startup != "managed":
-        command = serve_with_library_command(port, library, *pack_args)
-        if startup == "explicit-state":
-            command.extend(["--engine-state-root", str(tmp_path / "engine")])
-    environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
-    process, log = start_logged_serve(command, tmp_path, env=environment)
-    error: BaseException | None = None
-    try:
-        wait_for_composition(process, port)
-
-        async def scenario() -> None:
-            async with aiohttp.ClientSession() as client:
-                async with client.get(
-                    f"http://127.0.0.1:{port}/api/library/{record.id}?scope=local"
-                ) as response:
-                    assert response.status == 200
-                    document = await response.json()
-                    assert document["id"] == record.id
-                    assert document["name"] == "Preserved workflow"
-                async with client.get(f"http://127.0.0.1:{port}/api/settings") as response:
-                    assert response.status == 200
-                    settings = await response.json()
-                    assert settings["settings"]["jobs"]["value"]["maxRunningJobs"] == 3
-                base = f"http://127.0.0.1:{port}"
-                async with client.patch(
-                    base + f"/api/library/{record.id}",
-                    json={"scope": "local", "revision": 1, "name": "Saved after migration"},
-                ) as response:
-                    assert response.status == 200, await response.text()
-                    assert (await response.json())["name"] == "Saved after migration"
-                async with client.post(
-                    base + "/api/jobs",
-                    json={
-                        "clientId": "migration",
-                        "jobId": "after-migration",
-                        "graph": graph_to_wire(
-                            Graph(nodes={"talk": GraphNode("iso.talky", {"value": "migrated"})})
-                        ),
-                        "targets": ["talk"],
-                    },
-                ) as response:
-                    assert response.status == 202, await response.text()
-                async with asyncio.timeout(30):
-                    while True:
-                        async with client.get(
-                            base + "/api/jobs/migration/after-migration"
-                        ) as response:
-                            assert response.status == 200, await response.text()
-                            job = await response.json()
-                        if job["state"] in {"completed", "failed", "cancelled"}:
-                            break
-                        await asyncio.sleep(0.05)
-                assert job["state"] == "completed", job
-
-        run_scenario(scenario())
-        assert json.loads((library / "record-migration.json").read_text())["complete"] is True
-        assert not (library / "history.sqlite").exists()
-        assert not (library / "principals.sqlite").exists()
-        assert not (library / "settings.json").exists()
-        assert len(list((library / "backups").glob("before-migration-*/manifest.json"))) == 1
-    except BaseException as exc:
-        error = exc
-        raise
-    finally:
-        stop_logged_serve(process, log, error)
-
-
 def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_path: Path) -> None:
     from dinkster_assets import digest_bytes
     from dinkster_graph import Graph
@@ -1297,13 +1183,9 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
             stop_logged_serve(process, log, pending_error)
     from dinkster_library import LibraryClient
 
-    legacy_path = tmp_path / "unrelated-library/history.sqlite"
-    for state, run_id in ((None, "legacy"), (first, "first"), (second, "second")):
+    for state, run_id in ((first, "first"), (second, "second")):
         helper = LibraryClient(library)
-        store = HistoryStore(
-            helper if state else legacy_path,
-            accepted_path=state / "accepted.sqlite" if state else None,
-        )
+        store = HistoryStore(helper, accepted_path=state / "accepted.sqlite")
         try:
             store.job_accepted(
                 Job(
@@ -1383,7 +1265,15 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                     if session_id is None:
                         async with client.post(
                             base + "/api/sessions",
-                            json={"scope": "local", "documentId": "one", "snapshot": {"v": 7}},
+                            json={
+                                "scope": "local",
+                                "documentId": "one",
+                                "snapshot": {
+                                    "format": "dinkster-workflow",
+                                    "formatVersion": 1,
+                                    "graphs": {},
+                                },
+                            },
                         ) as response:
                             assert response.status == 201, await response.text()
                             session_id = (await response.json())["sessionId"]
@@ -1413,7 +1303,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                 )
                 assert competitor.returncode != 0
                 assert "Engine state is already in use" in competitor.stderr
-                assert not (tmp_path / "other-library" / "history.sqlite").exists()
         except BaseException as error:
             pending_error = error
             raise
@@ -1451,7 +1340,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     try:
         assert process.wait(timeout=10) != 0
         assert "Engine state belongs to another library" in log.read_text("utf-8")
-        assert not (tmp_path / "other-library" / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1467,11 +1355,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     finally:
         original.close()
         helper.close()
-    legacy = HistoryStore(legacy_path)
-    try:
-        assert [record.run_id for record in legacy.recover_interrupted()] == ["legacy"]
-    finally:
-        legacy.close()
     for name in ("worker-state", "execution.sqlite", "sessions.sqlite", "value-store"):
         assert not (library / name).exists()
 
@@ -1544,7 +1427,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert interrupted.returncode == 73, interrupted.stderr
             if snapshot == 5:
                 assert not (state / "state.json").exists()
-                assert not (library / "history.sqlite").exists()
             else:
                 selected = json.loads((state / "state.json").read_text("utf-8"))
                 assert selected["lastSnapshot"] == 7
@@ -1730,7 +1612,6 @@ main(sys.argv[2:])
         timeout=15,
     )
     assert interrupted.returncode == 73, interrupted.stderr
-    assert not (library / "history.sqlite").exists()
     assert not (state / "accepted.sqlite").exists()
     process, log = start_logged_serve(command, tmp_path)
     pending_error: BaseException | None = None
@@ -1739,7 +1620,6 @@ main(sys.argv[2:])
         assert (state / "accepted.sqlite").is_file()
         assert (state / "sessions.sqlite").is_file()
         assert (library / "records.sqlite").is_file()
-        assert not (library / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1773,7 +1653,6 @@ def test_engine_state_refuses_linked_pending_ownership(
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"must not overwrite this file"
     assert not (state / "owner.json").exists()
-    assert not (library / "history.sqlite").exists()
 
 
 @pytest.mark.parametrize("owner", [None, "not json", "[]"])
@@ -1800,7 +1679,6 @@ def test_engine_state_refuses_unbound_or_invalid_existing_state(
     assert result.returncode != 0
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"keep this engine's state"
-    assert not (library / "history.sqlite").exists()
     assert not (state / "sessions.sqlite").exists()
     if owner is not None:
         assert (state / "owner.json").read_text("utf-8") == owner
@@ -1851,12 +1729,38 @@ def test_helper_engines_share_library_and_survive_peer_exit(
 ) -> None:
     from dinkster_assets import digest_bytes
     from dinkster_graph import Graph, GraphNode, graph_to_wire
+    from dinkster_library import LibraryClient
     from dinkster_store import library_lock
+    from filelock import FileLock
 
     library = tmp_path / "library"
     manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
+    pack_args = ("--no-default-packs", "--pack", str(manifest), "--allow-mount-changes")
     environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
+    folder = tmp_path / "inspected"
+    folder.mkdir()
+    (folder / "kept.txt").write_bytes(b"shared contents")
+    entered = tmp_path / "inspection-entered"
+    gate = tmp_path / "inspection.lock"
+    helper_command = f"""
+import os, runpy, sys
+from pathlib import Path
+from filelock import FileLock
+
+identity = Path({str(folder)!r}).stat()
+def observe(event, arguments):
+    if event not in ("os.listdir", "os.scandir"):
+        return
+    target = arguments[0]
+    current = os.fstat(target) if isinstance(target, int) else os.stat(target)
+    if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+        Path({str(entered)!r}).touch()
+        with FileLock({str(gate)!r}, timeout=30):
+            pass
+
+sys.addaudithook(observe)
+runpy.run_module("dinkster_library", run_name="__main__")
+"""
     first_port = free_port()
     arguments = serve_with_library_command(first_port, library, *pack_args)[3:]
     engine = "sha256:" + "ab" * 32
@@ -1873,7 +1777,10 @@ def test_helper_engines_share_library_and_survive_peer_exit(
             "--",
             *arguments,
         ],
-        env=environment,
+        env={
+            **environment,
+            "DINKSTER_LIBRARY_COMMAND": json.dumps([sys.executable, "-c", helper_command]),
+        },
         cwd=tmp_path,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1888,7 +1795,15 @@ def test_helper_engines_share_library_and_survive_peer_exit(
                 aiohttp.ClientSession() as session,
                 session.post(
                     f"http://127.0.0.1:{first_port}/api/sessions",
-                    json={"scope": "local", "documentId": "open-before-peer", "snapshot": {"v": 7}},
+                    json={
+                        "scope": "local",
+                        "documentId": "open-before-peer",
+                        "snapshot": {
+                            "format": "dinkster-workflow",
+                            "formatVersion": 1,
+                            "graphs": {},
+                        },
+                    },
                 ) as response,
             ):
                 assert response.status == 201, await response.text()
@@ -1984,20 +1899,89 @@ def test_helper_engines_share_library_and_survive_peer_exit(
                             assert response.status == 201, await response.text()
                             return await response.json()
 
-                    async def changed(socket: aiohttp.ClientWebSocketResponse) -> None:
+                    async def changed(
+                        socket: aiohttp.ClientWebSocketResponse, expected: set[str]
+                    ) -> None:
+                        seen: set[str] = set()
                         async with asyncio.timeout(5):
                             while True:
                                 event = await socket.receive_json()
                                 if event["type"] == "library_changed":
-                                    assert event == {"type": "library_changed"}
-                                    return
+                                    assert set(event) == {"type", "kinds"}
+                                    seen.update(event["kinds"])
+                                    assert seen <= expected
+                                    if seen == expected:
+                                        return
 
                     async with (
                         session.ws_connect(bases[0] + "/api/events") as first_socket,
                         session.ws_connect(bases[1] + "/api/events") as second_socket,
                     ):
                         await save(bases[0], "Peer notification")
-                        await asyncio.gather(changed(first_socket), changed(second_socket))
+                        await asyncio.gather(
+                            changed(first_socket, {"grant", "record", "workflow"}),
+                            changed(second_socket, {"grant", "record", "workflow"}),
+                        )
+                        async with session.post(
+                            bases[0] + "/api/projects",
+                            json={"id": "another-project", "name": "Another project"},
+                        ) as response:
+                            assert response.status == 200, await response.text()
+                        await asyncio.gather(
+                            changed(first_socket, {"project"}),
+                            changed(second_socket, {"project"}),
+                        )
+                    with LibraryClient(library) as helper:
+                        grants = cast(
+                            "dict[str, object]", helper.call("folders.grants.get")["folders"]
+                        )
+                        helper.call(
+                            "folders.grants.patch",
+                            revision=grants["revision"],
+                            patch={"mounts": {"inspected": {"path": str(folder), "mode": "read"}}},
+                        )
+                    async with session.get(bases[1] + "/api/models/settings") as response:
+                        assert response.status == 200, await response.text()
+                        before = await response.json()
+                    with FileLock(gate):
+                        inspection = asyncio.ensure_future(
+                            session.get(bases[0] + "/api/mounts/inspected/removal")
+                        )
+                        try:
+                            async with asyncio.timeout(15):
+                                while not entered.exists():
+                                    await asyncio.sleep(0.01)
+                            async with session.get(bases[1] + "/api/models/settings") as response:
+                                assert response.status == 200, await response.text()
+                                assert (await response.json())["settings"] == before["settings"]
+                            settings = {**before["settings"], "readFoldersWhileRunning": True}
+                            async with session.put(
+                                bases[1] + "/api/models/settings",
+                                json={"settings": settings, "revision": before["revision"]},
+                            ) as response:
+                                assert response.status == 200, await response.text()
+                                saved = await response.json()
+                                assert saved["settings"] == settings
+                            assert not inspection.done()
+                        except BaseException:
+                            inspection.cancel()
+                            await asyncio.gather(inspection, return_exceptions=True)
+                            raise
+                    async with await inspection as response:
+                        assert response.status == 200, await response.text()
+                        rows = (await response.json())["folders"]
+                        inspected = next(row for row in rows if row["id"] == "inspected")
+                        assert inspected["files"] == 1
+                        assert inspected["bytes"] == len(b"shared contents")
+                    for base in bases:
+                        async with session.get(base + "/api/models/settings") as response:
+                            assert response.status == 200, await response.text()
+                            assert (await response.json())["settings"] == settings
+                    async with session.put(
+                        bases[0] + "/api/models/settings",
+                        json={"settings": before["settings"], "revision": before["revision"]},
+                    ) as response:
+                        assert response.status == 409, await response.text()
                     alpha, beta = await asyncio.gather(
                         save(bases[0], "Alpha workflow"), save(bases[1], "Beta workflow")
                     )
@@ -2130,7 +2114,7 @@ def wait_for_composition(
                             report = await response.json()
                         if not complete or "composing" not in report:
                             return report
-                    except aiohttp.ClientError:
+                    except (aiohttp.ClientError, TimeoutError):
                         pass
                     await asyncio.sleep(0.05)
 
@@ -2466,13 +2450,22 @@ def test_cli_memory_budget_overrides_one_config_device(tmp_path: Path) -> None:
 def test_settings_precedence_cli_over_persisted_over_memory_config(
     tmp_path: Path,
 ) -> None:
+    import hashlib
+
+    from dinkster_library import LibraryClient
+
     (tmp_path / "memory.toml").write_text(
         '[budgets]\nram = "64M"\n"vram:cuda:0" = "32M"\n', "utf-8"
     )
-    (tmp_path / "settings.json").write_text(
-        '{"memory-budgets":{"ram":"80M","vram:cuda:0":"48M"}}\n',
-        "utf-8",
-    )
+    # An unmanaged engine keeps its settings under an identity derived from its interpreter.
+    environment = hashlib.sha256(str(Path(sys.prefix).resolve()).encode()).hexdigest()[:32]
+    with LibraryClient(tmp_path) as helper:
+        helper.call(
+            "settings.patch",
+            environment=environment,
+            revision=0,
+            patch={"memory-budgets": {"ram": "80M", "vram:cuda:0": "48M"}},
+        )
     port = free_port()
     process, log = start_logged_serve(
         serve_with_library_command(port, tmp_path, "--memory-budget", "ram=96M"), tmp_path
@@ -2715,14 +2708,14 @@ def test_degraded_default_ordering_composes_provider_before_consumer(
         nodes_entry="consumer_nodes:NODES",
     )
     (consumer.parent / "consumer_nodes.py").write_text("""
-from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr
 class Count(Node):
     @classmethod
     def define_schema(cls):
         return NodeSchema(
             node_type="consumer.count",
-            inputs=(InputSpec("counts", TypeExpr.concrete("example-tally.counts")),),
-            outputs=(OutputSpec("count", TypeExpr.concrete("INT")),),
+            body=(Input("counts", TypeExpr.concrete("example-tally.counts")),
+            Output("count", TypeExpr.concrete("INT")),),
         )
     @classmethod
     def execute(cls, *, counts):
@@ -2810,11 +2803,10 @@ serve.main()
     return [sys.executable, "-c", bootstrap, *serve_command(port, *args)[3:]]
 
 
-def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
-    """The default and explicit packs announce after the diagnostic host binds."""
+def test_serve_publishes_default_and_explicit_packs_together(tmp_path: Path) -> None:
+    """The diagnostic host never serves a prefix of the startup catalog."""
     manifest = write_iso_manifest(tmp_path / "pack")
-    default_packs = ("example-tally",)
-    final_epoch = len(default_packs) + 2
+    final_epoch = 2
     port = free_port()
     env = {**os.environ, "PYTHONPATH": str(TESTS_DIR)}
     process, log = start_logged_serve(
@@ -2845,21 +2837,16 @@ def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
                     except aiohttp.ClientError:
                         pass
                     await asyncio.sleep(0.05)
-            # Default packs may already have announced by the first
-            # fetch; they are still ordinary first-party packs, not core.
-            async with session.get(base + "/api/nodes") as resp:
-                data = await resp.json()
-            # A server without the development manifest never serves its scaffolding.
-            assert not any(t.startswith("dev.") for t in data["nodes"])
-            # All packs land as live announcements after the epoch-1 core.
             async with asyncio.timeout(60):
                 while True:
                     assert process.poll() is None, "serve process died"
                     async with session.get(base + "/api/nodes") as resp:
                         data = await resp.json()
-                    if "iso.chatty" in data["nodes"] and "composing" not in data:
+                    if "composing" not in data:
                         break
+                    assert data["epoch"] == 1 and not data["nodes"]
                     await asyncio.sleep(0.1)
+            assert not any(t.startswith("dev.") for t in data["nodes"])
             async with session.get(base + "/api/composition") as resp:
                 composition = await resp.json()
             assert data["epoch"] == final_epoch, composition
@@ -2881,17 +2868,14 @@ def test_serve_progressive_pack_announcement(tmp_path: Path) -> None:
                     "epoch": final_epoch,
                 },
             }
-            # The pollable report tells the same story: the pack announced
-            # at their respective epochs, with nothing pending.
             async with session.get(base + "/api/composition") as resp:
                 report = await resp.json()
             assert report["epoch"] == final_epoch
             assert "composing" not in report
             expected_packs = {
-                name: {"state": "announced", "epoch": index + 2}
-                for index, name in enumerate(default_packs)
+                name: {"state": "announced", "epoch": final_epoch}
+                for name in ("example-tally", "isopack")
             }
-            expected_packs["isopack"] = {"state": "announced", "epoch": final_epoch}
             assert "StringLength" not in data["nodes"]
             assert "dinkster.ksampler" not in data["nodes"]
             assert report["packs"] == expected_packs
@@ -2972,7 +2956,7 @@ def test_unavailable_default_pack_is_reported_after_diagnostic_host_binds(
 
     monkeypatch.setattr(serve, "default_pack_spec", fail_one_default)
     monkeypatch.setattr(serve.web, "run_app", fake_run_app)
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--port", "0", "--library-root", ""])
 
     catalog_base = os.environ.get("DINKSTER_REMOTE_CATALOG_BASE")
     gateway_base = os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE")
@@ -3282,10 +3266,10 @@ def test_serve_runtime_mounts_end_to_end(
     from dinkster.project_folders import ProjectFolders
 
     library_root = tmp_path / "library"
-    library_root.mkdir()
-    projects = ProjectFolders(library_root / "project-folders.json")
-    projects.initialize(())
-    projects.update("film", [], available=(), output=None)
+    with LibraryClient(library_root) as helper:
+        projects = ProjectFolders(helper)
+        projects.initialize(())
+        projects.update("film", [], available=(), output=None)
     granted = tmp_path / "granted"
     granted.mkdir(parents=True)
     payload = b"mounted-bytes"
@@ -3522,6 +3506,221 @@ async def _peek_value(
     return data["descriptor"]["value"]
 
 
+def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> None:
+    """An agent or API client writing a workflow through a collaborative
+    session cannot store a number outside its field's limits or, for a whole
+    number, off its step, unless the field declares it special; a refused op
+    stores none of its parts."""
+    pack = tmp_path / "limits"
+    pack.mkdir()
+    manifest = pack / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname = "limits"\npublisher = "dinkster"\n'
+        '[pack.entry]\nnodes = "limits_nodes:NODES"\n'
+    )
+    (pack / "limits_nodes.py").write_text(
+        "from dinkster_api.v1 import CORE_FLOAT, CORE_INT, Input, Node, NodeSchema\n"
+        "from dinkster_api.v1 import Formula, NumberWidget, TypeExpr\n"
+        "INT, FLOAT = TypeExpr.concrete(CORE_INT), TypeExpr.concrete(CORE_FLOAT)\n"
+        "class Sampler(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('limits.sampler', display_name='Sampler', body=(\n"
+        "            Input('steps', INT, default=20, widget=NumberWidget(\n"
+        "                min=1, max=10000, special={-1: 'auto'}, reason='Slower above.')),\n"
+        "            Input('frames', INT, default=6, widget=NumberWidget(min=2, step=4)),\n"
+        "            Input('width', INT, default=64,\n"
+        "                  widget=NumberWidget(min=1, step=8, offset=0)),\n"
+        "            Input('cfg', FLOAT, default=7.5, widget=NumberWidget(max=30.0, step=0.1)),\n"
+        "            Input('depth', INT, default=8, widget=NumberWidget(\n"
+        "                min=0, max=Formula('steps'), step=4, offset=Formula('frames'))),\n"
+        "        ), output_node=True)\n"
+        "    @classmethod\n"
+        "    def execute(cls, **values):\n"
+        "        return {}\n"
+        "NODES = [Sampler]\n"
+    )
+    port = free_port()
+    process, log = start_logged_serve(
+        serve_with_library_command(
+            port, tmp_path / "library", "--no-default-packs", "--pack", str(manifest)
+        ),
+        tmp_path,
+        env={**os.environ, "PYTHONPATH": str(pack)},
+    )
+    values = ["graphs", "root", "nodes", "s", "values"]
+
+    def write(**changes: object) -> list[dict[str, object]]:
+        return [
+            {"op": "replace", "path": [*values, field], "value": value}
+            for field, value in changes.items()
+        ]
+
+    async def scenario() -> None:
+        base = f"http://127.0.0.1:{port}"
+        agent = {"X-Dinkster-Actor-Kind": "agent"}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with asyncio.timeout(60):
+                while True:
+                    assert process.poll() is None, "serve process died"
+                    try:
+                        async with session.get(base + "/api/nodes?wire=45") as resp:
+                            if (
+                                resp.status == 200
+                                and "limits.sampler" in (await resp.json())["nodes"]
+                            ):
+                                break
+                    except aiohttp.ClientError:
+                        pass
+                    await asyncio.sleep(0.05)
+            # The workflow already holds a number beyond its limit, as one
+            # opened from a file may until the editor corrects it.
+            document = {
+                "format": "dinkster-workflow",
+                "formatVersion": 1,
+                "graphs": {
+                    "root": {
+                        "nodes": {
+                            "s": {
+                                "id": "s",
+                                "type": "limits.sampler",
+                                "values": {
+                                    "steps": 12000,
+                                    "frames": 6,
+                                    "cfg": 7.5,
+                                    "width": 64,
+                                    "depth": 8,
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+            async with session.post(
+                base + "/api/sessions",
+                json={"scope": "local", "documentId": "w", "snapshot": document},
+            ) as resp:
+                assert resp.status == 201, await resp.text()
+                ops = f"{base}/api/sessions/{(await resp.json())['sessionId']}/ops"
+            revision = 0
+
+            async def post(
+                patch: list[dict[str, object]],
+                corrections: list[dict[str, object]] | None = None,
+            ) -> tuple[int, dict[str, object]]:
+                nonlocal revision
+                body = {
+                    "protocolVersion": 1,
+                    "opId": f"op-{time.monotonic_ns()}",
+                    "actorId": "agent1",
+                    "baseRevision": revision,
+                    "patch": patch,
+                }
+                if corrections is not None:
+                    body["numericCorrections"] = corrections
+                async with session.post(ops, json=body, headers=agent) as resp:
+                    answer = await resp.json()
+                if resp.status == 200:
+                    revision = answer["revision"]
+                return resp.status, answer
+
+            # A field the write does not change is not judged.
+            assert (await post(write(cfg=8.0)))[0] == 200
+            status, refusal = await post(write(steps=10001))
+            assert status == 422
+            assert refusal["error"] == "value-outside-limits"
+            assert refusal["message"] == (
+                "Sampler: steps = 10001 refused. Allowed: 1 to 10000. Slower above. Nothing stored."
+            )
+            assert refusal["problems"] == [
+                {
+                    "graph": "root",
+                    "node": "s",
+                    "field": "steps",
+                    "value": 10001,
+                    "min": 1,
+                    "max": 10000,
+                    "step": None,
+                    "message": "Sampler: steps = 10001 refused. Allowed: 1 to 10000. Slower above.",
+                }
+            ]
+            assert (await post(write(steps=0)))[0] == 422
+            assert (await post(write(cfg=30.5)))[0] == 422
+            owner = {"graphId": "root", "nodeId": "s", "valueKey": "steps"}
+            corrections: list[dict[str, object]] = [
+                {"owner": owner, "causes": [{**owner, "instancePath": [], "stamp": "limits"}]}
+            ]
+            status, annotated_refusal = await post(write(steps=10001, cfg=9.0), corrections)
+            assert status == 422
+            assert annotated_refusal["error"] == "value-outside-limits"
+            # Steps count from min: 2, 6, 10, 14 ... and a decimal is not judged on its step.
+            status, refusal = await post(write(frames=12))
+            assert status == 422
+            assert refusal["message"] == (
+                "Sampler: frames = 12 refused. Not on the step of 4 from 2. Nothing stored."
+            )
+            assert (await post(write(frames=14)))[0] == 200
+            assert (await post(write(cfg=7.53)))[0] == 200
+            # A declared offset moves where the steps count from: 0, 8, 16 ... not 1, 9, 17.
+            assert (await post(write(width=9)))[0] == 422
+            assert (await post(write(width=16)))[0] == 200
+            # A limit or offset worked out in the editor is not known here: only
+            # the literal min holds, and with no known offset there is no step grid.
+            assert (await post(write(depth=99999)))[0] == 200
+            assert (await post(write(depth=5)))[0] == 200
+            status, refusal = await post(write(depth=-1))
+            assert status == 422
+            assert refusal["message"] == (
+                "Sampler: depth = -1 refused. Allowed: at least 0. Nothing stored."
+            )
+            # A special value is allowed outside the limits.
+            assert (await post(write(steps=-1)))[0] == 200
+            # One bad part refuses the whole write.
+            assert (await post(write(steps=10000, frames=7)))[0] == 422
+            assert (await post(write(steps=10000)))[0] == 200
+            # Putting back a value the field held earlier, as undo does, is
+            # accepted even outside the limits; a new one is not.
+            assert (await post(write(steps=12000)))[0] == 200
+            assert (await post(write(steps=12001)))[0] == 422
+            # A pasted node is judged like any other write; it held nothing before.
+            pasted = {
+                "op": "add",
+                "path": ["graphs", "root", "nodes", "p"],
+                "value": {
+                    "id": "p",
+                    "type": "limits.sampler",
+                    "values": {"steps": 12000, "frames": 6},
+                },
+            }
+            status, refusal = await post([pasted])
+            assert status == 422
+            assert refusal["message"] == (
+                "Sampler: steps = 12000 refused. Allowed: 1 to 10000. Slower above. Nothing stored."
+            )
+            async with session.get(ops + "?after=0") as resp:
+                stored = [op["patch"] for op in (await resp.json())["ops"]]
+            assert stored == [
+                write(cfg=8.0),
+                write(frames=14),
+                write(cfg=7.53),
+                write(width=16),
+                write(depth=99999),
+                write(depth=5),
+                write(steps=-1),
+                write(steps=10000),
+                write(steps=12000),
+            ]
+
+    pending_error: BaseException | None = None
+    try:
+        run_scenario(scenario())
+    except BaseException as error:
+        pending_error = error
+        raise
+    finally:
+        stop_logged_serve(process, log, pending_error)
+
+
 @pytest.mark.parametrize("external", [True, False])
 @pytest.mark.parametrize("source", ["defaults", "generation"])
 def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credentials(
@@ -3531,6 +3730,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
     published_library: Path,
     request: pytest.FixtureRequest,
 ) -> None:
+    import hashlib
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3629,13 +3829,13 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
     )
     (pack / "credential_probe.py").write_text(
         "import asyncio, hashlib, json, os\nfrom pathlib import Path\n"
-        "from dinkster_api.v1 import CORE_STRING, Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import CORE_STRING, Node, NodeSchema, Output, TypeExpr\n"
         "from dinkster_api.v1 import current_execution_context\n"
         "class Probe(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
         "        return NodeSchema(node_type='credentialprobe.read', idempotent=False, "
-        "outputs=(OutputSpec('report', TypeExpr.concrete(CORE_STRING)),))\n"
+        "body=(Output('report', TypeExpr.concrete(CORE_STRING)),))\n"
         "    @classmethod\n"
         "    async def execute(cls):\n"
         "        if directory := os.environ.get('DINKSTER_REMOTE_RUN_TOKEN_DIRECTORY'):\n"
@@ -3737,6 +3937,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         tmp_path,
         env={
             **os.environ,
+            "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
             "DINKSTER_REMOTE_PARTNER_MODE": "fake",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",
@@ -3748,9 +3949,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         base = f"http://127.0.0.1:{port}"
         async with aiohttp.ClientSession() as session:
             serial = 0
+            run_token: Path | None = None
 
             async def read(project: str = "default") -> list[object]:
-                nonlocal serial
+                nonlocal serial, run_token
                 serial += 1
                 job = f"bearer-{serial}"
                 graph = Graph(nodes={"save": GraphNode("credentialprobe.read", {})})
@@ -3765,6 +3967,11 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                     },
                 ) as response:
                     assert response.status == 202, await response.text()
+                    submitted = await response.json()
+                    run_token = (
+                        account.run_token_directory
+                        / hashlib.sha256(submitted["jobRef"].encode()).hexdigest()
+                    )
                 status = await _job_finish(session, base, job)
                 assert status["state"] == "completed", status
                 value = await _peek_value(session, base, job, "report")
@@ -3779,12 +3986,14 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             assert first[3:] == ["fake", "slow"]
             if not external:
                 token.write_text("refresh-pending")
+                run_token = None
                 running = asyncio.create_task(read())
                 try:
                     async with asyncio.timeout(10):
-                        while not any(
-                            path.read_text() == "refresh-pending"
-                            for path in account.run_token_directory.iterdir()
+                        while not (
+                            run_token is not None
+                            and run_token.exists()
+                            and run_token.read_text() == "refresh-pending"
                         ):
                             await asyncio.sleep(0.05)
                     token.write_text("refreshed-in-flight")
@@ -3831,8 +4040,8 @@ def test_serve_mounted_save_end_to_end(
     over the API while dinkster-serve runs, execute the PGM saver in
     that same process, verify the file landed inside the mount with the
     digest the job reported, stream it back via /api/assets, then revoke
-    the mount and prove the very next save job fails - no restart
-    anywhere."""
+    the mount and prove the very next save goes to the default output
+    mount instead - no restart anywhere."""
     from dinkster_assets import MountConfiguration, digest_bytes
     from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
     from dinkster_library import LibraryClient
@@ -3885,10 +4094,10 @@ def test_serve_mounted_save_end_to_end(
         env={**os.environ, "PYTHONPATH": str(pack)},
     )
 
-    def save_job(job_id: str) -> dict[str, object]:
+    def save_job(job_id: str, project: str = "default", width: int = 3) -> dict[str, object]:
         graph = Graph(
             nodes={
-                "g": GraphNode("mounted-save.gradient", {"width": 3, "height": 2}),
+                "g": GraphNode("mounted-save.gradient", {"width": width, "height": 2}),
                 "save": GraphNode(
                     "mounted-save.save_pgm",
                     {
@@ -3901,6 +4110,7 @@ def test_serve_mounted_save_end_to_end(
         return {
             "clientId": "e2e",
             "jobId": job_id,
+            "project": project,
             "graph": graph_to_wire(graph),
             "targets": ["save"],
         }
@@ -3928,13 +4138,38 @@ def test_serve_mounted_save_end_to_end(
                         break
                     await asyncio.sleep(0.05)
 
-            # Before any grant: the save refuses with the mount's name in
-            # the error - never a silent fallback directory.
+            # Before any grant the mount is not on this machine: the save
+            # lands in the default output mount.
             async with session.post(base + "/api/jobs", json=save_job("j0")) as resp:
                 assert resp.status == 202
             status = await _job_finish(session, base, "j0")
-            assert status["state"] == "failed"
-            assert "renders" in str(status["error"])
+            assert status["state"] == "completed", status.get("error")
+            assert await _peek_value(session, base, "j0", "path") == (
+                "mounts/output/shots/frame_00001.pgm"
+            )
+            target = {
+                "scope": "local",
+                "project": "default",
+                "location": "mounts/output/shots/frame_00001.pgm",
+                "digest": await _peek_value(session, base, "j0", "digest"),
+            }
+            async with session.post(base + "/api/trash/inspect", json=target) as resp:
+                assert resp.status == 200, await resp.text()
+                receipt = (await resp.json())["item"]
+            original = library_root / "output/shots/frame_00001.pgm"
+            generated = original.read_bytes()
+            async with session.post(
+                base + "/api/trash/move", json={**target, "id": receipt["id"], "confirmed": True}
+            ) as resp:
+                assert resp.status == 200, await resp.text()
+                moved = (await resp.json())["item"]
+            assert not original.exists()
+            async with session.post(
+                base + "/api/trash/restore",
+                json={"scope": "local", "project": "default", "id": moved["id"]},
+            ) as resp:
+                assert resp.status == 200, await resp.text()
+            assert original.read_bytes() == generated
 
             # Grant the directory readwrite while the process runs.
             async with session.post(
@@ -3992,19 +4227,256 @@ def test_serve_mounted_save_end_to_end(
             )
             assert (outdir / "shots" / "frame_00002.pgm").read_bytes() == payload
 
-            # Revoke and save again in the same process: refusal, and the
-            # already-written files stay untouched on disk.
+            # Revoke and save again in the same process: the save goes to
+            # the default output mount, and the files already written to the
+            # revoked mount stay untouched on disk.
             async with session.delete(base + "/api/mounts/renders") as resp:
                 assert resp.status == 200
             async with session.post(base + "/api/jobs", json=save_job("j3")) as resp:
                 assert resp.status == 202
             status = await _job_finish(session, base, "j3")
-            assert status["state"] == "failed"
-            assert "renders" in str(status["error"])
+            assert status["state"] == "completed", status.get("error")
+            assert await _peek_value(session, base, "j3", "path") == (
+                "mounts/output/shots/frame_00002.pgm"
+            )
             assert sorted(p.name for p in (outdir / "shots").iterdir()) == [
                 ".dinkster-asset-writer.lock",
                 "frame_00001.pgm",
                 "frame_00002.pgm",
+            ]
+
+            for project, width in (("film", 4), ("portraits", 7)):
+                parent = tmp_path / project
+                async with session.post(
+                    base + "/api/projects", json={"id": project, "filesFolder": str(parent)}
+                ) as resp:
+                    assert resp.status == 200, await resp.text()
+                    document = (await resp.json())["project"]
+                assert document["filesFolder"] == str(parent)
+                assert document["folder"] == str(parent / "output")
+                async with session.post(
+                    base + "/api/jobs", json=save_job(project, project, width)
+                ) as resp:
+                    assert resp.status == 202, await resp.text()
+                status = await _job_finish(session, base, project)
+                assert status["state"] == "completed", status.get("error")
+                assert await _peek_value(session, base, project, "path") == (
+                    f"mounts/{project}-output/shots/frame_00001.pgm"
+                )
+                content = (parent / "output" / "shots" / "frame_00001.pgm").read_bytes()
+                header = f"P5 {width} 2 255\n".encode()
+                assert content.startswith(header)
+                assert len(content) == len(header) + width * 2
+                assert await _peek_value(session, base, project, "digest") == digest_bytes(content)
+
+            async with session.post(base + "/api/jobs", json=save_job("existing")) as resp:
+                assert resp.status == 202
+            status = await _job_finish(session, base, "existing")
+            assert status["state"] == "completed", status.get("error")
+            assert await _peek_value(session, base, "existing", "path") == (
+                "mounts/output/shots/frame_00003.pgm"
+            )
+
+    pending_error: BaseException | None = None
+    try:
+        run_scenario(scenario())
+    except BaseException as error:
+        pending_error = error
+        raise
+    finally:
+        stop_logged_serve(process, log, pending_error)
+
+
+@pytest.mark.parametrize("severity", [None, "warning", "error"])
+def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path, severity: str | None) -> None:
+    """Explicit severity controls run eligibility and numeric corrections;
+    omission preserves fix-derived behavior and unknown checks pass."""
+    from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
+
+    pack = tmp_path / "rules"
+    pack.mkdir()
+    manifest = pack / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname = "rules"\npublisher = "dinkster"\n'
+        '[pack.entry]\nnodes = "rules_nodes:NODES"\n'
+    )
+    ran = tmp_path / "ran.txt"
+    (pack / "rules_nodes.py").write_text(
+        "import os\n"
+        "from dinkster_api.v1 import CORE_INT, Input, Node, NodeSchema, Output, TypeExpr\n"
+        "from dinkster_schema import Formula, NumberWidget, Rule\n"
+        "from dinkster_schema.body import Set\n"
+        "INT = TypeExpr.concrete(CORE_INT)\n"
+        "def mark(name):\n"
+        "    with open(os.environ['RULES_RAN'], 'a') as f:\n"
+        "        f.write(name + '\\n')\n"
+        "class Source(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('rules.source', body=(\n"
+        "            Input('value', INT, default=1), Output('value', INT)))\n"
+        "    @classmethod\n"
+        "    def execute(cls, *, value):\n"
+        "        mark('source')\n"
+        "        return cls.outputs(value=value)\n"
+        "class Sampler(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema('rules.sampler', display_name='Sampler', output_node=True,\n"
+        "            body=(Input('steps', INT, default=20,\n"
+        "                        widget=NumberWidget(min=8, max=50, step=4)),\n"
+        "                  Input('frames', INT, default=16)),\n"
+        "            validate=(\n"
+        "                Rule(Formula('steps <= 50'), 'steps must be 50 or fewer',"
+        f"                     severity={severity!r}),\n"
+        "                Rule(Formula('frames <= 32'), 'frames above 32 run slowly',\n"
+        f"                     fix=() if {severity!r} == 'warning' else (Set('frames', 32),),"
+        "                     fix_label='Use 32 frames',"
+        f"                     severity={severity!r}),\n"
+        "            ))\n"
+        "    @classmethod\n"
+        "    def execute(cls, *, steps, frames):\n"
+        "        mark(f'sampler {steps} {frames}')\n"
+        "        return {}\n"
+        "NODES = [Source, Sampler]\n"
+    )
+    port = free_port()
+    process, log = start_logged_serve(
+        serve_with_library_command(
+            port, tmp_path / "library", "--no-default-packs", "--pack", str(manifest)
+        ),
+        tmp_path,
+        env={**os.environ, "PYTHONPATH": str(pack), "RULES_RAN": str(ran)},
+    )
+
+    async def scenario() -> None:
+        base = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with asyncio.timeout(60):
+                while True:
+                    assert process.poll() is None, "serve process died"
+                    try:
+                        async with session.get(base + "/api/nodes?wire=45") as resp:
+                            if (
+                                resp.status == 200
+                                and "rules.sampler" in (await resp.json())["nodes"]
+                            ):
+                                break
+                    except aiohttp.ClientError:
+                        pass
+                    await asyncio.sleep(0.05)
+
+            async def run(job: str, nodes: dict[str, GraphNode]) -> dict[str, object]:
+                async with session.post(
+                    base + "/api/jobs",
+                    json={
+                        "clientId": "e2e",
+                        "jobId": job,
+                        "graph": graph_to_wire(Graph(nodes=nodes)),
+                        "targets": ["s"],
+                    },
+                ) as resp:
+                    assert resp.status == 202, await resp.text()
+                return await _job_finish(session, base, job)
+
+            async def warnings(status: dict[str, object]) -> list[object]:
+                journal = f"{base}/api/runs/{status['jobRef']}/journal?scope=local"
+                # The journal writes in batches; wait for the run's final state.
+                async with asyncio.timeout(10):
+                    while True:
+                        async with session.get(journal) as resp:
+                            records = (await resp.json())["records"] if resp.status == 200 else []
+                        if any(
+                            record["name"] == "job_state"
+                            and record["payload"].get("state") == status["state"]
+                            for record in records
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
+                return [
+                    (record["payload"].get("nodeId"), record["payload"]["data"]["message"])
+                    for record in records
+                    if record["name"] == "log"
+                    and record["payload"]["data"].get("level") == "warning"
+                ]
+
+            refused = await run(
+                "too-many-steps", {"s": GraphNode("rules.sampler", {"steps": 12000})}
+            )
+            if severity == "warning":
+                assert refused["state"] == "completed", refused
+                assert refused["correctedValues"] == [
+                    {
+                        "nodeId": "s",
+                        "inputId": "steps",
+                        "value": 48,
+                        "source": "number-outside-limits",
+                    }
+                ]
+                assert ran.read_text().splitlines() == ["sampler 48 16"]
+            else:
+                assert refused["state"] == "failed", refused
+                assert refused["error"] == {
+                    "kind": "validation",
+                    "diagnostics": [
+                        {
+                            "severity": "error",
+                            "code": "rule-failed",
+                            "nodeId": "s",
+                            "inputId": None,
+                            "message": "rules.sampler: steps must be 50 or fewer",
+                        }
+                    ],
+                }
+                assert not ran.exists()
+
+            slow = await run(
+                "slow-frames", {"s": GraphNode("rules.sampler", {"steps": 19, "frames": 48})}
+            )
+            if severity == "error":
+                assert slow["state"] == "failed", slow
+                assert "correctedValues" not in slow
+                assert slow["error"]["diagnostics"][0]["message"] == (  # type: ignore[index]
+                    "rules.sampler: frames above 32 run slowly"
+                )
+                assert not ran.exists()
+                fixed = await run(
+                    "corrected-frames", {"s": GraphNode("rules.sampler", {"frames": 32})}
+                )
+                assert fixed["state"] == "completed", fixed
+                assert await warnings(fixed) == []
+                assert ran.read_text().splitlines() == ["sampler 20 32"]
+            else:
+                assert slow["state"] == "completed", slow
+                assert await warnings(slow) == [("s", "rules.sampler: frames above 32 run slowly")]
+                # The engine does not run the fix: the node receives the value as stored.
+                assert ran.read_text().splitlines()[-1] == "sampler 20 48"
+
+            before_wired = len(ran.read_text().splitlines())
+
+            wired = await run(
+                "wired-steps",
+                {
+                    "src": GraphNode("rules.source", {"value": 12000}),
+                    "s": GraphNode("rules.sampler", {"steps": Link("src", "value")}),
+                },
+            )
+            assert wired["state"] == "completed", wired
+            assert await warnings(wired) == []
+            assert ran.read_text().splitlines()[before_wired:] == ["source", "sampler 12000 16"]
+
+            off_step = await run(
+                "wired-off-step",
+                {
+                    "src": GraphNode("rules.source", {"value": 12001}),
+                    "s": GraphNode("rules.sampler", {"steps": Link("src", "value")}),
+                },
+            )
+            assert off_step["state"] == "completed", off_step
+            assert await warnings(off_step) == []
+            assert ran.read_text().splitlines()[before_wired + 2 :] == [
+                "source",
+                "sampler 12001 16",
             ]
 
     pending_error: BaseException | None = None

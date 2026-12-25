@@ -27,6 +27,7 @@ from dinkster_server import (
     PackLocaleCatalogAsset,
     PackTemplateAsset,
 )
+from dinkster_store.primitives import read_text
 from dinkster_workers import (
     PackBlueprint,
     PackManifest,
@@ -53,7 +54,7 @@ def first_party_pack_metadata() -> dict[str, tuple[str, str]]:
             continue
         seen_paths.add(path)
         distribution_name = distribution.metadata["Name"]
-        pack = tomllib.loads(path.read_text(encoding="utf-8"))["pack"]
+        pack = tomllib.loads(read_text(path, encoding="utf-8"))["pack"]
         if pack.get("publisher") != "dinkster":
             continue
         name = pack["name"]
@@ -111,6 +112,8 @@ def blueprint_assets(
             digest=blueprint.digest,
             description=blueprint.description,
             tags=blueprint.tags,
+            replaces=blueprint.replaces,
+            unless_nodes=blueprint.unless_nodes,
             boundary_inputs=blueprint.boundary_inputs,
             boundary_outputs=blueprint.boundary_outputs,
             data=blueprint.data,
@@ -180,12 +183,14 @@ def pack_info_from_presentation(
 def pack_info_from_manifest(manifest: PackManifest) -> PackInfo:
     """Manifest -> packs-table conversion: the pack's declared presentation
     (falling back to the pack name) plus its shipped blueprints, templates,
-    and declared assets."""
+    removed node types, and declared assets."""
     info = pack_info_from_presentation(manifest.presentation, manifest.name)
     if manifest.blueprints:
         info = replace(info, blueprints=blueprint_assets(manifest.blueprints))
     if manifest.templates:
         info = replace(info, templates=template_assets(manifest.templates))
+    if manifest.removed:
+        info = replace(info, removed=manifest.removed)
     if manifest.docs is not None:
         info = replace(info, docs=_docs_asset(manifest))
     if manifest.locale_catalogs:

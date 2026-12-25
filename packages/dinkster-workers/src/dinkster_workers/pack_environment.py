@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from dinkster_store.primitives import read_text
 from packaging.requirements import Requirement
 from packaging.tags import parse_tag
 from packaging.utils import canonicalize_name, parse_wheel_filename
@@ -34,7 +35,7 @@ def _require_fresh_generation(generation: Path) -> None:
     if (
         (generation / "build.json").exists()
         or (generation / "generation.json").exists()
-        or (current.is_file() and current.read_text().strip() == generation.name)
+        or (current.is_file() and read_text(current).strip() == generation.name)
     ):
         raise ProvisionError("packs require a fresh, inactive target snapshot")
 
@@ -338,7 +339,7 @@ def preflight_generation(
     facts = facts if facts is not None else GenerationPackages.inspect(context.generation_python)
     if engine_only:
         versions: dict[str, str] = {}
-        for line in context.constraints.read_text().replace("\\\n", "").splitlines():
+        for line in read_text(context.constraints).replace("\\\n", "").splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             requirement = Requirement(re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", line))

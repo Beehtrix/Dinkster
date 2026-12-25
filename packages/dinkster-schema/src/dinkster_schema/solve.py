@@ -2,9 +2,10 @@
 
 Generic combinators (MakeList, ConcatLists, ...) declare template variables
 (``TypeExpr.variable("T")``) in their interfaces. Elaboration is pure over
-document state (see elaborate.py). Graph validation otherwise stays per-edge
-advisory, but region interfaces use the same solver to prove a generic body
-output concrete from its linked, runtime-resolvable input declarations.
+document state (see elaborate.py). Graph validation runs the same solver over
+the input types it can already see: two of them that bind one variable
+differently reject the graph, and region interfaces use it to prove a generic
+body output concrete from its linked, runtime-resolvable input declarations.
 
 At execution, variables resolve *per invocation, at the worker boundary*,
 from the authoritative runtime type ids on the input envelopes:
@@ -38,35 +39,56 @@ from dinkster_values import parse_asset_type_id, parse_list_type_id
 from dinkster_values.streams import parse_stream_type_id
 from dinkster_values.tuples import parse_tuple_type_id
 
-from .model import InputSpec, TypeExpr
+from .model import Input, TypeExpr
 
 
 class TypeSolveError(ValueError):
     """Input envelope types cannot bind this interface's template variables."""
 
 
+class TypeVariableConflict(TypeSolveError):
+    """One template variable is fed two different types."""
+
+    def __init__(self, input_id: str, variable: str, bound: str, got: str) -> None:
+        super().__init__(
+            f"input '{input_id}': variable '{variable}' already bound to {bound}, got {got}"
+        )
+        self.input_id = input_id
+        self.variable = variable
+        self.bound = bound
+        self.got = got
+
+
 def bind_type_variables(
-    specs: Iterable[InputSpec], input_types: Mapping[str, str]
-) -> dict[str, str]:
-    """Solve template-variable bindings from runtime input type ids.
+    specs: Iterable[Input], input_types: Mapping[str, str | TypeExpr]
+) -> dict[str, TypeExpr]:
+    """Solve template bindings, retaining declared record fields when known.
 
     specs is the *elaborated* input interface (family members flattened);
-    input_types maps input id -> the received value's runtime type id.
+    input_types maps input id to a runtime type id or its full declaration.
     Callers must exclude absent inputs: ``core.absent`` stands for a missing
     value and can never bind a variable. Inputs with no received value (an
     unfed optional) bind nothing.
     """
-    bindings: dict[str, str] = {}
+    bindings: dict[str, TypeExpr] = {}
     for spec in specs:
-        type_id = input_types.get(spec.id)
-        if type_id is not None:
+        received = input_types.get(spec.id)
+        if received is not None:
+            expression = (
+                _type_expr_from_runtime_id(received) if isinstance(received, str) else received
+            )
+            declared = spec.type
             if spec.accepts_list and spec.type.kind != "list":
-                type_id = parse_list_type_id(type_id) or type_id
-            _unify(spec.id, spec.type, type_id, bindings)
+                if expression.kind == "list":
+                    assert expression.element is not None
+                    expression = expression.element
+                    if isinstance(spec.accepts_list, str):
+                        declared = TypeExpr.concrete(spec.accepts_list)
+            _unify(spec.id, declared, expression, bindings)
     return bindings
 
 
-def resolved_type_id(expr: TypeExpr, bindings: Mapping[str, str]) -> str | None:
+def resolved_type_id(expr: TypeExpr, bindings: Mapping[str, TypeExpr]) -> str | None:
     """The runtime type id of an expression under bindings, else None.
 
     The bindings-free case is ``TypeExpr.runtime_type_id()``; this is the
@@ -76,13 +98,12 @@ def resolved_type_id(expr: TypeExpr, bindings: Mapping[str, str]) -> str | None:
     return None if resolved is None else resolved.runtime_type_id()
 
 
-def resolved_type_expr(expr: TypeExpr, bindings: Mapping[str, str]) -> TypeExpr | None:
+def resolved_type_expr(expr: TypeExpr, bindings: Mapping[str, TypeExpr]) -> TypeExpr | None:
     """A fully concrete expression under bindings, else None."""
-    if expr.kind == "concrete":
+    if expr.kind in ("concrete", "record"):
         return expr
     if expr.kind == "variable":
-        type_id = bindings.get(expr.template_id)
-        return None if type_id is None else _type_expr_from_runtime_id(type_id)
+        return bindings.get(expr.template_id)
     if expr.kind == "tuple":
         positions = tuple(resolved_type_expr(item, bindings) for item in expr.elements)
         if any(item is None for item in positions):
@@ -130,15 +151,27 @@ def _type_expr_from_runtime_id(type_id: str) -> TypeExpr:
     return TypeExpr.concrete(type_id)
 
 
-def _unify(input_id: str, expr: TypeExpr, type_id: str, bindings: dict[str, str]) -> None:
+def _unify(
+    input_id: str, expr: TypeExpr, received: TypeExpr, bindings: dict[str, TypeExpr]
+) -> None:
+    if expr.kind == "record" and expr.template_id:
+        problem = expr.record_connection_problem(received)
+        if problem is not None:
+            raise TypeSolveError(f"input '{input_id}': {problem}")
+        _unify(input_id, TypeExpr.variable(expr.template_id), received, bindings)
+        return
+    if expr.kind not in ("variable", "tuple", "stream", "list", "asset"):
+        return
+    type_id = received.runtime_type_id()
+    if type_id is None:
+        raise TypeSolveError(f"input '{input_id}': received type is not runtime-resolvable")
     if expr.kind == "tuple":
-        positions = parse_tuple_type_id(type_id)
-        if positions is None or len(positions) != len(expr.elements):
+        if received.kind != "tuple" or len(received.elements) != len(expr.elements):
             raise TypeSolveError(
                 f"input '{input_id}': expected a tuple of {len(expr.elements)} positions, "
                 f"got {type_id}"
             )
-        for item, position in zip(expr.elements, positions, strict=True):
+        for item, position in zip(expr.elements, received.elements, strict=True):
             _unify(input_id, item, position, bindings)
         return
     if expr.kind == "variable":
@@ -149,32 +182,28 @@ def _unify(input_id: str, expr: TypeExpr, type_id: str, bindings: dict[str, str]
             )
         bound = bindings.get(expr.template_id)
         if bound is None:
-            bindings[expr.template_id] = type_id
-        elif bound != type_id:
-            raise TypeSolveError(
-                f"input '{input_id}': variable '{expr.template_id}' already "
-                f"bound to {bound}, got {type_id}"
+            bindings[expr.template_id] = received
+        elif bound.runtime_type_id() != type_id:
+            raise TypeVariableConflict(
+                input_id, expr.template_id, str(bound.runtime_type_id()), type_id
             )
         return
     if expr.kind == "stream":
-        inner = parse_stream_type_id(type_id)
-        if inner is None:
+        if received.kind != "stream" or received.element is None:
             raise TypeSolveError(f"input '{input_id}': expected a stream value, got {type_id}")
         assert expr.element is not None
-        _unify(input_id, expr.element, inner, bindings)
+        _unify(input_id, expr.element, received.element, bindings)
         return
     if expr.kind == "list":
-        inner = parse_list_type_id(type_id)
-        if inner is None:
+        if received.kind != "list" or received.element is None:
             raise TypeSolveError(f"input '{input_id}': expected a list value, got {type_id}")
         assert expr.element is not None  # post_init invariant
-        _unify(input_id, expr.element, inner, bindings)
+        _unify(input_id, expr.element, received.element, bindings)
         return
     if expr.kind == "asset":
-        inner = parse_asset_type_id(type_id)
-        if inner is None:
+        if received.kind != "asset" or received.element is None:
             raise TypeSolveError(f"input '{input_id}': expected an asset value, got {type_id}")
         assert expr.element is not None  # post_init invariant
-        _unify(input_id, expr.element, inner, bindings)
+        _unify(input_id, expr.element, received.element, bindings)
     # concrete/union/wildcard bind nothing; edge compatibility is the
     # advisory document-time check, not this solver's job.

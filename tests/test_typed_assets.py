@@ -14,20 +14,25 @@ planner so they can never disagree.
 
 from __future__ import annotations
 
+import wave
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import numpy as np
 import pytest
 from dinkster_assets import AssetRef, digest_bytes, register_asset_type
+from dinkster_assets.audio import register_audio_value_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, ExecutionError, GraphValidationError
-from dinkster_graph import Graph, GraphNode, TypedLiteral
+from dinkster_graph import Graph, GraphNode, Link, TypedLiteral
+from dinkster_inference_wire.media_wire import register_media_types
 from dinkster_schema import (
     AssetWidget,
-    InputSpec,
+    FileReader,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     WidgetRepresentation,
     WidgetRepresentations,
@@ -37,11 +42,15 @@ from dinkster_schema import (
     schema_to_wire,
 )
 from dinkster_values import (
+    AUDIO_TYPE,
     CORE_STRING,
     TypeRegistry,
+    decode_image_file,
     register_core_types,
 )
+from dinkster_values.audio_codec import audio_window
 from dinkster_workers import InProcessWorker
+from PIL import Image
 
 from tests.async_scenarios import run_scenario
 
@@ -82,8 +91,7 @@ class Upper(Node):
             node_type="ta.upper",
             display_name="Upper",
             category="test",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("text", STRING),),
+            body=(Input("text", STRING), Output("text", STRING)),
         )
 
     @classmethod
@@ -99,8 +107,8 @@ class AssetUpper(Node):
             node_type="ta.asset_upper",
             display_name="Asset Upper",
             category="test",
-            inputs=(
-                InputSpec(
+            body=(
+                Input(
                     "text",
                     STRING,
                     widget=WidgetRepresentations(
@@ -112,8 +120,8 @@ class AssetUpper(Node):
                         user_switchable=True,
                     ),
                 ),
+                Output("text", STRING),
             ),
-            outputs=(OutputSpec("text", STRING),),
         )
 
     @classmethod
@@ -129,8 +137,7 @@ class Join(Node):
             node_type="ta.join",
             display_name="Join",
             category="test",
-            inputs=(InputSpec("texts", TypeExpr.list_of(STRING)),),
-            outputs=(OutputSpec("text", STRING),),
+            body=(Input("texts", TypeExpr.list_of(STRING)), Output("text", STRING)),
         )
 
     @classmethod
@@ -271,6 +278,175 @@ def test_asset_widget_scalar_unstamped_literal_fails_structurally(tmp_path: Path
             await make_engine(resolver).run(graph, ["u"])
         assert [d.code for d in err.value.diagnostics] == ["unstamped-asset-widget-literal"]
 
+        class Place(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return NodeSchema(
+                    "ta.place",
+                    body=(
+                        Input("text", STRING, widget=AssetWidget(place=True)),
+                        Output("text", STRING),
+                    ),
+                )
+
+            @classmethod
+            def execute(cls, *, text: str) -> Mapping[str, object]:
+                return cls.outputs(text=text)
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas=build_schemas([Place]),
+            worker=InProcessWorker(build_node_types([Place]), registry),
+            registry=registry,
+            cache=MemoryLRUCache(),
+        )
+        result = await engine.run(
+            Graph(nodes={"p": GraphNode("ta.place", {"text": "mounts/output/portraits"})}), ["p"]
+        )
+        assert result.outputs["p"]["text"].resolve() == "mounts/output/portraits"
+
+    run_scenario(scenario())
+
+
+def test_media_file_row_keeps_plain_files_and_accepts_made_content(tmp_path: Path) -> None:
+    class ReadFile(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.read_file",
+                body=(
+                    Input(
+                        "image",
+                        TypeExpr.union("ASSET", "IMAGE"),
+                        widget=AssetWidget(kind="media/image"),
+                        file_reader=FileReader("test.read_file", "image", "image"),
+                    ),
+                    Output("image", IMAGE),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, image: object) -> Mapping[str, object]:
+            return cls.outputs(
+                image=decode_image_file(image) if isinstance(image, AssetRef) else image
+            )
+
+    class MadeImage(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema("test.made_image", body=(Output("image", IMAGE),))
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(image=np.array([[[[0.125, 0.25, 0.75]]]], dtype=np.float32))
+
+    async def scenario() -> None:
+        path = tmp_path / "picked.png"
+        Image.new("RGB", (2, 1), (17, 63, 201)).save(path)
+        data = path.read_bytes()
+        digest = digest_bytes(data)
+        resolver = DirResolver({digest: path})
+        wire = {"digest": digest, "name": path.name, "size": len(data)}
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry, resolver)
+        register_media_types(registry)
+        nodes = (ReadFile, MadeImage)
+        schemas = {
+            name: schema_from_wire(schema_to_wire(schema))
+            for name, schema in build_schemas(nodes).items()
+        }
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        picked = await engine.run(
+            Graph(nodes={"read": GraphNode("test.read_file", {"image": wire})}), ["read"]
+        )
+        np.testing.assert_array_equal(
+            picked.outputs["read"]["image"].resolve(), [[[[17, 63, 201], [17, 63, 201]]]]
+        )
+        made = await engine.run(
+            Graph(
+                nodes={
+                    "made": GraphNode("test.made_image"),
+                    "read": GraphNode("test.read_file", {"image": Link("made", "image")}),
+                }
+            ),
+            ["read"],
+        )
+        np.testing.assert_array_equal(
+            made.outputs["read"]["image"].resolve(), [[[[0.125, 0.25, 0.75]]]]
+        )
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("accepts_storage", (False, True))
+def test_audio_asset_decodes_for_an_audio_input(tmp_path: Path, accepts_storage: bool) -> None:
+    class Audio(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "ta.audio",
+                body=(
+                    Input("audio", TypeExpr.concrete(AUDIO_TYPE), accepts_storage=accepts_storage),
+                    Output("audio", TypeExpr.concrete(AUDIO_TYPE)),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, audio: object) -> Mapping[str, object]:
+            return cls.outputs(audio=audio_window(audio, 0, 3))
+
+    async def scenario() -> None:
+        samples = np.array([[[-0.5, 0.25, 0.75], [0.125, -0.75, 0.5]]], dtype=np.float32)
+        path = tmp_path / "recording.wav"
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(12000)
+            output.writeframes((samples[0].T * 32768).astype("<i2").tobytes())
+            if accepts_storage:
+                # Six minutes exceeds the 32 MiB full-waveform budget; the node reads three frames.
+                output.writeframes(b"\0" * ((12000 * 360 - 3) * 4))
+        data = path.read_bytes()
+        digest = digest_bytes(data)
+        resolver = DirResolver({digest: path})
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry, resolver)
+        register_audio_value_type(registry, AUDIO_TYPE, resolver)
+        nodes = (Audio,)
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        result = await engine.run(
+            Graph(
+                nodes={
+                    "record": GraphNode(
+                        "ta.audio",
+                        {
+                            "audio": TypedLiteral(
+                                f"asset<{AUDIO_TYPE}>",
+                                {"digest": digest, "name": path.name, "size": len(data)},
+                            )
+                        },
+                    ),
+                }
+            ),
+            ["record"],
+        )
+        decoded = audio_window(result.outputs["record"]["audio"].resolve(), 0, 3)
+        assert decoded["sample_rate"] == 12000
+        np.testing.assert_array_equal(decoded["waveform"], samples)
+
     run_scenario(scenario())
 
 
@@ -360,8 +536,7 @@ def test_different_stamps_on_the_same_asset_never_share_a_cache_entry(
                 node_type="ta.identity",
                 display_name="Identity",
                 category="test",
-                inputs=(InputSpec("ref", TypeExpr.asset_of(T)),),
-                outputs=(OutputSpec("ref", TypeExpr.asset_of(T)),),
+                body=(Input("ref", TypeExpr.asset_of(T)), Output("ref", TypeExpr.asset_of(T))),
             )
 
         @classmethod
@@ -453,8 +628,7 @@ def test_declared_asset_inputs_still_receive_refs(tmp_path: Path) -> None:
                 node_type="ta.inspect",
                 display_name="Inspect",
                 category="test",
-                inputs=(InputSpec("ref", TypeExpr.asset_of(STRING)),),
-                outputs=(OutputSpec("name", STRING),),
+                body=(Input("ref", TypeExpr.asset_of(STRING)), Output("name", STRING)),
             )
 
         @classmethod
@@ -500,8 +674,10 @@ def test_current_wire_round_trips_asset_schemas() -> None:
                 node_type="ta.load",
                 display_name="Load",
                 category="test",
-                inputs=(InputSpec("source", TypeExpr.asset_of(IMAGE)),),
-                outputs=(OutputSpec("images", TypeExpr.list_of(TypeExpr.asset_of(IMAGE))),),
+                body=(
+                    Input("source", TypeExpr.asset_of(IMAGE)),
+                    Output("images", TypeExpr.list_of(TypeExpr.asset_of(IMAGE))),
+                ),
             )
 
         @classmethod
@@ -509,5 +685,5 @@ def test_current_wire_round_trips_asset_schemas() -> None:
             raise NotImplementedError
 
     wire = schema_to_wire(Loader.schema())
-    assert wire["schemaVersion"] == 1
+    assert wire["schemaVersion"] == 3
     assert schema_from_wire(wire) == Loader.schema()

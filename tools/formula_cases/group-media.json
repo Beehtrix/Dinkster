@@ -1,0 +1,41 @@
+[
+  {
+    "id": "ordered-sizes",
+    "formula": "sizes(items)",
+    "scope": {"names": {"items": "group"}},
+    "values": {"facts": [["sizes", "items", {"list": [{"text": "512 x 512"}, {"text": "768 x 512"}]}]]},
+    "expect": {"outcome": "value", "value": {"list": [{"text": "512 x 512"}, {"text": "768 x 512"}]}}
+  },
+  {
+    "id": "mismatched-sizes",
+    "formula": "all([size == sizes(items)[0] for size in sizes(items)])",
+    "scope": {"names": {"items": "group"}},
+    "values": {"facts": [["sizes", "items", {"list": [{"text": "512 x 512"}, {"text": "768 x 512"}]}]]},
+    "expect": {"outcome": "value", "value": {"bool": false}}
+  },
+  {
+    "id": "unknown-sizes",
+    "formula": "known(sizes(items))",
+    "scope": {"names": {"items": "group"}},
+    "expect": {"outcome": "value", "value": {"bool": false}}
+  },
+  {
+    "id": "group-mask-kind",
+    "formula": "kind(items)",
+    "scope": {"names": {"items": "group"}},
+    "values": {"facts": [["kind", "items", {"text": "mask"}]]},
+    "expect": {"outcome": "value", "value": {"text": "mask"}}
+  },
+  {
+    "id": "no-single-group-width",
+    "formula": "width(items)",
+    "scope": {"names": {"items": "group"}},
+    "expect": {"outcome": "refused"}
+  },
+  {
+    "id": "no-arbitrary-name",
+    "formula": "sizes(state)",
+    "scope": {"names": {"state": "int"}},
+    "expect": {"outcome": "refused"}
+  }
+]

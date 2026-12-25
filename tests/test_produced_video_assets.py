@@ -263,6 +263,8 @@ def test_completed_produced_scope_refuses_detached_tasks_and_held_writers(
                         with pytest.raises(AssetError, match="no longer active"):
                             vault.writer(digest)
                         with pytest.raises(AssetError, match="no longer active"):
+                            vault.publish_generated([data])
+                        with pytest.raises(AssetError, match="no longer active"):
                             writer.write(b"late bytes")
                         with pytest.raises(AssetError, match="no longer active"):
                             writer.commit()
@@ -385,7 +387,7 @@ def test_in_process_control_sources_are_adopted_before_publication(
     class PublishMedia(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
-            return NodeSchema("control.media", outputs=(), execution_context=True)
+            return NodeSchema("control.media", body=(), execution_context=True)
 
         @classmethod
         async def execute(cls, execution_context: RunExecutionContext) -> Mapping[str, object]:
@@ -476,6 +478,45 @@ def test_in_process_control_sources_are_adopted_before_publication(
     run_scenario(scenario())
 
 
+def test_video_frames_stage_privately_then_adopt_independent_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractions import Fraction
+
+    import numpy as np
+    from dinkster_assets.privacy import protect_secret_outputs
+    from dinkster_video_runtime import assemble_video
+
+    monkeypatch.setenv("DINKSTER_PACK_SCRATCH", str(tmp_path / "scratch"))
+    engine = AssetVault(tmp_path / "engine")
+    with use_produced_output_job("frames", 1):
+        scratch = produced_output_scratch()
+        assert scratch is not None
+        state = ProducedScratchState(scratch.root)
+        registry = TypeRegistry()
+        register_video_value_type(registry, VIDEO_TYPE, scratch)
+        frames = np.zeros((2, 512, 512, 3), dtype=np.uint8)
+        boundary = 1024 * 1024
+        frames.reshape(-1)[boundary - 3 : boundary + 3] = list(b"secret")
+        clip = assemble_video(frames, fps=Fraction(24))
+        with protect_secret_outputs(["secret"]), pytest.raises(AssetError, match="Secret-bearing"):
+            registry.wrap(VIDEO_TYPE, clip)
+        assert not scratch.digests() and not state.publications()
+        assert not list(scratch.root.glob(".ingest-*"))
+
+        value = registry.wrap(VIDEO_TYPE, clip)
+        ((digest, size, offered),) = state.publications()
+        assert not offered
+        source = scratch.resolve(digest)
+        assert source is not None and source.stat().st_size == size
+        ProducedAssetAuthority(engine).capture({"clip": value}, scratch)
+        assert state.publications() == ((digest, size, True),)
+        landed = engine.resolve(digest)
+        assert landed is not None and not landed.samefile(source)
+        source.write_bytes(b"changed by worker")
+        np.testing.assert_array_equal(np.load(landed, allow_pickle=False), frames)
+
+
 def _value(ref: AssetRef, type_id: str = VIDEO_TYPE) -> Value:
     return Value(
         type_id=type_id,
@@ -483,6 +524,39 @@ def _value(ref: AssetRef, type_id: str = VIDEO_TYPE) -> Value:
         meta=ValueMeta({"asset_refs": [ref.to_wire()]}),
         payload=PyObjPayload({"source": ref, "edits": []}),
     )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process verification cache is POSIX only")
+def test_recovery_reuses_only_unchanged_engine_publications(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+
+    from dinkster_assets import integrity
+    from dinkster_server.cleanup import recover_produced_publications
+
+    root = tmp_path / "scratch"
+    engine = AssetVault(tmp_path / "engine")
+    data = b"original"
+    digest = digest_bytes(data)
+    with closing(hold_produced_job(root, "job")), use_produced_output_job("job", 1):
+        scratch = produced_output_scratch({"DINKSTER_PACK_SCRATCH": str(root / "packs" / "av")})
+        assert scratch is not None
+        with scratch.writer(digest) as writer:
+            writer.write(data)
+            writer.commit()
+        ref = AssetRef(digest, "clip", len(data), resolver=scratch)
+        ProducedAssetAuthority(engine).capture({"clip": _value(ref)}, scratch)
+
+    path = engine.resolve(digest)
+    assert path is not None
+    with monkeypatch.context() as patch:
+        patch.setattr(integrity, "_hash_handle", lambda _: pytest.fail("redundant read"))
+        assert recover_produced_publications(engine, root)["verifiedPublications"] == 1
+    before = path.stat()
+    path.write_bytes(b"tampered")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert recover_produced_publications(engine, root)["blockedInspections"] == 1
 
 
 @pytest.mark.parametrize("type_id", [VIDEO_TYPE, "dinkster.layers", AUDIO_TYPE, "custom.asset"])

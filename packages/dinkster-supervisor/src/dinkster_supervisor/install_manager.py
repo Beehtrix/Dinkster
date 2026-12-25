@@ -23,11 +23,12 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import cast
+
+from dinkster_store.primitives import atomic_write
 
 from . import (
     InstallDef,
@@ -54,15 +55,7 @@ def _write_config(path: Path, installs: tuple[InstallDef, ...]) -> None:
     existing = load_station_config(path)
     text = dump_station_config(type(existing)(installs, existing.ingress))
     parse_station_config(text, str(path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".installs-", suffix=".toml")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
-        os.replace(temp_name, path)
-    except BaseException:
-        Path(temp_name).unlink(missing_ok=True)
-        raise
+    atomic_write(path, text)
 
 
 def _confirmed(args: argparse.Namespace) -> bool:

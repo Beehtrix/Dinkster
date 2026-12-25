@@ -19,6 +19,8 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
 import zstandard
+from dinkster_store import primitives
+from dinkster_store.primitives import open_read
 
 from .limits import ENVIRONMENT_STREAM_CHUNK_BYTES
 
@@ -128,7 +130,7 @@ def extract_base(
                 name = f"base.tar.zst.{index:03d}"
                 if part.name != name or row.get("filename") != name or not part.is_file():
                     raise ArchiveError("base archive parts are missing or out of order")
-                source = stack.enter_context(part.open("rb"))
+                source = cast("io.BufferedReader", stack.enter_context(open_read(part, "rb")))
                 sha = hashlib.sha256()
                 size = 0
                 while block := source.read(ENVIRONMENT_STREAM_CHUNK_BYTES):
@@ -207,11 +209,15 @@ def extract_base(
                 stacklevel=2,
             )
             interpreter.chmod(0o755)
-        probe = "import sys, sysconfig"
+        probe = ["-c", "import sys, sysconfig"]
         if platform == "windows":
-            probe = Path(__file__).with_name("sqlite_runtime.py").read_text(encoding="ascii")
+            probe = [
+                str(Path(__file__).with_name("sqlite_runtime.py").resolve()),
+                "--primitives",
+                str(Path(primitives.__file__).resolve()),
+            ]
         result = subprocess.run(
-            [str(interpreter.resolve()), "-I", "-B", "-c", probe],
+            [str(interpreter.resolve()), "-I", "-B", *probe],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

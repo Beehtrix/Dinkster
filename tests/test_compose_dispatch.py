@@ -17,6 +17,7 @@ from dinkster_engine import (
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
 from dinkster_protocol import (
     AttentionCapabilityEvidence,
+    AttentionPolicyConfig,
     Invocation,
 )
 from dinkster_schema import (
@@ -106,7 +107,7 @@ def _write_pack(
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     module = name.replace("-", "_") + "_nodes"
-    extra_input = ', InputSpec("extra", STRING, default="")' if mismatched else ""
+    extra_input = ', Input("extra", STRING, default="")' if mismatched else ""
     lazy_input = ", lazy=True" if lazy else ""
     lazy_hook = (
         """
@@ -143,8 +144,8 @@ class Own(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type={own_type!r},
-            inputs=(InputSpec("value", STRING),),
-            outputs=(OutputSpec("value", STRING),),
+            body=(Input("value", STRING),
+            Output("value", STRING),),
         )
 
     @classmethod
@@ -155,7 +156,7 @@ class Own(Node):
     (root / f"{module}.py").write_text(
         f"""from collections.abc import Mapping
 
-from dinkster_schema import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
 from dinkster_values import TypeRegistry
 
 STRING = TypeExpr.concrete("STRING")
@@ -168,8 +169,8 @@ class Echo(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type={node_type!r},
-            inputs=(InputSpec("value", STRING{lazy_input}){extra_input},),
-            outputs=(OutputSpec("value", STRING),),
+            body=(Input("value", STRING{lazy_input}){extra_input},
+            Output("value", STRING),),
         )
 
     @classmethod
@@ -216,7 +217,7 @@ def _write_vision_provider_packs(
     provider_root.mkdir(parents=True)
     common = """from collections.abc import Mapping
 
-from dinkster_api.v1 import ComboWidget, InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import ComboWidget, Input, Node, NodeSchema, Output, TypeExpr
 
 STRING = TypeExpr.concrete("STRING")
 COMBO = TypeExpr.concrete("COMBO")
@@ -226,17 +227,17 @@ class Vision(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="vision.process",
-            inputs=(
-                InputSpec("value", STRING),
-                InputSpec(
+            body=(
+                Input("value", STRING),
+                Input(
                     "provider",
                     COMBO,
                     required=False,
                     widget=ComboWidget(remote_route="/api/choices/vision.providers"),
                     hidden=True,
                 ),
+                Output("value", STRING),
             ),
-            outputs=(OutputSpec("value", STRING),),
         )
 """
     (owner_root / "vision_owner_nodes.py").write_text(
@@ -433,7 +434,7 @@ def _write_generation_provider_packs(root: Path) -> tuple[Path, Path, Path]:
         directory.mkdir(parents=True)
     schema = """from collections.abc import Mapping
 
-from dinkster_api.v1 import ComboWidget, InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
+from dinkster_api.v1 import ComboWidget, Input, Node, NodeSchema, Output, TypeExpr
 
 STRING = TypeExpr.concrete("STRING")
 COMBO = TypeExpr.concrete("COMBO")
@@ -443,18 +444,18 @@ class Generate(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="fixture.generate",
-            inputs=(
-                InputSpec("clip", STRING, required=False, lazy=True),
-                InputSpec(
+            body=(
+                Input("clip", STRING, required=False, lazy=True),
+                Input(
                     "provider",
                     COMBO,
                     required=False,
                     widget=ComboWidget(remote_route="/api/choices/fixture.generation.providers"),
                     hidden=True,
                 ),
-                InputSpec("value", STRING),
+                Input("value", STRING),
+                Output("value", STRING),
             ),
-            outputs=(OutputSpec("value", STRING),),
         )
 """
     (owner_root / "generation_owner.py").write_text(
@@ -469,7 +470,7 @@ class Fail(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="fixture.fail",
-            outputs=(OutputSpec("value", STRING),),
+            body=(Output("value", STRING),),
         )
 
     @classmethod
@@ -481,7 +482,7 @@ class Source(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="fixture.source",
-            outputs=(OutputSpec("value", STRING),),
+            body=(Output("value", STRING),),
         )
 
     @classmethod
@@ -781,7 +782,7 @@ def register_types(registry):
                     {
                         **graph.nodes,
                         "m": RegionNode(
-                            kind="fold" if boundary == "state" else "map",
+                            kind="repeat",
                             body=body,
                             ports={
                                 "a": TypeExpr.concrete(resident_type),
@@ -811,7 +812,7 @@ def register_types(registry):
                     {
                         **{key: node for key, node in graph.nodes.items() if key not in ("a", "b")},
                         "sources": RegionNode(
-                            kind="map",
+                            kind="repeat",
                             body=Graph({key: graph.nodes[key] for key in ("a", "b")}),
                             ports={"step": TypeExpr.concrete("FLOAT")},
                             inputs={"step": [0.0]},
@@ -839,11 +840,21 @@ def register_types(registry):
                     }
                 )
             from aiohttp.test_utils import TestClient, TestServer
+            from dinkster_assets import AssetVault, LibraryStore, MountTable
             from dinkster_graph import graph_to_wire
-            from dinkster_server import STATE_KEY, create_app
+            from dinkster_server import STATE_KEY, ServerLibrary, create_app
+
+            from dinkster.model_licenses import ModelLicenseRules
 
             composition = composer.composition
-            app = create_app(composition.make_engine, composition.schemas)
+            mounts = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
+            library = ServerLibrary(
+                AssetVault(tmp_path / "vault"),
+                LibraryStore(tmp_path / "library.sqlite"),
+                resolver=mounts,
+                model_license_review=ModelLicenseRules(mounts).review_selection,
+            )
+            app = create_app(composition.make_engine, composition.schemas, library=library)
             async with TestClient(TestServer(app)) as client:
                 catalog = await (await client.get("/api/nodes")).json()
                 assert (
@@ -964,7 +975,7 @@ def test_generation_resident_models_cross_packs_without_sharing_unrelated_worker
             (
                 fixture
                 if publisher == "dinkster"
-                else "from dinkster_schema import Node, NodeSchema, OutputSpec, TypeExpr\n"
+                else "from dinkster_schema import Node, NodeSchema, Output, TypeExpr\n"
             )
             + f"""
 
@@ -973,8 +984,7 @@ class ProcessId(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="{namespace}.pid",
-            inputs=(),
-            outputs=(OutputSpec("pid", TypeExpr.concrete("INT")),),
+            body=(Output("pid", TypeExpr.concrete("INT")),),
         )
 
     @classmethod
@@ -1318,6 +1328,41 @@ def test_owner_dependencies_and_alternative_reload_are_revalidated(
             engine = composer.composition.make_engine(lambda event: None)
             result = await engine.run(_graph("owned.echo", "still"), ["n"])
             assert result.outputs["n"]["value"].resolve() == "owner:still"
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+def test_attention_preference_reports_only_effective_fallbacks(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manifest = _write_pack(tmp_path, "owner", "owned.echo")
+        composer = ServingComposer(worker_env=_env(tmp_path))
+        try:
+            await composer.add_pack(manifest)
+            schema = composer.composition.schemas["owned.echo"]
+            (arm,) = composer._topology["owned.echo"]
+            arm = replace(arm, attention_capabilities=_attention_capabilities())
+            for config, fallback in (
+                (AttentionPolicyConfig(), False),
+                (AttentionPolicyConfig("sdpa"), False),
+                (AttentionPolicyConfig("sage3"), True),
+                (AttentionPolicyConfig("auto", (("flux", "flash"),)), True),
+            ):
+                selected = await composer._plan_execution(
+                    "owned.echo",
+                    schema,
+                    {},
+                    attention_config=config,
+                    topology={"owned.echo": (arm,)},
+                )
+                assert selected is not None
+                if fallback:
+                    assert selected.attention_diagnostic is not None
+                    assert "requested route unavailable" in selected.attention_diagnostic
+                    assert "flux=sdpa" in selected.attention_diagnostic
+                else:
+                    assert selected.attention_diagnostic is None
         finally:
             await composer.close()
 

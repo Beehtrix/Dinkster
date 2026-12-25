@@ -19,7 +19,6 @@ from dinkster_protocol import (
     MediaSourceAuthority,
     PreviewAnimation,
     PreviewMode,
-    SingleJobMultiGpuExecution,
     canonical_attention_route_token_bytes,
     derive_attention_route_token,
     is_extension_snapshot_digest,
@@ -29,7 +28,9 @@ from dinkster_protocol import (
     validate_preview_animation,
     validate_preview_mode,
 )
+from dinkster_schema import report_preview, report_progress
 from dinkster_values.asset_folders import use_asset_folders
+from dinkster_values.media_work import MediaFeedback, media_feedback
 
 
 def _not_cancelled() -> bool:
@@ -76,7 +77,6 @@ class ExecutionContext:
     attention_route_token: AttentionRouteToken | None = None
     attention_capabilities: AttentionCapabilityEvidence | None = None
     attention_runtime: object | None = None
-    single_job_multi_gpu_execution: SingleJobMultiGpuExecution | None = None
     extension_snapshot_digest: str | None = None
     preview_mode: PreviewMode = "off"
     preview_animation: PreviewAnimation = "ring"
@@ -88,8 +88,11 @@ class ExecutionContext:
     artifact_sink: ArtifactSink | None = None
     started_at_ns: int = 0
     job_ref: str | None = None
+    image_storage_float16: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.image_storage_float16) is not bool:
+            raise ValueError("ExecutionContext.image_storage_float16 must be a boolean")
         if self.extension_snapshot_digest is not None and not is_extension_snapshot_digest(
             self.extension_snapshot_digest
         ):
@@ -147,7 +150,17 @@ def use_execution_context(context: ExecutionContext) -> Generator[None]:
             raise RuntimeError("worker attention runtime cannot prepare a sampling model")
         return prepare(model, context.attention_route_token)
 
+    def preview(data: bytes, width: int, height: int) -> None:
+        report_preview(data, width=width, height=height)
+
     token = _execution_context.set(context)
+    feedback = media_feedback.set(
+        MediaFeedback(
+            context.cancelled,
+            lambda step, total, text: report_progress(step, total, text=text),
+            preview if context.preview_mode != "off" else None,
+        )
+    )
     try:
         with (
             use_export_snapshot(context.export_snapshot),
@@ -158,4 +171,5 @@ def use_execution_context(context: ExecutionContext) -> Generator[None]:
         ):
             yield
     finally:
+        media_feedback.reset(feedback)
         _execution_context.reset(token)

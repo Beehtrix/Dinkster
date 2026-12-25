@@ -22,15 +22,14 @@ from dinkster_protocol import (
     derive_attention_route_token,
 )
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_schemas,
 )
 from dinkster_values import (
-    RESOURCE_HANDLE_TYPE,
     TypeRegistry,
     Value,
     register_core_types,
@@ -40,11 +39,12 @@ from dinkster_values import (
 from tests.async_scenarios import run_scenario
 
 STRING = TypeExpr.concrete("STRING")
+RESOURCE_HANDLE_TYPE = "test.handle"
 HANDLE_LIST = TypeExpr.list_of(TypeExpr.concrete(RESOURCE_HANDLE_TYPE))
 
 _WRAP_REGISTRY = TypeRegistry()
 register_core_types(_WRAP_REGISTRY)
-register_resource_handle_type(_WRAP_REGISTRY)
+register_resource_handle_type(_WRAP_REGISTRY, RESOURCE_HANDLE_TYPE)
 
 
 class Produce(Node):
@@ -52,8 +52,7 @@ class Produce(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.produce",
-            inputs=(InputSpec("tag", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("tag", STRING), Output("out", STRING)),
         )
 
 
@@ -65,8 +64,7 @@ class Load(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.load",
-            inputs=(InputSpec("tag", STRING),),
-            outputs=(OutputSpec("out", HANDLE_LIST),),
+            body=(Input("tag", STRING), Output("out", HANDLE_LIST)),
         )
 
 
@@ -104,7 +102,7 @@ def _engine(
 ) -> Engine:
     registry = TypeRegistry()
     register_core_types(registry)
-    register_resource_handle_type(registry)
+    register_resource_handle_type(registry, RESOURCE_HANDLE_TYPE)
     return Engine(
         schemas=build_schemas([Produce, Load]),
         registry=registry,
@@ -135,7 +133,7 @@ def test_attention_route_partitions_cache_entries_on_the_same_arm() -> None:
         )
 
         async def plan(
-            node_id, node_type, schema, inputs, run_id, attention_config, single_job_multi_gpu
+            node_id, node_type, schema, inputs, run_id, attention_config
         ) -> ExecutionSelection:
             config = attention_config or AttentionPolicyConfig()
             token = derive_attention_route_token(evidence, config)

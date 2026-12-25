@@ -4,8 +4,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
+      - scripts/check_storage_primitives.py
       - scripts/prepare_admission_engine.py
       - scripts/setup_probe_jail.sh
       - packages/dinkster-registry/src/dinkster_registry/*admission.py
@@ -20,8 +22,10 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/ci-siblings.json
       - .github/workflows/default-pack-admission.yml
       - scripts/check_default_pack_admission.py
+      - scripts/check_storage_primitives.py
       - scripts/prepare_admission_engine.py
       - scripts/setup_probe_jail.sh
       - packages/dinkster-registry/src/dinkster_registry/*admission.py
@@ -61,6 +65,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
+      - name: Read the pinned sibling revisions
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        if: github.base_ref == 'feature/node-declaration' || github.ref_name == 'feature/node-declaration'
+        with:
+          repository: Kosinkadink/dinkster-nodes
+          ref: ${{ env.DEFAULT_PACKS_REF }}
+          path: .run/admission-packs
+          persist-credentials: false
       - name: Prepare contributor admission tooling
         run: |
           uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
@@ -72,16 +85,28 @@ jobs:
           base_id=$(jq -r '.["linux-cpu"]' scripts/base_bundles.json)
           python scripts/develop.py run -- python -m scripts.acquire_engine_bases \
             --tag "base-linux-cpu-$base_id" --output .run/admission-bases
-      - name: Resolve immutable published default sources for every admission group
+      - name: Resolve immutable default sources for every admission group
         id: sources
+        env:
+          DECLARATION: ${{ github.base_ref == 'feature/node-declaration' || github.ref_name == 'feature/node-declaration' }}
         run: |
           version=$(python scripts/develop.py run -- python -c 'from pathlib import Path; from scripts.build_release import development_version; print(development_version(Path.cwd()))')
           python scripts/develop.py run -- python -m scripts.prepare_admission_engine \
             --output admission-runtime --store .run/environment-store \
             --base-manifest .run/admission-bases/linux-cpu/manifest.json --engine-version "$version"
+          arguments=()
+          if [[ "$DECLARATION" == true ]]; then
+            python=$(jq -r '.python' admission-runtime/runtime.json)
+            constraints=$(jq -r '.constraints' admission-runtime/runtime.json)
+            python scripts/develop.py run -- python .run/admission-packs/scripts/build_official_packs.py \
+              --output "$PWD/admission-wheels" --variant linux-cpu --snapshot-python "$python" \
+              --constraints "$constraints" --index https://pypi.org/simple \
+              --find-links "$PWD/admission-runtime/wheelhouse" --accelerator cpu
+            arguments+=(--source-wheels admission-wheels --nodes-commit "$DEFAULT_PACKS_REF")
+          fi
           python scripts/develop.py run -- python -m scripts.check_default_pack_admission \
             --engine-version "$version" --runtime admission-runtime \
-            --prepare-output admission-sources | tee admission-preparation.log
+            --prepare-output admission-sources "${arguments[@]}" | tee admission-preparation.log
           cp -r admission-runtime/engine admission-sources/engine
           cp admission-runtime/base-manifest.json admission-sources/base-manifest.json
           python scripts/develop.py run -- python - <<'PY' >> "$GITHUB_OUTPUT"

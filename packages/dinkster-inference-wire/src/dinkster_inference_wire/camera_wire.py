@@ -46,6 +46,8 @@ def _validate_camera(value: object) -> dict[str, object] | None:
         raise ValueError("LOAD3D_CAMERA cameraType must be a string")
     if "quaternion" in camera:
         _validate_vector(camera["quaternion"], ("x", "y", "z", "w"), "quaternion")
+    if "up" in camera:
+        _validate_vector(camera["up"], ("x", "y", "z"), "up")
     if "useCustomUp" in camera and type(camera["useCustomUp"]) is not bool:
         raise ValueError("LOAD3D_CAMERA useCustomUp must be boolean")
     for field in ("fov", "aspect", "near", "far"):
@@ -56,11 +58,20 @@ def _validate_camera(value: object) -> dict[str, object] | None:
     return camera
 
 
-def _decode(data: bytes) -> dict[str, object] | None:
+def _decode(data: bytes) -> dict[str, object] | list[dict[str, object]] | None:
     frame = cast("dict[str, object]", decode_latent(data))
     if set(frame) != {"samples"}:
         raise ValueError("LOAD3D_CAMERA frame must contain only samples")
-    return _validate_camera(frame["samples"])
+    value = frame["samples"]
+    if type(value) is list:
+        cameras: list[dict[str, object]] = []
+        for member in cast("list[object]", value):
+            camera = _validate_camera(member)
+            if camera is None:
+                raise ValueError("LOAD3D_CAMERA list members must be camera mappings")
+            cameras.append(camera)
+        return cameras
+    return _validate_camera(value)
 
 
 def _encode(value: object) -> bytes:

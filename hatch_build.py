@@ -32,13 +32,24 @@ class CustomBuildHook(BuildHookInterface):
             included[str(project)] = "pyproject.toml"
             build_data["force_include"] = included
             return
+        manifest = Path(self.root, "src/dinkster/frontend_bundle/manifest.json")
+        if manifest.is_file():
+            frontend = json.loads(manifest.read_text(encoding="utf-8"))
+            if "workflowVersion" in frontend:
+                if frontend["workflowVersion"] != frontend["version"]:
+                    raise ValueError("The workflow compiler must match the bundled frontend")
+                build_data["dependencies"].append(f"dinkster-workflow=={frontend['version']}")
         if version != "editable":
             return
+        # Contributor metadata comes from the stamped capture, imports from the checkout.
+        root = Path(self.config.get("live-root", self.root))
         directories = self.build_config.dev_mode_dirs
-        directories.extend(str(Path(self.root, path).parent) for path in self.build_config.packages)
+        directories.extend(str((root / path).parent) for path in self.build_config.packages)
         for source, destination in list(self.build_config.force_include.items()):
             if len(Path(destination).parts) == 1 and Path(source).name == destination:
-                directories.append(str(Path(source).parent))
+                directories.append(
+                    str(root / Path(source).relative_to(self.root, walk_up=True).parent)
+                )
                 del self.build_config.force_include[source]
 
     def finalize(self, version: str, build_data: dict[str, object], artifact_path: str) -> None:

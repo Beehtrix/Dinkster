@@ -20,7 +20,10 @@ by the server; hiding a frontend menu is not a security boundary.
       "fp8-matmul",
       "worker-comfy-args",
       "jobs",
-      "logging"
+      "logging",
+      "execution-cache-ram",
+      "execution-cache-disk",
+      "agent-presence-seconds"
     ]
   },
   "settings": {
@@ -35,7 +38,7 @@ by the server; hiding a frontend menu is not a security boundary.
 }
 ```
 
-The actual response contains all eight sections. `source` is one of
+The actual response contains all eleven sections. `source` is one of
 `cli`, `persisted`, `config`, `default`, or `runtime`. `writable` is true
 only when the category was granted with `--allow-settings-changes`.
 `persistence.available` is false when `--library-root ''` disabled the
@@ -57,6 +60,9 @@ section in the same shape used by GET.
 | `worker-comfy-args` | JSON array of strings, for example `["--preview-size","768"]` | on-worker-restart |
 | `jobs` | `{"maxRunningJobs":2}` where the value is an integer >= 1 | live |
 | `logging` | `{"level":"info","overrides":{"dinkster.pack.a":"debug"}}` | live |
+| `execution-cache-ram` | `{"activeHeadroomBytes":"4G","inactiveHeadroomBytes":null,"capBytes":null}`; each value is bytes, a K/M/G/T string, or null for the default | live |
+| `execution-cache-disk` | `{"enabled":true,"budgetBytes":"10G"}` | live |
+| `agent-presence-seconds` | Integer seconds >= 1, or null (the default) for no limit; a delegated agent acts only while its owner sent an authenticated request within this many seconds ([auth](auth.md#durable-delegations-and-user-sessions)) | live |
 
 Memory-budget updates merge the supplied devices into the effective map.
 `MemoryGovernor.set_budget` only replaces the declared limit. Lowering a
@@ -70,6 +76,12 @@ worker's applied residency value, and a staleness flag while they differ.
 Raising `jobs.maxRunningJobs` wakes queue dispatch so waiting jobs can be
 admitted immediately. Logging changes reconfigure this process and update
 `DINKSTER_LOG_LEVEL` / `DINKSTER_LOG` for workers spawned later.
+
+`execution-cache-ram` sets the available-RAM thresholds the memory governor
+sheds to and the execution cache's optional RAM cap; a lower threshold or cap
+sheds at once. `execution-cache-disk` turns the execution cache's disk layer on
+or off and sets its budget. Turning it off removes what the disk held. See
+[serve-cli.md](serve-cli.md) for the rule and the defaults.
 
 `memory-headroom` updates every running compat policy worker immediately.
 AIMDO workers preserve their current governor-reservation extra; classic
@@ -123,14 +135,15 @@ parser when the worker starts.
 ## Persistence and precedence
 
 Persistence is on whenever a library root exists. Every successful edit
-rewrites all runtime-set values to `<library-root>/settings.json` using a
-temporary file followed by `os.replace`. `memory.toml` remains a read-only,
-hand-edited configuration layer and is never rewritten by this API.
+patches the engine environment's settings record through the library helper.
+Without a library root, edits last until the server stops. `memory.toml`
+remains a read-only, hand-edited configuration layer and is never rewritten by
+this API.
 
 The effective precedence is:
 
 1. an explicitly supplied managed CLI flag;
-2. persisted `settings.json`;
+2. the persisted settings record;
 3. `memory.toml` or another configuration layer;
 4. the built-in default.
 
@@ -158,12 +171,14 @@ An ungranted category returns 403:
 ```json
 {
   "error": "settings-changes-disabled",
+  "message": "Runtime changes are disabled for this settings category.",
   "category": "jobs",
   "granted": ["logging"]
 }
 ```
 
-Malformed JSON, an unknown category, or an invalid value returns 400:
+Malformed JSON returns 400 `invalid-request` with a `message`. An unknown
+category or an invalid value returns 400:
 
 ```json
 {
@@ -172,3 +187,6 @@ Malformed JSON, an unknown category, or an invalid value returns 400:
   "message": "jobs.maxRunningJobs must be an integer >= 1"
 }
 ```
+
+Library failures return `settings-unavailable` (503) or `settings-stale`
+(409 for a stale write), with the explanation in `message`.

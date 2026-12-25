@@ -13,16 +13,15 @@ makes, and these rules keep it that way as the codebase grows.
 - **Every bug fix ships with the regression test that would have caught it.**
   No exceptions - if it broke once without a test noticing, the suite has a
   hole exactly there.
-- **Every wire and API contract has golden tests.** Schema wire, engine
-  events, job wires, the boundary protocol, and `dinkster_api.v1` all pin their
-  exact shapes (`tests/test_graph_wire.py`, `tests/test_server.py`,
-  `tests/test_api_v1.py`). Goldens are generated through the real encoders,
+- **Wire contracts have golden tests.** Schema wire, engine
+  events, job wires and the boundary protocol pin their
+  exact shapes (`tests/test_graph_wire.py`, `tests/test_server.py`).
+  Goldens are generated through the real encoders,
   never hand-written, and a golden diff is a deliberate, reviewed act.
   Frontend fixtures are generated the same way - if the encoder changes, the
   fixtures change in the same commit.
-- **`dinkster_api.v1` only grows.** The golden-surface test enforces it: a
-  removed or renamed name fails CI; additions are a visible diff to
-  `GOLDEN_V1_SURFACE`.
+- **`dinkster_api.v1` supports pack behavior.** The authoring test executes a
+  pack through the public API, including a custom value, reporting and absence.
 - **Concurrency tests assert semantics, not timing.** Wait for the event or
   state that proves the property (with a generous deadline), never a bare
   `sleep` as the assertion. A test that only passes on a fast machine is a
@@ -108,12 +107,15 @@ the evidence repository. Generation fails if the evidence checkout or its
 ## Pull requests and full validation
 
 `.github/workflows/ci.yml` always reports `format, lint, types` and `tests`.
-Docs-only changes skip environment provisioning and test execution inside
-those jobs. Other changes run Ruff format, Ruff lint and both platform
+Docs-only changes skip environment provisioning and test execution. Other changes run Ruff format, Ruff lint and both platform
 Pyright checks with `bash scripts/ci-fast.sh checks`. Draft pull requests run
 only these checks. Ready pull requests run the whole configured kept Linux
 suite with CPU torch through `bash scripts/ci-fast.sh tests`, including
-pack-only changes. Frontend decoding reads the live catalog of an isolated
+pack-only changes. The suite runs as four `tests (N/4)` jobs, each taking the
+files `tools/pytest_file_shard.py` assigns to it. A change that can alter the
+default pack catalog adds a `default catalog` job beside them, which exports
+the catalog and decodes it with the pinned frontend. `tests` passes when every
+one of these jobs does. Frontend decoding reads the live catalog of an isolated
 CPU snapshot acquired from the published Stable channel, so schema decoding
 does not require a development channel publication. Setup and shutdown use
 the hash-verified supervisor wheel from that same engine release in an isolated

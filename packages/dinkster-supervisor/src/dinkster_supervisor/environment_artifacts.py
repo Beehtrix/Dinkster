@@ -19,13 +19,14 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 
 from blake3 import blake3
 from dinkster_store import object_path, pack_archive_path, pack_label, readable_label
+from dinkster_store.primitives import open_read, read_text
 from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
 from .environment_archives import extract_base
 from .environment_channel_signatures import verify_channel
 from .environment_constraints import effective_constraints, validate_base_requirements
-from .environment_downloads import fetch_artifact, read_metadata
+from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_frontend import (
     frontend_filename,
     frontend_requirements,
@@ -104,6 +105,19 @@ def artifact_rows(
     return tuple(rows)
 
 
+def supports_base_protocol(engine: dict[str, object], base: dict[str, object]) -> bool:
+    """Base dependency compatibility does not change the engine's worker wire protocol."""
+    protocols = engine.get("baseWorkerProtocols", [engine.get("workerProtocol")])
+    if (
+        not isinstance(protocols, list)
+        or not protocols
+        or any(type(item) is not int or item < 1 for item in cast("list[object]", protocols))
+        or engine.get("workerProtocol") not in protocols
+    ):
+        raise EnvironmentError("engine baseWorkerProtocols must include its workerProtocol")
+    return base.get("workerProtocol") in protocols
+
+
 def validate_manifest(
     data: bytes, expected: str, variant: str | None, *, allow_source: bool = False
 ) -> dict[str, object]:
@@ -113,6 +127,7 @@ def validate_manifest(
     if type(protocol) is not int or protocol < 1:
         raise EnvironmentError("manifest workerProtocol must be a positive integer")
     if variant is None:
+        supports_base_protocol(document, document)
         if document.get("format") != "dinkster.engine/1":
             raise EnvironmentError("unsupported engine manifest format")
         capabilities = document.get("capabilities", [])
@@ -153,9 +168,16 @@ def validate_manifest(
         commit = document.get("commit")
         if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None:
             raise EnvironmentError("engine manifest must name its full commit")
-        select_frontend(document)
+        frontend = select_frontend(document)
+        staged = frontend is not None and str(frontend["url"]).startswith(STAGING_ROOT + "/")
+        if staged and not re.fullmatch("[0-9a-f]{40}", str(document.get("inferenceCommit"))):
+            raise EnvironmentError("development release requires its inference commit")
         rows = artifact_rows(document.get("artifacts"), "name")
         for row in rows:
+            if staged and str(row["name"]).endswith(".whl"):
+                if row.get("url") != f"{STAGING_ROOT}/objects/{row['sha256']}/{row['name']}":
+                    raise EnvironmentError("staged engine requires its exact content URL")
+                continue
             if "url" in row:
                 url = row["url"]
                 if not isinstance(url, str):
@@ -185,12 +207,16 @@ def validate_manifest(
                     Version(minimum)
                 except ValueError as exc:
                     raise EnvironmentError(f"invalid engine default pack minimum: {pack}") from exc
-        if "dependencies" in document:
-            dependencies = document["dependencies"]
+        if staged or "dependencies" in document:
+            dependencies = document.get("dependencies")
             if not isinstance(dependencies, dict) or not dependencies:
                 raise EnvironmentError("engine dependency selections must be a nonempty object")
-            for selection in cast("dict[str, object]", dependencies).values():
-                dependency_wheels(selection)
+            for target, selection in cast("dict[str, object]", dependencies).items():
+                locked = dependency_wheels(selection)
+                if staged and frontend is not None:
+                    validate_staged_wheels(
+                        target, locked, frontend, cast("str", document["version"])
+                    )
     else:
         if document.get("format") != "dinkster.base/1" or document.get("variant") != variant:
             raise EnvironmentError("base manifest format or variant mismatch")
@@ -449,7 +475,7 @@ def discover(
                 raise
             errors.append(f"base {variant} {channel.base_for(variant)}: {exc}")
             continue
-        if engine is not None and base["workerProtocol"] != engine["workerProtocol"]:
+        if engine is not None and not supports_base_protocol(engine, base):
             raise EnvironmentError("base and engine workerProtocol mismatch")
         bases[variant], sources[variant] = base, roots
     if errors:
@@ -567,6 +593,32 @@ def acquire_base(
             shutil.rmtree(base_root)
         raise
     return base_root
+
+
+def validate_staged_wheels(
+    target: str, locked: tuple[dict[str, object], ...], frontend: dict[str, object], version: str
+) -> None:
+    tags = {"linux": "manylinux_2_28_x86_64", "win": "win_amd64", "mac": "macosx_13_0_arm64"}
+    tag = tags.get(target.partition("-")[0])
+    index = f"{STAGING_ROOT}/indexes/{version}/simple"
+    rows = {row["name"]: row for row in locked}
+    for project in ("dinkster-workflow", "dinkster-workflow-runtime", "dinkster-inference"):
+        row = rows.get(project)
+        if (
+            row is None
+            or row["index"] != index
+            or row["url"] != (f"{STAGING_ROOT}/objects/{row['sha256']}/{row['filename']}")
+        ):
+            raise EnvironmentError(f"missing or substituted staged dependency: {project}")
+        if project == "dinkster-workflow" and row["version"] != frontend["version"]:
+            raise EnvironmentError("compiler differs from the staged editor")
+        platform = tag if project == "dinkster-workflow-runtime" else "any"
+        if (
+            not tag
+            or row["filename"]
+            != f"{project.replace('-', '_')}-{row['version']}-py3-none-{platform}.whl"
+        ):
+            raise EnvironmentError(f"wrong staged wheel for {target}: {project}")
 
 
 def dependency_wheels(selection: object) -> tuple[dict[str, object], ...]:
@@ -714,7 +766,7 @@ class WheelLinks(HTMLParser):
 
 
 def dependency_source(row: dict[str, object], package_index: str | None) -> str:
-    if package_index is None:
+    if package_index is None or str(row["url"]).startswith(STAGING_ROOT + "/"):
         return cast("str", row["url"]).rsplit("/", 1)[0]
     project = cast("str", row["name"])
     page = package_index.rstrip("/") + "/" + project + "/"
@@ -899,7 +951,8 @@ def acquire(
             continue
         sources = catalog.engine_sources
         if "url" in row:
-            sources = (cast("str", row["url"]).rsplit("/", 1)[0], *sources)
+            origin = cast("str", row["url"]).rsplit("/", 1)[0]
+            sources = (origin,) if origin.startswith(STAGING_ROOT + "/") else (origin, *sources)
         fetch_artifact(
             (str(destination.parent),) if offline else sources,
             name,
@@ -907,7 +960,7 @@ def acquire(
             sha,
             cast("int", row["size"]),
         )
-    requirements = (release_root / "constraints.txt").read_text(encoding="utf-8")
+    requirements = read_text(release_root / "constraints.txt", encoding="utf-8")
     if selected is not None:
         for row in selected:
             name, sha = cast("str", row["filename"]), cast("str", row["sha256"])
@@ -1078,7 +1131,7 @@ def acquire_sources(
             raise EnvironmentError(f"planning requires intact cached release source: {name}")
         if name.endswith(".zip"):
             identity = blake3()
-            with downloaded.open("rb") as source:
+            with open_read(downloaded, "rb") as source:
                 for chunk in iter(lambda: source.read(ENVIRONMENT_STREAM_CHUNK_BYTES), b""):
                     identity.update(chunk)
             pack, separator, version = name.removesuffix(".zip").rpartition("-")
