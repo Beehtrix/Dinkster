@@ -1363,6 +1363,12 @@ class VideoFrameCursor:
         elif self.encoded:
             segment = self.plan[0]
             probe = mapping(segment.value["probe"], "probe")
+            tick = cast(Fraction | None, probe.get("time_base"))
+            # A fractional cut can retain the opening picture within one
+            # source tick before zero. Its displayed clip time starts at zero;
+            # execution keeps the original PTS for exact temporal composition.
+            if index == 0 and tick is not None and -tick < timestamp < 0:
+                timestamp = Fraction(0)
             depth = int(cast(int, probe["bit_depth"]) or 8)
             if segment.spatial or probe["rotation"]:
                 frame = _FrameTransform(segment, depth).apply(frame)

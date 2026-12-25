@@ -1215,7 +1215,7 @@ def test_fractional_float_trim_frame_origin_preserves_real_offsets() -> None:
         expected = Fraction(0) if start == float(boundary) else boundary - Fraction(str(start))
         rendition = render_frame(trimmed, {"frame": "0"})
         assert rendition.frame_index == 0
-        assert rendition.frame_time == float(expected)
+        assert rendition.frame_time == float(max(0, expected))
         frames = list(iter_video_pixels(trimmed))
         assert frames[0][0] == expected
         assert frames[0][1][0, 0, 0] > 0.9
@@ -1226,6 +1226,7 @@ def test_fractional_float_trim_frame_origin_preserves_real_offsets() -> None:
 @pytest.mark.parametrize("origin", [0, 2])
 def test_fractional_encoded_trim_uses_half_open_stream_ticks(first: int, origin: int) -> None:
     from dinkster_video_runtime import iter_video_pixels
+    from dinkster_video_runtime.renditions import render_frame, render_source_frame
 
     rate = Fraction(30000, 1001)
     pixels = (np.arange(7 * 4 * 32 * 3).reshape(7, 4, 32, 3) % 251).astype(np.uint8)
@@ -1260,6 +1261,12 @@ def test_fractional_encoded_trim_uses_half_open_stream_ticks(first: int, origin:
     np.testing.assert_array_equal(np.stack([array for _, array in frames]), expected)
     source_ticks = [0, 33, 67] if first == 0 else [133, 167, 200]
     assert [time for time, _ in frames] == [Fraction(tick, 1000) - start for tick in source_ticks]
+    # The opening picture can straddle the cut. Public clip time begins at
+    # zero while execution retains its negative PTS and exact later offsets.
+    for render in (render_frame, render_source_frame):
+        for selector in ("0", "0s"):
+            picture = render(trimmed, {"frame": selector})
+            assert (picture.frame_index, picture.frame_time) == (0, 0.0)
     decoded = disassemble_video(trimmed)
     np.testing.assert_array_equal(image_input(decoded["images"]), expected)
     assert decoded["duration"] == float(selected_duration)
