@@ -2658,7 +2658,9 @@ def _serve(
             model_downloads = ModelDownloads(mount_service, provenance) if mount_service else None
             library = ServerLibrary(
                 vault=vault,
-                trash=OutputTrash(root, mount_service.output_root) if mount_service else None,
+                trash=OutputTrash(root, mount_service.trash_grant, mount_service.table)
+                if mount_service
+                else None,
                 preview_vaults=preview_vaults,
                 temporary_vaults=(preview_vault,) if preview_vault is not None else (),
                 keep_temporary_files=args.keep_temporary_files,

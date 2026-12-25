@@ -4655,6 +4655,22 @@
     {
       "listener": "engine",
       "area": "trash",
+      "name": "trashFolder",
+      "method": "POST",
+      "path": "/api/trash/folder",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "trash",
       "name": "trashRetention",
       "method": "POST",
       "path": "/api/trash/retention",

@@ -1,8 +1,11 @@
 ## Server API and execution
 
-- Assets can move one verified generated file in the library's writable output
-  directory to private, same-filesystem Trash. Uploads, external locations and
-  files without an identity receipt from generation cannot be deleted this way.
+- People can move a verified current file in writable output or imports to
+  private, same-filesystem Trash without confirming. This includes uploads,
+  pasted frames and manually placed files. Remove from library hides a linked
+  path across scans without modifying the original. Operators can opt a writable
+  linked folder on the same filesystem into physical Trash. Undo uses Restore.
+  Agent grants remain limited to verified generated publications.
   Restore requires an unoccupied original path. Removing a location does not
   remove other copies or vault content, so disk use and workflow availability
   depend on what remains.

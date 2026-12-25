@@ -1,4 +1,4 @@
-"""Deletion authority belongs to a specific publication, not a digest."""
+"""Deletion authority belongs to a specific file location, not a digest."""
 
 from __future__ import annotations
 
@@ -39,6 +39,12 @@ class Inspect(Context):
 class Move(Inspect):
     id: str
     confirmed: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class FolderPolicy(Inspect):
+    id: str
+    physical: bool
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -120,6 +126,19 @@ async def trash_retention(request: web.Request, *, body: Retention) -> web.Respo
     return await _execute(request, body, "settings:write")
 
 
+@routes.post(
+    "/api/trash/folder",
+    audience={"frontend"},
+    capability="settings:write",
+    body=FolderPolicy,
+    strict=True,
+)
+async def trash_folder(request: web.Request, *, body: FolderPolicy) -> web.Response:
+    if not principal_for(request).is_operator:
+        raise EndpointError(403, "operator-required", "Only operators can change folder policy.")
+    return await _execute(request, body, "settings:write")
+
+
 async def _access(request: web.Request, body: Context, action: str):
     principal = principal_for(request)
     scope = resolve_scope(principal, "assets:read", body.scope)
@@ -140,6 +159,7 @@ async def _access(request: web.Request, body: Context, action: str):
             row.scope != scope
             or row.project != body.project
             or row.project_uid != uid
+            or (not principal.is_person and not row.publication)
             or (principal is not LOCAL_PRINCIPAL and row.owner != principal.authority_id)
             or not library.store.has_asset_grant(scope, row.proof.digest)
         ):
@@ -150,7 +170,7 @@ async def _access(request: web.Request, body: Context, action: str):
             return False
         return True
 
-    return storage, rights, visible
+    return storage, rights, visible, uid
 
 
 async def media_sources(
@@ -166,7 +186,7 @@ async def media_sources(
 
     async def read_project(project: str, identifiers: list[str]) -> None:
         try:
-            storage, rights, visible = await _access(
+            storage, rights, visible, _ = await _access(
                 request, Context(project=project, scope=scope), "assets:read"
             )
         except (EndpointError, web.HTTPException):
@@ -202,7 +222,7 @@ async def media_sources(
 async def _execute(
     request: web.Request, body: Context, action: str = "assets:read"
 ) -> web.Response:
-    storage, rights, visible = await _access(request, body, action)
+    storage, rights, visible, uid = await _access(request, body, action)
     library = request.app[LIBRARY_KEY]
     principal = principal_for(request)
     scope = resolve_scope(principal, "assets:read", body.scope)
@@ -231,20 +251,57 @@ async def _execute(
                         item
                         for (raw,) in candidates
                         if (item := Output.decode(raw)).proof.digest == body.digest
+                        and item.publication
                         and visible(item)
                     ),
                     None,
                 )
-                retained = selected is not None and other_copy(selected)
+                if selected is None and principal.is_person:
+                    with contextlib.suppress(*_ERRORS):
+                        candidate = storage.inspect(
+                            db,
+                            principal.authority_id,
+                            scope,
+                            body.project,
+                            uid,
+                            body.location,
+                            body.digest,
+                        )
+                        if visible(candidate):
+                            selected = candidate
+                grant = storage.grant(body.project, selected.mount) if selected else None
+                configurable = bool(
+                    grant
+                    and not storage.managed(grant)
+                    and grant.mode == "readwrite"
+                    and selected
+                    and selected.root_device == storage.library.stat().st_dev
+                    and principal.is_operator
+                    and principal.allows_in(scope, "settings:write")
+                )
+                if isinstance(body, FolderPolicy):
+                    if not selected or selected.id != body.id or not configurable:
+                        raise TrashConflict
+                    db.execute(
+                        "INSERT OR IGNORE INTO linked_trash VALUES (?)"
+                        if body.physical
+                        else "DELETE FROM linked_trash WHERE folder=?",
+                        (storage.folder(selected),),
+                    )
+                    return {}, None
                 if not isinstance(body, Move):
                     return {
                         **rights,
                         "item": selected.public() if selected else None,
-                        "retained": retained,
+                        "retained": selected is not None and other_copy(selected),
+                        "removeOnly": bool(selected and selected.exclude),
+                        "configureFolder": configurable,
                     }, None
                 if not selected or selected.id != body.id:
                     raise TrashConflict
-                if (action == "assets:purge" or not retained) and not body.confirmed:
+                if action == "assets:purge" and selected.exclude:
+                    raise TrashConflict
+                if action == "assets:purge" and not body.confirmed:
                     raise EndpointError(
                         409, "confirmation-required", "Confirm this location first."
                     )
@@ -256,7 +313,9 @@ async def _execute(
 
             def get(identifier: str) -> Output:
                 result = db.execute(
-                    "SELECT document FROM outputs WHERE id=? AND state='trash'", (identifier,)
+                    "SELECT document FROM outputs WHERE id=? "
+                    "AND (state='trash' OR (state='excluded' AND ?))",
+                    (identifier, isinstance(body, Restore)),
                 ).fetchone()
                 if not result or not visible(row := Output.decode(result[0])):
                     raise TrashConflict
